@@ -39,8 +39,14 @@ let x = a
     + b                          // ✗ E0001: `+ b` parsed as a new statement; unary `+` does not exist
 let y = a
     - b                          // ✗ E0003: line starts with an operator after a complete statement
+let y2 = a -
+    b                            // ✓ the fix: operator at the end of the line
+fn dist(x: i64) i64 {
+    log(x)
+    (-x).max(x)                  // ✓ a statement starting with prefix `-` is parenthesized
+}
 ```
-A line whose first token is a binary operator (including `-`, `&` and `&mut`, which are also prefix operators) is rejected with E0003 (fix: move the operator to the end of the previous line); it is never silently parsed as a new statement. A statement that starts with a prefix `-`, `&` or `&mut` is written in parentheses: `(-x)`, `(&mut v).push(1)`.
+A line whose first token is a binary operator (including `-`, `&` and `&mut`, which are also prefix operators) is rejected with E0003 (fix: move the operator to the end of the previous line); it is never silently parsed as a new statement. A statement that starts with a prefix `-`, `&` or `&mut` is written in parentheses (`(-x).max(x)`, `(&a ?? &b).len()`); method receivers never need `&`/`&mut` (§7.2). A line ending with `catch` continues like any binary operator; a line starting with `catch` is E0003 (§2.1).
 
 ### 1.4 Identifiers and keywords
 ```
@@ -145,8 +151,9 @@ place       = ident | "self" | place "." ident | place "." int_lit | place index
 expr        = lambda | binary
 lambda      = ( ident | "(" [ lparam { "," lparam } ] ")" ) "=>" ( expr | block )
 lparam      = pattern [ ":" type ]
-binary      = unary { binop unary } [ catch_tail ]                 // precedence table §2.1
-catch_tail  = "catch" ( ident "=>" ( expr | block ) | binary )    // §8.4; binds looser than `??`
+binary      = binop_expr { catch_tail }                          // precedence table §2.1
+binop_expr  = unary { binop unary }                              // no `catch`
+catch_tail  = "catch" ( ident "=>" ( binop_expr | block ) | binop_expr )   // §8.4; left-assoc, looser than `??`
 unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } cast
 cast        = postfix { "as" type }
 postfix     = primary { "." ( ident | int_lit ) | "?." ident | call | index | "!" }
@@ -280,10 +287,10 @@ let d: u8 = 255 +% 1     // ✓ 0
 
 ### 4.3 Strings [M1]
 - `String`: owned, growable, UTF-8. `&str`: borrowed UTF-8 slice. String literals without templates have type `&str` (static); template literals have type `String` (§1.5).
-- Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected, and a `String` place used where `&str` is expected is borrowed (`self.name` as a `&str` result).
+- Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected. At call sites the `&` is explicit (Q8): `greet(&name)` with `name: String`; passing `name` is E0712. A returned place is borrowed by the result type (`fn name(self: &User) &str = self.name`, §7.3).
 - Byte-range slicing: `s[a..b]` yields `&str`; traps if `a`/`b` are not on char boundaries. `s.len()` is the byte length.
 - Iteration: `for c in s.chars()` (chars), `s.bytes()` (u8). `s[i]` is E0402 (no char indexing; fix suggests `s.chars().nth(i)` or `s.bytes()[i]`).
-- `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (**Q2**, accepted: the decisions use both `str` and `&str`).
+- `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (**Q2**, accepted: `&str` is canonical; `str` is only an alias).
 - Concatenation uses templates or `String.push(&str)`; `+` is not defined on strings.
 
 ### 4.4 Composite types
@@ -325,7 +332,7 @@ Cases are referenced as `Shape.Circle` or, when the expected type is known (patt
 Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions (**Q5**, accepted).
 
 ### 4.9 Copy vs move
-Copy types: all primitives, `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Q6**, accepted: whether small user structs may opt into copying.)
+Copy types: all primitives, `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Q6**, accepted: no user type is copy; there is no opt-in.)
 
 ---
 
@@ -346,7 +353,8 @@ for { name, .. } in users { }      // destructuring pattern
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms).
 - Arms are tried top to bottom; guards `if cond`. Unreachable arm is warning W0502.
 - Matching on a value moves out the bound parts unless matching a borrow (`match &x`, or a `&T` scrutinee), in which case bindings are borrows.
-- Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. This is the only auto-deref besides method receivers and field access.
+- Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. Arithmetic operators likewise auto-deref a `&T` operand when `T` is a copy type (`x % 2 == 0` with `x: &i64`). These are the only auto-derefs besides method receivers and field access.
+- A lambda passed to a `fn(&T)` parameter receives the borrow as its parameter; no `&` is written (`xs.iter().filter(x => x > 0)`).
 ```
 fn describe(s: &Shape) &str = match s {
     Circle(r) if r > 100.0 => "big circle",       // r: &f64 compared with f64
@@ -416,12 +424,12 @@ Every value has exactly one owner (a binding, field, element, or temporary). Ass
 ```
 let a = User.new(n)
 let b = a
-print(a.name)        // ✗ E0701 use of moved value `a` (moved on line 2); fix: `let b = a.clone()`
+print(&a.name)       // ✗ E0701 use of moved value `a` (moved on line 2); fix: `let b = a.clone()`
 ```
 Conditional moves: a value moved on any path is treated as moved after the join (E0701).
 
 ### 7.2 Borrows
-`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` applied to a temporary (`area(&Circle(1.0))`) borrows it until the end of the enclosing statement. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
+`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
 
 **Where borrows may live.** A borrow type (`&T`, `&mut T`, `[]T`, `&str`, `dyn` borrows, or any type containing one—"borrow-carrying" types such as iterators) may appear only as:
 1. a function parameter type;
@@ -541,8 +549,9 @@ Return an error with `return error.NotFound(path: p)` (the set is taken from the
 - `e catch fallback`: if `e: E!T`, evaluates to the success value, or to `fallback` (evaluated lazily, only on error) for any error. `fallback` must have type `T` or diverge (`never`): `let n = parse(s) catch 0`, `let f = fs.open(p) catch return error.Missing`.
 - `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
 - Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler.
-- Precedence: looser than every binary operator including `??`, tighter than `=>`, left-associative: `a ?? b catch c` is `(a ?? b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. Chaining `x catch y catch z` requires `y` to be an error union.
-- With `try`: `try` is a prefix and binds tighter, so `try a catch b` is `(try a) catch b`, which is E0805 (the left side is no longer an error union). Re-raise from a handler with `catch e => return e` or wrap: `catch e => return error.Load(e.toString())`. A handler may itself use `try` on a different call.
+- Precedence: looser than every binary operator including `??`, tighter than `=>`, left-associative: `a ?? b catch c` is `(a ?? b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. `x catch y catch z` is `(x catch y) catch z` and requires the result type `T` of `x catch y` to be an error union (E0805 otherwise).
+- The handler form wins: `e catch x => body` always binds the error `x`; a fallback that is a lambda is parenthesized (`e catch (x => x + 1)`). `catch` cannot appear unparenthesized in a `match`/`if`/`for`/`while` head: write `match (x catch 0) { ... }`.
+- With `try`: `try` is a prefix and binds tighter, so `try a catch b` is `(try a) catch b`, which is E0805 (the left side is no longer an error union) with fix-it "remove `try`". Re-raise from a handler with `catch e => return e` or wrap: `catch e => return error.Load(e.toString())`. A handler may itself use `try` on a different call.
 ```
 let port = text.parse<u16>() catch 8080
 let cfg = load(fs, p) catch e => {
@@ -809,7 +818,7 @@ Performance targets: incremental re-check after a one-function edit in milliseco
 ### 20.1 Codes
 Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` unsafe. Codes are never reused.
 
-Security-relevant codes:
+Security-relevant codes (this table lists security codes only):
 
 | Code | Meaning |
 |---|---|
@@ -822,6 +831,13 @@ Security-relevant codes:
 | E1302 | borrow-carrying generic type argument (except std iterator item types, §7.7) |
 | E1502 | `unsafe`/`@extern` in a package not in the root `[unsafe] allow` |
 | E1601 | pointer/integer cast, or `sendUnchecked` call, outside `unsafe` |
+
+Other codes with fix-its referenced above (not security-relevant; codes are defined where they are used):
+
+| Code | Meaning | Fix-it |
+|---|---|---|
+| E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |
+| E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` |
 
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
