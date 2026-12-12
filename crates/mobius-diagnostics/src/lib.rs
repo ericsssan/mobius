@@ -508,6 +508,8 @@ pub fn render_human(
         // A long line gets its own excerpt source, named after the real
         // position, so the output stays proportional to CONTEXT.
         let shortened = ws > lines.start || we < lines.end;
+        // Labels are drawn only inside this bounded window (shown either way).
+        let window = ws..we;
         let (lname, ws) = if shortened {
             let (l, c) = idx.line_col(start);
             (format!("{path} (excerpt of line {l}, column {c})"), ws)
@@ -520,7 +522,6 @@ pub fn render_human(
             None
         };
         let mut excerpt_cache = excerpt.as_deref().map(|e| (lname.clone(), Source::from(e)));
-        let we = if shortened { we } else { src.len() };
         let local = start - ws..span_end - ws;
         let id = &lname;
         let mut b = Report::build(kind, (id.clone(), local.clone()))
@@ -537,7 +538,7 @@ pub fn render_human(
                     .with_order(-1),
             );
         for l in &d.labels {
-            if l.span.start >= ws && l.span.end <= we {
+            if l.span.start >= window.start && l.span.end <= window.end {
                 b = b.with_label(
                     ALabel::new((id.clone(), l.span.start - ws..l.span.end - ws))
                         .with_message(clean(&l.message)),
@@ -678,6 +679,20 @@ mod tests {
             n - MAX_DIAGNOSTICS + 5,
             n + 5
         )));
+    }
+
+    #[test]
+    fn far_labels_become_notes() {
+        let src = "x\n".repeat(50_000);
+        let d = Diagnostic::error("E0011", "unclosed", 0..1)
+            .with_label(0..src.len(), "whole file")
+            .with_label(src.len() - 2..src.len() - 1, "far away");
+        let out = render(&src, &[d]);
+        assert!(out.len() < 5_000, "{} bytes", out.len());
+        assert!(
+            out.contains("1:1: whole file") && out.contains("50000:1: far away"),
+            "{out}"
+        );
     }
 
     #[test]
