@@ -46,6 +46,7 @@ Kinds:
 | Final test pass rate | Share of runs that pass all hidden tests within `max_fix_rounds` |
 | Fix rounds | Mean and median rounds to reach passing tests, counting only successful runs |
 | Error code histogram | Count of each diagnostic code seen across all rounds, which shows which rules agents trip on |
+| Loophole counts | Change in `counts` from `mobius check --json` (panic sites, catch sites, native calls); runs that raise them are flagged |
 | Fix acceptance | Share of `machine-applicable` fixes that agents apply and that resolve the error |
 
 Results are reported per task, per feature tag, and per model, and compared against the previous spec commit. A design change (a GitHub issue plus a design note) should include an eval delta whenever one is relevant.
