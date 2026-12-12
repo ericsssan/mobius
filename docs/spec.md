@@ -37,7 +37,10 @@ let names = users
     .map(u => u.name)
 let x = a
     + b                          // ✗ E0001: `+ b` parsed as a new statement; unary `+` does not exist
+let y = a
+    - b                          // ✗ E0003: line starts with an operator after a complete statement
 ```
+A line whose first token is a binary operator (including `-` and `&`, which are also prefix operators) is rejected with E0003 (fix: move the operator to the end of the previous line); it is never silently parsed as a new statement. A statement that starts with negation is written `(-x)`.
 
 ### 1.4 Identifiers and keywords
 ```
@@ -45,9 +48,9 @@ ident = (letter | "_") { letter | digit | "_" }      // letter = Unicode XID_Sta
 ```
 Reserved keywords:
 ```
-as break comptime const continue defer dyn else enum errdefer error false fn for
-if impl import in let loop match pub return self Self struct test trait true try
-type unsafe var while
+as break comptime const continue data defer dyn else ensures enum errdefer error
+escaping false fn for if impl import in let loop match null ok pub requires return
+self Self struct test trait true try type unsafe var while
 ```
 Naming conventions (formatter warns, never changes meaning): `camelCase` functions/variables/fields/modules, `PascalCase` types/traits/enum cases, `SCREAMING_CASE` constants.
 
@@ -64,9 +67,11 @@ raw_string = '"""' ... '"""'                       // multi-line, no escapes, no
 escape     = "\n" | "\t" | "\r" | "\0" | "\\" | "\"" | "\'" | "\$" | "\u{" hex{1,6} "}"
 bool_lit   = "true" | "false"
 ```
+A `.` after an integer is part of a float literal only when followed by a digit: `1.seconds` is `1` `.` `seconds`, and `1.5` is a float. After `.` in member position, a digit run is lexed as tuple indices: `t.0.1` is `t` `.0` `.1` (never the float `0.1`). Operators are lexed longest-match: `x!=y` is `x != y`; postfix unwrap followed by `=` must be written `(x!) == y`.
+
 Integer literals have no suffix; their type comes from context, defaulting to `int` (i64). Float literals default to `f64`. A literal that does not fit its type is error E0101.
 
-String templates: `"Hello ${name}"` evaluates `name` and formats it with its `Display` implementation (§6.6). `${` must be escaped as `\${` to appear literally.
+String templates: a string literal containing `${` is a **template** and has type `String` (owned); a literal without templates has type `&str` (static). Grammar: `template_part = "${" expr [ ":?" ] "}"`. The lexer tracks brace depth inside `${ }`, so nested string literals are allowed: `"${email ?? "none"}"`. `${x}` formats with `Display`, `${x:?}` with `Debug` (§6.6). `${` must be escaped as `\${` to appear literally.
 
 ### 1.6 Operators and punctuation
 ```
@@ -92,7 +97,9 @@ visibility  = "pub" [ "(" "pkg" ")" ]
 fn_decl     = "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ] [ contracts ] fn_body
 params      = param { "," param } [ "," ]
 param       = [ "comptime" ] pattern ":" type [ "=" expr ]       // default value
-ret_type    = [ type ] "!" type | type                           // `E!T`, `!T`, or `T`
+            | [ "var" ] "self" [ ":" type ]                      // receiver, first only (§6.1)
+ret_type    = [ err_set ] "!" type | type                        // `E!T`, `!T`, or `T`
+err_set     = path { "|" path }                                  // `E1 | E2` (§8.1)
 fn_body     = block | "=" expr
 contracts   = { ( "requires" | "ensures" ) expr }                // [M3]
 
@@ -104,7 +111,7 @@ field_list  = ident ":" type { "," ident ":" type }
 error_decl  = "error" ident "{" case { "," case } [","] "}"      // an enum usable as an error set (§8)
 trait_decl  = "trait" ident [ generics ] "{" { fn_sig | fn_decl } "}"
 fn_sig      = "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ]
-impl_decl   = "impl" [ generics ] [ type "for" ] type "{" { [visibility] fn_decl } "}"
+impl_decl   = "impl" [ generics ] [ path [ generic_args ] "for" ] type "{" { [visibility] fn_decl } "}"
 const_decl  = "const" ident [ ":" type ] "=" expr                // evaluated at comptime
 type_alias  = "type" ident [ generics ] "=" type
 test_decl   = "test" string_lit block
@@ -119,32 +126,36 @@ type        = path [ generic_args ]                              // i32, User, L
             | "[" "]" type                                       // slice
             | "[" expr "]" type                                  // fixed array, size is comptime
             | "(" type { "," type } ")"                          // tuple; "()" = void
-            | "fn" "(" [ type { "," type } ] ")" [ ret_type ]    // function type
+            | [ "escaping" ] "fn" "(" [ type { "," type } ] ")" [ ret_type ]  // function type (§7.6)
             | "dyn" path [ generic_args ]                        // [M2]
             | "*" type | "*mut" type                             // raw pointer, unsafe only
 generic_args= "<" type { "," type } ">"
 
 block       = "{" { stmt } [ expr ] "}"                          // last expression is the value
-stmt        = let_stmt | var_stmt | defer_stmt | expr_stmt | item
+stmt        = let_stmt | var_stmt | defer_stmt | expr | assign | item
 let_stmt    = "let" pattern [ ":" type ] "=" expr
 var_stmt    = "var" pattern [ ":" type ] "=" expr
-defer_stmt  = ( "defer" | "errdefer" [ "|" ident "|" ] ) ( block | expr )
-expr_stmt   = expr | assign
-assign      = place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expr
+defer_stmt  = ( "defer" | "errdefer" [ "|" ident "|" ] ) ( block | expr | assign )
+assign      = place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" ) expr   // a statement, not an expression
+place       = ident | "self" | place "." ident | place "." int_lit | place index
+            | "(" postfix ")"                                    // postfix must have type &mut T: writes through it
 
 expr        = lambda | binary
 lambda      = ( ident | "(" [ lparam { "," lparam } ] ")" ) "=>" ( expr | block )
 lparam      = pattern [ ":" type ]
 binary      = unary { binop unary }                              // precedence table §2.1
-unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } postfix
-postfix     = primary { "." ident | "?." ident | call | index | "!" | "?" }
+unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } cast
+cast        = postfix { "as" type }
+postfix     = primary { "." ( ident | int_lit ) | "?." ident | call | index | "!" }
 call        = [ generic_args ] "(" [ arg { "," arg } [","] ] ")"
 arg         = [ ident ":" ] expr | "..." expr                    // named arg, spread
 index       = "[" expr "]" | "[" [expr] ".." ["="] [expr] "]"    // slicing (no char indexing on strings)
-primary     = literal | ident | "self" | "(" expr ")" | tuple | list_lit | struct_lit
+primary     = literal | "null" | ident | "self" | "(" expr ")" | tuple | list_lit | struct_lit
             | block | if_expr | match_expr | for_expr | while_expr | loop_expr
             | "return" [ expr ] | "break" [ expr ] | "continue"
-            | "comptime" block | "unsafe" block
+            | "comptime" ( block | expr ) | "unsafe" block
+            | "error" "." ident [ call ]                         // error value, set from context (§8.2)
+            | "@" ident call                                     // builtin, e.g. @typeInfo(T)
 list_lit    = "[" [ elem { "," elem } [","] ] "]"                elem = expr | "..." expr
 struct_lit  = path "{" [ finit { "," finit } [","] ] "}"
 finit       = ident [ ":" expr ] | "..." expr                    // shorthand `{ name }`, update `...old`
@@ -156,16 +167,21 @@ for_expr    = "for" pattern "in" expr block
 while_expr  = "while" cond block
 loop_expr   = "loop" block
 
-pattern     = "_" | literal | range_pat | ident | [ "var" ] ident
-            | path [ "(" pattern { "," pattern } [ "," ".." ] ")" ]  // enum case
-            | "{" fpat { "," fpat } [ "," "..." ] "}"            // struct destructuring
+pattern     = "_" | literal | range_pat | [ "var" ] ident
+            | path [ "(" pattern { "," pattern } [ "," ".." ] ")" ]  // enum case; `Rect(..)` ignores all
+            | "{" fpat { "," fpat } [ "," ".." ] "}"             // struct destructuring
+            | "ok" "(" pattern ")" | "error" "." path [ "(" pattern { "," pattern } ")" ]
+            | "error" ident                                      // error-union patterns (§8.4)
             | "(" pattern { "," pattern } ")"                    // tuple
             | "[" [ pattern { "," pattern } ] [ "," "..." ident ] "]" // slice
             | pattern "|" pattern
             | "null"
 fpat        = ident [ ":" pattern ]
-range_pat   = literal ( ".." | "..=" ) literal
+range_pat   = [ "-" ] literal ( ".." | "..=" ) [ "-" ] literal   // e.g. -10..=-1
 ```
+A struct destructuring pattern must name every field or end with `..` to ignore the rest (E0503 otherwise). In `let`, a field ignored by `..` stays in the source.
+
+**Struct literals in conditions.** In the head of `if`, `while`, `for ... in`, and `match`, a `path {` is never a struct literal; the `{` opens the body. Wrap a literal in parentheses there: `if p == (Point { x: 0, y: 0 }) { }`.
 
 ### 2.1 Operator precedence (highest first)
 | Level | Operators | Assoc |
@@ -186,18 +202,24 @@ range_pat   = literal ( ".." | "..=" ) literal
 | 14 | `??` | right |
 | 15 | `=>` (lambda) | right |
 
-`try` operand: see §8.3.
+`try` operand: see §8.3. `as` binds tighter than binary operators: `a + b as i64` is `a + (b as i64)`.
 
 ### 2.2 Generic-argument disambiguation
-There is no turbofish. On `ident <`, the parser speculatively parses `generic_args`; it commits if the closing `>` is immediately followed by `(`, `.`, `{` (struct literal), `)`, `,`, `]`, `}`, `=`, or end of line; otherwise `<` is less-than. `f<T>(x)` is a generic call; `a < b > (c)` is rejected as chained comparison (E0002).
+There is no turbofish. On `ident <`, the parser speculatively parses `generic_args`; it commits if the closing `>` is immediately followed by `(`, `.`, `{` (struct literal), `)`, `,`, `]`, `}`, `=`, or end of line; otherwise `<` is less-than. `f<T>(x)` is a generic call. Consequently `(a < b, c > (d))` parses as a one-element tuple holding the generic call `a<b, c>(d)`; write `(a < b, (c > d))` for two comparisons. `a < b > (c)` alone is rejected as chained comparison (E0002).
 
 ### 2.3 Expression orientation
-Blocks, `if`, `match`, and `loop` (via `break value`) are expressions. `if` without `else` has type `void`. `fn f() T = expr` is shorthand for `fn f() T { expr }`. `return`, `break`, `continue`, and `panic(...)` have type `never`, which coerces to any type.
+Blocks, `if`, `match`, and `loop` (via `break value`) are expressions. `if` without `else` has type `void`. `fn f() T = expr` is shorthand for `fn f() T { expr }`. `return`, `break`, `continue`, and `panic(...)` have type `never`, which coerces to any type. Assignment is a statement, not an expression: `x = y` has no value and cannot appear where an expression is required (E0004); use a block, as in `=> { n += by }`.
+
+### 2.4 Evaluation order
+Left to right, always: the callee, then arguments in **source order** (named arguments included), then omitted defaults in parameter order; binary operands left then right (`&&`, `||`, `??` short-circuit); struct literal fields in source order (the `...old` spread last); `list[i()] += f()` evaluates the place (`list`, `i()`) once, then `f()`. At scope exit, `defer`s and drops interleave in reverse order of registration/declaration (§7.5).
 
 ```
 let label = if n > 0 { "pos" } else { "non-pos" }
 fn square(x: i64) i64 = x * x
-let first = loop { let v = next(); if v > 10 { break v } }
+let first = loop {
+    let v = next()
+    if v > 10 { break v }
+}
 ```
 
 ---
@@ -211,6 +233,7 @@ let first = loop { let v = next(); if v > 10 { break v } }
 - No function overloading: one name per scope (E0302).
 - Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`. There is no implicit `it` parameter and no trailing-lambda call syntax.
 - Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6.
+- A block-bodied function without a return type returns `void` (`fn log(s: &str) { ... }`).
 
 ```
 fn greet(name: &str, greeting: &str = "Hello") String = "${greeting}, ${name}"
@@ -237,9 +260,11 @@ greet(greeting: "Hi", "Ada")       // ✗ E0303 positional after named
 
 ### 4.2 Numeric rules
 - No implicit conversions, including widening. Convert with `x as T` (numeric only): int→int traps if the value does not fit; float→int traps on NaN/out of range; int→float rounds to nearest. Lossless checked helpers: `T.from(x)` (compile-time-proven lossless) and `T.tryFrom(x) T?`.
-- `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release). Division or `%` by zero traps. A trap is a panic (§11).
+- `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); this includes `MIN / -1` and `MIN % -1`. Integer division or `%` by zero traps. A trap is a panic (§11).
+- Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
+- Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
 - Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) T?`.
-- Shifts: shift amount ≥ bit width traps.
+- Shifts: the shift amount has the left operand's type; an amount that is negative or ≥ bit width traps. `>>` on signed integers is arithmetic (sign-extending), on unsigned it is logical.
 - Comparisons require identical types.
 
 ```
@@ -250,7 +275,8 @@ let d: u8 = 255 +% 1     // ✓ 0
 ```
 
 ### 4.3 Strings [M1]
-- `String`: owned, growable, UTF-8. `&str`: borrowed UTF-8 slice. String literals have type `&str` (static).
+- `String`: owned, growable, UTF-8. `&str`: borrowed UTF-8 slice. String literals without templates have type `&str` (static); template literals have type `String` (§1.5).
+- Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected, and a `String` place used where `&str` is expected is borrowed (`self.name` as a `&str` result).
 - Byte-range slicing: `s[a..b]` yields `&str`; traps if `a`/`b` are not on char boundaries. `s.len()` is the byte length.
 - Iteration: `for c in s.chars()` (chars), `s.bytes()` (u8). `s[i]` is E0402 (no char indexing; fix suggests `s.chars().nth(i)` or `s.bytes()[i]`).
 - `str` in a type position is an alias for `&str` (**Open question Q2**: the decisions use both `str` and `&str`).
@@ -261,7 +287,7 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Fixed arrays `[N]T`, `N` comptime-known. Value type; copies if `T` copies.
 - Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T` (**Open question Q3**).
 - `List<T>`, `Map<K, V>`, `Set<T>`: owned std collections. Literal `[1, 2, 3]` has type `List<T>` unless the expected type is `[N]T`.
-- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `T?` (a borrow, §7).
+- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `(&T)?`, an optional borrow (§7.8, Q10).
 
 In M1 the std collection types and `T?`/error unions are compiler-provided generics; user-defined generics arrive in M2.
 
@@ -273,9 +299,11 @@ struct User {
     age: i32 = 0          // default used when omitted in a literal
 }
 let u = User { name: "Ada".toString(), email: null }
-let { name, email } = u                    // destructuring moves fields out of u
-let older = User { age: 40, ...u }        // spread: remaining fields moved from u
+let older = User { age: 40, ...u }        // spread: remaining fields moved from u; u is consumed
+let { name, .. } = older                  // moves `name` out; `older` is partially moved
+let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: no `..`
 ```
+A value literal of type `T` coerces to `T?` wherever `T?` is expected (`email: null` above, `next: a` in §7.8); this is the only implicit coercion besides `never`.
 - Fields are private to the module unless `pub`.
 - `data struct` is sugar: it auto-derives `Debug, Eq, Hash, Clone` (**[M3]** with derive; in M1 `data` is accepted and derives `Eq` and `Debug` built in; **Open question Q4**).
 
@@ -293,7 +321,7 @@ Cases are referenced as `Shape.Circle` or, when the expected type is known (patt
 Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions (**Open question Q5**).
 
 ### 4.9 Copy vs move
-Copy types: all primitives, `&T` (shared borrows), capabilities (§10), `Id<T>`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Open question Q6**: whether small user structs may opt into copying.)
+Copy types: all primitives, `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Open question Q6**: whether small user structs may opt into copying.)
 
 ---
 
@@ -306,21 +334,22 @@ if let Circle(r) = shape { print("${r}") }
 while let line = reader.next() { ... }   // binds while the optional is present (Q7)
 for i in 0..10 { }            // range, exclusive
 for (i, x) in xs.enumerate() { }
-for { name, email } in users { }   // destructuring pattern
+for { name, .. } in users { }      // destructuring pattern
 ```
 `for` consumes the iterable (`for x in list` moves each element out and consumes `list`); iterate by borrow with `for x in list.iter()` (yields `&T`) or `list.iterMut()` (yields `&mut T`).
 
 ### 5.2 match
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms).
 - Arms are tried top to bottom; guards `if cond`. Unreachable arm is warning W0502.
-- Matching on a value moves out the bound parts unless matching a borrow (`match &x`), in which case bindings are borrows.
+- Matching on a value moves out the bound parts unless matching a borrow (`match &x`, or a `&T` scrutinee), in which case bindings are borrows.
+- Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. This is the only auto-deref besides method receivers and field access.
 ```
-fn describe(s: &Shape) String = match s {
-    Circle(r) if r > 100.0 => "big circle",
+fn describe(s: &Shape) &str = match s {
+    Circle(r) if r > 100.0 => "big circle",       // r: &f64 compared with f64
     Circle(_) => "circle",
     Rect(w, h) if w == h => "square",
     Rect(..) | Empty => "other",
-}.toString()
+}
 ```
 
 ### 5.3 Patterns in let, params, lambdas
@@ -338,11 +367,12 @@ Methods live in `impl Type { ... }` blocks in the **same module** as the type. T
 ```
 impl User {
     pub fn new(name: String) User = User { name, email: null }
-    pub fn greet(self) String = "Hi ${self.name}"
-    pub fn rename(self: &mut Self, n: String) { self.name = n }
+    pub fn greet(self) String = "Hi ${self.name}"        // template: String
+    pub fn rename(self: &mut Self, n: String) { self.name = n }   // no return type: void
     pub fn intoName(self: Self) String = self.name      // consumes
 }
-u.greet(); u.rename("Bo".toString()); User.new(n)
+u.greet()
+u.rename("Bo".toString())
 ```
 Method calls auto-borrow the receiver (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
 
@@ -363,7 +393,7 @@ Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`),
 `Clone, Eq, Ord, Hash, Debug, Display, Drop, Iterator, Add…Index`. `Drop` has `fn drop(self: &mut Self)` and runs when the owner ends (§7.5).
 
 ### 6.6 Display/Debug in templates
-`"${x}"` requires `x: Display`; `"${x:?}"` uses `Debug`. Primitives and strings implement both.
+`"${x}"` requires `x: Display`; `"${x:?}"` uses `Debug`. Primitives, strings, and `Duration` implement both. Templates always produce `String` (§1.5).
 
 ---
 
@@ -390,12 +420,12 @@ Conditional moves: a value moved on any path is treated as moved after the join 
 It may **not** appear in struct/enum fields (E0703), list/map element types (E0703), process messages (E0704), captures of escaping closures (E0705), or `const`s (except `&str` literals, which are static).
 
 ### 7.3 Returning borrows (the only elision rule)
-A function may return a borrow-carrying type only if it has **exactly one** borrow-carrying parameter (counting `self`); the result is tied to that parameter. Otherwise E0706.
+A function may return a borrow-carrying type only if it has **exactly one** borrow-carrying parameter (counting `self`); the result is tied to that parameter. Otherwise E0706. Exception: a function with **zero** borrow-carrying parameters may return `&str` only if every returned value is a string literal (static).
 ```
 fn first(xs: []i64) &i64 = &xs[0]                 // ✓ tied to xs
 fn longer(a: &str, b: &str) &str = a              // ✗ E0706 two borrowed params; return String instead
-fn name(self: &User) &str = self.name             // ✓ via self
-fn make() &str = "lit"                            // ✓ static literal
+fn name(self: &User) &str = self.name             // ✓ via self (&String → &str, §4.3)
+fn make() &str = "lit"                            // ✓ zero borrow params, static literal
 fn bad() &User { let u = User.new(n); &u }        // ✗ E0707 borrow of local `u` escapes
 ```
 
@@ -428,11 +458,12 @@ A value is dropped when its owner goes out of scope (reverse declaration order),
 ### 7.6 Closures
 A lambda may capture locals. Captures are by **move** for non-copy types unless the lambda is non-escaping.
 - **Non-escaping** lambda: passed directly as an argument to a parameter of function type and not stored (every function-typed parameter is non-escaping unless its type is `escaping fn(...)`; **Open question Q9**). Non-escaping lambdas may capture borrows and refer to locals by reference.
-- **Escaping** lambda: stored in a field/local that outlives the call, returned, or sent. It must not capture borrows (E0705); non-copy captures are moved in.
+- **Escaping** lambda: stored in a field, returned, sent, or passed to an `escaping fn` parameter. It must not capture borrows (E0705); non-copy captures are moved in.
+- Type: a capturing lambda has an anonymous closure type that coerces to `fn(A) R` when passed to a non-escaping parameter and to `escaping fn(A) R` when it captures no borrows. A lambda stored inside a lazy iterator adapter (`.filter`, `.map`) is part of that iterator value; since the iterator is borrow-carrying it is non-escapable (§7.7) and may live in a local, so the lambda is **not** escaping.
 
 ```
 let limit = 18
-let adults = users.iter().filter(u => u.age >= limit)     // ✓ non-escaping, borrows `limit`
+let adults = users.iter().filter(u => u.age >= limit)     // ✓ iterator in a local; lambda borrows `limit`
 fn makeAdder(n: i64) escaping fn(i64) i64 = x => x + n    // ✓ copies n
 ```
 
@@ -446,7 +477,9 @@ struct Node { value: i64, next: Id<Node>? }
 var nodes = Arena<Node>.new()
 let a = nodes.insert(Node { value: 1, next: null })
 let b = nodes.insert(Node { value: 2, next: a })
-nodes.getMut(a)?.next = b          // cycle via handles ✓
+if let n = nodes.getMut(a) {       // n: &mut Node
+    n.next = b                     // cycle via handles ✓ (b: Id<Node> coerces to Id<Node>?)
+}
 ```
 (**Open question Q10**: optional-borrow spelling `(&T)?`.)
 
@@ -476,7 +509,7 @@ pub fn load(fs: Fs, path: &str) LoadError!User { ... }   // ✓
 pub fn load2(fs: Fs, path: &str) !User { ... }           // ✗ E0802 pub fn must list its error set
 fn helper() !i32 { ... }                                 // ✓ inferred
 ```
-Return an error with `return error.NotFound(path: p)` or `return LoadError.PermissionDenied`. Inside a function returning `E!T`, a bare value of `T` is implicitly wrapped as success.
+Return an error with `return error.NotFound(path: p)` (the set is taken from the expected type) or `return LoadError.PermissionDenied`. Inside a function returning `E!T`, a bare value of `T` is implicitly wrapped as success, and returning (or yielding as the body's value) a value whose type is an error set in `E` is an error return.
 
 ### 8.3 `try`
 `try e` evaluates `e`; if any error-union-typed call in `e` produces an error, the current function returns that error (coerced into the function's error set, E0803 if not a subset); otherwise the success value is used. `try` covers every error-union-producing call in its operand's postfix chain, so `try load(fs, p).filter(f)` unwraps `load(...)` before calling `.filter` (**Open question Q12**: Swift-style coverage resolves the decisions' example). `try` is only valid in functions returning an error union (E0804).
@@ -493,7 +526,7 @@ let user = match load(fs, p) {
 Patterns on `E!T`: `ok(p)` matches success, `error.Case(...)` matches one case, `error e` binds any error. `x!` unwraps or panics. `??` is not defined on error unions.
 
 ### 8.5 `defer` and `errdefer`
-`defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic.
+`defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
 ```
 fn openBoth(fs: Fs) !(File, File) {
     let a = try fs.open("a")
@@ -511,13 +544,14 @@ fn openBoth(fs: Fs) !(File, File) {
 - `x ?? d`: value of `x` if present else `d` (lazy). `d` may be a diverging expression: `let u = find(id) ?? return error.NotFound`.
 - `x?.f` / `x?.m()`: member access that yields `null` if `x` is null; the result type is optional (flattened: `T??` does not exist).
 - `x!`: unwrap or panic.
-- Smart casts: after `if x != null { ... }`, or after `if x == null { return }`, `x` has type `T` in the guarded region, provided `x` is a local `let` or a non-reassigned `var` not mutably borrowed in between.
+- Smart casts: after `if x != null { ... }`, or after `if x == null { return }`, `x` has type `T` in the guarded region, provided `x` is a **local** binding (`let`, or a `var` not reassigned or mutably borrowed in between). Field paths are not smart-cast; bind them first with `if let`.
+- On a borrowed optional (`&T?`), `??`, `?.` and `if let` yield borrows (`&T`), never moving out.
 ```
 fn label(u: &User) String {
-    let email = u.email ?? return "anonymous".toString()
+    let email = &u.email ?? return "anonymous".toString()   // email: &String
     "user ${email}"
 }
-if u.email != null { send(u.email) }   // ✓ smart cast on field path of immutable binding
+if let e = &u.email { send(e.clone()) }   // ✓ no move out of the borrow
 ```
 
 ---
@@ -527,12 +561,16 @@ if u.email != null { send(u.email) }   // ✓ smart cast on field path of immuta
 Effects are values. A program has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, and spawning processes all require a capability value.
 
 ```
-pub struct Caps { pub fs: Fs, pub net: Net, pub env: Env, pub clock: Clock, pub random: Random, pub spawn: Spawn, pub stdio: Stdio }
+pub struct Caps {
+    pub fs: Fs, pub env: Env, pub clock: Clock, pub stdio: Stdio   // M1
+    pub spawn: Spawn                                               // M2
+    pub net: Net, pub random: Random                               // Later
+}
 pub fn main(caps: Caps) !void { ... }
 ```
 - `main` takes either no parameters or one `Caps` parameter. The runtime constructs `Caps`.
 - Capabilities are copy types and cannot be constructed by user code outside `unsafe` (E1001). They may be passed, stored in structs, and sent in messages.
-- Signatures show effects: `fn fetchPrices(net: Net, url: &str) NetError![]Price`.
+- Signatures show effects: `fn fetchPrices(net: Net, url: &str) NetError!List<Price>`.
 - Attenuation [Later]: `fs.subdir("data")` returns an `Fs` restricted to a directory; `net.onlyHost("api.x.com")`.
 - `print(s)` / `eprint(s)` are ambient for convenience (**Open question Q14**); all other I/O goes through `caps.stdio`.
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
@@ -558,7 +596,7 @@ fn counter(inbox: Inbox<CounterMsg>, start: i64) void {
     var n = start
     for msg in inbox {                     // blocks on receive; ends when inbox closes
         match msg {
-            Inc(by) => n += by,
+            Inc(by) => { n += by },
             Get(reply) => reply.send(n),
             Stop => return,
         }
@@ -587,7 +625,7 @@ pub fn main(caps: Caps) !void {
 `std.process.Supervisor` restarts children per strategy (`OneForOne`, `OneForAll`, `RestForOne`) with intensity limits (`maxRestarts` in `period`).
 ```
 let sup = caps.spawn.supervisor(strategy: OneForOne, maxRestarts: 3, period: 5.seconds)
-sup.child("counter", () => counter, start: 0)
+sup.child("counter", counter, start: 0)         // same (fn, args) form as spawn.start
 ```
 
 ### 12.4 Determinism [Later]
@@ -659,7 +697,7 @@ http = { git = "https://github.com/x/http.mob", tag = "v0.3.0" }
 ```
 test "area of unit circle" {
     assert(area(Circle(1.0)) > 3.14)
-    assertEq(area(Rect(2.0, 3.0)), 6.0)
+    assert((area(Rect(2.0, 3.0)) - 6.0).abs() < 1e-9)   // no assertEq on floats
 }
 test "reads config" {
     let text = try caps.fs.readToString("testdata/c.json")   // `caps` is in scope in tests
@@ -668,7 +706,7 @@ test "reads config" {
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
 - A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is rooted at the package directory).
-- A test fails if it panics or returns an error.
+- A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
 
@@ -709,7 +747,7 @@ One binary, `mobius`:
 | `mobius mcp` [M3] | MCP server exposing check/query/rename |
 | `mobius --version` | print version |
 
-Exit codes: 0 success, 1 diagnostics with errors, 2 usage error, 101 program panic.
+Exit codes: 0 success, 1 diagnostics with errors, 2 usage error, 101 program panic. A compiled program exits 0 when `main` returns normally; when `main` returns an error it prints the error's `Debug` form to stderr and exits 1.
 
 Build modes: debug (default) and release; both trap on overflow. Generated C uses `#line` directives mapping to `.mob` sources and contains no reliance on C undefined behaviour.
 

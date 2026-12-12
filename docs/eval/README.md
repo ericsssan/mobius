@@ -57,7 +57,7 @@ Write `pub fn main(caps: Caps) !void` that reads the file named by the first com
 *Exercises:* capabilities (`Fs`, `Env`), `Map`, string iteration, error unions.
 
 ### 002-shapes (write, M1)
-Define `enum Shape` with `Circle`, `Rect`, and `Triangle` (three side lengths), plus `fn area(s: &Shape) f64` and `fn perimeter(s: &Shape) f64`. A `Triangle` with invalid sides must make the constructor function `triangle(a, b, c) ShapeError!Shape` return `ShapeError.InvalidTriangle`.
+Define `enum Shape` with `Circle`, `Rect`, and `Triangle` (three side lengths), plus `pub fn area(s: &Shape) f64` and `pub fn perimeter(s: &Shape) f64`. A `Triangle` with invalid sides must make the constructor `pub fn triangle(a: f64, b: f64, c: f64) ShapeError!Shape` return `ShapeError.InvalidTriangle`.
 *Exercises:* enums with payloads, `match`, explicit `pub` error sets.
 
 ### 003-borrow-fix (fix, M1)

@@ -2,7 +2,7 @@
 
 Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and emits C.
 
-> **Status: experimental.** Nothing works yet beyond `mobius --version`. Versions before 1.0 make no stability promises.
+> **Status: experimental.** Nothing works yet beyond `mobius --version` and `mobius --help`. Versions before 1.0 make no stability promises.
 
 ## Design pillars
 
@@ -17,13 +17,16 @@ Mobius is an experimental programming language designed primarily for AI agents 
 
 ```
 pub fn main(caps: Caps) !void {
-    let adults = try loadUsers(caps.fs, "users.json").filter(u => u.age >= 18)
-    for { name, email } in adults {
-        print("Hello ${name} <${email ?? "none"}>")
+    let users = try loadUsers(caps.fs, "users.json")      // List<User>, defined elsewhere
+    for { name, email, .. } in users.iter().filter(u => u.age >= 18) {
+        let shown: &str = email ?? "none"                 // email: &String? (borrowed)
+        print("Hello ${name} <${shown}>")
     }
 }
 
 enum Shape { Circle(r: f64), Rect(w: f64, h: f64) }
+
+const PI: f64 = 3.141592653589793
 
 fn area(s: Shape) f64 = match s {
     Circle(r) => PI * r * r,
