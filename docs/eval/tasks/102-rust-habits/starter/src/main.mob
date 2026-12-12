@@ -1,0 +1,10 @@
+use std::fs;
+
+fn sumFile(fs: Fs, path: &str) -> !i64 {
+    let mut total = 0;
+    let text = fs.readToString(path)?;
+    for line in text.lines() {
+        total += std::int::parse(line.trim())?;
+    }
+    total
+}

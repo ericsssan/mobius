@@ -1,0 +1,56 @@
+[E0007] Error: Mobius has no `->` before a return type
+   ╭─[ input.mob:1:30 ]
+   │
+ 1 │ fn total(items: &List<Item>) -> f64 {
+   │                              ─┬  
+   │                               ╰── `->` before a return type
+   │ 
+   │ Help: remove `->`: `fn total(items: &List<Item>) f64 {`
+   │ 
+   │ Note: the return type follows the parameters: `fn add(a: i64, b: i64) i64`
+───╯
+[E0009] Error: Mobius has no `mut` bindings
+   ╭─[ input.mob:2:9 ]
+   │
+ 2 │     let mut sum = 0.0;
+   │         ─┬─  
+   │          ╰─── `mut` binding
+   │ 
+   │ Help: write `var`: `var sum = 0.0;`
+   │ 
+   │ Note: mutable bindings use `var`
+───╯
+[E0006] Error: Mobius has no semicolons
+   ╭─[ input.mob:2:22 ]
+   │
+ 2 │     let mut sum = 0.0;
+   │                      ┬  
+   │                      ╰── semicolon
+   │ 
+   │ Help: remove the semicolon: `let mut sum = 0.0`
+   │ 
+   │ Note: a newline ends a statement
+───╯
+[E0003] Error: line starts with the binary operator `*`
+   ╭─[ input.mob:4:9 ]
+   │
+ 4 │         * 2
+   │         ┬  
+   │         ╰── line starts with a binary operator
+   │ 
+   │ Help: move the operator to the end of the previous line: `let n = items.len() *`
+   │ 
+   │ Note: a newline ends the statement before it; put the operator at the end of the previous line to continue it
+───╯
+[E0005] Error: the right side of `|>` must be a call
+   ╭─[ input.mob:6:11 ]
+   │
+ 6 │     items |> log
+   │           ───┬──  
+   │              ╰──── pipe into something that is not a call
+   │ 
+   │ Help: call it: `items |> log()`
+   │ 
+   │ Note: `x |> f(a)` is `f(x, a)`
+───╯
+mobius: input.mob: 5 errors

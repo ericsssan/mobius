@@ -1,0 +1,10 @@
+import std.fs
+
+fn sumFile(fs: Fs, path: &str) !i64 {
+    var total = 0
+    let text = try fs.readToString(path)
+    for line in text.lines() {
+        total += try line.trim().parse<i64>()
+    }
+    total
+}

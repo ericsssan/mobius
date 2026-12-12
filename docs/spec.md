@@ -883,7 +883,7 @@ One binary, `mobius`:
 | `mobius test [--no-sandbox] [filter]` | build and run tests in the OS sandbox (§10) |
 | `mobius check [--json] [--release]` | type/borrow check without codegen; also lists approved crates containing `unsafe` (§16) |
 | `mobius audit` [M2] | check locked packages and crates against OSV advisories |
-| `mobius check --explain E0701` | long-form explanation of an error code |
+| `mobius check --explain E0701` | long-form explanation of an error code (case-insensitive) |
 | `mobius query type-at FILE:LINE:COL` / `defs NAME` / `callers NAME` | semantic queries (M1: `type-at`; rest M2) |
 | `mobius rename FILE:LINE:COL NEW` [M2] | safe rename |
 | `mobius fmt [--check]` [M3] | the one official formatter; it has no options and no config file, and its output is the only accepted layout: `mobius check` reports any file that differs as E1802 (fix-it: the formatted text). `mobius fmt` re-parses its output and refuses to write it unless the AST is identical to the input's |
@@ -965,6 +965,28 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E1803 | live upgrade of a stateful process, or one whose message type changed, without `migrate` (§12.5) | add `migrate` / `migrateMsg` |
 | W1801 | deterministic replay read files that changed since the failure (§17) | |
 
+Syntax and literal codes (§1–§2):
+
+| Code | Meaning | Fix-it |
+|---|---|---|
+| E0001 | unexpected token (the message names what was expected) | |
+| E0002 | chained comparison or range (§2.1, §2.2) | |
+| E0003 | line starts with a binary operator, or a statement starts with prefix `-`/`&`/`&mut` (§1.3) | move the operator to the end of the previous line |
+| E0004 | assignment used as an expression (§2.3) | wrap a lambda body in `{ }` |
+| E0006 | semicolon (§1.3) | remove it |
+| E0007 | `->` before a return type | remove it |
+| E0008 | `::` path separator | replace with `.` |
+| E0009 | `mut` binding | `var` (`self: &mut Self` for `mut self`) |
+| E0010 | postfix `?` on an expression (§8.3) | prefix `try` |
+| E0011 | unclosed delimiter | |
+| E0012 | invalid character, or a file that is not valid UTF-8 | |
+| E0013 | expression, type or pattern nested more than 128 levels deep | |
+| E0101 | integer literal out of range for its type (without a type: above u128's maximum) (§1.5) | |
+| E0102 | unterminated string or character literal (§1.5) | |
+| E0103 | invalid escape sequence (§1.5) | |
+| E0104 | empty or multi-character character literal (§1.5) | |
+| E0105 | malformed number literal, e.g. `0x` or a suffix (§1.5) | |
+
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
 ```json
@@ -992,6 +1014,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
       "explain": "mobius check --explain E0701"
     }
   ],
+  "truncated": 0,
   "summary": { "errors": 1, "warnings": 0 },
   "counts": { "panicSites": 3, "catchSites": 5, "nativeCalls": 0 }
 }
@@ -1000,6 +1023,8 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 - `severity`: `error | warning | note`.
 - `applicability`: `machine-applicable` (safe to apply automatically), `maybe-incorrect`, `has-placeholders`.
 - Edits within one fix never overlap and are applied together.
+- At most 100 diagnostics are listed per file; `truncated` counts the rest, which `summary` still includes.
+- Text is JSON-escaped, and so are control, bidirectional and zero-width characters (`\u` escapes).
 - `counts` reports panic sites (`panic`, `!` unwraps, `todo`/`unimplemented`), `catch` sites and native-package calls in the checked package, so a harness can block changes that increase them.
 - Without `--json`, the same diagnostics are rendered for humans (ariadne/codespan style).
 

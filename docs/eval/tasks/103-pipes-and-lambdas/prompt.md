@@ -1,0 +1,1 @@
+`src/main.mob` does not pass `mobius check`. Fix it: `shout` trims and upper-cases its input, `total` adds up the scores, and `inRange` is true when `lo <= x` and `x < hi`. Run `mobius check --json src/main.mob` to see the errors.

@@ -1,0 +1,8 @@
+id = "101-newline-continuation"
+milestone = "M1"
+features = ["newlines", "method-chains", "catch"]
+kind = "fix"
+grade = "check"                 # M1 slice 1: graded by `mobius check` alone
+expect_codes = ["E0003", "E0003", "E0003"]
+max_fix_rounds = 3
+timeout_secs = 60

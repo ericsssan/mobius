@@ -1,0 +1,10 @@
+fn f() {
+    let ab = a < b < c
+    let g = a < b > (c)
+    let r = 1..2..3
+    let p = x |> f
+    let q = x |> f |> g()
+    let a = b = c
+    xs.forEach(x => total += x)
+    if x = 5 { }
+}

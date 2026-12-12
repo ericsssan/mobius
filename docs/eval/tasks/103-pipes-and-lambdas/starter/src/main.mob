@@ -1,0 +1,11 @@
+fn shout(text: &str) String = text |> trim() |> toUpper
+
+fn total(scores: &List<i64>) i64 {
+    var sum = 0
+    scores.iter().forEach(s => sum += s)
+    sum
+}
+
+fn inRange(x: i64, lo: i64, hi: i64) bool = lo <= x < hi
+
+fn report(name: &str, n: i64) String = "${name}: ${n} points"

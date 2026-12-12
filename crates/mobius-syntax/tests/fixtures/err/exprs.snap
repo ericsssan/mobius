@@ -1,0 +1,212 @@
+E0002 28..29 comparison operators cannot be chained: `<` then `<`
+E0002 50..51 comparison operators cannot be chained: `<` then `>`
+E0002 72..74 range operators cannot be chained: `..` then `..`
+E0005 90..94 the right side of `|>` must be a call
+  fix (machine-applicable): call it
+    94..94 -> "()"
+E0005 109..113 the right side of `|>` must be a call
+  fix (machine-applicable): call it
+    113..113 -> "()"
+E0004 135..136 assignment is a statement, not an expression
+E0004 165..167 assignment is a statement, not an expression
+  fix (machine-applicable): wrap the assignment in a block
+    159..159 -> "{ "
+    169..169 -> " }"
+E0004 180..181 assignment is a statement, not an expression
+---
+SOURCE_FILE@0..190
+  FN_DECL@0..189
+    FN_KW@0..2 "fn"
+    WHITESPACE@2..3 " "
+    IDENT@3..4 "f"
+    PARAM_LIST@4..6
+      L_PAREN@4..5 "("
+      R_PAREN@5..6 ")"
+    WHITESPACE@6..7 " "
+    BLOCK@7..189
+      L_BRACE@7..8 "{"
+      NEWLINE@8..9 "\n"
+      WHITESPACE@9..13 "    "
+      LET_STMT@13..31
+        LET_KW@13..16 "let"
+        WHITESPACE@16..17 " "
+        IDENT_PAT@17..19
+          IDENT@17..19 "ab"
+        WHITESPACE@19..20 " "
+        EQ@20..21 "="
+        WHITESPACE@21..22 " "
+        BIN_EXPR@22..31
+          BIN_EXPR@22..27
+            PATH_EXPR@22..23
+              IDENT@22..23 "a"
+            WHITESPACE@23..24 " "
+            LT@24..25 "<"
+            WHITESPACE@25..26 " "
+            PATH_EXPR@26..27
+              IDENT@26..27 "b"
+          WHITESPACE@27..28 " "
+          LT@28..29 "<"
+          WHITESPACE@29..30 " "
+          PATH_EXPR@30..31
+            IDENT@30..31 "c"
+      NEWLINE@31..32 "\n"
+      WHITESPACE@32..36 "    "
+      LET_STMT@36..55
+        LET_KW@36..39 "let"
+        WHITESPACE@39..40 " "
+        IDENT_PAT@40..41
+          IDENT@40..41 "g"
+        WHITESPACE@41..42 " "
+        EQ@42..43 "="
+        WHITESPACE@43..44 " "
+        BIN_EXPR@44..55
+          BIN_EXPR@44..49
+            PATH_EXPR@44..45
+              IDENT@44..45 "a"
+            WHITESPACE@45..46 " "
+            LT@46..47 "<"
+            WHITESPACE@47..48 " "
+            PATH_EXPR@48..49
+              IDENT@48..49 "b"
+          WHITESPACE@49..50 " "
+          GT@50..51 ">"
+          WHITESPACE@51..52 " "
+          PAREN_EXPR@52..55
+            L_PAREN@52..53 "("
+            PATH_EXPR@53..54
+              IDENT@53..54 "c"
+            R_PAREN@54..55 ")"
+      NEWLINE@55..56 "\n"
+      WHITESPACE@56..60 "    "
+      LET_STMT@60..75
+        LET_KW@60..63 "let"
+        WHITESPACE@63..64 " "
+        IDENT_PAT@64..65
+          IDENT@64..65 "r"
+        WHITESPACE@65..66 " "
+        EQ@66..67 "="
+        WHITESPACE@67..68 " "
+        RANGE_EXPR@68..75
+          RANGE_EXPR@68..72
+            LITERAL@68..69
+              INT@68..69 "1"
+            DOT2@69..71 ".."
+            LITERAL@71..72
+              INT@71..72 "2"
+          DOT2@72..74 ".."
+          LITERAL@74..75
+            INT@74..75 "3"
+      NEWLINE@75..76 "\n"
+      WHITESPACE@76..80 "    "
+      LET_STMT@80..94
+        LET_KW@80..83 "let"
+        WHITESPACE@83..84 " "
+        IDENT_PAT@84..85
+          IDENT@84..85 "p"
+        WHITESPACE@85..86 " "
+        EQ@86..87 "="
+        WHITESPACE@87..88 " "
+        BIN_EXPR@88..94
+          PATH_EXPR@88..89
+            IDENT@88..89 "x"
+          WHITESPACE@89..90 " "
+          PIPE_GT@90..92 "|>"
+          WHITESPACE@92..93 " "
+          PATH_EXPR@93..94
+            IDENT@93..94 "f"
+      NEWLINE@94..95 "\n"
+      WHITESPACE@95..99 "    "
+      LET_STMT@99..120
+        LET_KW@99..102 "let"
+        WHITESPACE@102..103 " "
+        IDENT_PAT@103..104
+          IDENT@103..104 "q"
+        WHITESPACE@104..105 " "
+        EQ@105..106 "="
+        WHITESPACE@106..107 " "
+        BIN_EXPR@107..120
+          BIN_EXPR@107..113
+            PATH_EXPR@107..108
+              IDENT@107..108 "x"
+            WHITESPACE@108..109 " "
+            PIPE_GT@109..111 "|>"
+            WHITESPACE@111..112 " "
+            PATH_EXPR@112..113
+              IDENT@112..113 "f"
+          WHITESPACE@113..114 " "
+          PIPE_GT@114..116 "|>"
+          WHITESPACE@116..117 " "
+          CALL_EXPR@117..120
+            PATH_EXPR@117..118
+              IDENT@117..118 "g"
+            ARG_LIST@118..120
+              L_PAREN@118..119 "("
+              R_PAREN@119..120 ")"
+      NEWLINE@120..121 "\n"
+      WHITESPACE@121..125 "    "
+      LET_STMT@125..138
+        LET_KW@125..128 "let"
+        WHITESPACE@128..129 " "
+        IDENT_PAT@129..130
+          IDENT@129..130 "a"
+        WHITESPACE@130..131 " "
+        EQ@131..132 "="
+        WHITESPACE@132..133 " "
+        ERROR@133..138
+          PATH_EXPR@133..134
+            IDENT@133..134 "b"
+          WHITESPACE@134..135 " "
+          EQ@135..136 "="
+          WHITESPACE@136..137 " "
+          PATH_EXPR@137..138
+            IDENT@137..138 "c"
+      NEWLINE@138..139 "\n"
+      WHITESPACE@139..143 "    "
+      EXPR_STMT@143..170
+        CALL_EXPR@143..170
+          FIELD_EXPR@143..153
+            PATH_EXPR@143..145
+              IDENT@143..145 "xs"
+            DOT@145..146 "."
+            IDENT@146..153 "forEach"
+          ARG_LIST@153..170
+            L_PAREN@153..154 "("
+            ARG@154..169
+              LAMBDA@154..169
+                LAMBDA_PARAM@154..155
+                  IDENT_PAT@154..155
+                    IDENT@154..155 "x"
+                WHITESPACE@155..156 " "
+                FAT_ARROW@156..158 "=>"
+                WHITESPACE@158..159 " "
+                ASSIGN_STMT@159..169
+                  PATH_EXPR@159..164
+                    IDENT@159..164 "total"
+                  WHITESPACE@164..165 " "
+                  PLUS_EQ@165..167 "+="
+                  WHITESPACE@167..168 " "
+                  PATH_EXPR@168..169
+                    IDENT@168..169 "x"
+            R_PAREN@169..170 ")"
+      NEWLINE@170..171 "\n"
+      WHITESPACE@171..175 "    "
+      EXPR_STMT@175..187
+        IF_EXPR@175..187
+          IF_KW@175..177 "if"
+          WHITESPACE@177..178 " "
+          ERROR@178..183
+            PATH_EXPR@178..179
+              IDENT@178..179 "x"
+            WHITESPACE@179..180 " "
+            EQ@180..181 "="
+            WHITESPACE@181..182 " "
+            LITERAL@182..183
+              INT@182..183 "5"
+          WHITESPACE@183..184 " "
+          BLOCK@184..187
+            L_BRACE@184..185 "{"
+            WHITESPACE@185..186 " "
+            R_BRACE@186..187 "}"
+      NEWLINE@187..188 "\n"
+      R_BRACE@188..189 "}"
+  NEWLINE@189..190 "\n"

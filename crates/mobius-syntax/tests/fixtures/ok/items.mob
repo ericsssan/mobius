@@ -1,0 +1,64 @@
+/// Module doc for an item.
+import std.json
+import app.users as u
+
+pub error LoadError {
+    NotFound(path: String),
+    Parse(line: i32, msg: String),
+    PermissionDenied,
+}
+
+struct User {
+    name: String
+    email: String?
+    pub age: i32 = 0
+}
+
+pub(pkg) data struct Point { x: f64, y: f64 }
+
+enum Shape { Circle(r: f64), Rect(w: f64, h: f64), Empty }
+
+type UserId = u64
+type Percent = u8 in 1..=100
+
+const MAX_USERS: i64 = 1_000
+
+trait Display { fn fmt(self, out: &mut Formatter) void }
+
+impl Display for User {
+    fn fmt(self, out: &mut Formatter) { out.write(self.name) }
+}
+
+impl User {
+    pub fn new(name: String) User = User { name, email: null }
+    pub fn greet(self) String = "Hi ${self.name}"
+    pub fn rename(self: &mut Self, n: String) { self.name = n }
+    pub fn intoName(self: Self) String = self.name
+}
+
+impl<T: Eq + Hash> Container<T> for Bag<T> {
+    fn has(self, x: &T) bool = true
+}
+
+@derive(Debug, Eq)
+pub fn load(fs: Fs, path: &str) LoadError!User {
+    return error.NotFound(path: path.toString())
+}
+
+fn helper() !i32 = 1
+pub fn both(fs: Fs) LoadError | FsError!void {}
+pure fn mean(xs: &[]f64) f64 effects(panic) = 0.0
+pure fn clamp(x: i32) i32 requires x > 0 ensures result > 0 { x }
+fn greet(name: &str, greeting: &str = "Hello") String = "${greeting}, ${name}"
+fn sum<T: Add, comptime N: usize>(xs: [N]T) T = xs[0]
+pub fn open(fs: Fs, path: &str) DbError!Db
+
+test "area of unit circle" {
+    assert(area(&Circle(1.0)) > 3.14)
+}
+test "sort is idempotent" for (xs: List<i32>, n: Percent) {
+    assertEq(xs, xs)
+}
+test "election" deterministic {
+    run()
+}

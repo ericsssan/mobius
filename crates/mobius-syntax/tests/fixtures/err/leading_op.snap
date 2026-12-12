@@ -1,0 +1,108 @@
+E0003 31..32 line starts with the binary operator `+`
+  fix (machine-applicable): move the operator to the end of the previous line
+    22..22 -> " +"
+    31..33 -> ""
+E0003 57..58 line starts with the binary operator `-`
+  fix (machine-applicable): move the operator to the end of the previous line
+    48..48 -> " -"
+    57..59 -> ""
+E0003 88..93 line starts with the binary operator `catch`
+  fix (machine-applicable): move the operator to the end of the previous line
+    79..79 -> " catch"
+    88..94 -> ""
+---
+SOURCE_FILE@0..114
+  FN_DECL@0..113
+    FN_KW@0..2 "fn"
+    WHITESPACE@2..3 " "
+    IDENT@3..4 "f"
+    PARAM_LIST@4..6
+      L_PAREN@4..5 "("
+      R_PAREN@5..6 ")"
+    WHITESPACE@6..7 " "
+    BLOCK@7..113
+      L_BRACE@7..8 "{"
+      NEWLINE@8..9 "\n"
+      WHITESPACE@9..13 "    "
+      LET_STMT@13..22
+        LET_KW@13..16 "let"
+        WHITESPACE@16..17 " "
+        IDENT_PAT@17..18
+          IDENT@17..18 "x"
+        WHITESPACE@18..19 " "
+        EQ@19..20 "="
+        WHITESPACE@20..21 " "
+        PATH_EXPR@21..22
+          IDENT@21..22 "a"
+      NEWLINE@22..23 "\n"
+      WHITESPACE@23..31 "        "
+      ERROR@31..34
+        PLUS@31..32 "+"
+        WHITESPACE@32..33 " "
+        PATH_EXPR@33..34
+          IDENT@33..34 "b"
+      NEWLINE@34..35 "\n"
+      WHITESPACE@35..39 "    "
+      LET_STMT@39..48
+        LET_KW@39..42 "let"
+        WHITESPACE@42..43 " "
+        IDENT_PAT@43..44
+          IDENT@43..44 "y"
+        WHITESPACE@44..45 " "
+        EQ@45..46 "="
+        WHITESPACE@46..47 " "
+        PATH_EXPR@47..48
+          IDENT@47..48 "a"
+      NEWLINE@48..49 "\n"
+      WHITESPACE@49..57 "        "
+      ERROR@57..60
+        MINUS@57..58 "-"
+        WHITESPACE@58..59 " "
+        PATH_EXPR@59..60
+          IDENT@59..60 "b"
+      NEWLINE@60..61 "\n"
+      WHITESPACE@61..65 "    "
+      LET_STMT@65..79
+        LET_KW@65..68 "let"
+        WHITESPACE@68..69 " "
+        IDENT_PAT@69..70
+          IDENT@69..70 "z"
+        WHITESPACE@70..71 " "
+        EQ@71..72 "="
+        WHITESPACE@72..73 " "
+        CALL_EXPR@73..79
+          PATH_EXPR@73..77
+            IDENT@73..77 "load"
+          ARG_LIST@77..79
+            L_PAREN@77..78 "("
+            R_PAREN@78..79 ")"
+      NEWLINE@79..80 "\n"
+      WHITESPACE@80..88 "        "
+      ERROR@88..95
+        CATCH_KW@88..93 "catch"
+        WHITESPACE@93..94 " "
+        LITERAL@94..95
+          INT@94..95 "0"
+      NEWLINE@95..96 "\n"
+      WHITESPACE@96..100 "    "
+      EXPR_STMT@100..111
+        CALL_EXPR@100..111
+          FIELD_EXPR@100..108
+            PAREN_EXPR@100..104
+              L_PAREN@100..101 "("
+              PREFIX_EXPR@101..103
+                MINUS@101..102 "-"
+                PATH_EXPR@102..103
+                  IDENT@102..103 "x"
+              R_PAREN@103..104 ")"
+            DOT@104..105 "."
+            IDENT@105..108 "max"
+          ARG_LIST@108..111
+            L_PAREN@108..109 "("
+            ARG@109..110
+              PATH_EXPR@109..110
+                IDENT@109..110 "x"
+            R_PAREN@110..111 ")"
+      NEWLINE@111..112 "\n"
+      R_BRACE@112..113 "}"
+  NEWLINE@113..114 "\n"
