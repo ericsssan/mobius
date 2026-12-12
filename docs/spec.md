@@ -560,7 +560,7 @@ Return an error with `return error.NotFound(path: p)` (the set is taken from the
 `catch` (**Q13**, decided) handles an error inline, Zig-style:
 - `e catch fallback`: if `e: E!T`, evaluates to the success value, or to `fallback` (evaluated lazily, only on error) for any error. `fallback` must have type `T` or diverge (`never`): `let n = parse(s) catch 0`, `let f = fs.open(p) catch return error.Missing`.
 - `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
-- A catch must handle the error: produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error (log or wrap it). A handler that discards it is E0806: `catch _ => {}`, `catch {}`, `catch ()`, and any handler on an `E!void` operand that neither diverges nor uses the bound error. Discarding an error union unhandled (`f()` as a statement, `let _ = f()`) is E0807.
+- A catch must handle the error: produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error meaningfully (log, wrap or rethrow it); `let _ = e` or a bare `e` statement does not count. A handler that discards it is E0806: `catch _ => {}`, `catch {}`, `catch ()`, and any handler on an `E!void` operand that neither diverges nor uses the bound error. Discarding an error union unhandled (`f()` as a statement, `let _ = f()`) is E0807.
 - Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler, and temporaries created by the skipped part of the chain are dropped before the handler runs.
 - Precedence: looser than every binary operator including `??`, tighter than `=>`, left-associative: `a ?? b catch c` is `(a ?? b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. `x catch y catch z` is `(x catch y) catch z` and requires the result type `T` of `x catch y` to be an error union (E0805 otherwise).
 - The handler form wins: `e catch x => body` always binds the error `x`; a fallback that is a lambda is parenthesized (`e catch (x => x + 1)`). `catch` cannot appear unparenthesized in a `match`/`if`/`for`/`while` head: write `match (x catch 0) { ... }`.
@@ -615,12 +615,12 @@ if let e = &u.email { send(e.clone()) }   // ✓ no move out of the borrow
 
 ## 10. Capabilities [M1: Fs, Env, Clock, Stdio; M2: Spawn; Later: Net, Random fully]
 
-Effects are values. Mobius code has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, and spawning processes all require a capability value. There is no way around this in Mobius source (no `unsafe`), and native packages must take a capability for any I/O (§16). A dependency's `fn parse(s: &str)` that takes no capabilities therefore cannot read files, secrets or the network.
+Effects are values. Mobius code has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, spawning processes and starting OS programs all require a capability value. There is no way around this in Mobius source (no `unsafe`), and native packages must take a capability for any I/O (§16). A dependency's `fn parse(s: &str)` that takes no capabilities therefore cannot read files, secrets or the network.
 
 ```
 pub struct Caps {
     pub fs: Fs, pub env: Env, pub clock: Clock, pub stdio: Stdio,  // M1
-    pub spawn: Spawn,                                              // M2
+    pub spawn: Spawn, pub exec: Exec,                              // M2
     pub net: Net, pub random: Random,                              // Later
 }
 pub fn main(caps: Caps) !void { ... }
@@ -629,7 +629,8 @@ pub fn main(caps: Caps) !void { ... }
 - Capabilities are copy types and cannot be constructed by user code (E1001); only the runtime creates them. They may be passed, stored in structs, and sent in messages.
 - Signatures show effects: `fn fetchPrices(net: Net, url: &str) NetError!List<Price>`.
 - Narrowing [M1 for `Fs`; Later for `Net`]: `fs.subdir("data/")` returns an `Fs` confined to that directory (resolved like test paths, §17: no `..`, no symlink escape); `fs.readOnly()` drops write, create and remove; `net.only("api.x.com:443")` allows only that host and port. Narrowing never widens: there is no operation that turns a narrowed capability back into a wider one, and a narrowed value passed on stays narrowed.
-- `mobius run --sandbox` [M2] additionally has the OS enforce exactly the capabilities granted to `main` (Landlock and seccomp on Linux, the sandbox profile on macOS), as defence in depth: a bug in the runtime or an approved native crate still cannot reach ungranted files or hosts. Capabilities are the primary mechanism; the sandbox does not replace them.
+- `Exec` [M2] is the only way to start an OS program (`exec.run`, §18); no code can start one without it. `exec.only(["git"])` narrows it to the listed programs.
+- OS sandbox [M2]: `mobius run` and `mobius test` run the program **sandboxed by default**: the OS enforces exactly the capabilities `main` (or the test) was granted (Landlock and seccomp on Linux, the sandbox profile on macOS). File access follows each `Fs`, including narrowed paths (`fs.subdir("data/")` allows only that directory; `readOnly()` only reads); `Net` maps to the allowed hosts and ports; `Exec` to the listed programs; `print`/`eprint` and `Stdio` keep stdout, stderr and stdin. This is what limits approved native crates, which are safe Rust but can still call Rust's own `std::fs`, `std::net`, `std::env` or `std::process` (§16, §22). Running unsandboxed (`--no-sandbox`) is refused unless the trust file allows it for the project (`[sandbox] allowOff = ["<git URL>"]`; E1709). Capabilities remain the primary mechanism.
 - `print(s)` / `eprint(s)` are ambient for convenience (**Q14**, accepted); all other I/O goes through `caps.stdio`.
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
 
@@ -669,9 +670,9 @@ pub fn main(caps: Caps) !void {
     print("${try r.recv(timeout: 1.seconds)}")
 }
 ```
-- `Pid<M>` (declared `Pid<M: Sendable>`) is a copy handle. `send` moves the message; it never blocks (unbounded mailbox) and silently drops if the process is dead.
+- `Pid<M>` (declared `Pid<M: Sendable>`) is a copy handle. `send` moves the message; it never blocks and silently drops if the process is dead. Mailboxes are bounded: default capacity 1024 messages, set per spawn with `mailbox: n`; when the mailbox is full, `send` returns `error.MailboxFull` (`SendError!void`) instead of growing. A non-Sendable `M` in `Pid<M>` is E0704.
 - Messages and spawn arguments must be **sendable**: owned and containing no borrows (E0704). There is no unchecked send. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
-- Resource limits [M2]: `spawn.start` and `supervisor.child` accept `limits: Limits { memory: 64.mib, cpu: 2.seconds }` (memory is the process's arena; cpu is CPU time). A process exceeding a limit is killed with `ExitReason.Killed`, and its supervisor or monitor decides what happens next. Defaults come from the parent process.
+- Resource limits [M2]: `spawn.start` and `supervisor.child` accept `limits: Limits { memory: 64.mib, cpu: 2.seconds }` (memory is the process's arena plus its mailbox contents; cpu is CPU time, including runtime time spent copying messages into its mailbox). The root process's defaults are `memory: 1.gib, cpu: unlimited`, overridable in the trust file. A process exceeding a limit is killed with `ExitReason.Killed`, and its supervisor or monitor decides what happens next. Children default to their parent's limits.
 - `inbox.recv() M`, `inbox.recv(timeout: d) TimeoutError!M`, `for msg in inbox`.
 
 ### 12.2 Links, monitors, exit signals
@@ -755,10 +756,10 @@ sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }   # a nativ
 
 Mobius has no `unsafe`, raw pointers, pointer casts or foreign-function declarations. Low-level code lives in two places, both written in Rust (never C):
 1. The **standard library and runtime**, shipped with the toolchain.
-2. **Native packages**: a Mobius package whose `native/` directory is a Rust crate with `#![forbid(unsafe_code)]` at its root (checked by the build; E1704 if missing) plus `native.mob`, a declared interface of ordinary safe Mobius signatures without bodies (`pub fn open(fs: Fs, path: &str) DbError!Db`); body-less functions are allowed only there. The build checks that the crate exports exactly these signatures with matching types (E1705). Any native function that does I/O must take the matching capability; the crate receives only the capability handles passed to it, never ambient OS access through the std (E1705).
+2. **Native packages**: a Mobius package whose `native/` directory is a Rust crate with `#![forbid(unsafe_code)]` at its root (checked by the build; E1704 if missing; this forbids `unsafe` in that crate only, not ambient OS access via Rust's std nor `unsafe` or C in its dependencies) plus `native.mob`, a declared interface of ordinary safe Mobius signatures without bodies (`pub fn open(fs: Fs, path: &str) DbError!Db`); body-less functions are allowed only there. The build checks that the crate exports exactly these signatures with matching types (E1705). By convention a native function that does I/O takes the matching capability, so callers see the effect; the compiler cannot verify what the Rust code does, which is why the OS sandbox (§10) is on by default.
 
 Trust:
-- Every native package, and every Rust crate in its dependency tree, must be approved in a **trust file outside the project**: `~/.mobius/trust.toml`, or a CI policy file passed with `--trust FILE`. A repository cannot grant itself trust; a trust file inside the project tree is ignored.
+- Every native package, and every Rust crate in its dependency tree, must be approved in a **trust file outside the project**: `~/.mobius/trust.toml`, or a CI policy file passed with `--trust FILE` (kept outside the repository: a CI secret, protected variable or separate repo). A repository cannot grant itself trust: `--trust` naming a path inside the project tree is refused (E1708), and a trust file found inside the tree is ignored.
 - Entries are keyed by git URL plus commit (`{ git = "...", commit = "3f9c2e1a7b..." }`) or by crates.io name, version and checksum. A changed commit, version or checksum needs a new approval. Any mismatch between lock, resolved graph and trust file fails closed (E1701); the toolchain never rewrites the lock or trust file to make them agree.
 - `mobius check` lists every approved crate that contains `unsafe` (in the crate itself, not counting its dependencies, which are listed separately). Only the Rust standard library's own `unsafe` is trusted by default.
 - No C: there is no C header import and no linking of C libraries except through an approved Rust crate that wraps them (and so appears in the trust file and the `unsafe` list).
@@ -773,7 +774,7 @@ name = "rusqlite"
 version = "0.32.1"
 checksum = "sha256:..."
 [tests]
-allowSkip = ["https://github.com/x/app.mob#slow network test"]
+allowSkip = ["https://github.com/x/app.mob#slow network test"]   # keyed by project git URL + test name
 ```
 
 ---
@@ -792,7 +793,7 @@ test "reads config" {
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
 - A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened. Before the walk the path is normalised: `.` components are removed, repeated separators collapse (`a//b` is `a/b`), and a trailing `/` is ignored, except that `file.txt/` naming a regular file is an error (`FsError.NotADirectory`). The empty path and absolute paths are rejected (`FsError.PermissionDenied`); `..` is still rejected.
-- `skip("reason")` ends a test as skipped. Tests cannot be skipped silently: `mobius test` exits 1 when any test is skipped unless the trust file's `[tests] allowSkip` lists it (E1707).
+- `skip("reason")` ends a test as skipped. Tests cannot be skipped silently: `mobius test` exits 1 when any test is skipped unless the trust file's `[tests] allowSkip` lists it, keyed by project git URL and test name (E1707).
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
@@ -811,8 +812,8 @@ test "reads config" {
 | `std.json` [M1] | `json.parse(&str) JsonError!Value`, `json.stringify`, `Value` enum; typed decode with derive [M3] |
 | `std.arena` [M1] | `Arena<T>`, `Id<T>` |
 | `std.process` [M2] | `Inbox`, `Pid`, `Supervisor`, `ExitReason`, `Limits` |
-| `std.secret` [M1] | `Secret<T>`: no `Display`, no serialisation, `Debug` prints `***`; zeroed on drop; read only via `s.reveal() &T` |
-| `std.os` [M2] | `Exec.run(program: &str, args: List<String>)`: an argument list, never a shell string; there is no shell API |
+| `std.secret` [M1] | `Secret<T>`: private field, hidden from `@typeInfo` and all comptime reflection; no `Display`; `Debug` prints `***`; not `Clone`; serialising any value containing a `Secret` is E0414; zeroed on drop; sending moves it and the runtime zeroes the sender-side bytes after the copy; read only via `s.reveal() &T` |
+| `std.os` [M2] | `exec.run(program: &str, args: List<String>)` on an `Exec` capability (§10): an argument list, never a shell string; there is no shell API |
 | `std.sql`, `std.html` [Later] | SQL only via parameterised queries (`db.query("select * from u where id = ?", [id])`); HTML only via auto-escaping templates. No raw-string query or markup API |
 | `std.random` [Later] | `Random.int(range)`, seeded RNG |
 | `std.http` [Later] | HTTP client over `Net` |
@@ -824,8 +825,8 @@ test "reads config" {
 One binary, `mobius`:
 | Command | Purpose |
 |---|---|
-| `mobius build [--release]` | compile to native executable via C (clang/gcc) into `target/` |
-| `mobius run [--sandbox] [-- args]` | build and run; `--sandbox` adds OS enforcement of capabilities (§10) |
+| `mobius build [--release]` | compile to a native executable via the code generator (see Q15) into `target/` |
+| `mobius run [--no-sandbox] [-- args]` | build and run in the OS sandbox (§10); opting out needs the trust file |
 | `mobius test [filter]` | build and run tests |
 | `mobius check [--json] [--release]` | type/borrow check without codegen; also lists approved crates containing `unsafe` (§16) |
 | `mobius audit` [M2] | check locked packages and crates against OSV advisories |
@@ -870,9 +871,12 @@ Security-relevant codes (this table lists security codes only):
 | E1503 | dependency content hash differs from `mobius.lock` |
 | E1701 | native package or Rust crate not approved by the trust file, or lock/trust mismatch |
 | E1702 | build script or procedural macro in a dependency |
-| E1703 | `todo()`/`unimplemented()` reachable in a release check (§21) |
+| E1703 | `todo()`/`unimplemented()` present in a release check or build (§21) |
 | E1704 | native crate without `#![forbid(unsafe_code)]` |
-| E1705 | native interface mismatch, or native I/O without a capability |
+| E1705 | native crate exports do not match the declared `native.mob` interface |
+| E1708 | `--trust` path inside the project tree |
+| E1709 | sandbox disabled without trust-file approval |
+| E0414 | serialising a value that contains a `Secret` |
 | E1706 | attribute or comment that tries to silence a diagnostic (§21) |
 | E1707 | skipped test not allowed by the trust file |
 
@@ -930,7 +934,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 Nothing in Mobius lets code opt out of a check. This matters most for agent-written code, where a silenced check is the easiest way to make an error disappear.
 - No way to silence a compiler error, warning or lint: there is no `@allow`, ignore comment, or `nolint` equivalent (E1706 for an attribute or `// mobius:` comment that attempts it). Fix the code instead.
 - No `any` type, no type-erasing casts and no unchecked casts: `as` converts numbers only, with traps (§4.2); `dyn Trait` is checked (§6.4).
-- `todo()` and `unimplemented()` type-check as `never` and panic when reached; `mobius check --release` and `mobius build --release` fail with E1703 if any are present.
+- `todo()` and `unimplemented()` type-check as `never` and panic when reached; `mobius check --release` and `mobius build --release` fail with E1703 if any call to them is present in the package.
 - Errors cannot be swallowed: a `catch` must handle, return, log or rethrow (E0806), and an error union cannot be dropped (E0807).
 - Tests cannot be skipped silently (§17, E1707).
 - `mobius check --json` reports counts of panic sites, catch sites and native calls (§20.2) so a harness can block increases.
@@ -942,9 +946,9 @@ Nothing in Mobius lets code opt out of a check. This matters most for agent-writ
 
 Mobius aims to make untrusted dependencies and agent-written code safe to run with only the capabilities they are given.
 
-**Protects against:** memory-unsafety in Mobius code (none is expressible); a dependency or generated code reaching files, env, network, clock or processes it was not passed (capabilities, narrowing, `--sandbox`); unapproved or tampered native code (out-of-project trust file, content hashes, fail-closed checks); code running at install or build time (no build scripts); leaked secrets in logs and output (`Secret<T>`); shell, SQL and HTML injection through std APIs; one process exhausting memory or CPU (limits); silently weakened checks (§21).
+**Protects against:** memory-unsafety in Mobius code (none is expressible); a dependency or generated code reaching files, env, network, clock or processes it was not passed (capabilities including `Exec`, narrowing, the default OS sandbox); unapproved or tampered native code (out-of-project trust file, content hashes, fail-closed checks); code running at install or build time (no build scripts); leaked secrets in logs and output (`Secret<T>`); shell, SQL and HTML injection through std APIs; one process exhausting memory or CPU (limits); silently weakened checks (§21).
 
-**Does not protect against:** bugs in approved native Rust crates (including their `unsafe`), the Rust standard library, the Mobius runtime and std, the code generator, or the operating system; logic errors in code that holds a capability; side channels; denial of service within granted limits.
+**Does not protect against**, at the language level: an approved native crate acting outside the capabilities passed to it (safe Rust can still use `std::fs`, `std::net`, `std::process`; the default OS sandbox limits it to what `main` was granted); bugs in approved native Rust crates and their dependencies (including `unsafe` and C), the Rust standard library, the Mobius runtime and std, the code generator, or the operating system; logic errors in code that holds a capability; side channels; denial of service within granted limits.
 
 Vulnerabilities are reported as described in `SECURITY.md`.
 
