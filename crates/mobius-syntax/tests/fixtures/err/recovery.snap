@@ -1,0 +1,146 @@
+E0001 0..3 expected an item, found `let`
+E0001 36..37 expected `)`, found `{`
+E0001 71..72 expected `,` or a newline, found `b`
+E0001 101..101 expected `)`, found end of line
+E0001 121..122 expected an expression, found `}`
+E0011 137..138 unclosed `{`
+E0011 148..149 unclosed `{`
+---
+SOURCE_FILE@0..150
+  ERROR@0..11
+    LET_KW@0..3 "let"
+    WHITESPACE@3..4 " "
+    IDENT@4..7 "top"
+    WHITESPACE@7..8 " "
+    EQ@8..9 "="
+    WHITESPACE@9..10 " "
+    INT@10..11 "1"
+  NEWLINE@11..12 "\n"
+  FN_DECL@12..52
+    FN_KW@12..14 "fn"
+    WHITESPACE@14..15 " "
+    IDENT@15..28 "missing_paren"
+    PARAM_LIST@28..35
+      L_PAREN@28..29 "("
+      PARAM@29..35
+        IDENT_PAT@29..30
+          IDENT@29..30 "a"
+        COLON@30..31 ":"
+        WHITESPACE@31..32 " "
+        PATH_TYPE@32..35
+          PATH@32..35
+            IDENT@32..35 "i32"
+    WHITESPACE@35..36 " "
+    BLOCK@36..52
+      L_BRACE@36..37 "{"
+      NEWLINE@37..38 "\n"
+      WHITESPACE@38..42 "    "
+      EXPR_STMT@42..50
+        CALL_EXPR@42..50
+          PATH_EXPR@42..47
+            IDENT@42..47 "print"
+          ARG_LIST@47..50
+            L_PAREN@47..48 "("
+            ARG@48..49
+              PATH_EXPR@48..49
+                IDENT@48..49 "a"
+            R_PAREN@49..50 ")"
+      NEWLINE@50..51 "\n"
+      R_BRACE@51..52 "}"
+  NEWLINE@52..53 "\n"
+  STRUCT_DECL@53..79
+    STRUCT_KW@53..59 "struct"
+    WHITESPACE@59..60 " "
+    IDENT@60..61 "S"
+    WHITESPACE@61..62 " "
+    FIELD_LIST@62..79
+      L_BRACE@62..63 "{"
+      WHITESPACE@63..64 " "
+      FIELD@64..70
+        IDENT@64..65 "a"
+        COLON@65..66 ":"
+        WHITESPACE@66..67 " "
+        PATH_TYPE@67..70
+          PATH@67..70
+            IDENT@67..70 "i32"
+      WHITESPACE@70..71 " "
+      ERROR@71..77
+        IDENT@71..72 "b"
+        COLON@72..73 ":"
+        WHITESPACE@73..74 " "
+        IDENT@74..77 "i32"
+      WHITESPACE@77..78 " "
+      R_BRACE@78..79 "}"
+  NEWLINE@79..80 "\n"
+  FN_DECL@80..103
+    FN_KW@80..82 "fn"
+    WHITESPACE@82..83 " "
+    IDENT@83..84 "g"
+    PARAM_LIST@84..86
+      L_PAREN@84..85 "("
+      R_PAREN@85..86 ")"
+    WHITESPACE@86..87 " "
+    BLOCK@87..103
+      L_BRACE@87..88 "{"
+      NEWLINE@88..89 "\n"
+      WHITESPACE@89..93 "    "
+      EXPR_STMT@93..101
+        CALL_EXPR@93..101
+          PATH_EXPR@93..96
+            IDENT@93..96 "foo"
+          ARG_LIST@96..101
+            L_PAREN@96..97 "("
+            ARG@97..98
+              LITERAL@97..98
+                INT@97..98 "1"
+            COMMA@98..99 ","
+            WHITESPACE@99..100 " "
+            ARG@100..101
+              LITERAL@100..101
+                INT@100..101 "2"
+      NEWLINE@101..102 "\n"
+      R_BRACE@102..103 "}"
+  NEWLINE@103..104 "\n"
+  FN_DECL@104..122
+    FN_KW@104..106 "fn"
+    WHITESPACE@106..107 " "
+    IDENT@107..108 "h"
+    PARAM_LIST@108..110
+      L_PAREN@108..109 "("
+      R_PAREN@109..110 ")"
+    WHITESPACE@110..111 " "
+    BLOCK@111..122
+      L_BRACE@111..112 "{"
+      WHITESPACE@112..113 " "
+      LET_STMT@113..120
+        LET_KW@113..116 "let"
+        WHITESPACE@116..117 " "
+        IDENT_PAT@117..118
+          IDENT@117..118 "x"
+        WHITESPACE@118..119 " "
+        EQ@119..120 "="
+      WHITESPACE@120..121 " "
+      R_BRACE@121..122 "}"
+  NEWLINE@122..123 "\n"
+  FN_DECL@123..149
+    FN_KW@123..125 "fn"
+    WHITESPACE@125..126 " "
+    IDENT@126..134 "unclosed"
+    PARAM_LIST@134..136
+      L_PAREN@134..135 "("
+      R_PAREN@135..136 ")"
+    WHITESPACE@136..137 " "
+    BLOCK@137..149
+      L_BRACE@137..138 "{"
+      NEWLINE@138..139 "\n"
+      WHITESPACE@139..143 "    "
+      EXPR_STMT@143..149
+        IF_EXPR@143..149
+          IF_KW@143..145 "if"
+          WHITESPACE@145..146 " "
+          PATH_EXPR@146..147
+            IDENT@146..147 "x"
+          WHITESPACE@147..148 " "
+          BLOCK@148..149
+            L_BRACE@148..149 "{"
+  NEWLINE@149..150 "\n"

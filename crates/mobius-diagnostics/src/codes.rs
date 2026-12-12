@@ -1,0 +1,149 @@
+//! The registry of stable diagnostic codes (spec §20.1). Codes are never
+//! reused; the table is sorted by code.
+
+pub struct CodeInfo {
+    pub code: &'static str,
+    pub title: &'static str,
+    pub explain: &'static str,
+}
+
+/// Codes that must never be emitted again.
+pub const RETIRED: &[&str] = &["E0710", "E1401", "E1502", "E1601", "E1713"];
+
+/// Every code this compiler can emit, sorted.
+pub const CODES: &[CodeInfo] = &[
+    CodeInfo {
+        code: "E0001",
+        title: "unexpected token",
+        explain: "The parser found a token that cannot appear here. The message names what was expected. \
+Unary `+` does not exist, so a line such as `+ b` is not an expression.",
+    },
+    CodeInfo {
+        code: "E0002",
+        title: "non-associative operators chained",
+        explain: "Comparison operators (`== != < <= > >=`) and ranges (`..`, `..=`) do not chain: `a < b < c` \
+is rejected. Write `a < b && b < c`. A generic call needs its closing `>` directly before `(`, so \
+`a < b > (c)` is also a chained comparison (spec §2.2).",
+    },
+    CodeInfo {
+        code: "E0003",
+        title: "line starts with a binary operator",
+        explain: "A newline ends a statement unless the line ends with an operator, `,`, `(`, `[`, `{`, `.`, \
+`?.`, `=>` or `:`, or the next line starts with `.` or `?.` (spec §1.3). A line that starts with a \
+binary operator (including `-`, `&`, `&mut`, `catch`, `??`, `|>` and `=`) after a complete statement \
+is rejected rather than parsed as a new statement. Fix: move the operator to the end of the previous \
+line. A statement that starts with prefix `-` or `&` is written in parentheses: `(-x).max(x)`.",
+    },
+    CodeInfo {
+        code: "E0004",
+        title: "assignment used as an expression",
+        explain: "Assignment (`=`, `+=`, ...) is a statement and has no value (spec §2.3). Use a block where \
+an expression is required: `xs.forEach(x => { total += x })`.",
+    },
+    CodeInfo {
+        code: "E0005",
+        title: "pipe into something that is not a call",
+        explain: "`x |> f(a)` is `f(x, a)`: the right operand of `|>` must be a call. Write `x |> f()` \
+instead of `x |> f` (spec §2.1).",
+    },
+    CodeInfo {
+        code: "E0006",
+        title: "semicolon",
+        explain: "Mobius has no semicolons; a newline ends a statement (spec §1.3). Remove the `;`, and put \
+two statements on separate lines.",
+    },
+    CodeInfo {
+        code: "E0007",
+        title: "`->` before a return type",
+        explain: "The return type follows the parameter list directly: `fn add(a: i64, b: i64) i64`. \
+There is no `->` (spec §2).",
+    },
+    CodeInfo {
+        code: "E0008",
+        title: "`::` path separator",
+        explain: "Paths use `.`: `std.json`, `Shape.Circle`, `List<i32>.new()` (spec §2, §15).",
+    },
+    CodeInfo {
+        code: "E0009",
+        title: "`mut` binding",
+        explain: "Mutable bindings use `var`: `var count = 0` (spec §3). A mutable receiver is written \
+`self: &mut Self` and a mutable parameter `var x: T`.",
+    },
+    CodeInfo {
+        code: "E0010",
+        title: "postfix `?` on an expression",
+        explain: "Errors propagate with the prefix `try`: `let n = try parse(s)` (spec §8.3). A postfix \
+`?` exists only in types (`T?`), and `?.` is optional chaining.",
+    },
+    CodeInfo {
+        code: "E0011",
+        title: "unclosed delimiter",
+        explain: "A `(`, `[` or `{` has no matching closing delimiter before the end of the file or \
+of the enclosing construct.",
+    },
+    CodeInfo {
+        code: "E0012",
+        title: "invalid character",
+        explain: "The character cannot start any token. Source files are UTF-8 (spec §1.1); identifiers \
+start with a Unicode XID_Start character or `_` (spec §1.4).",
+    },
+    CodeInfo {
+        code: "E0101",
+        title: "literal out of range",
+        explain: "An integer literal does not fit its type. Without a known type, a literal above \
+u128's maximum never fits (spec §1.5).",
+    },
+    CodeInfo {
+        code: "E0102",
+        title: "unterminated string or character literal",
+        explain: "A string, template, raw string or character literal has no closing quote. Ordinary \
+string literals end on the same line; use a raw string `\"\"\"...\"\"\"` for several lines (spec §1.5).",
+    },
+    CodeInfo {
+        code: "E0103",
+        title: "invalid escape sequence",
+        explain: "Valid escapes are `\\n \\t \\r \\0 \\\\ \\\" \\' \\$` and `\\u{...}` with 1 to 6 hex digits \
+naming a Unicode scalar value (spec §1.5).",
+    },
+    CodeInfo {
+        code: "E0104",
+        title: "invalid character literal",
+        explain: "A character literal holds exactly one Unicode scalar value or escape: `'a'`, `'\\n'`. \
+Use a string literal for text (spec §1.5).",
+    },
+    CodeInfo {
+        code: "E0105",
+        title: "malformed number literal",
+        explain: "Number literals are decimal, `0x` hex, `0o` octal or `0b` binary integers with optional \
+`_` separators, or decimal floats `1.5`, `1e9`, `2.5e-3`; a digit must follow the prefix and \
+literals have no suffix (spec §1.5).",
+    },
+];
+
+pub fn lookup(code: &str) -> Option<&'static CodeInfo> {
+    CODES
+        .binary_search_by(|c| c.code.cmp(code))
+        .ok()
+        .map(|i| &CODES[i])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_sorted_unique_wellformed_not_retired() {
+        for w in CODES.windows(2) {
+            assert!(w[0].code < w[1].code, "{} !< {}", w[0].code, w[1].code);
+        }
+        for c in CODES {
+            let b = c.code.as_bytes();
+            assert_eq!(b.len(), 5, "{}", c.code);
+            assert!(b[0] == b'E' || b[0] == b'W');
+            assert!(b[1..].iter().all(u8::is_ascii_digit));
+            assert!(!RETIRED.contains(&c.code), "{} is retired", c.code);
+        }
+        assert!(lookup("E0003").is_some());
+        assert!(lookup("E9999").is_none());
+    }
+}

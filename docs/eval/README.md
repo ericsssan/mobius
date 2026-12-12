@@ -1,6 +1,6 @@
 # Mobius agent eval suite (design)
 
-The eval suite measures how well AI agents write Mobius when given only [`docs/spec.md`](../spec.md). Its results guide design decisions: if a feature lowers first-try compile rates, it gets redesigned or cut. This document covers the design only. There is no harness code yet.
+The eval suite measures how well AI agents write Mobius when given only [`docs/spec.md`](../spec.md). Its results guide design decisions: if a feature lowers first-try compile rates, it gets redesigned or cut. There is no harness code yet. The first tasks live in [`tasks/`](tasks/): they are check-graded (below) and `cargo test -p mobius-cli` verifies each one.
 
 ## Task format
 
@@ -24,6 +24,8 @@ kind = "write"              # write | fix | extend
 max_fix_rounds = 5
 timeout_secs = 60
 ```
+
+`grade = "check"` marks a task graded by `mobius check` alone, for compiler milestones that cannot yet run tests: the run passes when the model's files check with no errors. Such a task has no `tests/` and lists `expect_codes`, the codes `mobius check` reports on the starter, in order.
 
 Kinds:
 - **write**: implement something from a description.
@@ -50,6 +52,14 @@ Kinds:
 | Fix acceptance | Share of `machine-applicable` fixes that agents apply and that resolve the error |
 
 Results are reported per task, per feature tag, and per model, and compared against the previous spec commit. A design change (a GitHub issue plus a design note) should include an eval delta whenever one is relevant.
+
+## Check-graded tasks (M1 slice 1: syntax)
+
+| Task | Kind | Trips |
+|---|---|---|
+| [101-newline-continuation](tasks/101-newline-continuation/) | fix | E0003: operators at the start of a line, including `catch` |
+| [102-rust-habits](tasks/102-rust-habits/) | fix | `use`, `->`, `let mut`, `;`, postfix `?`, `::` (E0001, E0006–E0010) |
+| [103-pipes-and-lambdas](tasks/103-pipes-and-lambdas/) | fix | E0005 pipe without a call, E0004 assignment in a lambda body, E0002 chained comparison |
 
 ## Example tasks
 

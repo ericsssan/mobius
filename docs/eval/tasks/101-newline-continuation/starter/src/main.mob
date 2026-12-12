@@ -1,0 +1,15 @@
+fn invoiceTotal(items: &List<Item>, taxRate: f64) f64 {
+    let subtotal = items.iter()
+        .map(i => i.price * (i.qty as f64))
+        .sum()
+    let tax = subtotal
+        * taxRate
+    subtotal
+        + tax
+}
+
+fn port(text: &str) u16 {
+    let parsed = text.parse<u16>()
+        catch 8080
+    parsed
+}

@@ -1,0 +1,8 @@
+id = "102-rust-habits"
+milestone = "M1"
+features = ["syntax", "error-unions", "bindings"]
+kind = "fix"
+grade = "check"
+expect_codes = ["E0001", "E0007", "E0009", "E0006", "E0010", "E0006", "E0008", "E0008", "E0010", "E0006"]
+max_fix_rounds = 3
+timeout_secs = 60

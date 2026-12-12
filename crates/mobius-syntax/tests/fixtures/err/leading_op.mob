@@ -1,0 +1,9 @@
+fn f() {
+    let x = a
+        + b
+    let y = a
+        - b
+    let z = load()
+        catch 0
+    (-x).max(x)
+}

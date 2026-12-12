@@ -965,6 +965,26 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E1803 | live upgrade of a stateful process, or one whose message type changed, without `migrate` (§12.5) | add `migrate` / `migrateMsg` |
 | W1801 | deterministic replay read files that changed since the failure (§17) | |
 
+Syntax and literal codes (§1–§2):
+
+| Code | Meaning | Fix-it |
+|---|---|---|
+| E0001 | unexpected token (the message names what was expected) | |
+| E0002 | chained comparison or range (§2.1, §2.2) | |
+| E0003 | line starts with a binary operator, or a statement starts with prefix `-`/`&`/`&mut` (§1.3) | move the operator to the end of the previous line |
+| E0004 | assignment used as an expression (§2.3) | wrap a lambda body in `{ }` |
+| E0006 | semicolon (§1.3) | remove it |
+| E0007 | `->` before a return type | remove it |
+| E0008 | `::` path separator | replace with `.` |
+| E0009 | `mut` binding | `var` (`self: &mut Self` for `mut self`) |
+| E0010 | postfix `?` on an expression (§8.3) | prefix `try` |
+| E0011 | unclosed delimiter | |
+| E0012 | invalid character | |
+| E0102 | unterminated string or character literal (§1.5) | |
+| E0103 | invalid escape sequence (§1.5) | |
+| E0104 | empty or multi-character character literal (§1.5) | |
+| E0105 | malformed number literal, e.g. `0x` or a suffix (§1.5) | |
+
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
 ```json

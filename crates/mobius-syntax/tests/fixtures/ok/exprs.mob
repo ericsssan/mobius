@@ -1,0 +1,77 @@
+fn exprs(caps: Caps) !void {
+    let total = price +
+        tax
+    let names = users
+        .filter(u => u.active)
+        .map(u => u.name)
+    let y2 = a -
+        b
+    (-x).max(x)
+    let label = if n > 0 { "pos" } else if n < 0 { "neg" } else { "zero" }
+    let first = loop {
+        let v = next()
+        if v > 10 { break v }
+    }
+    var count = 0
+    count += 1
+    list[i()] += f()
+    (r) = 5
+    t.0.1 = 2
+    let p = (a < b, (c > d))
+    let g = make<i32>(1)
+    let m = Map<String, List<i32>>.new()
+    let s = x >> 2 << 1
+    let w = 255 +% 1 -% 2 *% 3
+    let c = a ?? b ?? c
+    let port = text.parse<u16>() catch 8080
+    let cfg = load(fs, p) catch e => {
+        eprint("using defaults: ${e:?}")
+        Config.default()
+    }
+    let r = text |> trim() |> toUpper()
+    try (&cfg |> load(caps.fs))
+    let n = try load(fs, p).filter(f)
+    let v = x! + y?.z + (k as i64)
+    let o = User { age: 40, ...u }
+    let xs = [1, 2, ...rest]
+    let e = &u.email ?? return "anonymous".toString()
+    let sl = s[1..3] + s[..2] + s[2..] + s[..=4]
+    let f = (a: i32, b) => { a + b }
+    let unit = ()
+    let tpl = "a ${email ?? "none"} b ${n:?}"
+    let raw = """
+        raw ${not} \n
+        """
+    let ch = '\n'
+    let big = 0xFF_FF + 0o17 + 0b1010 + 1e-9
+    let cm = comptime fib(10)
+    let info = @typeInfo(T)
+    let ok1 = ok(v)
+    let rng = 0..10
+    for i in 0..10 { }
+    for (i, x) in xs.enumerate() { }
+    for { name, .. } in users { }
+    while let line = reader.next() { print(line) }
+    if let Circle(r) = shape { print("${r}") }
+    if p == (Point { x: 0, y: 0 }) { }
+    defer a.close()
+    errdefer |e| log(e)
+    defer { n += 1 }
+    match load(fs, p) {
+        ok(u) => u,
+        error.NotFound(_) => User.guest(),
+        error e => return e,
+    }
+    match s {
+        Circle(r) if r > 100.0 => "big circle"
+        Circle(_) => "circle"
+        Rect(w, h) if w == h => "square"
+        Rect(..) | Empty => "other"
+        -10..=-1 => "neg"
+        [a, b, ...rest] => "slice"
+        { x, y: _, .. } => "struct"
+        null => "none"
+    }
+    !done
+    xs.forEach(x => { total += x })
+}

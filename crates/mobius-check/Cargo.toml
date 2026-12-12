@@ -9,3 +9,5 @@ publish = false
 rust-version.workspace = true
 
 [dependencies]
+mobius-syntax = { path = "../mobius-syntax" }
+mobius-diagnostics = { path = "../mobius-diagnostics" }

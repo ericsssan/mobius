@@ -1,0 +1,11 @@
+let top = 1
+fn missing_paren(a: i32 {
+    print(a)
+}
+struct S { a: i32 b: i32 }
+fn g() {
+    foo(1, 2
+}
+fn h() { let x = }
+fn unclosed() {
+    if x {

@@ -1,0 +1,8 @@
+use std::io;
+fn add(a: i64, b: i64) -> i64 {
+    let mut total = a + b;
+    let n = parse(s)?;
+    let v = std::json::parse(n)
+    return total;
+}
+fn r(mut self, mut k: i32) {}

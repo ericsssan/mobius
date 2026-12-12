@@ -9,3 +9,6 @@ publish = false
 rust-version.workspace = true
 
 [dependencies]
+logos.workspace = true
+rowan.workspace = true
+mobius-diagnostics = { path = "../mobius-diagnostics" }

@@ -1,0 +1,8 @@
+fn total(items: &List<Item>) -> f64 {
+    let mut sum = 0.0;
+    let n = items.len()
+        * 2
+    let s = "price: ${sum}"
+    items |> log
+    sum
+}

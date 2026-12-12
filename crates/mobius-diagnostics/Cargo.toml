@@ -9,3 +9,4 @@ publish = false
 rust-version.workspace = true
 
 [dependencies]
+ariadne.workspace = true

@@ -1,0 +1,8 @@
+id = "103-pipes-and-lambdas"
+milestone = "M1"
+features = ["pipe", "lambdas", "comparisons", "templates"]
+kind = "fix"
+grade = "check"
+expect_codes = ["E0005", "E0004", "E0002"]
+max_fix_rounds = 3
+timeout_secs = 60

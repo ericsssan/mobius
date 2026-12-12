@@ -1,0 +1,1 @@
+`src/main.mob` was written by someone used to Rust and does not pass `mobius check`. Make it valid Mobius with the same behaviour: `sumFile` reads a file of one integer per line and returns their sum, propagating read and parse errors. Run `mobius check --json src/main.mob` to see the errors.

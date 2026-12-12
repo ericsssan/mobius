@@ -1,0 +1,135 @@
+E0103 26..28 invalid escape `\q`
+E0104 49..51 empty character literal
+E0104 65..69 character literal holds more than one character
+E0105 82..84 `0x` has no digits
+E0105 97..101 malformed number literal `12px`
+E0101 114..153 integer literal `340282366920938463463374607431768211456` does not fit any integer type
+E0103 167..177 invalid unicode escape `\u{110000}`
+E0012 191..192 invalid character `#` (U+0023)
+E0102 207..220 unterminated string literal
+---
+SOURCE_FILE@0..223
+  FN_DECL@0..222
+    FN_KW@0..2 "fn"
+    WHITESPACE@2..3 " "
+    IDENT@3..4 "f"
+    PARAM_LIST@4..6
+      L_PAREN@4..5 "("
+      R_PAREN@5..6 ")"
+    WHITESPACE@6..7 " "
+    BLOCK@7..222
+      L_BRACE@7..8 "{"
+      NEWLINE@8..9 "\n"
+      WHITESPACE@9..13 "    "
+      LET_STMT@13..36
+        LET_KW@13..16 "let"
+        WHITESPACE@16..17 " "
+        IDENT_PAT@17..18
+          IDENT@17..18 "a"
+        WHITESPACE@18..19 " "
+        EQ@19..20 "="
+        WHITESPACE@20..21 " "
+        LITERAL@21..36
+          STRING@21..36 "\"bad \\q escape\""
+      NEWLINE@36..37 "\n"
+      WHITESPACE@37..41 "    "
+      LET_STMT@41..51
+        LET_KW@41..44 "let"
+        WHITESPACE@44..45 " "
+        IDENT_PAT@45..46
+          IDENT@45..46 "b"
+        WHITESPACE@46..47 " "
+        EQ@47..48 "="
+        WHITESPACE@48..49 " "
+        LITERAL@49..51
+          CHAR@49..51 "''"
+      WHITESPACE@51..52 " "
+      NEWLINE@52..53 "\n"
+      WHITESPACE@53..57 "    "
+      LET_STMT@57..69
+        LET_KW@57..60 "let"
+        WHITESPACE@60..61 " "
+        IDENT_PAT@61..62
+          IDENT@61..62 "c"
+        WHITESPACE@62..63 " "
+        EQ@63..64 "="
+        WHITESPACE@64..65 " "
+        LITERAL@65..69
+          CHAR@65..69 "'ab'"
+      NEWLINE@69..70 "\n"
+      WHITESPACE@70..74 "    "
+      LET_STMT@74..84
+        LET_KW@74..77 "let"
+        WHITESPACE@77..78 " "
+        IDENT_PAT@78..79
+          IDENT@78..79 "d"
+        WHITESPACE@79..80 " "
+        EQ@80..81 "="
+        WHITESPACE@81..82 " "
+        LITERAL@82..84
+          INT@82..84 "0x"
+      NEWLINE@84..85 "\n"
+      WHITESPACE@85..89 "    "
+      LET_STMT@89..101
+        LET_KW@89..92 "let"
+        WHITESPACE@92..93 " "
+        IDENT_PAT@93..94
+          IDENT@93..94 "e"
+        WHITESPACE@94..95 " "
+        EQ@95..96 "="
+        WHITESPACE@96..97 " "
+        LITERAL@97..101
+          INT@97..101 "12px"
+      NEWLINE@101..102 "\n"
+      WHITESPACE@102..106 "    "
+      LET_STMT@106..153
+        LET_KW@106..109 "let"
+        WHITESPACE@109..110 " "
+        IDENT_PAT@110..111
+          IDENT@110..111 "f"
+        WHITESPACE@111..112 " "
+        EQ@112..113 "="
+        WHITESPACE@113..114 " "
+        LITERAL@114..153
+          INT@114..153 "340282366920938463463374607431768211456"
+      NEWLINE@153..154 "\n"
+      WHITESPACE@154..158 "    "
+      LET_STMT@158..178
+        LET_KW@158..161 "let"
+        WHITESPACE@161..162 " "
+        IDENT_PAT@162..163
+          IDENT@162..163 "g"
+        WHITESPACE@163..164 " "
+        EQ@164..165 "="
+        WHITESPACE@165..166 " "
+        LITERAL@166..178
+          STRING@166..178 "\"\\u{110000}\""
+      NEWLINE@178..179 "\n"
+      WHITESPACE@179..183 "    "
+      LET_STMT@183..190
+        LET_KW@183..186 "let"
+        WHITESPACE@186..187 " "
+        IDENT_PAT@187..188
+          IDENT@187..188 "h"
+        WHITESPACE@188..189 " "
+        EQ@189..190 "="
+      WHITESPACE@190..191 " "
+      ERROR@191..194
+        ERROR_TOKEN@191..192 "#"
+        WHITESPACE@192..193 " "
+        INT@193..194 "1"
+      NEWLINE@194..195 "\n"
+      WHITESPACE@195..199 "    "
+      LET_STMT@199..220
+        LET_KW@199..202 "let"
+        WHITESPACE@202..203 " "
+        IDENT_PAT@203..204
+          IDENT@203..204 "i"
+        WHITESPACE@204..205 " "
+        EQ@205..206 "="
+        WHITESPACE@206..207 " "
+        LITERAL@207..220
+          STRING@207..220 "\"unterminated"
+      NEWLINE@220..221 "\n"
+      R_BRACE@221..222 "}"
+  NEWLINE@222..223 "\n"
