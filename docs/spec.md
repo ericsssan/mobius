@@ -281,7 +281,7 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected, and a `String` place used where `&str` is expected is borrowed (`self.name` as a `&str` result).
 - Byte-range slicing: `s[a..b]` yields `&str`; traps if `a`/`b` are not on char boundaries. `s.len()` is the byte length.
 - Iteration: `for c in s.chars()` (chars), `s.bytes()` (u8). `s[i]` is E0402 (no char indexing; fix suggests `s.chars().nth(i)` or `s.bytes()[i]`).
-- `str` in a type position is an alias for `&str` (**Open question Q2**: the decisions use both `str` and `&str`).
+- `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (**Open question Q2**: the decisions use both `str` and `&str`).
 - Concatenation uses templates or `String.push(&str)`; `+` is not defined on strings.
 
 ### 4.4 Composite types
@@ -390,6 +390,8 @@ Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`),
 
 ### 6.4 Structural `dyn` [M2]
 `dyn Trait` is a fat pointer (data + vtable). Any type whose methods structurally match the trait's signatures (name, parameter and return types) coerces to `dyn Trait`, Go-style, without an `impl`. `dyn Trait` values are owned (boxed in the current allocator) unless written `&dyn Trait`. Generic bounds (`T: Trait`) are nominal: they require an `impl`.
+- Coercing to an owned `dyn Trait` requires a source type that is not borrow-carrying (§7.2): a `filter(p)` iterator over a borrow, or a non-escaping closure, cannot become `dyn Iterator` (E0703 when stored, E0705 when returned). `&dyn Trait` is itself a borrow.
+- A `dyn Trait` value is **not sendable** (E0704) unless written `dyn Trait + Sendable`. `Sendable` is a built-in marker bound satisfied by types that own no borrows and no raw pointers; coercing a pointer-carrying type to `dyn T + Sendable` is E0710.
 
 ### 6.5 Built-in traits
 `Clone, Eq, Ord, Hash, Debug, Display, Drop, Iterator, Add…Index`. `Drop` has `fn drop(self: &mut Self)` and runs when the owner ends (§7.5).
@@ -567,7 +569,7 @@ if let e = &u.email { send(e.clone()) }   // ✓ no move out of the borrow
 
 ## 10. Capabilities [M1: Fs, Env, Clock, Stdio; M2: Spawn; Later: Net, Random fully]
 
-Effects are values. **Safe** code has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, and spawning processes all require a capability value. `unsafe` blocks and `@extern` functions bypass capabilities (C can do anything). Dependencies are therefore confined: a dependency package may contain `unsafe` or `@extern` only if the depending package lists it under `allow-unsafe` in `mobius.toml` (§15, E1502 otherwise). By default, a dependency's `fn parse(s: &str)` that takes no capabilities cannot read files or secrets. `mobius check` reports which dependencies use `unsafe`.
+Effects are values. **Safe** code has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, and spawning processes all require a capability value. `unsafe` blocks and `@extern` functions bypass capabilities (C can do anything). Dependencies are therefore confined: a dependency package may contain `unsafe` or `@extern` only if the **root** package's `mobius.toml` lists it in `[unsafe] allow` (§15, E1502 otherwise). This applies to every package in the dependency graph, direct or transitive; a dependency's own `[unsafe]` section is ignored, and `mobius.lock` records the approved set with versions. By default, a dependency's `fn parse(s: &str)` that takes no capabilities cannot read files or secrets. `mobius check` reports which dependencies use `unsafe`.
 
 ```
 pub struct Caps {
@@ -692,16 +694,18 @@ edition = "0.x"
 [dependencies]
 http = { git = "https://github.com/x/http.mob", tag = "v0.3.0" }
 sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }
-allow-unsafe = ["sqlite"]          # only these deps may contain unsafe / @extern (§10)
+[unsafe]
+allow = ["sqlite"]                 # root package only: deps allowed unsafe / @extern (§10)
 ```
-- `mobius.lock` pins exact commits. No hosted registry.
+- `mobius.lock` pins exact commits and records the approved `[unsafe] allow` set with each package's version. No hosted registry.
 - Entry point: `src/main.mob` with `pub fn main`. Package root is `src/`.
 
 ---
 
 ## 16. Unsafe and C interop [M1: unsafe+extern fn; Later: header import]
 
-- `unsafe { ... }` permits raw pointer types `*T`/`*mut T`, dereference, pointer arithmetic, and calls to `@extern` functions.
+- `unsafe { ... }` permits raw pointer types `*T`/`*mut T`, dereference, pointer arithmetic, casts between pointers and integers (`p as usize`, `n as *u8`; E1601 outside `unsafe`), and calls to `@extern` functions.
+- Values carrying raw pointers are not sendable (E0710), including escaping closures that capture them and `dyn` values built from them.
 - `@extern("C") fn strlen(s: *u8) usize` declares a C function.
 - Pointer arithmetic traps if the address computation overflows; dereferencing an invalid pointer is undefined behaviour and the programmer's responsibility.
 - [Later] `import c "sqlite3.h"` imports declarations directly from a C header (via clang).
@@ -722,7 +726,7 @@ test "reads config" {
 }
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
-- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root: paths with `..` or symlinks that resolve outside it fail with `FsError.PermissionDenied`).
+- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root: paths with `..` or symlinks that resolve outside it fail with `FsError.PermissionDenied`). Resolution is TOCTOU-safe: each path component is opened relative to its parent directory handle (`openat` with `O_NOFOLLOW`-style checks), starting from a handle on the package root, never by checking a path string and then reopening it.
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
@@ -777,7 +781,9 @@ Performance targets: incremental re-check after a one-function edit in milliseco
 ## 20. Diagnostics [M1]
 
 ### 20.1 Codes
-Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules. Codes are never reused.
+Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` unsafe. Codes are never reused.
+
+Security-relevant codes: E0703 borrow in a field or element (incl. owned `dyn` from a borrow-carrying source), E0704 non-sendable message (incl. `dyn` without `Sendable`), E0705 escaping capture of a borrow or non-escaping closure, E0710 raw pointer in a sendable value, E1302 borrow-carrying generic type argument, E1502 `unsafe`/`@extern` in a package not in the root `[unsafe] allow`, E1601 pointer/integer cast outside `unsafe`.
 
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
