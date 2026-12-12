@@ -40,7 +40,7 @@ let x = a
 let y = a
     - b                          // ✗ E0003: line starts with an operator after a complete statement
 ```
-A line whose first token is a binary operator (including `-` and `&`, which are also prefix operators) is rejected with E0003 (fix: move the operator to the end of the previous line); it is never silently parsed as a new statement. A statement that starts with negation is written `(-x)`.
+A line whose first token is a binary operator (including `-`, `&` and `&mut`, which are also prefix operators) is rejected with E0003 (fix: move the operator to the end of the previous line); it is never silently parsed as a new statement. A statement that starts with a prefix `-`, `&` or `&mut` is written in parentheses: `(-x)`, `(&mut v).push(1)`.
 
 ### 1.4 Identifiers and keywords
 ```
@@ -92,6 +92,8 @@ item        = { attribute } [ visibility ] ( fn_decl | struct_decl | enum_decl
             | trait_decl | impl_decl | const_decl | type_alias | error_decl )
             | test_decl
 attribute   = "@" ident [ "(" args ")" ]                          // e.g. @extern("C"), @derive(...)
+                 // an `@ident(...)` is an attribute only when the next token is an item keyword
+                 // (or another attribute); otherwise it is a builtin call expression
 visibility  = "pub" [ "(" "pkg" ")" ]
 
 fn_decl     = "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ] [ contracts ] fn_body
@@ -103,8 +105,8 @@ err_set     = path { "|" path }                                  // `E1 | E2` (�
 fn_body     = block | "=" expr
 contracts   = { ( "requires" | "ensures" ) expr }                // [M3]
 
-struct_decl = [ "data" ] "struct" ident [ generics ] "{" { field } "}"
-field       = [ visibility ] ident ":" type [ "=" expr ]
+struct_decl = [ "data" ] "struct" ident [ generics ] "{" [ field { [","] field } [","] ] "}"
+field       = [ visibility ] ident ":" type [ "=" expr ]            // separate with newline or `,`
 enum_decl   = "enum" ident [ generics ] "{" case { "," case } [","] "}"
 case        = ident [ "(" field_list ")" ]                       // payload fields are named
 field_list  = ident ":" type { "," ident ":" type }
@@ -122,7 +124,7 @@ bound       = path [ generic_args ] { "+" path [ generic_args ] }
 
 type        = path [ generic_args ]                              // i32, User, List<User>
             | "&" type | "&mut" type                             // borrow (params/locals only, §7)
-            | type "?"                                           // optional
+            | type "?"                                           // optional; `&T?` is `&(T?)`, `(&T)?` an optional borrow
             | "[" "]" type                                       // slice
             | "[" expr "]" type                                  // fixed array, size is comptime
             | "(" type { "," type } ")"                          // tuple; "()" = void
@@ -260,7 +262,7 @@ greet(greeting: "Hi", "Ada")       // ✗ E0303 positional after named
 
 ### 4.2 Numeric rules
 - No implicit conversions, including widening. Convert with `x as T` (numeric only): int→int traps if the value does not fit; float→int traps on NaN/out of range; int→float rounds to nearest. Lossless checked helpers: `T.from(x)` (compile-time-proven lossless) and `T.tryFrom(x) T?`.
-- `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); this includes `MIN / -1` and `MIN % -1`. Integer division or `%` by zero traps. A trap is a panic (§11).
+- `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
 - Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
 - Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
 - Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) T?`.
@@ -417,6 +419,8 @@ Conditional moves: a value moved on any path is treated as moved after the join 
 2. the type of a local binding (inferred or written) inside a block;
 3. a function return type, under rule 7.3.
 
+Non-escaping function values (a `fn` parameter not typed `escaping`, and any lambda that captures locals by reference) are also borrow-carrying. Generic type arguments may not be borrow-carrying (§13, E1302).
+
 It may **not** appear in struct/enum fields (E0703), list/map element types (E0703), process messages (E0704), captures of escaping closures (E0705), or `const`s (except `&str` literals, which are static).
 
 ### 7.3 Returning borrows (the only elision rule)
@@ -433,7 +437,7 @@ fn bad() &User { let u = User.new(n); &u }        // ✗ E0707 borrow of local `
 - While a `&mut` borrow of a place is live, no other borrow of that place (or overlapping place) may be used, and the owner may not be read, written, or moved (E0708).
 - While any `&` borrow is live, the place may not be mutated or moved (E0709).
 - A borrow is live from creation to its last use (non-lexical). A returned borrow (7.3) keeps its source parameter's argument borrowed for as long as the result is live.
-- Disjoint fields of the same struct may be borrowed independently (`&mut a.x` and `&a.y`).
+- Disjoint fields of the same struct may be borrowed independently (`&mut a.x` and `&a.y`). Index projections never count as disjoint: `&mut v[i]` conflicts with `&v[j]` for any `i`, `j`.
 
 ```
 var v = List<i64>.new()
@@ -459,6 +463,11 @@ A value is dropped when its owner goes out of scope (reverse declaration order),
 A lambda may capture locals. Captures are by **move** for non-copy types unless the lambda is non-escaping.
 - **Non-escaping** lambda: passed directly as an argument to a parameter of function type and not stored (every function-typed parameter is non-escaping unless its type is `escaping fn(...)`; **Open question Q9**). Non-escaping lambdas may capture borrows and refer to locals by reference.
 - **Escaping** lambda: stored in a field, returned, sent, or passed to an `escaping fn` parameter. It must not capture borrows (E0705); non-copy captures are moved in.
+- A non-escaping function value is borrow-carrying (§7.2): it may not be stored inside a value that is returned or stored in a field. Only `escaping fn` values (owning their captures) may be.
+```
+fn f(xs: []i64, p: fn(i64) bool) Iter<i64> = xs.iter().filter(p)        // ✗ E0705 non-escaping `p` escapes in the result
+fn g(xs: List<i64>, p: escaping fn(i64) bool) List<i64> = xs.filter(p).collect()   // ✓
+```
 - Type: a capturing lambda has an anonymous closure type that coerces to `fn(A) R` when passed to a non-escaping parameter and to `escaping fn(A) R` when it captures no borrows. A lambda stored inside a lazy iterator adapter (`.filter`, `.map`) is part of that iterator value; since the iterator is borrow-carrying it is non-escapable (§7.7) and may live in a local, so the lambda is **not** escaping.
 
 ```
@@ -509,7 +518,7 @@ pub fn load(fs: Fs, path: &str) LoadError!User { ... }   // ✓
 pub fn load2(fs: Fs, path: &str) !User { ... }           // ✗ E0802 pub fn must list its error set
 fn helper() !i32 { ... }                                 // ✓ inferred
 ```
-Return an error with `return error.NotFound(path: p)` (the set is taken from the expected type) or `return LoadError.PermissionDenied`. Inside a function returning `E!T`, a bare value of `T` is implicitly wrapped as success, and returning (or yielding as the body's value) a value whose type is an error set in `E` is an error return.
+Return an error with `return error.NotFound(path: p)` (the set is taken from the expected type) or `return LoadError.PermissionDenied`. Inside a function returning `E!T`, a bare value of `T` is implicitly wrapped as success, and returning (or yielding as the body's value) a value whose type is an error set in `E` is an error return. If `T` is itself an error-set type (`E1!E2`), a value of a set named in `E1` is an error return and a value of `E2` is success; when the sets overlap, write `ok(v)` to force success.
 
 ### 8.3 `try`
 `try e` evaluates `e`; if any error-union-typed call in `e` produces an error, the current function returns that error (coerced into the function's error set, E0803 if not a subset); otherwise the success value is used. `try` covers every error-union-producing call in its operand's postfix chain, so `try load(fs, p).filter(f)` unwraps `load(...)` before calling `.filter` (**Open question Q12**: Swift-style coverage resolves the decisions' example). `try` is only valid in functions returning an error union (E0804).
@@ -526,7 +535,7 @@ let user = match load(fs, p) {
 Patterns on `E!T`: `ok(p)` matches success, `error.Case(...)` matches one case, `error e` binds any error. `x!` unwraps or panics. `??` is not defined on error unions.
 
 ### 8.5 `defer` and `errdefer`
-`defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
+`defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena (C handles from `@extern`, OS file descriptors held by C code) leak; the runtime closes std `File`s of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
 ```
 fn openBoth(fs: Fs) !(File, File) {
     let a = try fs.open("a")
@@ -558,13 +567,13 @@ if let e = &u.email { send(e.clone()) }   // ✓ no move out of the borrow
 
 ## 10. Capabilities [M1: Fs, Env, Clock, Stdio; M2: Spawn; Later: Net, Random fully]
 
-Effects are values. A program has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, and spawning processes all require a capability value.
+Effects are values. **Safe** code has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, and spawning processes all require a capability value. `unsafe` blocks and `@extern` functions bypass capabilities (C can do anything). Dependencies are therefore confined: a dependency package may contain `unsafe` or `@extern` only if the depending package lists it under `allow-unsafe` in `mobius.toml` (§15, E1502 otherwise). By default, a dependency's `fn parse(s: &str)` that takes no capabilities cannot read files or secrets. `mobius check` reports which dependencies use `unsafe`.
 
 ```
 pub struct Caps {
-    pub fs: Fs, pub env: Env, pub clock: Clock, pub stdio: Stdio   // M1
-    pub spawn: Spawn                                               // M2
-    pub net: Net, pub random: Random                               // Later
+    pub fs: Fs, pub env: Env, pub clock: Clock, pub stdio: Stdio,  // M1
+    pub spawn: Spawn,                                              // M2
+    pub net: Net, pub random: Random,                              // Later
 }
 pub fn main(caps: Caps) !void { ... }
 ```
@@ -612,7 +621,7 @@ pub fn main(caps: Caps) !void {
 }
 ```
 - `Pid<M>` is a copy handle. `send` moves the message; it never blocks (unbounded mailbox) and silently drops if the process is dead.
-- Messages and spawn arguments must be **sendable**: owned, containing no borrows (E0704). Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
+- Messages and spawn arguments must be **sendable**: owned, containing no borrows (E0704) and no raw pointers `*T`/`*mut T` (E0710). Sending a pointer-carrying value requires an `unsafe` block around the `send`; the programmer must then guarantee the pointed-to memory outlives every use by the receiver (it is not in the sender's arena) and that no data race occurs. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
 - `inbox.recv() M`, `inbox.recv(timeout: d) TimeoutError!M`, `for msg in inbox`.
 
 ### 12.2 Links, monitors, exit signals
@@ -639,7 +648,12 @@ sup.child("counter", counter, start: 0)         // same (fn, args) form as spawn
 fn max<T: Ord>(a: T, b: T) T = if a > b { a } else { b }
 struct Pair<A, B> { first: A, second: B }
 impl<T: Display> Display for List<T> { ... }
+max(3, 7)                                   // ✓ copy values
+max("a".toString(), "b".toString())         // ✓ owned Strings
+max<&str>("a", "b")                         // ✗ E1302 borrow-carrying type argument
+let p: Pair<&str, i64> = ...                // ✗ E1302
 ```
+- Every type parameter carries an implicit **no-borrow** bound: a type argument may not be a borrow or borrow-carrying type (§7.2), E1302. This keeps borrows out of generic containers (`List<&User>` is an error). Workarounds: store indexes or `Id<T>` handles, clone into owned values, or write a non-generic function that takes borrows (`fn longerName(a: &User, b: &User) bool`).
 - Type parameters are checked at the definition against their bounds: using a method not provided by the bounds is E1301 (no post-instantiation errors).
 - Monomorphized. Layout sharing of instantiations with identical layout [M3].
 - Type arguments are usually inferred; write them explicitly as `max<i32>(a, b)` (§2.2).
@@ -652,7 +666,7 @@ impl<T: Display> Display for List<T> { ... }
 
 - `const NAME = expr` and `comptime { ... }` blocks evaluate at compile time.
 - `comptime` parameters must be known at compile time and may be types (`comptime T: type`) or values.
-- Comptime code may call any function whose body is comptime-evaluable: no I/O, no capabilities, no `unsafe`, no process operations (E1401). Evaluation has a step limit (default 10,000,000 steps; E1402 when exceeded).
+- Comptime code may call any function whose body is comptime-evaluable: no I/O, no capabilities, no `unsafe`, no process operations (E1401). Evaluation has a step limit (default 10,000,000 steps) and a memory cap (default 256 MiB); E1402 when either is exceeded. "No I/O" also means comptime code cannot embed or import files or read environment variables.
 - Comptime reflection (the only reflection): `@typeInfo(T)` returns field/case descriptions; there is no runtime reflection.
 - Code generation: a comptime function may return a type or functions. `@derive(Debug, Eq, Hash, Clone)` on a struct/enum calls std comptime derive functions. No macros.
 ```
@@ -677,6 +691,8 @@ version = "0.1.0"
 edition = "0.x"
 [dependencies]
 http = { git = "https://github.com/x/http.mob", tag = "v0.3.0" }
+sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }
+allow-unsafe = ["sqlite"]          # only these deps may contain unsafe / @extern (§10)
 ```
 - `mobius.lock` pins exact commits. No hosted registry.
 - Entry point: `src/main.mob` with `pub fn main`. Package root is `src/`.
@@ -687,6 +703,7 @@ http = { git = "https://github.com/x/http.mob", tag = "v0.3.0" }
 
 - `unsafe { ... }` permits raw pointer types `*T`/`*mut T`, dereference, pointer arithmetic, and calls to `@extern` functions.
 - `@extern("C") fn strlen(s: *u8) usize` declares a C function.
+- Pointer arithmetic traps if the address computation overflows; dereferencing an invalid pointer is undefined behaviour and the programmer's responsibility.
 - [Later] `import c "sqlite3.h"` imports declarations directly from a C header (via clang).
 - Safety rules (ownership, bounds checks) still apply to safe values inside `unsafe` blocks.
 
@@ -705,7 +722,7 @@ test "reads config" {
 }
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
-- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is rooted at the package directory).
+- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root: paths with `..` or symlinks that resolve outside it fail with `FsError.PermissionDenied`).
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
