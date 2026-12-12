@@ -24,10 +24,10 @@ There are no block comments.
 
 ### 1.3 Newlines and statement termination
 There are no semicolons. A newline ends a statement **unless** the line's last token is one of:
-- a binary operator (`+ - * / % +% -% *% == != < <= > >= && || ?? = += -= *= /= %= & | ^ << >> ..  ..=`),
+- a binary operator (`+ - * / % +% -% *% == != < <= > >= && || ?? catch = += -= *= /= %= & | ^ << >> ..  ..=`),
 - `,` `(` `[` `{` `.` `?.` `=>` `:`,
 
-or the next line's first non-blank token is `.` or `?.` (method-chain continuation; **Open question Q1**). Newlines inside `( )` and `[ ]` are ignored. Inside `{ }` newlines separate statements/fields/arms; `,` may also separate.
+or the next line's first non-blank token is `.` or `?.` (method-chain continuation; **Q1**, accepted). Newlines inside `( )` and `[ ]` are ignored. Inside `{ }` newlines separate statements/fields/arms; `,` may also separate.
 
 ```
 let total = price +
@@ -48,7 +48,7 @@ ident = (letter | "_") { letter | digit | "_" }      // letter = Unicode XID_Sta
 ```
 Reserved keywords:
 ```
-as break comptime const continue data defer dyn else ensures enum errdefer error
+as break catch comptime const continue data defer dyn else ensures enum errdefer error
 escaping false fn for if impl import in let loop match null ok pub requires return
 self Self struct test trait true try type unsafe var while
 ```
@@ -145,7 +145,8 @@ place       = ident | "self" | place "." ident | place "." int_lit | place index
 expr        = lambda | binary
 lambda      = ( ident | "(" [ lparam { "," lparam } ] ")" ) "=>" ( expr | block )
 lparam      = pattern [ ":" type ]
-binary      = unary { binop unary }                              // precedence table §2.1
+binary      = unary { binop unary } [ catch_tail ]                 // precedence table §2.1
+catch_tail  = "catch" ( ident "=>" ( expr | block ) | binary )    // §8.4; binds looser than `??`
 unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } cast
 cast        = postfix { "as" type }
 postfix     = primary { "." ( ident | int_lit ) | "?." ident | call | index | "!" }
@@ -202,7 +203,8 @@ A struct destructuring pattern must name every field or end with `..` to ignore 
 | 12 | `&&` | left |
 | 13 | `\|\|` | left |
 | 14 | `??` | right |
-| 15 | `=>` (lambda) | right |
+| 15 | `catch` | left |
+| 16 | `=>` (lambda) | right |
 
 `try` operand: see §8.3. `as` binds tighter than binary operators: `a + b as i64` is `a + (b as i64)`.
 
@@ -213,7 +215,7 @@ There is no turbofish. On `ident <`, the parser speculatively parses `generic_ar
 Blocks, `if`, `match`, and `loop` (via `break value`) are expressions. `if` without `else` has type `void`. `fn f() T = expr` is shorthand for `fn f() T { expr }`. `return`, `break`, `continue`, and `panic(...)` have type `never`, which coerces to any type. Assignment is a statement, not an expression: `x = y` has no value and cannot appear where an expression is required (E0004); use a block, as in `=> { n += by }`.
 
 ### 2.4 Evaluation order
-Left to right, always: the callee, then arguments in **source order** (named arguments included), then omitted defaults in parameter order; binary operands left then right (`&&`, `||`, `??` short-circuit); struct literal fields in source order (the `...old` spread last); `list[i()] += f()` evaluates the place (`list`, `i()`) once, then `f()`. At scope exit, `defer`s and drops interleave in reverse order of registration/declaration (§7.5).
+Left to right, always: the callee, then arguments in **source order** (named arguments included), then omitted defaults in parameter order; binary operands left then right (`&&`, `||`, `??`, `catch` short-circuit); struct literal fields in source order (the `...old` spread last); `list[i()] += f()` evaluates the place (`list`, `i()`) once, then `f()`. At scope exit, `defer`s and drops interleave in reverse order of registration/declaration (§7.5).
 
 ```
 let label = if n > 0 { "pos" } else { "non-pos" }
@@ -281,13 +283,13 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected, and a `String` place used where `&str` is expected is borrowed (`self.name` as a `&str` result).
 - Byte-range slicing: `s[a..b]` yields `&str`; traps if `a`/`b` are not on char boundaries. `s.len()` is the byte length.
 - Iteration: `for c in s.chars()` (chars), `s.bytes()` (u8). `s[i]` is E0402 (no char indexing; fix suggests `s.chars().nth(i)` or `s.bytes()[i]`).
-- `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (**Open question Q2**: the decisions use both `str` and `&str`).
+- `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (**Q2**, accepted: the decisions use both `str` and `&str`).
 - Concatenation uses templates or `String.push(&str)`; `+` is not defined on strings.
 
 ### 4.4 Composite types
 - Tuples `(A, B)`; access `t.0`, `t.1`.
 - Fixed arrays `[N]T`, `N` comptime-known. Value type; copies if `T` copies.
-- Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T` (**Open question Q3**).
+- Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T` (**Q3**, accepted).
 - `List<T>`, `Map<K, V>`, `Set<T>`: owned std collections. Literal `[1, 2, 3]` has type `List<T>` unless the expected type is `[N]T`.
 - Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `(&T)?`, an optional borrow (§7.8, Q10).
 
@@ -307,7 +309,7 @@ let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: 
 ```
 A value literal of type `T` coerces to `T?` wherever `T?` is expected (`email: null` above, `next: a` in §7.8); this is the only implicit coercion besides `never`.
 - Fields are private to the module unless `pub`.
-- `data struct` is sugar: it auto-derives `Debug, Eq, Hash, Clone` (**[M3]** with derive; in M1 `data` is accepted and derives `Eq` and `Debug` built in; **Open question Q4**).
+- `data struct` is sugar: it auto-derives `Debug, Eq, Hash, Clone` (**[M3]** with derive; in M1 `data` is accepted and derives `Eq` and `Debug` built in; **Q4**, accepted).
 
 ### 4.6 Enums
 ```
@@ -320,10 +322,10 @@ Cases are referenced as `Shape.Circle` or, when the expected type is known (patt
 `type UserId = u64` is a transparent alias. For a distinct type use a one-field struct.
 
 ### 4.8 Type inference
-Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions (**Open question Q5**).
+Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions (**Q5**, accepted).
 
 ### 4.9 Copy vs move
-Copy types: all primitives, `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Open question Q6**: whether small user structs may opt into copying.)
+Copy types: all primitives, `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Q6**, accepted: whether small user structs may opt into copying.)
 
 ---
 
@@ -358,7 +360,7 @@ fn describe(s: &Shape) &str = match s {
 Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and `for`. Refutable patterns need `if let`, `while let`, `match`, or the `let ... else`-style forms in §9 (`let x = opt ?? return`).
 
 ### 5.4 Optional patterns
-In patterns, `null` matches the absent case and a plain binding against `T?` in `if let` binds the present value: `if let v = opt { ... }`. (**Open question Q7**: there is no `Some`; this is the minimal form.)
+In patterns, `null` matches the absent case and a plain binding against `T?` in `if let` binds the present value: `if let v = opt { ... }`. (**Q7**, accepted: there is no `Some`; this is the minimal form.)
 
 ---
 
@@ -419,7 +421,7 @@ print(a.name)        // ✗ E0701 use of moved value `a` (moved on line 2); fix:
 Conditional moves: a value moved on any path is treated as moved after the join (E0701).
 
 ### 7.2 Borrows
-`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created with `&x` / `&mut x`, or implicitly: passing an owned place to a parameter of type `&T`/`&mut T` borrows it automatically (`f(x)` where `f(x: &T)`), and method receivers auto-borrow. (**Open question Q8**: implicit borrowing at call sites; `&x` remains legal.) `&mut x` requires `x` declared `var` (or itself `&mut`).
+`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` applied to a temporary (`area(&Circle(1.0))`) borrows it until the end of the enclosing statement. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
 
 **Where borrows may live.** A borrow type (`&T`, `&mut T`, `[]T`, `&str`, `dyn` borrows, or any type containing one—"borrow-carrying" types such as iterators) may appear only as:
 1. a function parameter type;
@@ -468,7 +470,7 @@ A value is dropped when its owner goes out of scope (reverse declaration order),
 
 ### 7.6 Closures
 A lambda may capture locals. Captures are by **move** for non-copy types unless the lambda is non-escaping.
-- **Non-escaping** lambda: passed directly as an argument to a parameter of function type and not stored (every function-typed parameter is non-escaping unless its type is `escaping fn(...)`; **Open question Q9**). Non-escaping lambdas may capture borrows and refer to locals by reference.
+- **Non-escaping** lambda: passed directly as an argument to a parameter of function type and not stored (every function-typed parameter is non-escaping unless its type is `escaping fn(...)`; **Q9**, accepted). Non-escaping lambdas may capture borrows and refer to locals by reference.
 - **Escaping** lambda: stored in a field, returned, sent, or passed to an `escaping fn` parameter. It must not capture borrows (E0705); non-copy captures are moved in.
 - A non-escaping function value is borrow-carrying (§7.2): it may not be stored inside a value that is returned or stored in a field. Only `escaping fn` values (owning their captures) may be.
 ```
@@ -499,7 +501,7 @@ if let n = nodes.getMut(a) {       // n: &mut Node
     n.next = b                     // cycle via handles ✓ (b: Id<Node> coerces to Id<Node>?)
 }
 ```
-(**Open question Q10**: optional-borrow spelling `(&T)?`.)
+(**Q10**, accepted: optional-borrow spelling `(&T)?`.)
 
 ### 7.9 Allocators
 Each process has an implicit default allocator: a per-process arena (growable, freed when the process ends). All std allocations use it unless an explicit `Allocator` is passed (`List<T>.withAllocator(a)`). `Allocator` is a trait; std provides `PageAllocator`, `FixedBuffer`, `Arena`. Individual drops return memory to the current allocator.
@@ -520,7 +522,7 @@ pub error LoadError {
 Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801).
 
 ### 8.2 Error unions
-`E!T` is "either an error of set `E` or a value of `T`". `!T` (no set) means **inferred** error set and is allowed only on private functions (E0802 on `pub`). Exception: `main` may use `!T` (**Open question Q11**: the decisions' example has `pub fn main(...) !void`).
+`E!T` is "either an error of set `E` or a value of `T`". `!T` (no set) means **inferred** error set and is allowed only on private functions (E0802 on `pub`). Exception: `main` may use `!T` (**Q11**, accepted: the decisions' example has `pub fn main(...) !void`).
 
 ```
 pub fn load(fs: Fs, path: &str) LoadError!User { ... }   // ✓
@@ -530,10 +532,23 @@ fn helper() !i32 { ... }                                 // ✓ inferred
 Return an error with `return error.NotFound(path: p)` (the set is taken from the expected type) or `return LoadError.PermissionDenied`. Inside a function returning `E!T`, a bare value of `T` is implicitly wrapped as success, and returning (or yielding as the body's value) a value whose type is an error set in `E` is an error return. If `T` is itself an error-set type (`E1!E2`), a value of a set named in `E1` is an error return and a value of `E2` is success; when the sets overlap, write `ok(v)` to force success.
 
 ### 8.3 `try`
-`try e` evaluates `e`; if any error-union-typed call in `e` produces an error, the current function returns that error (coerced into the function's error set, E0803 if not a subset); otherwise the success value is used. `try` covers every error-union-producing call in its operand's postfix chain, so `try load(fs, p).filter(f)` unwraps `load(...)` before calling `.filter` (**Open question Q12**: Swift-style coverage resolves the decisions' example). `try` is only valid in functions returning an error union (E0804).
+`try e` evaluates `e`; if any error-union-typed call in `e` produces an error, the current function returns that error (coerced into the function's error set, E0803 if not a subset); otherwise the success value is used. `try` covers every error-union-producing call in its operand's postfix chain, so `try load(fs, p).filter(f)` unwraps `load(...)` before calling `.filter` (**Q12**, accepted: Swift-style coverage resolves the decisions' example). `try` is only valid in functions returning an error union (E0804).
 
 ### 8.4 Handling errors
-Handle errors by matching on the union (**Open question Q13**: there is no `catch`):
+`catch` (**Q13**, decided) handles an error inline, Zig-style:
+- `e catch fallback`: if `e: E!T`, evaluates to the success value, or to `fallback` (evaluated lazily, only on error) for any error. `fallback` must have type `T` or diverge (`never`): `let n = parse(s) catch 0`, `let f = fs.open(p) catch return error.Missing`.
+- `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
+- Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler.
+- Precedence: looser than every binary operator including `??`, tighter than `=>`, left-associative: `a ?? b catch c` is `(a ?? b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. Chaining `x catch y catch z` requires `y` to be an error union.
+- With `try`: `try` is a prefix and binds tighter, so `try a catch b` is `(try a) catch b`, which is E0805 (the left side is no longer an error union). Re-raise from a handler with `catch e => return e` or wrap: `catch e => return error.Load(e.toString())`. A handler may itself use `try` on a different call.
+```
+let port = text.parse<u16>() catch 8080
+let cfg = load(fs, p) catch e => {
+    eprint("using defaults: ${e:?}")
+    Config.default()
+}
+```
+For per-case handling, match on the union:
 ```
 let user = match load(fs, p) {
     ok(u) => u,
@@ -541,7 +556,7 @@ let user = match load(fs, p) {
     error e => return e,
 }
 ```
-Patterns on `E!T`: `ok(p)` matches success, `error.Case(...)` matches one case, `error e` binds any error. `x!` unwraps or panics. `??` is not defined on error unions.
+Patterns on `E!T`: `ok(p)` matches success, `error.Case(...)` matches one case, `error e` binds any error. `x!` unwraps or panics. `??` is not defined on error unions; use `catch`.
 
 ### 8.5 `defer` and `errdefer`
 `defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena (C handles from `@extern`, OS file descriptors held by C code) leak; the runtime closes std `File`s of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
@@ -590,7 +605,7 @@ pub fn main(caps: Caps) !void { ... }
 - Capabilities are copy types and cannot be constructed by user code outside `unsafe` (E1001). They may be passed, stored in structs, and sent in messages.
 - Signatures show effects: `fn fetchPrices(net: Net, url: &str) NetError!List<Price>`.
 - Attenuation [Later]: `fs.subdir("data")` returns an `Fs` restricted to a directory; `net.onlyHost("api.x.com")`.
-- `print(s)` / `eprint(s)` are ambient for convenience (**Open question Q14**); all other I/O goes through `caps.stdio`.
+- `print(s)` / `eprint(s)` are ambient for convenience (**Q14**, accepted); all other I/O goes through `caps.stdio`.
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
 
 ---
@@ -726,8 +741,8 @@ allow = [                          # root package only (§10); keyed by source +
 
 ```
 test "area of unit circle" {
-    assert(area(Circle(1.0)) > 3.14)
-    assert((area(Rect(2.0, 3.0)) - 6.0).abs() < 1e-9)   // no assertEq on floats
+    assert(area(&Circle(1.0)) > 3.14)
+    assert((area(&Rect(2.0, 3.0)) - 6.0).abs() < 1e-9)   // no assertEq on floats
 }
 test "reads config" {
     let text = try caps.fs.readToString("testdata/c.json")   // `caps` is in scope in tests
@@ -844,9 +859,11 @@ Security-relevant codes:
 
 ---
 
-## 21. Open questions (provisional resolutions)
+## 21. Design questions (resolved)
 
-| # | Topic | Resolution in this spec |
+The owner accepted the provisional resolutions of Q1–Q7, Q9–Q12 and Q14, and decided Q8 and Q13 as below.
+
+| # | Topic | Resolution (accepted unless marked decided) |
 |---|---|---|
 | Q1 | Line continuation | A line also continues if the next line starts with `.`/`?.` (method chains) |
 | Q2 | `str` vs `&str` | `&str` is canonical; `str` in type position is an alias |
@@ -855,10 +872,10 @@ Security-relevant codes:
 | Q5 | Omitted return types | Allowed only on private `= expr` functions |
 | Q6 | Which user types copy | None; only primitives, `&T`, capabilities, `Id<T>`, and arrays/tuples of copy types |
 | Q7 | Optional patterns | `null` pattern + plain binding in `if let`; no `Some` |
-| Q8 | Call-site borrows | Implicit when the parameter is `&T`/`&mut T`; explicit `&x` also allowed |
+| Q8 | Call-site borrows | **Decided:** explicit `&x`/`&mut x` at call sites (E0712 with fix-it); method receivers implicit |
 | Q9 | Escaping closures | Function-typed parameters are non-escaping unless typed `escaping fn(...)` |
 | Q10 | Optional borrow spelling | `(&T)?` |
 | Q11 | `pub fn main` with `!void` | `main` is exempt from the listed-error-set rule |
 | Q12 | `try` scope in chains | `try` covers every error-union call in its operand chain |
-| Q13 | Handling errors | `match` with `ok(..)` / `error.Case` / `error e` patterns; no `catch` |
+| Q13 | Handling errors | **Decided:** Zig-style `e catch fallback` / `e catch err => body` (§8.4), plus `match` with `ok(..)` / `error.Case` / `error e` patterns |
 | Q14 | `print` without capability | `print`/`eprint` are ambient; other I/O needs `Stdio` |
