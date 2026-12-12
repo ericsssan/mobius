@@ -303,3 +303,26 @@ fn generic_call_needs_adjacent_paren() {
     let s = stmt("let t = (a < b, c>(d))");
     assert!(s.contains("GENERIC_ARGS"), "{s}");
 }
+
+#[test]
+fn space_before_generic_lt_is_ignored() {
+    let s = stmt("let y = f <T>(x)");
+    assert!(s.contains("GENERIC_ARGS"), "{s}");
+}
+
+#[test]
+fn attributes_only_on_items_and_fields() {
+    // Not on an enum case or its payload fields.
+    assert_eq!(
+        codes("enum E {\n    @json(\"a\") A\n}\n").first(),
+        Some(&"E0001")
+    );
+    assert_eq!(
+        codes("enum E {\n    A(@json(\"a\") x: i64)\n}\n").first(),
+        Some(&"E0001")
+    );
+    // Before a statement `@json(...)` is a builtin call, not an attribute.
+    let s = stmt("@json(\"a\")");
+    assert!(!s.contains("ATTRIBUTE"), "{s}");
+    assert!(s.contains("CALL_EXPR") || s.contains("BUILTIN"), "{s}");
+}

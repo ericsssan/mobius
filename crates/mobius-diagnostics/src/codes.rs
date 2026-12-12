@@ -124,6 +124,14 @@ Use a string literal for text (spec §1.5).",
 `_` separators, or decimal floats `1.5`, `1e9`, `2.5e-3`; a digit must follow the prefix and \
 literals have no suffix (spec §1.5).",
     },
+    CodeInfo {
+        code: "E0418",
+        title: "invalid JSON field mapping",
+        explain: "`@json(\"key\")` takes one non-empty string literal, at most once per field, and only on a \
+struct with `@derive(Json)`. JSON keys must be unique after renaming, so one field cannot be written \
+through another field's name. Unknown field attributes are errors, and `@derive(Json)` refuses \
+capability, `Pid` and `Inbox` fields (spec §4.5).",
+    },
 ];
 
 pub fn lookup(code: &str) -> Option<&'static CodeInfo> {
