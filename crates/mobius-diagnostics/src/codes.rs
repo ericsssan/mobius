@@ -88,6 +88,12 @@ of the enclosing construct.",
 start with a Unicode XID_Start character or `_` (spec §1.4).",
     },
     CodeInfo {
+        code: "E0013",
+        title: "nesting too deep",
+        explain: "An expression, type or pattern nests more than 128 levels deep. The parser stops there \
+to bound its stack use. Split the expression with `let` bindings or helper functions.",
+    },
+    CodeInfo {
         code: "E0101",
         title: "literal out of range",
         explain: "An integer literal does not fit its type. Without a known type, a literal above \

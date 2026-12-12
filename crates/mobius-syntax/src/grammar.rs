@@ -142,6 +142,75 @@ fn mut_binding(p: &mut Parser, prefix_start: Option<usize>, replacement: &str) {
     m.complete(p, ERROR);
 }
 
+/// Nesting limit for expressions, types and patterns. Every recursive path
+/// in the grammar passes through one of the guarded functions, so this bounds
+/// stack use (and tree depth) on any input.
+const MAX_DEPTH: u32 = 128;
+
+fn guarded(
+    p: &mut Parser,
+    f: fn(&mut Parser) -> Option<CompletedMarker>,
+) -> Option<CompletedMarker> {
+    if p.depth >= MAX_DEPTH {
+        too_deep(p);
+        return None;
+    }
+    p.depth += 1;
+    let r = f(p);
+    p.depth -= 1;
+    r
+}
+
+/// Count one more level of left-nesting (`a.b().c`, `a + b + c`): these
+/// build trees as deep as the chain is long. False, after E0013, when too deep.
+fn nest(p: &mut Parser) -> bool {
+    if p.depth >= MAX_DEPTH {
+        too_deep(p);
+        false
+    } else {
+        p.depth += 1;
+        true
+    }
+}
+
+/// E0013, then skip the over-deep construct: tokens up to an unmatched
+/// closing delimiter or the end of the line, keeping delimiters balanced.
+fn too_deep(p: &mut Parser) {
+    if !p.too_deep_reported {
+        p.too_deep_reported = true;
+        let span = p.cur_span();
+        p.push_diag(
+            Diagnostic::error(
+                "E0013",
+                format!("nesting deeper than {MAX_DEPTH} levels"),
+                span,
+            )
+            .with_note("split the expression with `let` bindings or helper functions"),
+        );
+    }
+    let m = p.start();
+    let mut depth = 0usize;
+    let mut first = true;
+    while !p.at_eof() {
+        if depth == 0 && !first && p.raw_nl_before() {
+            break;
+        }
+        match p.current() {
+            L_BRACE | L_PAREN | L_BRACK | TEMPLATE_START => depth += 1,
+            R_BRACE | R_PAREN | R_BRACK | TEMPLATE_END => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        p.bump_any();
+        first = false;
+    }
+    m.complete(p, ERROR);
+}
+
 // ---------------------------------------------------------------- file & items
 
 pub(crate) fn source_file(p: &mut Parser) {
@@ -230,6 +299,13 @@ fn attribute_ahead(p: &mut Parser) -> bool {
 }
 
 fn item(p: &mut Parser) {
+    guarded(p, |p| {
+        item_unguarded(p);
+        None
+    });
+}
+
+fn item_unguarded(p: &mut Parser) {
     let m = p.start();
     while p.at(AT) {
         let a = p.start();
@@ -748,7 +824,11 @@ fn skip_line(p: &mut Parser) {
 
 // ---------------------------------------------------------------- statements
 
-pub(crate) fn block(p: &mut Parser) -> CompletedMarker {
+pub(crate) fn block(p: &mut Parser) -> Option<CompletedMarker> {
+    guarded(p, |p| Some(block_unguarded(p)))
+}
+
+fn block_unguarded(p: &mut Parser) -> CompletedMarker {
     let m = p.start();
     let open = p.cur_span();
     p.bump(L_BRACE);
@@ -915,7 +995,7 @@ pub(crate) fn expr(p: &mut Parser) -> Option<CompletedMarker> {
 
 fn expr_inner(p: &mut Parser) -> Option<CompletedMarker> {
     if lambda_ahead(p) {
-        return Some(lambda(p));
+        return guarded(p, |p| Some(lambda(p)));
     }
     expr_no_lambda(p)
 }
@@ -1013,7 +1093,11 @@ fn lambda(p: &mut Parser) -> CompletedMarker {
 /// `binary { catch_tail }` (spec §2, §8.4).
 fn expr_no_lambda(p: &mut Parser) -> Option<CompletedMarker> {
     let mut lhs = expr_bp(p, 1)?;
+    let base = p.depth;
     while p.at(CATCH_KW) && !p.at_nl() {
+        if !nest(p) {
+            break;
+        }
         let m = lhs.precede(p);
         p.bump(CATCH_KW);
         if p.at(IDENT) && p.nth(1) == FAT_ARROW {
@@ -1027,6 +1111,7 @@ fn expr_no_lambda(p: &mut Parser) -> Option<CompletedMarker> {
         }
         lhs = m.complete(p, CATCH_EXPR);
     }
+    p.depth = base;
     Some(lhs)
 }
 
@@ -1059,6 +1144,7 @@ fn binop(p: &mut Parser) -> Option<(SyntaxKind, u8, u8, u8, bool)> {
 
 fn expr_bp(p: &mut Parser, min: u8) -> Option<CompletedMarker> {
     let mut lhs = cast_expr(p)?;
+    let base = p.depth;
     let mut last_nonassoc: Option<(u8, String)> = None;
     loop {
         if p.at_nl() {
@@ -1067,7 +1153,7 @@ fn expr_bp(p: &mut Parser, min: u8) -> Option<CompletedMarker> {
         let Some((kind, n, l, r, nonassoc)) = binop(p) else {
             break;
         };
-        if l < min {
+        if l < min || !nest(p) {
             break;
         }
         let op_span = p.cur_span().start..p.nth_span(n as usize - 1).end;
@@ -1125,21 +1211,31 @@ fn expr_bp(p: &mut Parser, min: u8) -> Option<CompletedMarker> {
         lhs = m.complete(p, if is_range { RANGE_EXPR } else { BIN_EXPR });
         last_nonassoc = nonassoc.then_some((l, op_text));
     }
+    p.depth = base;
     Some(lhs)
 }
 
 fn cast_expr(p: &mut Parser) -> Option<CompletedMarker> {
     let mut lhs = prefix_expr(p)?;
+    let base = p.depth;
     while p.at(AS_KW) && !p.at_nl() {
+        if !nest(p) {
+            break;
+        }
         let m = lhs.precede(p);
         p.bump(AS_KW);
         ty(p);
         lhs = m.complete(p, CAST_EXPR);
     }
+    p.depth = base;
     Some(lhs)
 }
 
 fn prefix_expr(p: &mut Parser) -> Option<CompletedMarker> {
+    guarded(p, prefix_expr_unguarded)
+}
+
+fn prefix_expr_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
     match p.current() {
         BANG | MINUS | TILDE | AMP | AMP_MUT | TRY_KW => {
             let m = p.start();
@@ -1214,7 +1310,11 @@ fn generic_args(p: &mut Parser) {
 fn postfix_expr(p: &mut Parser) -> Option<CompletedMarker> {
     let chain_start = p.cur_span().start;
     let (mut lhs, mut path_like) = primary(p)?;
+    let base = p.depth;
     loop {
+        if !postfix_continues(p) || !nest(p) {
+            break;
+        }
         match p.current() {
             DOT | QDOT | COLON2 => {
                 if p.at(COLON2) && p.at_nl() {
@@ -1314,7 +1414,19 @@ fn postfix_expr(p: &mut Parser) -> Option<CompletedMarker> {
             _ => break,
         }
     }
+    p.depth = base;
     Some(lhs)
+}
+
+/// Whether the token after a postfix operand extends the chain.
+fn postfix_continues(p: &mut Parser) -> bool {
+    match p.current() {
+        DOT | QDOT => true,
+        COLON2 => !p.at_nl(),
+        L_PAREN | L_BRACK | BANG | QUESTION => !p.at_nl(),
+        L_BRACE => !p.at_nl() && !p.no_struct,
+        _ => false,
+    }
 }
 
 fn struct_lit_body(p: &mut Parser) {
@@ -1449,7 +1561,7 @@ fn primary(p: &mut Parser) -> Option<(CompletedMarker, bool)> {
         }
         L_BRACE => {
             m.abandon(p);
-            return Some((block(p), false));
+            return block(p).map(|b| (b, false));
         }
         IF_KW => {
             m.abandon(p);
@@ -1589,7 +1701,7 @@ fn if_expr(p: &mut Parser) -> CompletedMarker {
     if p.at(ELSE_KW) {
         p.bump(ELSE_KW);
         if p.at(IF_KW) {
-            if_expr(p);
+            guarded(p, |p| Some(if_expr(p)));
         } else {
             body_block(p);
         }
@@ -1690,6 +1802,10 @@ pub(crate) fn ty_full(p: &mut Parser) -> Option<CompletedMarker> {
 }
 
 fn ty(p: &mut Parser) -> Option<CompletedMarker> {
+    guarded(p, ty_unguarded)
+}
+
+fn ty_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
     let m = p.start();
     let kind = match p.current() {
         AMP | AMP_MUT => {
@@ -1774,11 +1890,16 @@ fn ty(p: &mut Parser) -> Option<CompletedMarker> {
 }
 
 fn optional_suffix(p: &mut Parser, mut t: CompletedMarker) -> CompletedMarker {
+    let base = p.depth;
     while p.at(QUESTION) && !p.at_nl() {
+        if !nest(p) {
+            break;
+        }
         let m = t.precede(p);
         p.bump(QUESTION);
         t = m.complete(p, OPTIONAL_TYPE);
     }
+    p.depth = base;
     t
 }
 
@@ -1810,12 +1931,17 @@ fn path_type(p: &mut Parser) -> CompletedMarker {
 
 pub(crate) fn pattern(p: &mut Parser) -> Option<CompletedMarker> {
     let mut lhs = pattern_single(p)?;
+    let base = p.depth;
     while p.at(PIPE) {
+        if !nest(p) {
+            break;
+        }
         let m = lhs.precede(p);
         p.bump(PIPE);
         pattern_single(p);
         lhs = m.complete(p, OR_PAT);
     }
+    p.depth = base;
     Some(lhs)
 }
 
@@ -1852,6 +1978,10 @@ fn pattern_list(p: &mut Parser, close: SyntaxKind, allow_rest_ident: bool) {
 }
 
 fn pattern_single(p: &mut Parser) -> Option<CompletedMarker> {
+    guarded(p, pattern_single_unguarded)
+}
+
+fn pattern_single_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
     let m = p.start();
     let kind = match p.current() {
         UNDERSCORE => {

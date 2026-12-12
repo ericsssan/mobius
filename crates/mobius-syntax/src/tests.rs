@@ -178,3 +178,43 @@ fn items_and_types() {
     assert_eq!(codes("fn f() {} fn g() {}\n"), ["E0001"]);
     assert_eq!(codes("let x = 1\n"), ["E0001"]);
 }
+
+#[test]
+fn deep_nesting_is_bounded() {
+    // Runs on a test thread (2 MiB stack) in debug builds: the worst case.
+    let n = 20_000;
+    let cases = [
+        format!("fn f() {{ let x = {}1{} }}\n", "(".repeat(n), ")".repeat(n)),
+        format!("fn f() {{ let x = {}1 }}\n", "-".repeat(n)),
+        format!("fn f() {{ let x = {}\n", "[".repeat(n)),
+        format!("fn f() {}\n", "{".repeat(n)),
+        format!("fn f(x: {}T) {{}}\n", "&".repeat(n)),
+        format!("fn f() {{ let {}x = 1 }}\n", "(".repeat(n)),
+        format!("fn f() {{ let x = {} }}\n", "\"${".repeat(n)),
+        format!("fn f() {{ let x = a{} }}\n", ".b()".repeat(n)),
+        format!("fn f() {{ let x = a{} }}\n", " + a".repeat(n)),
+        format!("fn f() {{ let x = a{} }}\n", " ?? a".repeat(n)),
+        format!("fn f() {{ let x = a{} }}\n", " catch a".repeat(n)),
+        format!("fn f() {{ let x = a{} }}\n", " as T".repeat(n)),
+        format!("fn f(x: T{}) {{}}\n", "?".repeat(n)),
+        format!("fn f() {{ match x {{ a{} => 1 }} }}\n", " | a".repeat(n)),
+        format!("fn f() {{ let x = {}a }}\n", "y => ".repeat(n)),
+        format!("fn f() {{ let x = {}a }}\n", "if a {} else ".repeat(n)),
+        format!("{}\n", "fn f() {\n".repeat(n)),
+        format!("{}\n", "impl X {\n".repeat(n)),
+        format!("fn f() {{ {} }}\n", "defer {".repeat(n)),
+    ];
+    for src in &cases {
+        let p = parse(src);
+        assert_eq!(p.syntax().to_string(), *src);
+        assert!(!p.diagnostics.is_empty());
+    }
+    let p = parse(&cases[0]);
+    assert_eq!(
+        p.diagnostics.iter().filter(|d| d.code == "E0013").count(),
+        1
+    );
+    // Ordinary long chains are fine.
+    let ok = format!("fn f() {{\n    let x = a{}\n}}\n", ".b()".repeat(60));
+    assert!(parse(&ok).diagnostics.is_empty());
+}

@@ -980,6 +980,7 @@ Syntax and literal codes (§1–§2):
 | E0010 | postfix `?` on an expression (§8.3) | prefix `try` |
 | E0011 | unclosed delimiter | |
 | E0012 | invalid character | |
+| E0013 | expression, type or pattern nested more than 128 levels deep | |
 | E0102 | unterminated string or character literal (§1.5) | |
 | E0103 | invalid escape sequence (§1.5) | |
 | E0104 | empty or multi-character character literal (§1.5) | |

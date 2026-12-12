@@ -190,7 +190,7 @@ fn json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if c.is_control() => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -301,41 +301,80 @@ fn fixed_line(src: &str, fix: &Fix) -> Option<String> {
     Some(fixed[line_start..line_end].trim().to_string())
 }
 
-/// Render diagnostics for humans with ariadne.
+/// Characters that could drive or spoof a terminal: C0 and C1 controls
+/// (except tab and newline), DEL, a carriage return not before a newline,
+/// and bidirectional-text controls ("Trojan Source").
+fn is_unsafe_char(c: char, next: Option<char>) -> bool {
+    match c {
+        '\t' | '\n' => false,
+        '\r' => next != Some('\n'),
+        '\u{200E}' | '\u{200F}' | '\u{061C}' => true,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => true,
+        c => c.is_control(),
+    }
+}
+
+/// Replace unsafe characters with `?`s of the same UTF-8 length, so byte
+/// offsets into the text stay valid.
+pub fn sanitize_for_terminal(s: &str) -> std::borrow::Cow<'_, str> {
+    let mut chars = s.chars().peekable();
+    let mut out: Option<String> = None;
+    let mut pos = 0;
+    while let Some(c) = chars.next() {
+        if is_unsafe_char(c, chars.peek().copied()) {
+            let o = out.get_or_insert_with(|| s[..pos].to_string());
+            o.extend(std::iter::repeat_n('?', c.len_utf8()));
+        } else if let Some(o) = out.as_mut() {
+            o.push(c);
+        }
+        pos += c.len_utf8();
+    }
+    match out {
+        Some(o) => std::borrow::Cow::Owned(o),
+        None => std::borrow::Cow::Borrowed(s),
+    }
+}
+
+/// Render diagnostics for humans with ariadne. Source text, messages and
+/// paths are passed through [`sanitize_for_terminal`] first.
 pub fn render_human(file: &FileDiagnostics, color: bool) -> String {
     use ariadne::{Config, IndexType, Label as ALabel, Report, ReportKind, Source};
     let mut out = Vec::new();
-    let mut cache = (file.path, Source::from(file.src));
+    let src = sanitize_for_terminal(file.src);
+    let path = sanitize_for_terminal(file.path);
+    let path: &str = &path;
+    let clean = |s: &str| sanitize_for_terminal(s).into_owned();
+    let mut cache = (path, Source::from(&*src));
     for d in file.diagnostics {
         let kind = match d.severity {
             Severity::Error => ReportKind::Error,
             Severity::Warning => ReportKind::Warning,
             Severity::Note => ReportKind::Advice,
         };
-        let mut b = Report::build(kind, (file.path, d.span.clone()))
+        let mut b = Report::build(kind, (path, d.span.clone()))
             .with_config(
                 Config::default()
                     .with_color(color)
                     .with_index_type(IndexType::Byte),
             )
             .with_code(d.code)
-            .with_message(&d.message)
+            .with_message(clean(&d.message))
             .with_label(
-                ALabel::new((file.path, d.span.clone()))
+                ALabel::new((path, d.span.clone()))
                     .with_message(lookup(d.code).map_or("here", |c| c.title))
                     .with_order(-1),
             );
         for l in &d.labels {
-            b = b.with_label(ALabel::new((file.path, l.span.clone())).with_message(&l.message));
+            b = b.with_label(ALabel::new((path, l.span.clone())).with_message(clean(&l.message)));
         }
         for n in &d.notes {
-            b = b.with_note(n);
+            b = b.with_note(clean(n));
         }
         for fix in &d.fixes {
-            b = b.with_help(match fixed_line(file.src, fix) {
+            b = b.with_help(clean(&match fixed_line(file.src, fix) {
                 Some(line) if !line.is_empty() => format!("{}: `{line}`", fix.message),
                 _ => fix.message.clone(),
-            });
+            }));
         }
         let _ = b.finish().write(&mut cache, &mut out);
     }
@@ -345,6 +384,32 @@ pub fn render_human(file: &FileDiagnostics, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_output_is_sanitized() {
+        let src = "let s = \"\u{1b}[2J\u{202E}x\u{85}\"\r\n";
+        assert_eq!(sanitize_for_terminal(src), "let s = \"?[2J???x??\"\r\n");
+        assert_eq!(sanitize_for_terminal(src).len(), src.len());
+        let diags = [Diagnostic::error("E0001", "bad \u{1b}]0;title\u{7}", 0..3)];
+        let out = render_human(
+            &FileDiagnostics {
+                path: "a\u{1b}.mob",
+                src,
+                diagnostics: &diags,
+            },
+            false,
+        );
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}') && !out.contains('\u{202E}'));
+        let json = to_json(
+            &[FileDiagnostics {
+                path: "a.mob",
+                src,
+                diagnostics: &diags,
+            }],
+            Counts::default(),
+        );
+        assert!(json.contains("\\u001b") && !json.contains('\u{1b}'));
+    }
 
     #[test]
     fn line_col_counts_scalars() {

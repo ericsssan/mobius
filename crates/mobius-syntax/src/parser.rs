@@ -41,10 +41,15 @@ pub(crate) struct Parser<'s> {
     nl_stack: Vec<bool>,
     /// In an `if`/`while`/`for`/`match` head: `path {` is not a struct literal.
     pub no_struct: bool,
+    /// Current nesting depth of guarded grammar functions.
+    pub depth: u32,
+    pub too_deep_reported: bool,
     fuel: u32,
 }
 
-const FUEL: u32 = 256;
+/// Lookahead calls allowed without consuming a token before the parser
+/// assumes it is stuck (a bug) and panics instead of looping forever.
+const FUEL: u32 = 1 << 16;
 
 pub(crate) struct Marker {
     pos: usize,
@@ -135,6 +140,8 @@ impl<'s> Parser<'s> {
             diags: Vec::new(),
             nl_stack: vec![true],
             no_struct: false,
+            depth: 0,
+            too_deep_reported: false,
             fuel: FUEL,
         }
     }
