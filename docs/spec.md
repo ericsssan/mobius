@@ -474,7 +474,8 @@ A lambda may capture locals. Captures are by **move** for non-copy types unless 
 - **Escaping** lambda: stored in a field, returned, sent, or passed to an `escaping fn` parameter. It must not capture borrows (E0705); non-copy captures are moved in.
 - A non-escaping function value is borrow-carrying (§7.2): it may not be stored inside a value that is returned or stored in a field. Only `escaping fn` values (owning their captures) may be.
 ```
-fn f(xs: &List<i64>, p: fn(&i64) bool) Iter<&i64> = xs.iter().filter(p)                // ✗ E0705 non-escaping `p` escapes in the result
+fn f(xs: &List<i64>, p: fn(&i64) bool) Iter<&i64> = xs.iter().filter(p)                // ✗ E0706 two borrow-carrying params (`xs`, non-escaping `p`)
+fn evens(xs: &List<i64>) Iter<&i64> = xs.iter().filter(x => x % 2 == 0)                   // ✓ §7.3: one borrow-carrying param
 fn g(xs: &List<i64>, p: fn(&i64) bool) List<i64> = xs.iter().filter(p).copied().collect()   // ✓ iterator stays local; result owned
 ```
 - Type: a capturing lambda has an anonymous closure type that coerces to `fn(A) R` when passed to a non-escaping parameter and to `escaping fn(A) R` when it captures no borrows. A lambda stored inside a lazy iterator adapter (`.filter`, `.map`) is part of that iterator value; since the iterator is borrow-carrying it is non-escapable (§7.7) and may live in a local, so the lambda is **not** escaping.
@@ -488,7 +489,8 @@ fn makeAdder(n: i64) escaping fn(i64) i64 = x => x + n    // ✓ copies n
 ### 7.7 Non-escapable values
 Values of borrow-carrying types follow the same placement rules: they live in locals and parameters only.
 - The std iterator and adapter types (`Iter<I>`, and the values returned by `.iter()`, `.iterMut()`, `.filter`, `.map`, `.enumerate`, ...) are built-in **non-escapable** types whose item type `I` may be a borrow. Mobius has no lifetime syntax; such a type is written with its item type only: `list.iter()` on a `List<T>` has type `Iter<&T>`, `list.iterMut()` has type `Iter<&mut T>`, and adapters keep the `Iter<...>` form with their new item type.
-- A borrow item type (`Iter<&T>`) is permitted only for these std iterator types; it is the one exception to the no-borrow generic bound (§13, E1302). Any `Iter<&T>` value is itself borrow-carrying (§7.2): it may not be stored in a field, returned from a user function, sent, or coerced to an owned `dyn`.
+- A borrow item type (`Iter<&T>`) is permitted only for these std iterator types; it is the one exception to the no-borrow generic bound (§13, E1302). Any `Iter<&T>` value is itself borrow-carrying (§7.2): it may not be stored in a field (E0703), sent (E0704), or coerced to an owned `dyn` (§6.4), and it may be returned only under §7.3 (exactly one borrow-carrying parameter).
+- The exception covers only the std iterator types themselves: a user type parameter can never be bound to a borrow item type. `fn total<T: Add>(it: Iter<T>) T` called with `xs.iter()` binds `T = &i64`, which is E1302. Use `total(xs.iter().copied())` (owned items) or a non-generic function such as `fn total(it: Iter<&i64>) i64`.
 
 ### 7.8 Arenas and handles
 For graphs, caches, and cyclic structures use `std.arena.Arena<T>`, which owns its elements and hands out generational handles `Id<T>` (copy type: index + generation). `arena.get(id) (&T)?` returns an optional borrow (absent if the slot was freed and reused). There are no `Rc`, `RefCell`, `Arc`, `Send`, or `Sync`.
@@ -645,7 +647,7 @@ pub fn main(caps: Caps) !void {
 }
 ```
 - `Pid<M>` is a copy handle. `send` moves the message; it never blocks (unbounded mailbox) and silently drops if the process is dead.
-- Messages and spawn arguments must be **sendable**: owned, containing no borrows (E0704) and no raw pointers `*T`/`*mut T` (E0710). A pointer-carrying value is never `Sendable`, even inside `unsafe`: `send`, `spawn.start`, and every generic `T: Sendable` path reject it. The only way to send one is the explicit `unsafe { pid.sendUnchecked(v) }`, which skips the `Sendable` check for that one message (borrows are still rejected, E0704); the programmer must then guarantee the pointed-to memory outlives every use by the receiver (it is not in the sender's arena) and that no data race occurs. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
+- Messages and spawn arguments must be **sendable**: owned, containing no borrows (E0704) and no raw pointers `*T`/`*mut T` (E0710). A pointer-carrying value is never `Sendable`, even inside `unsafe`: `send`, `spawn.start`, and every generic `T: Sendable` path reject it. The only way to send one is the explicit `unsafe { pid.sendUnchecked(v) }`, with signature `unsafe fn sendUnchecked(self: Pid<M>, msg: M) void` on `Pid<M>`; calling it outside `unsafe` is E1601. It skips only the `Sendable` check for that message, so it also accepts a pointer-carrying value or an erased `dyn T` without `Sendable`, but it still rejects any borrow-carrying value (E0704); the programmer must then guarantee the pointed-to memory outlives every use by the receiver (it is not in the sender's arena) and that no data race occurs. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
 - `inbox.recv() M`, `inbox.recv(timeout: d) TimeoutError!M`, `for msg in inbox`.
 
 ### 12.2 Links, monitors, exit signals
@@ -750,7 +752,7 @@ test "reads config" {
 }
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
-- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened. Absolute paths are rejected (`FsError.PermissionDenied`); `.` components are normalised away; `..` is still rejected.
+- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened. Before the walk the path is normalised: `.` components are removed and a trailing `/` is ignored. The empty path and absolute paths are rejected (`FsError.PermissionDenied`); `..` is still rejected.
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
@@ -819,7 +821,7 @@ Security-relevant codes:
 | E1301 | generic body uses an operation not provided by its bounds (incl. sending `T` without `T: Sendable`) |
 | E1302 | borrow-carrying generic type argument (except std iterator item types, §7.7) |
 | E1502 | `unsafe`/`@extern` in a package not in the root `[unsafe] allow` |
-| E1601 | pointer/integer cast outside `unsafe` |
+| E1601 | pointer/integer cast, or `sendUnchecked` call, outside `unsafe` |
 
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
