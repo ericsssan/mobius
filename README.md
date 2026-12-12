@@ -1,6 +1,6 @@
 # Mobius
 
-Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and generates native code with Cranelift; there is no C in the toolchain.
+Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and generates native code with Cranelift.
 
 > **Status: experimental.** `mobius check <file> [--json]` reports syntax errors with fixes; nothing else works yet beyond `mobius --version` and `mobius --help`. Versions before 1.0 make no stability promises.
 
@@ -10,7 +10,7 @@ Mobius is an experimental programming language designed primarily for AI agents 
 - **One way to write each thing.** One formatter with no options, no overloading, no macros, and no extension functions.
 - **Ownership without lifetimes.** Each value has one owner, borrows only live in parameters and locals, and there is one elision rule. Cyclic data uses arenas with generational `Id<T>` handles.
 - **Explicit errors and effects.** Error unions (`E!T`, `try`, `errdefer`), `T?` instead of null, capabilities (`Fs`, `Net`, `Clock`, …) passed down from `main`, and compiler-checked `pure` functions whose signatures declare `panic` and `diverge`.
-- **No unsafe, Rust-only native code.** Mobius has no `unsafe`, raw pointers or C interop of any kind. Low-level code lives in the Rust std and runtime or in native packages: Rust crates with `#![forbid(unsafe_code)]`, approved in a trust file outside the project. Nothing silences a check. See the [threat model](docs/spec.md#22-threat-model) and [SECURITY.md](SECURITY.md).
+- **No unsafe, Rust-only native code.** Mobius has no `unsafe`, raw pointers or foreign-code interop of any kind. Low-level code lives in the Rust std and runtime or in native packages: Rust crates with `#![forbid(unsafe_code)]`, approved in a trust file outside the project. Nothing silences a check. See the [threat model](docs/spec.md#22-threat-model) and [SECURITY.md](SECURITY.md).
 - **Erlang-style processes.** Typed mailboxes, links, monitors, and supervisors. Panics kill only the current process.
 - **Machine-readable tooling.** `mobius check --json` reports stable error codes, exact spans, and ready-to-apply fixes.
 
