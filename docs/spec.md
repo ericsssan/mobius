@@ -92,8 +92,8 @@ item        = { attribute } [ visibility ] ( fn_decl | struct_decl | enum_decl
             | trait_decl | impl_decl | const_decl | type_alias | error_decl )
             | test_decl
 attribute   = "@" ident [ "(" args ")" ]                          // e.g. @extern("C"), @derive(...)
-                 // an `@ident(...)` is an attribute only when the next token is an item keyword
-                 // (or another attribute); otherwise it is a builtin call expression
+                 // an `@ident(...)` is an attribute only when the next token is an item keyword,
+                 // `pub`, `test`, or another attribute; otherwise it is a builtin call expression
 visibility  = "pub" [ "(" "pkg" ")" ]
 
 fn_decl     = "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ] [ contracts ] fn_body
@@ -391,12 +391,12 @@ Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`),
 ### 6.4 Structural `dyn` [M2]
 `dyn Trait` is a fat pointer (data + vtable). Any type whose methods structurally match the trait's signatures (name, parameter and return types) coerces to `dyn Trait`, Go-style, without an `impl`. `dyn Trait` values are owned (boxed in the current allocator) unless written `&dyn Trait`. Generic bounds (`T: Trait`) are nominal: they require an `impl`.
 - Coercing to an owned `dyn Trait` requires a source type that is not borrow-carrying (§7.2): a `filter(p)` iterator over a borrow, or a non-escaping closure, cannot become `dyn Iterator` (E0703 when stored, E0705 when returned). `&dyn Trait` is itself a borrow.
-- A `dyn Trait` value is **not sendable** (E0704) unless written `dyn Trait + Sendable`. `Sendable` is a built-in marker bound satisfied by types that own no borrows and no raw pointers; coercing a pointer-carrying type to `dyn T + Sendable` is E0710. A type-erased value (a `dyn T` without `Sendable`, or any other erased value) never satisfies `Sendable` and cannot be coerced to `dyn T + Sendable` (E0704):
+- A `dyn Trait` value is **not sendable** (E0704) unless written `dyn Trait + Sendable`. `Sendable` is a built-in marker bound satisfied by types that own no borrows and no raw pointers; a pointer-carrying type is never `Sendable`, and coercing one to `dyn T + Sendable` is E0710. A type-erased value (a `dyn T` without `Sendable`, or any other erased value) never satisfies `Sendable` and cannot be coerced to `dyn T + Sendable` (E0704):
 ```
 let a: dyn Reader = PtrReader { p }
 let b: dyn Reader + Sendable = a          // ✗ E0704 `dyn Reader` is not Sendable
 ```
-- `Sendable` is auto-derived only, from a type's structure; writing `impl Sendable for T` is E0711. Generic code that sends a value of type parameter `T` (via `send`, `spawn.start`, or a `dyn ... + Sendable` coercion) must declare `T: Sendable`, checked at the definition (E1301).
+- `Sendable` is auto-derived only, from a type's structure; writing `impl Sendable for T` is E0711. Generic code that sends a value of type parameter `T` (via `send`, `spawn.start`, or a `dyn ... + Sendable` coercion) must declare `T: Sendable`, checked at the definition (E1301). Since no pointer-carrying type satisfies `Sendable`, a generic `T: Sendable` path can never carry a raw pointer; the only way to send one is `unsafe { pid.sendUnchecked(v) }` (§12.1).
 
 ### 6.5 Built-in traits
 `Clone, Eq, Ord, Hash, Debug, Display, Drop, Iterator, Add…Index`. `Drop` has `fn drop(self: &mut Self)` and runs when the owner ends (§7.5).
@@ -472,8 +472,8 @@ A lambda may capture locals. Captures are by **move** for non-copy types unless 
 - **Escaping** lambda: stored in a field, returned, sent, or passed to an `escaping fn` parameter. It must not capture borrows (E0705); non-copy captures are moved in.
 - A non-escaping function value is borrow-carrying (§7.2): it may not be stored inside a value that is returned or stored in a field. Only `escaping fn` values (owning their captures) may be.
 ```
-fn f(xs: []i64, p: fn(i64) bool) Iter<i64> = xs.iter().filter(p)        // ✗ E0705 non-escaping `p` escapes in the result
-fn g(xs: List<i64>, p: escaping fn(i64) bool) List<i64> = xs.filter(p).collect()   // ✓
+fn f(xs: &List<i64>, p: fn(&i64) bool) Iter<&i64> = xs.iter().filter(p)                // ✗ E0705 non-escaping `p` escapes in the result
+fn g(xs: &List<i64>, p: fn(&i64) bool) List<i64> = xs.iter().filter(p).copied().collect()   // ✓ iterator stays local; result owned
 ```
 - Type: a capturing lambda has an anonymous closure type that coerces to `fn(A) R` when passed to a non-escaping parameter and to `escaping fn(A) R` when it captures no borrows. A lambda stored inside a lazy iterator adapter (`.filter`, `.map`) is part of that iterator value; since the iterator is borrow-carrying it is non-escapable (§7.7) and may live in a local, so the lambda is **not** escaping.
 
@@ -484,7 +484,9 @@ fn makeAdder(n: i64) escaping fn(i64) i64 = x => x + n    // ✓ copies n
 ```
 
 ### 7.7 Non-escapable values
-Values of borrow-carrying types (e.g. `Iter<'_>` returned by `.iter()`) follow the same placement rules: they live in locals and parameters only.
+Values of borrow-carrying types follow the same placement rules: they live in locals and parameters only.
+- The std iterator and adapter types (`Iter<I>`, and the values returned by `.iter()`, `.iterMut()`, `.filter`, `.map`, `.enumerate`, ...) are built-in **non-escapable** types whose item type `I` may be a borrow. Mobius has no lifetime syntax; such a type is written with its item type only: `list.iter()` on a `List<T>` has type `Iter<&T>`, `list.iterMut()` has type `Iter<&mut T>`, and adapters keep the `Iter<...>` form with their new item type.
+- A borrow item type (`Iter<&T>`) is permitted only for these std iterator types; it is the one exception to the no-borrow generic bound (§13, E1302). Any `Iter<&T>` value is itself borrow-carrying (§7.2): it may not be stored in a field, returned from a user function, sent, or coerced to an owned `dyn`.
 
 ### 7.8 Arenas and handles
 For graphs, caches, and cyclic structures use `std.arena.Arena<T>`, which owns its elements and hands out generational handles `Id<T>` (copy type: index + generation). `arena.get(id) (&T)?` returns an optional borrow (absent if the slot was freed and reused). There are no `Rc`, `RefCell`, `Arc`, `Send`, or `Sync`.
@@ -628,7 +630,7 @@ pub fn main(caps: Caps) !void {
 }
 ```
 - `Pid<M>` is a copy handle. `send` moves the message; it never blocks (unbounded mailbox) and silently drops if the process is dead.
-- Messages and spawn arguments must be **sendable**: owned, containing no borrows (E0704) and no raw pointers `*T`/`*mut T` (E0710). Sending a pointer-carrying value requires an `unsafe` block around the `send`; the programmer must then guarantee the pointed-to memory outlives every use by the receiver (it is not in the sender's arena) and that no data race occurs. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
+- Messages and spawn arguments must be **sendable**: owned, containing no borrows (E0704) and no raw pointers `*T`/`*mut T` (E0710). A pointer-carrying value is never `Sendable`, even inside `unsafe`: `send`, `spawn.start`, and every generic `T: Sendable` path reject it. The only way to send one is the explicit `unsafe { pid.sendUnchecked(v) }`, which skips the `Sendable` check for that one message (borrows are still rejected, E0704); the programmer must then guarantee the pointed-to memory outlives every use by the receiver (it is not in the sender's arena) and that no data race occurs. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
 - `inbox.recv() M`, `inbox.recv(timeout: d) TimeoutError!M`, `for msg in inbox`.
 
 ### 12.2 Links, monitors, exit signals
@@ -660,7 +662,7 @@ max("a".toString(), "b".toString())         // ✓ owned Strings
 max<&str>("a", "b")                         // ✗ E1302 borrow-carrying type argument
 let p: Pair<&str, i64> = ...                // ✗ E1302
 ```
-- Every type parameter carries an implicit **no-borrow** bound: a type argument may not be a borrow or borrow-carrying type (§7.2), E1302. This keeps borrows out of generic containers (`List<&User>` is an error). Workarounds: store indexes or `Id<T>` handles, clone into owned values, or write a non-generic function that takes borrows (`fn longerName(a: &User, b: &User) bool`).
+- Every type parameter carries an implicit **no-borrow** bound: a type argument may not be a borrow or borrow-carrying type (§7.2), E1302. The single exception is the item type of the built-in std iterator types (`Iter<&T>`, §7.7), which are themselves non-escapable. This keeps borrows out of generic containers (`List<&User>` is an error). Workarounds: store indexes or `Id<T>` handles, clone into owned values, or write a non-generic function that takes borrows (`fn longerName(a: &User, b: &User) bool`).
 - Type parameters are checked at the definition against their bounds: using a method not provided by the bounds is E1301 (no post-instantiation errors).
 - Monomorphized. Layout sharing of instantiations with identical layout [M3].
 - Type arguments are usually inferred; write them explicitly as `max<i32>(a, b)` (§2.2).
@@ -712,7 +714,7 @@ allow = [                          # root package only (§10); keyed by source +
 ## 16. Unsafe and C interop [M1: unsafe+extern fn; Later: header import]
 
 - `unsafe { ... }` permits raw pointer types `*T`/`*mut T`, dereference, pointer arithmetic, casts between pointers and integers (`p as usize`, `n as *u8`; E1601 outside `unsafe`), and calls to `@extern` functions.
-- Values carrying raw pointers are not sendable (E0710), including escaping closures that capture them and `dyn` values built from them.
+- Values carrying raw pointers are never `Sendable` (E0710), including escaping closures that capture them and `dyn` values built from them; `unsafe` does not change this. The only way to send one is `unsafe { pid.sendUnchecked(v) }` (§12.1), with the programmer responsible for the pointee's lifetime and for freedom from data races.
 - `@extern("C") fn strlen(s: *u8) usize` declares a C function.
 - Pointer arithmetic traps if the address computation overflows; dereferencing an invalid pointer is undefined behaviour and the programmer's responsibility.
 - [Later] `import c "sqlite3.h"` imports declarations directly from a C header (via clang).
@@ -733,7 +735,7 @@ test "reads config" {
 }
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
-- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened.
+- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened. Absolute paths are rejected (`FsError.PermissionDenied`); `.` components are normalised away; `..` is still rejected.
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
@@ -790,7 +792,19 @@ Performance targets: incremental re-check after a one-function edit in milliseco
 ### 20.1 Codes
 Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` unsafe. Codes are never reused.
 
-Security-relevant codes: E0703 borrow in a field or element (incl. owned `dyn` from a borrow-carrying source), E0704 non-sendable message (incl. `dyn` without `Sendable`), E0705 escaping capture of a borrow or non-escaping closure, E0710 raw pointer in a sendable value, E1302 borrow-carrying generic type argument, E1502 `unsafe`/`@extern` in a package not in the root `[unsafe] allow`, E0711 manual `impl Sendable`, E1601 pointer/integer cast outside `unsafe`.
+Security-relevant codes:
+
+| Code | Meaning |
+|---|---|
+| E0703 | borrow in a field or element (incl. owned `dyn` from a borrow-carrying source) |
+| E0704 | non-sendable message (incl. `dyn` without `Sendable`, and borrows passed to `sendUnchecked`) |
+| E0705 | escaping capture of a borrow or non-escaping closure |
+| E0710 | raw pointer in a value required to be `Sendable` (send it only via `unsafe { pid.sendUnchecked(v) }`) |
+| E0711 | manual `impl Sendable` |
+| E1301 | generic body uses an operation not provided by its bounds (incl. sending `T` without `T: Sendable`) |
+| E1302 | borrow-carrying generic type argument (except std iterator item types, §7.7) |
+| E1502 | `unsafe`/`@extern` in a package not in the root `[unsafe] allow` |
+| E1601 | pointer/integer cast outside `unsafe` |
 
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
