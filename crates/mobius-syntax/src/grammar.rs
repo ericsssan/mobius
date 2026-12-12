@@ -985,9 +985,14 @@ pub(crate) fn expr(p: &mut Parser) -> Option<CompletedMarker> {
             )
             .with_note("use a block where a value is expected: `=> { n += by }`"),
         );
+        // One diagnostic per chain; parse `a = b = c` iteratively.
         let m = cm.precede(p);
-        p.bump_any();
-        expr(p);
+        while is_assign_op(p.current()) && !p.at_nl() {
+            p.bump_any();
+            if expr_inner(p).is_none() {
+                break;
+            }
+        }
         return Some(m.complete(p, ERROR));
     }
     Some(cm)
@@ -1189,22 +1194,29 @@ fn expr_bp(p: &mut Parser, min: u8) -> Option<CompletedMarker> {
             if let Some(rhs) = rhs {
                 if rhs.kind != CALL_EXPR {
                     let end = p.prev_end();
-                    p.push_diag(
-                        Diagnostic::error(
-                            "E0005",
-                            "the right side of `|>` must be a call",
-                            op_span.start..end,
-                        )
-                        .with_note("`x |> f(a)` is `f(x, a)`")
-                        .with_fix(
+                    let d = Diagnostic::error(
+                        "E0005",
+                        "the right side of `|>` must be a call",
+                        op_span.start..end,
+                    )
+                    .with_note("`x |> f(a)` is `f(x, a)`");
+                    // Only a bare callee can be fixed by appending `()`; for
+                    // `x |> f() ?? y` the right side is `f() ?? y`.
+                    let d = if matches!(rhs.kind, PATH_EXPR | FIELD_EXPR) {
+                        d.with_fix(
                             "call it",
                             Applicability::MachineApplicable,
                             vec![Edit {
                                 span: end..end,
                                 replacement: "()".into(),
                             }],
-                        ),
-                    );
+                        )
+                    } else {
+                        d.with_note(
+                            "`|>` binds looser than every other binary operator: parenthesize the pipe, as in `(x |> f()) ?? y`",
+                        )
+                    };
+                    p.push_diag(d);
                 }
             }
         }

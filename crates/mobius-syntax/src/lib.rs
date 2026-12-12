@@ -27,6 +27,8 @@ pub struct Parse {
     green: rowan::GreenNode,
     /// Lexical and syntax diagnostics, sorted by position.
     pub diagnostics: Vec<Diagnostic>,
+    /// Errors found beyond the storage cap ([`mobius_diagnostics::MAX_STORED`]).
+    pub dropped: usize,
 }
 
 impl Parse {
@@ -72,13 +74,19 @@ fn dump(node: &SyntaxNode, depth: usize, out: &mut String) {
 
 /// Parse one source file.
 pub fn parse(src: &str) -> Parse {
-    let (tokens, mut diagnostics) = lex(src);
+    let (tokens, lex_diags) = lex(src);
     let mut p = parser::Parser::new(src, &tokens);
     grammar::source_file(&mut p);
     let (green, parse_diags) = p.finish(&tokens);
-    diagnostics.extend(parse_diags);
+    let dropped = lex_diags.dropped + parse_diags.dropped;
+    let mut diagnostics = lex_diags.kept;
+    diagnostics.extend(parse_diags.kept);
     diagnostics.sort_by_key(|d| (d.span.start, d.span.end));
-    Parse { green, diagnostics }
+    Parse {
+        green,
+        diagnostics,
+        dropped,
+    }
 }
 
 #[cfg(test)]

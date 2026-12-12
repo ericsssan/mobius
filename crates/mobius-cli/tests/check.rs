@@ -135,3 +135,96 @@ fn eval_tasks() {
     }
     assert!(n >= 3);
 }
+
+/// A private temp dir removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mobius-cli-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn no_escapes(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    for bad in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202E}', '\u{200B}'] {
+        assert!(!text.contains(bad), "{bad:?} in {text:?}");
+    }
+}
+
+#[test]
+fn cli_messages_are_sanitized() {
+    let tmp = TempDir::new("sanitize");
+    let name = "a\u{1b}[31m\u{202E}.mob";
+    std::fs::write(tmp.0.join(name), "fn f() {\n    x;\n}\n").unwrap();
+    let out = mobius(&tmp.0, &["check", name]);
+    assert_eq!(out.status.code(), Some(1));
+    no_escapes(&out.stderr);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 error"));
+    for args in [
+        &["check", "missing\u{1b}]0;x\u{7}.mob"][..],
+        &["check", "--explain", "E\u{1b}[2J"],
+        &["check", "--b\u{1b}[2J"],
+        &["bu\u{1b}[2Jild"],
+    ] {
+        let out = mobius(&tmp.0, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        no_escapes(&out.stderr);
+        no_escapes(&out.stdout);
+    }
+}
+
+#[test]
+fn explain_is_case_insensitive() {
+    let out = mobius(&snapshots(), &["check", "--explain", "e0003"]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn invalid_utf8_is_a_json_diagnostic() {
+    let tmp = TempDir::new("utf8");
+    std::fs::write(tmp.0.join("bad.mob"), b"fn f() {}\n\xff\xfe\n").unwrap();
+    let out = mobius(&tmp.0, &["check", "--json", "bad.mob"]);
+    assert_eq!(out.status.code(), Some(1));
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(json.starts_with("{\"version\":1,"), "{json}");
+    assert!(json.contains("\"code\":\"E0012\""), "{json}");
+    assert!(json.contains("\"offset\":10"), "{json}");
+    let out = mobius(&tmp.0, &["check", "bad.mob"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid UTF-8 at byte 10"));
+}
+
+#[test]
+fn oversized_files_are_refused() {
+    let tmp = TempDir::new("size");
+    let f = std::fs::File::create(tmp.0.join("big.mob")).unwrap();
+    f.set_len((16 << 20) + 1).unwrap(); // sparse: no real disk writes
+    let out = mobius(&tmp.0, &["check", "big.mob"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("larger than 16 MiB"));
+}
+
+#[test]
+fn many_errors_stay_small() {
+    let tmp = TempDir::new("many");
+    std::fs::write(
+        tmp.0.join("semi.mob"),
+        format!("fn f() {{\n{}\n}}\n", ";".repeat(10_000)),
+    )
+    .unwrap();
+    let out = mobius(&tmp.0, &["check", "semi.mob"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.len() < 200_000, "{} bytes", out.stderr.len());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("more diagnostics not shown"));
+    assert!(stderr.contains("10000 errors"));
+}

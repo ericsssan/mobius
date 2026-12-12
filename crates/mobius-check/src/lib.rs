@@ -13,6 +13,8 @@ pub const COMPONENT: &str = "check";
 pub struct CheckResult {
     pub diagnostics: Vec<Diagnostic>,
     pub counts: Counts,
+    /// Errors found but not stored (see `mobius_diagnostics::MAX_STORED`).
+    pub dropped: usize,
 }
 
 /// Check one source file.
@@ -22,6 +24,7 @@ pub fn check_source(src: &str) -> CheckResult {
     CheckResult {
         diagnostics: parse.diagnostics,
         counts,
+        dropped: parse.dropped,
     }
 }
 

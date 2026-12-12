@@ -218,3 +218,47 @@ fn deep_nesting_is_bounded() {
     let ok = format!("fn f() {{\n    let x = a{}\n}}\n", ".b()".repeat(60));
     assert!(parse(&ok).diagnostics.is_empty());
 }
+
+#[test]
+fn assignment_chains_are_iterative() {
+    // Runs on a 2 MiB debug test thread: a recursive parse would overflow.
+    let src = format!("fn main() {{ {}1 }}\n", "a = ".repeat(100_000));
+    let p = parse(&src);
+    assert_eq!(p.syntax().to_string(), src);
+    let e0004 = p.diagnostics.iter().filter(|d| d.code == "E0004").count();
+    assert_eq!(e0004, 1, "one E0004 per chain");
+    assert_eq!(body_codes("let x = a = b = c"), ["E0004"]);
+}
+
+#[test]
+fn unterminated_interpolations_are_linear() {
+    let src = format!("fn f() {{ let x = {}\n}}\n", "\"${".repeat(200_000));
+    let start = std::time::Instant::now();
+    let p = parse(&src);
+    assert_eq!(p.syntax().to_string(), src);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+#[test]
+fn stored_diagnostics_are_capped() {
+    let src = format!("fn f() {{\n{}\n}}\n", ";".repeat(5000));
+    let p = parse(&src);
+    assert_eq!(p.diagnostics.len(), mobius_diagnostics::MAX_STORED);
+    assert_eq!(p.diagnostics.len() + p.dropped, 5000);
+}
+
+#[test]
+fn lone_carriage_return_is_a_newline() {
+    assert!(codes("fn f() {\r    let x = 1\r    x\r}\r").is_empty());
+    assert!(codes("fn f() {\r\n    let x = 1\r\n    x\r\n}\r\n").is_empty());
+}
+
+#[test]
+fn pipe_fix_only_for_bare_callee() {
+    let p = parse("fn f() {\n    x |> g ?? y\n}\n");
+    let d = p.diagnostics.iter().find(|d| d.code == "E0005").unwrap();
+    assert!(d.fixes.is_empty(), "{:?}", d.fixes);
+    let p = parse("fn f() {\n    x |> a.g\n}\n");
+    let d = p.diagnostics.iter().find(|d| d.code == "E0005").unwrap();
+    assert_eq!(d.fixes.len(), 1);
+}

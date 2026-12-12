@@ -143,26 +143,102 @@ pub fn apply_fix(src: &str, fix: &Fix) -> String {
     out
 }
 
-/// Maps byte offsets to 1-based line and column (column in Unicode scalar values).
+/// Maps byte offsets to 1-based line and column (column in Unicode scalar
+/// values). Lookups cost O(log n) plus at most one 1 KiB scan, so long lines
+/// stay cheap.
 pub struct LineIndex<'a> {
     src: &'a str,
     line_starts: Vec<usize>,
+    /// `(byte offset, chars before it)` at char boundaries about every 1 KiB.
+    checkpoints: Vec<(usize, usize)>,
 }
+
+const CHECKPOINT: usize = 1024;
 
 impl<'a> LineIndex<'a> {
     pub fn new(src: &'a str) -> Self {
         let mut line_starts = vec![0];
         line_starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
-        LineIndex { src, line_starts }
+        let mut checkpoints = vec![(0, 0)];
+        let mut next = CHECKPOINT;
+        for (n, (i, _)) in src.char_indices().enumerate() {
+            if i >= next {
+                checkpoints.push((i, n));
+                next = i + CHECKPOINT;
+            }
+        }
+        LineIndex {
+            src,
+            line_starts,
+            checkpoints,
+        }
+    }
+
+    fn floor_boundary(&self, mut offset: usize) -> usize {
+        offset = offset.min(self.src.len());
+        while !self.src.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
+    fn chars_before(&self, offset: usize) -> usize {
+        let i = self.checkpoints.partition_point(|&(b, _)| b <= offset) - 1;
+        let (b, n) = self.checkpoints[i];
+        n + self.src[b..offset].chars().count()
+    }
+
+    /// 0-based line number holding `offset`.
+    pub fn line_of(&self, offset: usize) -> usize {
+        self.line_starts.partition_point(|&s| s <= offset) - 1
+    }
+
+    /// Byte range of line `line` (0-based), without its newline.
+    pub fn line_range(&self, line: usize) -> Span {
+        let start = self.line_starts[line];
+        let end = self
+            .line_starts
+            .get(line + 1)
+            .map_or(self.src.len(), |&n| n - 1);
+        start..end
     }
 
     /// `(line, col)`, both 1-based.
     pub fn line_col(&self, offset: usize) -> (usize, usize) {
-        let offset = offset.min(self.src.len());
-        let line = self.line_starts.partition_point(|&s| s <= offset) - 1;
+        let offset = self.floor_boundary(offset);
+        let line = self.line_of(offset);
         let start = self.line_starts[line];
-        let col = self.src[start..offset].chars().count();
+        let col = self.chars_before(offset) - self.chars_before(start);
         (line + 1, col + 1)
+    }
+}
+
+/// At most this many diagnostics are reported per file; the rest are counted.
+pub const MAX_DIAGNOSTICS: usize = 100;
+
+/// At most this many diagnostics are stored per producer (lexer, parser);
+/// the rest are only counted, so memory stays bounded on hostile input.
+pub const MAX_STORED: usize = 1000;
+
+/// A diagnostic list that stores at most [`MAX_STORED`] entries.
+#[derive(Default)]
+pub struct DiagnosticBag {
+    pub kept: Vec<Diagnostic>,
+    /// Diagnostics dropped after the cap (all errors).
+    pub dropped: usize,
+}
+
+impl DiagnosticBag {
+    pub fn push(&mut self, d: Diagnostic) {
+        if self.kept.len() < MAX_STORED {
+            self.kept.push(d);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    pub fn last(&self) -> Option<&Diagnostic> {
+        self.kept.last()
     }
 }
 
@@ -179,6 +255,8 @@ pub struct FileDiagnostics<'a> {
     pub path: &'a str,
     pub src: &'a str,
     pub diagnostics: &'a [Diagnostic],
+    /// Errors found but not stored (see [`MAX_STORED`]); counted in the summary.
+    pub dropped: usize,
 }
 
 fn json_str(out: &mut String, s: &str) {
@@ -190,7 +268,7 @@ fn json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
+            c if c.is_control() || is_invisible(c) => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -213,14 +291,21 @@ fn json_span(out: &mut String, idx: &LineIndex, span: &Span) {
 pub fn to_json(files: &[FileDiagnostics], counts: Counts) -> String {
     let mut out = String::from("{\"version\":1,\"diagnostics\":[");
     let (mut errors, mut warnings) = (0, 0);
+    let mut truncated = 0usize;
     let mut first = true;
     for f in files {
+        errors += f.dropped;
+        truncated += f.dropped;
         let idx = LineIndex::new(f.src);
-        for d in f.diagnostics {
+        for (i, d) in f.diagnostics.iter().enumerate() {
             match d.severity {
                 Severity::Error => errors += 1,
                 Severity::Warning => warnings += 1,
                 Severity::Note => {}
+            }
+            if i >= MAX_DIAGNOSTICS {
+                truncated += 1;
+                continue;
             }
             if !first {
                 out.push(',');
@@ -285,32 +370,67 @@ pub fn to_json(files: &[FileDiagnostics], counts: Counts) -> String {
     }
     let _ = write!(
         out,
-        "],\"summary\":{{\"errors\":{errors},\"warnings\":{warnings}}},\"counts\":{{\"panicSites\":{},\"catchSites\":{},\"nativeCalls\":{}}}}}",
+        "],\"truncated\":{truncated},\"summary\":{{\"errors\":{errors},\"warnings\":{warnings}}},\"counts\":{{\"panicSites\":{},\"catchSites\":{},\"nativeCalls\":{}}}}}",
         counts.panic_sites, counts.catch_sites, counts.native_calls
     );
     out
 }
 
-/// The source line holding the first edit, after applying `fix`.
-fn fixed_line(src: &str, fix: &Fix) -> Option<String> {
+/// The source line holding the first edit, after applying `fix`. Only the
+/// lines the edits touch are rewritten, and long lines are shortened.
+fn fixed_line(src: &str, idx: &LineIndex, fix: &Fix) -> Option<String> {
     let first = fix.edits.iter().map(|e| e.span.start).min()?;
-    let fixed = apply_fix(src, fix);
-    // Edits before `first` are none, so `first` is the same offset in `fixed`.
+    let last = fix.edits.iter().map(|e| e.span.end).max()?;
+    let lines = idx.line_range(idx.line_of(first)).start..idx.line_range(idx.line_of(last)).end;
+    let local = Fix {
+        message: String::new(),
+        applicability: fix.applicability,
+        edits: fix
+            .edits
+            .iter()
+            .map(|e| Edit {
+                span: e.span.start - lines.start..e.span.end - lines.start,
+                replacement: e.replacement.clone(),
+            })
+            .collect(),
+    };
+    let fixed = apply_fix(&src[lines.clone()], &local);
+    let first = first - lines.start;
     let line_start = fixed[..first].rfind('\n').map_or(0, |i| i + 1);
     let line_end = fixed[first..].find('\n').map_or(fixed.len(), |i| first + i);
-    Some(fixed[line_start..line_end].trim().to_string())
+    let line = fixed[line_start..line_end].trim();
+    Some(if line.chars().count() > 200 {
+        let head: String = line.chars().take(200).collect();
+        format!("{head}…")
+    } else {
+        line.to_string()
+    })
+}
+
+/// Invisible formatting characters that can hide or reorder text: bidi
+/// controls ("Trojan Source"), zero-width characters, the BOM, the soft
+/// hyphen, and the Unicode line and paragraph separators.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Characters that could drive or spoof a terminal: C0 and C1 controls
 /// (except tab and newline), DEL, a carriage return not before a newline,
-/// and bidirectional-text controls ("Trojan Source").
+/// and the invisible characters of [`is_invisible`].
 fn is_unsafe_char(c: char, next: Option<char>) -> bool {
     match c {
         '\t' | '\n' => false,
         '\r' => next != Some('\n'),
-        '\u{200E}' | '\u{200F}' | '\u{061C}' => true,
-        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => true,
-        c => c.is_control(),
+        c => c.is_control() || is_invisible(c),
     }
 }
 
@@ -335,23 +455,75 @@ pub fn sanitize_for_terminal(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Render diagnostics for humans with ariadne. Source text, messages and
-/// paths are passed through [`sanitize_for_terminal`] first.
-pub fn render_human(file: &FileDiagnostics, color: bool) -> String {
+/// Bytes of context shown on each side of a diagnostic on a long line.
+const CONTEXT: usize = 120;
+
+fn floor_char(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Render diagnostics for humans with ariadne, streaming to `out`. Each
+/// report shows only an excerpt around its span, so output grows with the
+/// number of diagnostics, not with file size; at most [`MAX_DIAGNOSTICS`] are
+/// shown; and all text goes through [`sanitize_for_terminal`].
+pub fn render_human(
+    file: &FileDiagnostics,
+    color: bool,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
     use ariadne::{Config, IndexType, Label as ALabel, Report, ReportKind, Source};
-    let mut out = Vec::new();
-    let src = sanitize_for_terminal(file.src);
+    let src = file.src;
+    let idx = LineIndex::new(src);
     let path = sanitize_for_terminal(file.path);
     let path: &str = &path;
     let clean = |s: &str| sanitize_for_terminal(s).into_owned();
-    let mut cache = (path, Source::from(&*src));
-    for d in file.diagnostics {
+    let full = sanitize_for_terminal(src);
+    let mut full_cache = (path.to_string(), Source::from(&*full));
+    for d in file.diagnostics.iter().take(MAX_DIAGNOSTICS) {
         let kind = match d.severity {
             Severity::Error => ReportKind::Error,
             Severity::Warning => ReportKind::Warning,
             Severity::Note => ReportKind::Advice,
         };
-        let mut b = Report::build(kind, (path, d.span.clone()))
+        // Excerpt: the span's lines, cut to CONTEXT bytes around the span.
+        let start = floor_char(src, d.span.start);
+        let span_end = ceil_char(src, d.span.end.max(start).min(start + 4 * CONTEXT));
+        let first_line = idx.line_of(start);
+        let lines = idx.line_range(first_line).start..idx.line_range(idx.line_of(span_end)).end;
+        let ws = floor_char(src, lines.start.max(start.saturating_sub(CONTEXT)));
+        let we = ceil_char(src, lines.end.min(span_end + CONTEXT)).max(span_end);
+        // Short lines are shown from the whole file (true line numbers).
+        // A long line gets its own excerpt source, named after the real
+        // position, so the output stays proportional to CONTEXT.
+        let shortened = ws > lines.start || we < lines.end;
+        let (lname, ws) = if shortened {
+            let (l, c) = idx.line_col(start);
+            (format!("{path} (excerpt of line {l}, column {c})"), ws)
+        } else {
+            (path.to_string(), 0)
+        };
+        let excerpt = if shortened {
+            Some(sanitize_for_terminal(&src[ws..we]))
+        } else {
+            None
+        };
+        let mut excerpt_cache = excerpt.as_deref().map(|e| (lname.clone(), Source::from(e)));
+        let we = if shortened { we } else { src.len() };
+        let local = start - ws..span_end - ws;
+        let id = &lname;
+        let mut b = Report::build(kind, (id.clone(), local.clone()))
             .with_config(
                 Config::default()
                     .with_color(color)
@@ -360,25 +532,40 @@ pub fn render_human(file: &FileDiagnostics, color: bool) -> String {
             .with_code(d.code)
             .with_message(clean(&d.message))
             .with_label(
-                ALabel::new((path, d.span.clone()))
+                ALabel::new((id.clone(), local))
                     .with_message(lookup(d.code).map_or("here", |c| c.title))
                     .with_order(-1),
             );
         for l in &d.labels {
-            b = b.with_label(ALabel::new((path, l.span.clone())).with_message(clean(&l.message)));
+            if l.span.start >= ws && l.span.end <= we {
+                b = b.with_label(
+                    ALabel::new((id.clone(), l.span.start - ws..l.span.end - ws))
+                        .with_message(clean(&l.message)),
+                );
+            } else {
+                let (line, col) = idx.line_col(l.span.start);
+                b = b.with_note(format!("{line}:{col}: {}", clean(&l.message)));
+            }
         }
         for n in &d.notes {
             b = b.with_note(clean(n));
         }
         for fix in &d.fixes {
-            b = b.with_help(clean(&match fixed_line(file.src, fix) {
+            b = b.with_help(clean(&match fixed_line(src, &idx, fix) {
                 Some(line) if !line.is_empty() => format!("{}: `{line}`", fix.message),
                 _ => fix.message.clone(),
             }));
         }
-        let _ = b.finish().write(&mut cache, &mut out);
+        match excerpt_cache.as_mut() {
+            Some(cache) => b.finish().write(cache, &mut *out)?,
+            None => b.finish().write(&mut full_cache, &mut *out)?,
+        }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let hidden = file.diagnostics.len().saturating_sub(MAX_DIAGNOSTICS) + file.dropped;
+    if hidden > 0 {
+        writeln!(out, "... and {hidden} more diagnostics not shown")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -391,24 +578,115 @@ mod tests {
         assert_eq!(sanitize_for_terminal(src), "let s = \"?[2J???x??\"\r\n");
         assert_eq!(sanitize_for_terminal(src).len(), src.len());
         let diags = [Diagnostic::error("E0001", "bad \u{1b}]0;title\u{7}", 0..3)];
-        let out = render_human(
+        let mut buf = Vec::new();
+        render_human(
             &FileDiagnostics {
                 path: "a\u{1b}.mob",
                 src,
                 diagnostics: &diags,
+                dropped: 0,
             },
             false,
-        );
+            &mut buf,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
         assert!(!out.contains('\u{1b}') && !out.contains('\u{7}') && !out.contains('\u{202E}'));
         let json = to_json(
             &[FileDiagnostics {
                 path: "a.mob",
                 src,
                 diagnostics: &diags,
+                dropped: 0,
             }],
             Counts::default(),
         );
         assert!(json.contains("\\u001b") && !json.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn invisible_characters_are_sanitized_and_escaped() {
+        for c in [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{2028}', '\u{2029}',
+            '\u{202E}',
+        ] {
+            let s = format!("a{c}b");
+            let clean = sanitize_for_terminal(&s);
+            assert!(!clean.contains(c) && clean.len() == s.len(), "{c:?}");
+            let mut out = String::new();
+            json_str(&mut out, &s);
+            assert!(!out.contains(c), "{c:?} in {out}");
+            assert!(out.contains("\\u"), "{out}");
+        }
+    }
+
+    fn render(src: &str, diags: &[Diagnostic]) -> String {
+        let mut buf = Vec::new();
+        render_human(
+            &FileDiagnostics {
+                path: "a.mob",
+                src,
+                diagnostics: diags,
+                dropped: 0,
+            },
+            false,
+            &mut buf,
+        )
+        .unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn human_output_is_bounded() {
+        // 20k diagnostics on one 20 KB line: output must not grow with n^2.
+        let n = 20_000;
+        let src = ";".repeat(n);
+        let diags: Vec<Diagnostic> = (0..n)
+            .map(|i| {
+                Diagnostic::error("E0006", "Mobius has no semicolons", i..i + 1).with_fix(
+                    "remove the semicolon",
+                    Applicability::MachineApplicable,
+                    vec![Edit {
+                        span: i..i + 1,
+                        replacement: String::new(),
+                    }],
+                )
+            })
+            .collect();
+        let out = render(&src, &diags);
+        assert!(out.len() < 200_000, "{} bytes", out.len());
+        assert!(out.contains(&format!(
+            "... and {} more diagnostics not shown",
+            n - MAX_DIAGNOSTICS
+        )));
+        assert!(
+            out.contains("a.mob (excerpt of line 1, column 1)"),
+            "{}",
+            &out[..400]
+        );
+        let json = to_json(
+            &[FileDiagnostics {
+                path: "a.mob",
+                src: &src,
+                diagnostics: &diags,
+                dropped: 5,
+            }],
+            Counts::default(),
+        );
+        assert!(json.contains(&format!(
+            "\"truncated\":{},\"summary\":{{\"errors\":{}",
+            n - MAX_DIAGNOSTICS + 5,
+            n + 5
+        )));
+    }
+
+    #[test]
+    fn line_col_on_long_lines() {
+        let src = format!("x\n{}é{}", "a".repeat(5000), "b".repeat(5000));
+        let idx = LineIndex::new(&src);
+        assert_eq!(idx.line_col(2 + 5000), (2, 5001));
+        assert_eq!(idx.line_col(2 + 5002 + 100), (2, 5102));
+        assert_eq!(idx.line_col(src.len()), (2, 10002));
     }
 
     #[test]
@@ -437,12 +715,13 @@ mod tests {
                 path: "a\"b.mob",
                 src,
                 diagnostics: &diags,
+                dropped: 0,
             }],
             Counts::default(),
         );
         assert_eq!(
             json,
-            "{\"version\":1,\"diagnostics\":[{\"code\":\"E0006\",\"severity\":\"error\",\"message\":\"unexpected `;`\",\"file\":\"a\\\"b.mob\",\"span\":{\"start\":{\"line\":1,\"col\":10,\"offset\":9},\"end\":{\"line\":1,\"col\":11,\"offset\":10}},\"labels\":[],\"notes\":[],\"fixes\":[{\"message\":\"remove the semicolon\",\"applicability\":\"machine-applicable\",\"edits\":[{\"file\":\"a\\\"b.mob\",\"span\":{\"start\":{\"line\":1,\"col\":10,\"offset\":9},\"end\":{\"line\":1,\"col\":11,\"offset\":10}},\"replacement\":\"\"}]}],\"explain\":\"mobius check --explain E0006\"}],\"summary\":{\"errors\":1,\"warnings\":0},\"counts\":{\"panicSites\":0,\"catchSites\":0,\"nativeCalls\":0}}"
+            "{\"version\":1,\"diagnostics\":[{\"code\":\"E0006\",\"severity\":\"error\",\"message\":\"unexpected `;`\",\"file\":\"a\\\"b.mob\",\"span\":{\"start\":{\"line\":1,\"col\":10,\"offset\":9},\"end\":{\"line\":1,\"col\":11,\"offset\":10}},\"labels\":[],\"notes\":[],\"fixes\":[{\"message\":\"remove the semicolon\",\"applicability\":\"machine-applicable\",\"edits\":[{\"file\":\"a\\\"b.mob\",\"span\":{\"start\":{\"line\":1,\"col\":10,\"offset\":9},\"end\":{\"line\":1,\"col\":11,\"offset\":10}},\"replacement\":\"\"}]}],\"explain\":\"mobius check --explain E0006\"}],\"truncated\":0,\"summary\":{\"errors\":1,\"warnings\":0},\"counts\":{\"panicSites\":0,\"catchSites\":0,\"nativeCalls\":0}}"
         );
         assert_eq!(apply_fix(src, &diags[0].fixes[0]), "let x = 1\n");
     }

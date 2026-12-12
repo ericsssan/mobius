@@ -3,13 +3,17 @@
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
-use mobius_diagnostics::{FileDiagnostics, Severity};
+use mobius_diagnostics::{Diagnostic, FileDiagnostics, Severity, sanitize_for_terminal};
+
+/// Larger files are refused (token lengths are `u32`, and no Mobius module
+/// should come near this).
+const MAX_FILE_BYTES: u64 = 16 << 20;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> String {
     format!(
-        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <file> [--json]    report syntax errors (type checking is not implemented yet)\n  check --explain <CODE>   explain a diagnostic code\n\nNot yet implemented: build, run, test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
+        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <file> [--json]    report syntax errors (type checking is not implemented yet)\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n\nNot yet implemented: build, run, test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
         mobius_syntax::COMPONENT,
         mobius_check::COMPONENT,
         mobius_ir::COMPONENT,
@@ -18,7 +22,13 @@ fn usage() -> String {
     )
 }
 
+/// Text from the command line or the file system, made safe to print.
+fn shown(s: &str) -> String {
+    sanitize_for_terminal(s).into_owned()
+}
+
 fn usage_error(msg: &str) -> ExitCode {
+    let msg = shown(msg);
     eprintln!(
         "mobius: {msg}\n\nUsage: mobius check <file> [--json] | mobius check --explain <CODE>"
     );
@@ -49,6 +59,9 @@ fn check(args: &[String]) -> ExitCode {
         }
     }
     if let Some(code) = explain {
+        if code.is_empty() || code.len() > 8 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return usage_error("a diagnostic code looks like `E0003`");
+        }
         return match mobius_diagnostics::lookup(&code.to_ascii_uppercase()) {
             Some(info) => {
                 println!("{}: {}\n\n{}", info.code, info.title, info.explain);
@@ -60,19 +73,34 @@ fn check(args: &[String]) -> ExitCode {
     let Some(path) = file else {
         return usage_error("`check` needs a file");
     };
+    let shown_path = shown(&path);
+    match std::fs::metadata(&path) {
+        Ok(m) if m.len() > MAX_FILE_BYTES => {
+            eprintln!(
+                "mobius: {shown_path} is larger than {} MiB",
+                MAX_FILE_BYTES >> 20
+            );
+            return ExitCode::from(2);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!(
+                "mobius: cannot read {shown_path}: {}",
+                shown(&e.to_string())
+            );
+            return ExitCode::from(2);
+        }
+    }
     let src = match std::fs::read(&path) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "mobius: {path} is not valid UTF-8 (byte {})",
-                    e.utf8_error().valid_up_to()
-                );
-                return ExitCode::from(2);
-            }
+            Err(e) => return invalid_utf8(&path, e, json),
         },
         Err(e) => {
-            eprintln!("mobius: cannot read {path}: {e}");
+            eprintln!(
+                "mobius: cannot read {shown_path}: {}",
+                shown(&e.to_string())
+            );
             return ExitCode::from(2);
         }
     };
@@ -81,23 +109,26 @@ fn check(args: &[String]) -> ExitCode {
         path: &path,
         src: &src,
         diagnostics: &result.diagnostics,
+        dropped: result.dropped,
     };
     let errors = result
         .diagnostics
         .iter()
         .filter(|d| d.severity == Severity::Error)
-        .count();
+        .count()
+        + result.dropped;
     if json {
         println!("{}", mobius_diagnostics::to_json(&[fd], result.counts));
     } else {
         let stderr = std::io::stderr();
         let color = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
-        let mut out = stderr.lock();
-        let _ = out.write_all(mobius_diagnostics::render_human(&fd, color).as_bytes());
+        let mut out = std::io::BufWriter::new(stderr.lock());
+        let _ = mobius_diagnostics::render_human(&fd, color, &mut out);
         if errors > 0 {
             let s = if errors == 1 { "" } else { "s" };
-            let _ = writeln!(out, "mobius: {path}: {errors} error{s}");
+            let _ = writeln!(out, "mobius: {shown_path}: {errors} error{s}");
         }
+        let _ = out.flush();
     }
     if errors > 0 {
         ExitCode::from(1)
@@ -106,8 +137,45 @@ fn check(args: &[String]) -> ExitCode {
     }
 }
 
+/// A file that is not UTF-8 gets an E0012 diagnostic at the first bad byte,
+/// in JSON too, so a harness always gets the format it asked for.
+fn invalid_utf8(path: &str, e: std::string::FromUtf8Error, json: bool) -> ExitCode {
+    let at = e.utf8_error().valid_up_to();
+    let bytes = e.into_bytes();
+    let bad_len = bytes[at..].len().clamp(1, 4);
+    // Diagnostics need a str; use the valid prefix and point just past it.
+    let prefix = std::str::from_utf8(&bytes[..at]).unwrap_or("");
+    let d = Diagnostic::error("E0012", format!("invalid UTF-8 at byte {at}"), at..at).with_note(
+        format!(
+            "source files are UTF-8 (spec §1.1); the bad sequence is {bad_len} byte(s) or fewer"
+        ),
+    );
+    let diags = [d];
+    let fd = FileDiagnostics {
+        path,
+        src: prefix,
+        diagnostics: &diags,
+        dropped: 0,
+    };
+    if json {
+        println!(
+            "{}",
+            mobius_diagnostics::to_json(&[fd], mobius_diagnostics::Counts::default())
+        );
+    } else {
+        eprintln!(
+            "mobius: {}: invalid UTF-8 at byte {at} (E0012)",
+            shown(path)
+        );
+    }
+    ExitCode::from(1)
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
             println!("mobius {VERSION}");
@@ -119,7 +187,7 @@ fn main() -> ExitCode {
         }
         Some("check") => check(&args[1..]),
         Some(cmd) => {
-            eprintln!("mobius: command `{cmd}` is not implemented yet");
+            eprintln!("mobius: command `{}` is not implemented yet", shown(cmd));
             ExitCode::from(2)
         }
     }

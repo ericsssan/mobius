@@ -3,15 +3,18 @@
 //! raw strings, character literals, tuple indices after `.`, and `&mut`).
 
 use logos::Logos;
-use mobius_diagnostics::Diagnostic;
+use mobius_diagnostics::{Diagnostic, DiagnosticBag};
 
 use crate::SyntaxKind::{self, *};
 
 #[derive(Logos, Clone, Copy, Debug, PartialEq, Eq)]
 enum Raw {
-    #[regex(r"[ \t\r\u{FEFF}]+")]
+    #[regex(r"[ \t\u{FEFF}]+")]
     Whitespace,
+    /// `\n`, `\r\n`, or a lone `\r`.
     #[token("\n")]
+    #[token("\r\n")]
+    #[token("\r")]
     Newline,
     #[regex(r"//[^\n]*", allow_greedy = true)]
     Comment,
@@ -215,7 +218,7 @@ struct Lexer<'a> {
     src: &'a str,
     pos: usize,
     tokens: Vec<Token>,
-    diags: Vec<Diagnostic>,
+    diags: DiagnosticBag,
     /// Brace depth inside each open template interpolation.
     templates: Vec<u32>,
     last_significant: Option<SyntaxKind>,
@@ -532,12 +535,12 @@ impl<'a> Lexer<'a> {
 }
 
 /// Lex `src` into tokens that cover it exactly, plus lexical diagnostics.
-pub fn lex(src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+pub fn lex(src: &str) -> (Vec<Token>, DiagnosticBag) {
     let mut lx = Lexer {
         src,
         pos: 0,
         tokens: Vec::new(),
-        diags: Vec::new(),
+        diags: DiagnosticBag::default(),
         templates: Vec::new(),
         last_significant: None,
     };
@@ -625,7 +628,7 @@ mod tests {
 
     #[test]
     fn literal_errors() {
-        let codes = |s: &str| lex(s).1.iter().map(|d| d.code).collect::<Vec<_>>();
+        let codes = |s: &str| lex(s).1.kept.iter().map(|d| d.code).collect::<Vec<_>>();
         assert_eq!(codes(r#""abc"#), ["E0102"]);
         assert_eq!(codes(r#""a\qb""#), ["E0103"]);
         assert_eq!(codes(r#""\u{110000}""#), ["E0103"]);

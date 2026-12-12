@@ -2,7 +2,7 @@
 //! start/token/finish events over the significant tokens; `build_tree` turns
 //! them into a lossless rowan tree by re-inserting trivia.
 
-use mobius_diagnostics::{Diagnostic, Edit, Span};
+use mobius_diagnostics::{Diagnostic, DiagnosticBag, Edit, Span};
 use rowan::{GreenNode, GreenNodeBuilder};
 
 use crate::SyntaxKind::{self, *};
@@ -36,7 +36,7 @@ pub(crate) struct Parser<'s> {
     toks: Vec<Tok>,
     pos: usize,
     events: Vec<Event>,
-    pub diags: Vec<Diagnostic>,
+    pub diags: DiagnosticBag,
     /// Newline sensitivity per open delimiter: `true` inside `{ }` and at top level.
     nl_stack: Vec<bool>,
     /// In an `if`/`while`/`for`/`match` head: `path {` is not a struct literal.
@@ -137,7 +137,7 @@ impl<'s> Parser<'s> {
             toks,
             pos: 0,
             events: Vec::new(),
-            diags: Vec::new(),
+            diags: DiagnosticBag::default(),
             nl_stack: vec![true],
             no_struct: false,
             depth: 0,
@@ -376,7 +376,7 @@ impl<'s> Parser<'s> {
         ]
     }
 
-    pub fn finish(self, raw: &[Token]) -> (GreenNode, Vec<Diagnostic>) {
+    pub fn finish(self, raw: &[Token]) -> (GreenNode, DiagnosticBag) {
         (build_tree(self.src, raw, self.events), self.diags)
     }
 }
