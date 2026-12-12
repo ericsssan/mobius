@@ -38,7 +38,7 @@ fn area(s: Shape) f64 = match s {
 ## Roadmap
 
 - **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `T?`, error unions, `defer`, ints/bools/strings, move and borrow checks, capabilities and std I/O. Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
-- **M2:** processes, typed mailboxes, links, supervisors (on OS threads), generics, native packages, and the OS sandbox.
+- **M2:** processes, typed mailboxes, links, supervisors (on OS threads), generics, native packages, the OS sandbox, the `Random` capability and `std.crypto` (pure-Rust TLS lands with `Net`).
 - **M3:** comptime, derive, the formatter, contracts, an MCP server, and layout sharing.
 - **Self-hosting (later):** a Mobius compiler written in Mobius, built by the Rust stage-0 compiler, with its own native backend in safe Mobius (x86-64, ARM64) replacing Cranelift once it matches it.
 
