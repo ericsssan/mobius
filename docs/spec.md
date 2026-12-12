@@ -2,9 +2,9 @@
 
 Version 0.1 (draft). Status: experimental, no stability promise before 1.0.
 
-Mobius is a statically typed, compiled language designed primarily for AI agents. Goals: one way to write each thing, ownership without lifetime syntax, explicit errors and effects, Erlang-style processes, and machine-readable diagnostics. The compiler is written in Rust and emits C.
+Mobius is a statically typed, compiled language designed primarily for AI agents. Goals: one way to write each thing, ownership without lifetime syntax, explicit errors and effects, Erlang-style processes, and machine-readable diagnostics. The compiler is written in Rust and generates native code with Cranelift; there is no C anywhere in the toolchain.
 
-This document is normative. Semantics are defined here, not by the generated C. Each section is tagged with the milestone that implements it: **[M1]**, **[M2]**, **[M3]**, or **[Later]**. Items marked **Open question** are provisional resolutions awaiting owner approval; they are collected in §21.
+This document is normative. Semantics are defined here, not by the generated code. Each section is tagged with the milestone that implements it: **[M1]**, **[M2]**, **[M3]**, or **[Later]**. Items marked **Open question** are provisional resolutions awaiting owner approval; they are collected in §23. Mobius has no `unsafe`: no Mobius source can perform a memory-unsafe operation, and native code is Rust only (§16, §21, §22).
 
 Notation: grammar uses EBNF (`|` choice, `[ ]` optional, `{ }` zero or more, `( )` grouping, `"x"` literal token). `✓` marks accepted code, `✗` marks code the compiler rejects, with the error code.
 
@@ -56,7 +56,7 @@ Reserved keywords:
 ```
 as break catch comptime const continue data defer dyn else ensures enum errdefer error
 escaping false fn for if impl import in let loop match null ok pub requires return
-self Self struct test trait true try type unsafe var while
+self Self struct test trait true try type var while
 ```
 Naming conventions (formatter warns, never changes meaning): `camelCase` functions/variables/fields/modules, `PascalCase` types/traits/enum cases, `SCREAMING_CASE` constants.
 
@@ -97,7 +97,7 @@ path        = ident { "." ident }
 item        = { attribute } [ visibility ] ( fn_decl | struct_decl | enum_decl
             | trait_decl | impl_decl | const_decl | type_alias | error_decl )
             | test_decl
-attribute   = "@" ident [ "(" args ")" ]                          // e.g. @extern("C"), @derive(...)
+attribute   = "@" ident [ "(" args ")" ]                          // e.g. @derive(...); none silences a diagnostic (§21)
                  // an `@ident(...)` is an attribute only when the next token is an item keyword,
                  // `pub`, `test`, or another attribute; otherwise it is a builtin call expression
 visibility  = "pub" [ "(" "pkg" ")" ]
@@ -136,7 +136,6 @@ type        = path [ generic_args ]                              // i32, User, L
             | "(" type { "," type } ")"                          // tuple; "()" = void
             | [ "escaping" ] "fn" "(" [ type { "," type } ] ")" [ ret_type ]  // function type (§7.6)
             | "dyn" path [ generic_args ]                        // [M2]
-            | "*" type | "*mut" type                             // raw pointer, unsafe only
 generic_args= "<" type { "," type } ">"
 
 block       = "{" { stmt } [ expr ] "}"                          // last expression is the value
@@ -163,7 +162,7 @@ index       = "[" expr "]" | "[" [expr] ".." ["="] [expr] "]"    // slicing (no 
 primary     = literal | "null" | ident | "self" | "(" expr ")" | tuple | list_lit | struct_lit
             | block | if_expr | match_expr | for_expr | while_expr | loop_expr
             | "return" [ expr ] | "break" [ expr ] | "continue"
-            | "comptime" ( block | expr ) | "unsafe" block
+            | "comptime" ( block | expr )
             | "error" "." ident [ call ]                         // error value, set from context (§8.2)
             | "@" ident call                                     // builtin, e.g. @typeInfo(T)
 list_lit    = "[" [ elem { "," elem } [","] ] "]"                elem = expr | "..." expr
@@ -271,7 +270,7 @@ greet(greeting: "Hi", "Ada")       // ✗ E0303 positional after named
 
 ### 4.2 Numeric rules
 - No implicit conversions, including widening. Convert with `x as T` (numeric only): int→int traps if the value does not fit; float→int traps on NaN/out of range; int→float rounds to nearest. Lossless checked helpers: `T.from(x)` (compile-time-proven lossless) and `T.tryFrom(x) T?`.
-- `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
+- `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); no build mode, flag or attribute disables overflow or bounds checks; this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
 - Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
 - Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
 - Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) T?`.
@@ -393,20 +392,20 @@ Method calls auto-borrow the receiver (`u.greet()` borrows `u`). No extension fu
 trait Display { fn fmt(self, out: &mut Formatter) void }
 impl Display for User { fn fmt(self, out: &mut Formatter) { out.write(self.name) } }
 ```
-An `impl Trait for Type` must appear in the module of `Trait` or of `Type` (orphan rule, E0602). Traits may give default method bodies. No trait inheritance; a bound may require several traits (`T: Eq + Hash`).
+An `impl Trait for Type` must appear in the module of `Trait` or of `Type` (orphan rule, E0602). An impl for `&T` counts as an impl for `T`: `impl Add for &Money` must appear in the module of `Add` or of `Money`. Traits may give default method bodies. No trait inheritance; a bound may require several traits (`T: Eq + Hash`).
 
 ### 6.3 Operator overloading
-Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`), `Ord` (`< <= > >=`), `Index` (`[]`). No other operators are overloadable. Operator traits take `self` (and the right operand) by value, so `a + b` moves non-copy operands. For a non-copy `T`, `&a + &b` uses `impl Add for &T` if one is defined; otherwise it is E0403 with a fix-it suggesting `a.clone() + b.clone()`.
+Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`), `Ord` (`< <= > >=`), `Index` (`[]`). No other operators are overloadable. Operator traits take `self` (and the right operand) by value, so `a + b` moves non-copy operands. For a non-copy `T`, `&a + &b` uses `impl Add for &T` if one is defined; its result (`Output`) is the owned `T` (`fn add(self: &T, rhs: &T) T`), never a borrow; otherwise it is E0403 with a fix-it suggesting `a.clone() + b.clone()`.
 
 ### 6.4 Structural `dyn` [M2]
 `dyn Trait` is a fat pointer (data + vtable). Any type whose methods structurally match the trait's signatures (name, parameter and return types) coerces to `dyn Trait`, Go-style, without an `impl`. `dyn Trait` values are owned (boxed in the current allocator) unless written `&dyn Trait`. Generic bounds (`T: Trait`) are nominal: they require an `impl`.
 - Coercing to an owned `dyn Trait` requires a source type that is not borrow-carrying (§7.2): a `filter(p)` iterator over a borrow, or a non-escaping closure, cannot become `dyn Iterator` (E0703 when stored, E0705 when returned). `&dyn Trait` is itself a borrow.
-- A `dyn Trait` value is **not sendable** (E0704) unless written `dyn Trait + Sendable`. `Sendable` is a built-in marker bound satisfied by types that own no borrows and no raw pointers; a pointer-carrying type is never `Sendable`, and coercing one to `dyn T + Sendable` is E0710. A type-erased value (a `dyn T` without `Sendable`, or any other erased value) never satisfies `Sendable` and cannot be coerced to `dyn T + Sendable` (E0704):
+- A `dyn Trait` value is **not sendable** (E0704) unless written `dyn Trait + Sendable`. `Sendable` is a built-in marker bound satisfied by types that own no borrows. A type-erased value (a `dyn T` without `Sendable`, or any other erased value) never satisfies `Sendable` and cannot be coerced to `dyn T + Sendable` (E0704):
 ```
-let a: dyn Reader = PtrReader { p }
+let a: dyn Reader = FileReader { f }
 let b: dyn Reader + Sendable = a          // ✗ E0704 `dyn Reader` is not Sendable
 ```
-- `Sendable` is auto-derived only, from a type's structure; writing `impl Sendable for T` is E0711. Generic code that sends a value of type parameter `T` (via `send`, `spawn.start`, or a `dyn ... + Sendable` coercion) must declare `T: Sendable`, checked at the definition (E1301). Since no pointer-carrying type satisfies `Sendable`, a generic `T: Sendable` path can never carry a raw pointer; the only way to send one is `unsafe { pid.sendUnchecked(v) }` (§12.1).
+- `Sendable` is auto-derived only, from a type's structure; writing `impl Sendable for T` is E0711. Generic code that sends a value of type parameter `T` (via `send`, `spawn.start`, or a `dyn ... + Sendable` coercion) must declare `T: Sendable`, checked at the definition (E1301).
 
 ### 6.5 Built-in traits
 `Clone, Eq, Ord, Hash, Debug, Display, Drop, Iterator, Add…Index`. `Drop` has `fn drop(self: &mut Self)` and runs when the owner ends (§7.5).
@@ -429,7 +428,7 @@ print(&a.name)       // ✗ E0701 use of moved value `a` (moved on line 2); fix:
 Conditional moves: a value moved on any path is treated as moved after the join (E0701).
 
 ### 7.2 Borrows
-`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`; `let it = makeList().iter()` then iterating `it`); fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
+`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`). This includes a temporary auto-borrowed as a method receiver: `let it = makeList().iter()` then iterating `it` is E0713, as is `let n = makeUser().name()` when `name` returns `&str`; fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
 
 **Where borrows may live.** A borrow type (`&T`, `&mut T`, `[]T`, `&str`, `dyn` borrows, or any type containing one—"borrow-carrying" types such as iterators) may appear only as:
 1. a function parameter type;
@@ -487,7 +486,7 @@ fn evens(xs: &List<i64>) Iter<&i64> = xs.iter().filter(x => x % 2 == 0)         
 fn g(xs: &List<i64>, p: fn(&i64) bool) List<i64> = xs.iter().filter(p).copied().collect()   // ✓ iterator stays local; result owned
 ```
 - Type: a capturing lambda has an anonymous closure type that coerces to `fn(A) R` when passed to a non-escaping parameter and to `escaping fn(A) R` when it captures no borrows.
-- A lambda stored inside a lazy iterator adapter (`.filter`, `.map`, ...) is part of that iterator value. While the iterator stays in a local, the lambda is non-escaping and may borrow locals. If the adapter is **returned or stored**, the lambda counts as escaping: its captures are copied or moved in (owned), it may not borrow any local (E0705), and the only borrow it may carry is the parameter the result is tied to under §7.3. Items produced by `map` and similar adapters must likewise be owned or come from the tied parameter (E0705).
+- A lambda stored inside a lazy iterator adapter (`.filter`, `.map`, ...) is part of that iterator value. While the iterator stays in a local, the lambda is non-escaping and may borrow locals. If the adapter is **returned** (storing it in a field or sending it is already E0703/E0704, §7.7), the lambda counts as escaping: its captures are copied or moved in (owned), it may not borrow any local (E0705), and the only borrow it may carry is the parameter the result is tied to under §7.3. Items produced by `map` and similar adapters must likewise be owned or come from the tied parameter (E0705).
 
 ```
 let limit = 18
@@ -561,6 +560,7 @@ Return an error with `return error.NotFound(path: p)` (the set is taken from the
 `catch` (**Q13**, decided) handles an error inline, Zig-style:
 - `e catch fallback`: if `e: E!T`, evaluates to the success value, or to `fallback` (evaluated lazily, only on error) for any error. `fallback` must have type `T` or diverge (`never`): `let n = parse(s) catch 0`, `let f = fs.open(p) catch return error.Missing`.
 - `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
+- A catch must handle the error: produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error meaningfully (log, wrap or rethrow it); `let _ = e` or a bare `e` statement does not count. A handler that discards it is E0806: `catch _ => {}`, `catch {}`, `catch ()`, and any handler on an `E!void` operand that neither diverges nor uses the bound error. Discarding an error union unhandled (`f()` as a statement, `let _ = f()`) is E0807.
 - Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler, and temporaries created by the skipped part of the chain are dropped before the handler runs.
 - Precedence: looser than every binary operator including `??`, tighter than `=>`, left-associative: `a ?? b catch c` is `(a ?? b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. `x catch y catch z` is `(x catch y) catch z` and requires the result type `T` of `x catch y` to be an error union (E0805 otherwise).
 - The handler form wins: `e catch x => body` always binds the error `x`; a fallback that is a lambda is parenthesized (`e catch (x => x + 1)`). `catch` cannot appear unparenthesized in a `match`/`if`/`for`/`while` head: write `match (x catch 0) { ... }`.
@@ -583,7 +583,7 @@ let user = match load(fs, p) {
 Patterns on `E!T`: `ok(p)` matches success, `error.Case(...)` matches one case, `error e` binds any error. `x!` unwraps or panics. `??` is not defined on error unions; use `catch`.
 
 ### 8.5 `defer` and `errdefer`
-`defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena (C handles from `@extern`, OS file descriptors held by C code) leak; the runtime closes std `File`s of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
+`defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena could leak; the runtime closes std `File`s, sockets and native-package handles (via their Rust `Drop`) of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
 ```
 fn openBoth(fs: Fs) !(File, File) {
     let a = try fs.open("a")
@@ -615,20 +615,24 @@ if let e = &u.email { send(e.clone()) }   // ✓ no move out of the borrow
 
 ## 10. Capabilities [M1: Fs, Env, Clock, Stdio; M2: Spawn; Later: Net, Random fully]
 
-Effects are values. **Safe** code has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, and spawning processes all require a capability value. `unsafe` blocks and `@extern` functions bypass capabilities (C can do anything). Dependencies are therefore confined: a dependency package may contain `unsafe` or `@extern` only if the **root** package's `mobius.toml` approves it in `[unsafe] allow` (§15, E1502 otherwise). This applies to every package in the dependency graph, direct or transitive; a dependency's own `[unsafe]` section is ignored. Approvals are keyed by source **and commit** (git URL + commit as recorded in `mobius.lock`), not package name: a changed commit needs a new approval. Any mismatch between lock, resolved graph and approvals fails closed with E1502; the toolchain never rewrites the lock to make them agree. By default, a dependency's `fn parse(s: &str)` that takes no capabilities cannot read files or secrets. `mobius check` reports which dependencies use `unsafe`.
+Effects are values. Mobius code has no ambient authority: opening files, reading env vars, reading the clock, network, randomness, spawning processes and starting OS programs all require a capability value. There is no way around this in Mobius source (no `unsafe`). Capability confinement is a **guarantee only for pure-Mobius dependencies**: a pure-Mobius `fn parse(s: &str)` that takes no capabilities cannot read files, secrets or the network. Native crates (§16) follow it by convention only; the OS sandbox limits them to the whole program's grant, not to the capabilities passed to them.
 
 ```
 pub struct Caps {
     pub fs: Fs, pub env: Env, pub clock: Clock, pub stdio: Stdio,  // M1
-    pub spawn: Spawn,                                              // M2
+    pub spawn: Spawn, pub exec: Exec,                              // M2
     pub net: Net, pub random: Random,                              // Later
 }
 pub fn main(caps: Caps) !void { ... }
 ```
 - `main` takes either no parameters or one `Caps` parameter. The runtime constructs `Caps`.
-- Capabilities are copy types and cannot be constructed by user code outside `unsafe` (E1001). They may be passed, stored in structs, and sent in messages.
+- Capabilities are copy types and cannot be constructed by user code (E1001); only the runtime creates them. They may be passed, stored in structs, and sent in messages.
 - Signatures show effects: `fn fetchPrices(net: Net, url: &str) NetError!List<Price>`.
-- Attenuation [Later]: `fs.subdir("data")` returns an `Fs` restricted to a directory; `net.onlyHost("api.x.com")`.
+- Narrowing [M1 for `Fs`; Later for `Net`]: `fs.subdir("data/")` returns an `Fs` confined to that directory (resolved like test paths, §17: no `..`, no symlink escape); `fs.readOnly()` drops write, create and remove; `net.only("api.x.com:443")` allows only that host and port. Narrowing never widens: there is no operation that turns a narrowed capability back into a wider one, and a narrowed value passed on stays narrowed.
+- `Exec` [M2] is the only way to start an OS program (`exec.run`, §18); no code can start one without it. `exec.only("git", args: ["status", "log"])` narrows it to a program, optionally with allowed leading arguments; narrowing resolves the program to an absolute path once (no `PATH` lookup at run time). `exec.run` passes an explicit environment (empty by default), closes every file descriptor except stdio, and children inherit the sandbox and count against the root caps. Allowed leading arguments do not stop option injection in later arguments (`git log --output=/x`): pass untrusted values after `--` where the program supports it.
+- OS sandbox [M2; before M2 nothing is sandboxed, and native packages, which need it, are also M2]: every program **sandboxes itself**. The runtime of every binary built by `mobius build` (so `./target/app` too, as well as `mobius run` and `mobius test`) applies the OS sandbox in its first constructor, before any other runtime or native-crate code and before `main`, from the capabilities `main` declares (or a test is granted): Landlock and seccomp on Linux, the sandbox profile on macOS. File access follows each `Fs`, including narrowed paths (`fs.subdir("data/")`, `readOnly()`); `Exec` maps to the resolved program paths; `print`/`eprint` and `Stdio` keep stdout, stderr and stdin. `Net`: when `main` is granted no `Net`, the OS sandbox denies all network on every supported platform (Landlock and seccomp on Linux, Seatbelt on macOS). When `Net` is narrowed, Linux also filters ports at the OS layer; host restrictions (`net.only`) are enforced only by the runtime inside `Net`, which resolves the name, pins the resolved address for the connection, treats IP literals as hosts, and re-checks on each redirect (no DNS rebinding). The sandbox always denies writes to `~/.mobius` (trust file included) and the toolchain folders whatever `Fs` grants, and denies `/proc/self/mem`. This is what limits approved native crates, which are safe Rust but can still call Rust's `std::fs`, `std::net`, `std::env` or `std::process` (§16, §22).
+- Failing closed: if the sandbox cannot be applied (old kernel without Landlock, seccomp blocked, unsupported OS), the program refuses to run (E1710). Running unsandboxed (`--no-sandbox` for `mobius run`/`test`, `MOBIUS_NO_SANDBOX=1` for a built binary) or without an available sandbox is allowed only when the trust file permits it for the project (`[project."<path>"] allowOff = true`, `allowNoSandbox = true`), checked by the binary at startup (E1709). A built binary's trust key is its project's resolved path, recorded at build time; at startup the binary checks that its own resolved location is inside that project's `target/`, and otherwise gets no per-project trust. Capabilities remain the primary mechanism.
+- `mobius build`, `mobius check`, `mobius mcp` and the eval harness themselves run sandboxed (read the project, write only `target/`, no network except `mobius deps fetch`).
 - `print(s)` / `eprint(s)` are ambient for convenience (**Q14**, accepted); all other I/O goes through `caps.stdio`.
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
 
@@ -654,7 +658,7 @@ fn counter(inbox: Inbox<CounterMsg>, start: i64) void {
     for msg in inbox {                     // blocks on receive; ends when inbox closes
         match msg {
             Inc(by) => { n += by },
-            Get(reply) => reply.send(n),
+            Get(reply) => reply.send(n) catch e => eprint("reply failed: ${e:?}"),
             Stop => return,
         }
     }
@@ -662,14 +666,15 @@ fn counter(inbox: Inbox<CounterMsg>, start: i64) void {
 
 pub fn main(caps: Caps) !void {
     let pid = caps.spawn.start(counter, start: 0)     // Pid<CounterMsg>
-    pid.send(Inc(5))
+    try pid.send(Inc(5))
     let r = caps.spawn.replyBox<i64>()            // one-shot inbox for the reply
-    pid.send(Get(r.pid))
+    try pid.send(Get(r.pid))
     print("${try r.recv(timeout: 1.seconds)}")
 }
 ```
-- `Pid<M>` is a copy handle. `send` moves the message; it never blocks (unbounded mailbox) and silently drops if the process is dead.
-- Messages and spawn arguments must be **sendable**: owned, containing no borrows (E0704) and no raw pointers `*T`/`*mut T` (E0710). A pointer-carrying value is never `Sendable`, even inside `unsafe`: `send`, `spawn.start`, and every generic `T: Sendable` path reject it. The only way to send one is the explicit `unsafe { pid.sendUnchecked(v) }`, with signature `unsafe fn sendUnchecked(self: Pid<M>, msg: M) void` on `Pid<M>`; calling it outside `unsafe` is E1601. It skips only the `Sendable` check for that message, so it also accepts a pointer-carrying value or an erased `dyn T` without `Sendable`, but it still rejects any borrow-carrying value (E0704); the programmer must then guarantee the pointed-to memory outlives every use by the receiver (it is not in the sender's arena) and that no data race occurs. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
+- `Pid<M>` (declared `Pid<M: Sendable>`) is a copy handle. `send` moves the message, never blocks, and returns `SendError!void` with `error SendError { Dead, MailboxFull }`: `Dead` if the process has ended, `MailboxFull` if its mailbox is full. Mailboxes are bounded (default 1024 messages and 8 MiB, set per spawn with `mailbox: n, mailboxBytes: b`) and never grow past it: `send` returns `MailboxFull` when a message would exceed either budget, so a flood cannot push the receiver over its memory limit. A non-Sendable `M` in `Pid<M>` is E0704.
+- Messages and spawn arguments must be **sendable**: owned and containing no borrows (E0704). There is no unchecked send. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
+- Resource limits [M2]: `spawn.start` and `supervisor.child` accept `limits: Limits { memory: 64.mib, cpu: 2.seconds }`, where `struct Limits { memory: Size, cpu: Duration? }` (memory is the process's arena plus its mailbox contents; cpu is CPU time, including runtime time spent copying messages into its mailbox). `cpu: null` means no CPU limit. The root process defaults to `Limits { memory: 1.gib, cpu: null }`, overridable per project in the trust file (`limits`, §16). A process exceeding a limit is killed with `ExitReason.Killed`, and its supervisor or monitor decides what happens next. Children default to their parent's limits. The runtime also sets OS rlimits (address space, thread count) from the root caps, so native-crate and `std::thread` allocations are covered too. Root-wide caps bound the whole program: total memory (default 4 GiB), live processes (default 10,000) and OS threads (default 256, including `exec` children); exceeding one makes `spawn.start`/`exec.run` return an error rather than killing anyone. All defaults are overridable per project in the trust file.
 - `inbox.recv() M`, `inbox.recv(timeout: d) TimeoutError!M`, `for msg in inbox`.
 
 ### 12.2 Links, monitors, exit signals
@@ -679,7 +684,7 @@ pub fn main(caps: Caps) !void {
 - `pid.kill()`.
 
 ### 12.3 Supervisors
-`std.process.Supervisor` restarts children per strategy (`OneForOne`, `OneForAll`, `RestForOne`) with intensity limits (`maxRestarts` in `period`).
+`std.process.Supervisor` restarts children per strategy (`OneForOne`, `OneForAll`, `RestForOne`) with intensity limits (`maxRestarts` in `period`). A restarted child gets a new `Pid`; a send that races a restart returns `SendError.Dead`, so senders look the child up again (`sup.pid("counter")`).
 ```
 let sup = caps.spawn.supervisor(strategy: OneForOne, maxRestarts: 3, period: 5.seconds)
 sup.child("counter", counter, start: 0)         // same (fn, args) form as spawn.start
@@ -714,7 +719,7 @@ let p: Pair<&str, i64> = ...                // ✗ E1302
 
 - `const NAME = expr` and `comptime { ... }` blocks evaluate at compile time.
 - `comptime` parameters must be known at compile time and may be types (`comptime T: type`) or values.
-- Comptime code may call any function whose body is comptime-evaluable: no I/O, no capabilities, no `unsafe`, no process operations (E1401). Evaluation has a step limit (default 10,000,000 steps) and a memory cap (default 256 MiB); E1402 when either is exceeded. "No I/O" also means comptime code cannot embed or import files or read environment variables.
+- Comptime code may call any function whose body is comptime-evaluable: no I/O, no capabilities, no native-package calls, no process operations (E1403). Evaluation has a step limit (default 10,000,000 steps) and a memory cap (default 256 MiB); E1402 when either is exceeded. "No I/O" also means comptime code cannot embed or import files or read environment variables.
 - Comptime reflection (the only reflection): `@typeInfo(T)` returns field/case descriptions; there is no runtime reflection.
 - Code generation: a comptime function may return a type or functions. `@derive(Debug, Eq, Hash, Clone)` on a struct/enum calls std comptime derive functions. No macros.
 ```
@@ -739,25 +744,48 @@ version = "0.1.0"
 edition = "0.x"
 [dependencies]
 http = { git = "https://github.com/x/http.mob", tag = "v0.3.0" }
-sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }
-[unsafe]
-allow = [                          # root package only (§10); keyed by source + commit
-  { git = "https://github.com/x/sqlite.mob", commit = "3f9c2e1a7b..." },
-]
+sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }   # a native package (§16)
 ```
-- `mobius.lock` pins exact commits; each `[unsafe] allow` entry must match a locked (git URL, commit) pair exactly. No hosted registry.
+- `mobius.lock` pins each dependency's exact commit **and** a content hash of its source tree (and, for Rust crates, the crates.io checksum). A fetched dependency whose hash differs from the lock fails closed (E1503). No hosted registry for Mobius packages.
+- No build scripts: nothing runs at install, fetch or build time except comptime (§14), which has no I/O. A Rust crate anywhere in a native package's tree that has a `build.rs` or is a procedural macro is rejected (E1702).
+- Builds are reproducible: the same sources, lock and toolchain version produce bit-identical output (no timestamps, absolute paths or randomness in artefacts).
+- `mobius audit` [M2] checks every locked Mobius package and Rust crate against an advisory database (OSV) and exits 1 on a known vulnerability.
 - Entry point: `src/main.mob` with `pub fn main`. Package root is `src/`.
 
 ---
 
-## 16. Unsafe and C interop [M1: unsafe+extern fn; Later: header import]
+## 16. Native code [M2]
 
-- `unsafe { ... }` permits raw pointer types `*T`/`*mut T`, dereference, pointer arithmetic, casts between pointers and integers (`p as usize`, `n as *u8`; E1601 outside `unsafe`), and calls to `@extern` functions.
-- Values carrying raw pointers are never `Sendable` (E0710), including escaping closures that capture them and `dyn` values built from them; `unsafe` does not change this. The only way to send one is `unsafe { pid.sendUnchecked(v) }` (§12.1), with the programmer responsible for the pointee's lifetime and for freedom from data races.
-- `@extern("C") fn strlen(s: *u8) usize` declares a C function.
-- Pointer arithmetic traps if the address computation overflows; dereferencing an invalid pointer is undefined behaviour and the programmer's responsibility.
-- [Later] `import c "sqlite3.h"` imports declarations directly from a C header (via clang).
-- Safety rules (ownership, bounds checks) still apply to safe values inside `unsafe` blocks.
+Mobius has no `unsafe`, raw pointers, pointer casts or foreign-function declarations. Low-level code lives in two places, both written in Rust (never C):
+1. The **standard library and runtime**, shipped with the toolchain.
+2. **Native packages**: a Mobius package whose `native/` directory is a Rust crate with `#![forbid(unsafe_code)]` at its root (checked by the build; E1704 if missing; this forbids `unsafe` in that crate only, not ambient OS access via Rust's std nor `unsafe` in its dependencies; C is banned separately, below) plus `native.mob`, a declared interface of ordinary safe Mobius signatures without bodies (`pub fn open(fs: Fs, path: &str) DbError!Db`); body-less functions are allowed only there. The build checks that the crate exports exactly these signatures with matching types (E1705). By convention a native function that does I/O takes the matching capability, so callers see the effect; the compiler cannot verify what the Rust code does, which is why the OS sandbox (§10) is on by default.
+
+Trust:
+- Every native package, and every Rust crate in its dependency tree, must be approved, with a content hash, in a **trust file outside the project** (this includes path and git dependencies of crates): `~/.mobius/trust.toml`, or a CI policy file passed with `--trust FILE` (kept outside the repository: a CI secret, protected variable or separate repo). A repository cannot grant itself trust: `--trust` naming a path inside the project tree is refused (E1708), and a trust file found inside the tree is ignored. The trust file is found from the home directory given by `getpwuid` (never `$HOME`), opened with `O_NOFOLLOW` and checked with `fstat` on the open file; a symlinked `~/.mobius` is rejected. It must be owned by the user, not group- or world-writable, and resolve (after symlinks) outside the project tree even if `$HOME` points into it; otherwise it is ignored with an error (E1711).
+- Entries are keyed by git URL plus commit (`{ git = "...", commit = "3f9c2e1a7b..." }`) or by crates.io name, version and checksum. A changed commit, version or checksum needs a new approval. Any mismatch between lock, resolved graph and trust file fails closed (E1701); the toolchain never rewrites the lock or trust file to make them agree.
+- `mobius check` lists every approved crate that contains `unsafe` (in the crate itself, not counting its dependencies, which are listed separately). Only the Rust standard library's own `unsafe` is trusted by default.
+- Project identity: per-project entries (`allowOff`, `allowSkip`, `limits`) are keyed by the project's canonical on-disk path on that machine (realpath, with the on-disk case on case-insensitive filesystems), resolved once at startup and then used only through the opened directory handle, optionally with the expected git URL as an advisory second check. The resolved path is the only trust key: whoever can write that path is trusted, and a clone elsewhere gets no trust.
+- Native builds are done by `mobius` itself, never by cargo with project configuration: every `.cargo/config.toml` is ignored, rustc flags are fixed, approved crates get no `--cap-lints`, and `#![forbid(unsafe_code)]` is verified on every crate that is not explicitly listed as containing `unsafe`. A source scan of every crate in the tree, run after macro expansion, rejects `include_bytes!`, `include_str!`, `env!`, `option_env!`, `asm!`, `global_asm!`, `#[link]`, `#[link_section]`, `#[export_name]`, `#[no_mangle]`, `extern` blocks, constructor-style attributes and crates (`ctor`, `.init_array`), and C/C++ source files (E1712). Procedural-macro crates are already banned (E1702), so expansion runs only std's built-in macros and `macro_rules!`. rustc and the linker run in a build sandbox: sources read-only, no network, no home directory.
+- An approved native crate is trusted code: these checks narrow what it can do at build time and the OS sandbox at run time, but within the program's grant it can do anything.
+- No C, ever: there is no C header import and no linking of C or C++ libraries. No crate anywhere in a native package's tree may contain `#[link]`, `extern` blocks or C/C++ sources (E1712, no exemption); pure-Rust replacements (e.g. `rustls` instead of OpenSSL bindings) are the only route.
+
+```
+# ~/.mobius/trust.toml
+[[native]]
+git = "https://github.com/x/sqlite.mob"
+commit = "3f9c2e1a7b..."
+[[crate]]
+name = "rusqlite"
+version = "0.32.1"
+checksum = "sha256:..."
+[project."/home/ada/src/app"]                  # absolute, symlink-resolved path
+git = "https://github.com/x/app.mob"            # optional second check
+allowSkip = ["slow network test"]
+allowOff = false                                # sandbox may not be disabled
+allowNoSandbox = false                          # may not run where no sandbox is available
+limits = { memory = "4.gib", cpu = "10.minutes" }   # root Limits, written as in code
+caps = { memory = "8.gib", processes = 20000, threads = 512 }
+```
 
 ---
 
@@ -775,6 +803,7 @@ test "reads config" {
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
 - A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened. Before the walk the path is normalised: `.` components are removed, repeated separators collapse (`a//b` is `a/b`), and a trailing `/` is ignored, except that `file.txt/` naming a regular file is an error (`FsError.NotADirectory`). The empty path and absolute paths are rejected (`FsError.PermissionDenied`); `..` is still rejected.
+- `skip("reason")` ends a test as skipped. Tests cannot be skipped silently: `mobius test` exits 1 when any test is skipped unless the trust file's `[project."<path>"] allowSkip` lists it (§16) (E1707).
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
@@ -785,14 +814,17 @@ test "reads config" {
 
 | Module | Contents |
 |---|---|
-| `std.core` (prelude) | primitives, `String`, `List`, `Map`, `Set`, `print`, `panic`, `assert`, `assertEq`, built-in traits |
+| `std.core` (prelude) | primitives, `String`, `List`, `Map`, `Set`, `print`, `panic`, `todo`, `unimplemented`, `assert`, `assertEq`, `skip`, built-in traits |
 | `std.fs` [M1] | `Fs.open/create/readToString/writeString/listDir/remove`, `File.read/write/close` |
 | `std.io` [M1] | `Reader`, `Writer`, `Stdio.out/err/in` |
 | `std.env` [M1] | `Env.get(name) String?`, `Env.args() List<String>` |
 | `std.time` [M1] | `Clock.now()`, `Instant`, `Duration` (`5.seconds`, `200.millis`) |
 | `std.json` [M1] | `json.parse(&str) JsonError!Value`, `json.stringify`, `Value` enum; typed decode with derive [M3] |
 | `std.arena` [M1] | `Arena<T>`, `Id<T>` |
-| `std.process` [M2] | `Inbox`, `Pid`, `Supervisor`, `ExitReason` |
+| `std.process` [M2] | `Inbox`, `Pid`, `Supervisor`, `ExitReason`, `Limits` |
+| `std.secret` [M1] | `Secret<T>`: private field, hidden from `@typeInfo` and all comptime reflection; no `Display`; `Debug` (including a derived `Debug` on a containing struct) and `${s:?}` print `***`; that is formatting, not serialising. Derived `Clone`, `Eq` or `Hash` on a struct holding a `Secret` is E0414, and a `data struct` may not hold one. `Secret` is not `Clone`; its `==` is constant-time. Panic messages and stack output never include a `Secret` (the runtime redacts them). A `Secret` cannot exist at comptime (E0415). A serialiser (e.g. `json.stringify`) on a value containing a `Secret`, or a comptime derive that meets a hidden `Secret` field, is E0414, never a silent skip; zeroing on drop is best-effort: the runtime also zeroes the old bytes whenever it moves a `Secret` (including sends); read only via `s.reveal() &T` |
+| `std.os` [M2] | `exec.run(program: &str, args: List<String>, env: Map<String, String> = {})` on an `Exec` capability (§10): an argument list, never a shell string; there is no shell API |
+| `std.sql`, `std.html` [Later] | in std, SQL only via parameterised queries (`db.query("select * from u where id = ?", [id])`); HTML only via auto-escaping templates. No raw-string query or markup API |
 | `std.random` [Later] | `Random.int(range)`, seeded RNG |
 | `std.http` [Later] | HTTP client over `Net` |
 
@@ -803,10 +835,11 @@ test "reads config" {
 One binary, `mobius`:
 | Command | Purpose |
 |---|---|
-| `mobius build [--release]` | compile to native executable via C (clang/gcc) into `target/` |
-| `mobius run [-- args]` | build and run |
-| `mobius test [filter]` | build and run tests |
-| `mobius check [--json]` | type/borrow check without codegen |
+| `mobius build [--release]` | compile to a native executable via Cranelift into `target/` |
+| `mobius run [--no-sandbox] [-- args]` | build and run in the OS sandbox (§10); opting out needs the trust file |
+| `mobius test [--no-sandbox] [filter]` | build and run tests in the OS sandbox (§10) |
+| `mobius check [--json] [--release]` | type/borrow check without codegen; also lists approved crates containing `unsafe` (§16) |
+| `mobius audit` [M2] | check locked packages and crates against OSV advisories |
 | `mobius check --explain E0701` | long-form explanation of an error code |
 | `mobius query type-at FILE:LINE:COL` / `defs NAME` / `callers NAME` | semantic queries (M1: `type-at`; rest M2) |
 | `mobius rename FILE:LINE:COL NEW` [M2] | safe rename |
@@ -818,7 +851,9 @@ One binary, `mobius`:
 
 Exit codes: 0 success, 1 diagnostics with errors, 2 usage error, 101 program panic. A compiled program exits 0 when `main` returns normally; when `main` returns an error it prints the error's `Debug` form to stderr and exits 1.
 
-Build modes: debug (default) and release; both trap on overflow. Generated C uses `#line` directives mapping to `.mob` sources and contains no reliance on C undefined behaviour.
+Build modes: debug (default) and release; both trap on overflow and check bounds, and there is no fast mode that drops these checks. Code generation (Q15): the compiler's IR lowers to Cranelift IR; release builds use Cranelift's optimiser; linking uses the platform linker. Debug info maps machine code to `.mob` sources.
+
+Self-hosting [Later]: a Mobius compiler written in Mobius, compiled by the Rust stage-0 compiler, with its own native backend written in safe Mobius (x86-64 and ARM64), replacing Cranelift once it matches it.
 
 Editions: from 1.0, `edition = "2027"` etc. in `mobius.toml`. Before 1.0 there are no stability promises. Language changes go through a GitHub issue plus design note approved by the owner.
 
@@ -829,21 +864,37 @@ Performance targets: incremental re-check after a one-function edit in milliseco
 ## 20. Diagnostics [M1]
 
 ### 20.1 Codes
-Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` unsafe. Codes are never reused.
+Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` retired (former `unsafe`), `E17xx` native code and policy. Codes are never reused: E0710, E1401, E1502 and E1601 are retired.
 
 Security-relevant codes (this table lists security codes only):
 
 | Code | Meaning |
 |---|---|
+| E0414 | serialiser or derive applied to a value containing a `Secret` |
+| E0415 | `Secret` at comptime |
 | E0703 | borrow in a field or element (incl. owned `dyn` from a borrow-carrying source) |
-| E0704 | non-sendable message (incl. `dyn` without `Sendable`, and borrows passed to `sendUnchecked`) |
+| E0704 | non-sendable message (incl. `dyn` without `Sendable`) |
 | E0705 | escaping capture of a borrow or non-escaping closure |
-| E0710 | raw pointer in a value required to be `Sendable` (send it only via `unsafe { pid.sendUnchecked(v) }`) |
 | E0711 | manual `impl Sendable` |
+| E0806 | `catch` that swallows the error (§8.4) |
+| E0807 | error union discarded unhandled (§8.4) |
+| E1001 | capability constructed by user code |
 | E1301 | generic body uses an operation not provided by its bounds (incl. sending `T` without `T: Sendable`) |
 | E1302 | borrow-carrying generic type argument (except std iterator item types, §7.7) |
-| E1502 | `unsafe`/`@extern` in a package not in the root `[unsafe] allow` |
-| E1601 | pointer/integer cast, or `sendUnchecked` call, outside `unsafe` |
+| E1403 | comptime code does I/O, uses a capability, calls native code or a process operation |
+| E1503 | dependency content hash differs from `mobius.lock` |
+| E1701 | native package or Rust crate not approved by the trust file, or lock/trust mismatch |
+| E1702 | build script or procedural macro in a dependency |
+| E1703 | `todo()`/`unimplemented()` present in a release check or build (§21) |
+| E1704 | native crate without `#![forbid(unsafe_code)]` |
+| E1705 | native crate exports do not match the declared `native.mob` interface |
+| E1706 | attribute or comment that tries to silence a diagnostic (§21) |
+| E1708 | `--trust` path inside the project tree |
+| E1709 | sandbox disabled without trust-file approval |
+| E1710 | OS sandbox unavailable and not allowed off by the trust file |
+| E1711 | trust file has wrong owner or permissions, or resolves into the project |
+| E1712 | forbidden construct or C/C++ source in a native crate's tree (§16) |
+| E1707 | skipped test not allowed by the trust file |
 
 Other codes with fix-its referenced above (not security-relevant; codes are defined where they are used):
 
@@ -881,20 +932,47 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
       "explain": "mobius check --explain E0701"
     }
   ],
-  "summary": { "errors": 1, "warnings": 0 }
+  "summary": { "errors": 1, "warnings": 0 },
+  "counts": { "panicSites": 3, "catchSites": 5, "nativeCalls": 0 }
 }
 ```
 - Lines and columns are 1-based; `col` counts Unicode scalar values; `offset` is a 0-based byte offset. `end` is exclusive.
 - `severity`: `error | warning | note`.
 - `applicability`: `machine-applicable` (safe to apply automatically), `maybe-incorrect`, `has-placeholders`.
 - Edits within one fix never overlap and are applied together.
+- `counts` reports panic sites (`panic`, `!` unwraps, `todo`/`unimplemented`), `catch` sites and native-package calls in the checked package, so a harness can block changes that increase them.
 - Without `--json`, the same diagnostics are rendered for humans (ariadne/codespan style).
 
 ---
 
-## 21. Design questions (resolved)
+## 21. No-loophole rules
 
-The owner accepted the provisional resolutions of Q1–Q7, Q9–Q12 and Q14, and decided Q8 and Q13 as below.
+Nothing in Mobius lets code opt out of a check. This matters most for agent-written code, where a silenced check is the easiest way to make an error disappear.
+- No way to silence a compiler error, warning or lint: there is no `@allow`, ignore comment, or `nolint` equivalent (E1706 for an attribute or `// mobius:` comment that attempts it). Fix the code instead.
+- No `any` type, no type-erasing casts and no unchecked casts: `as` converts numbers only, with traps (§4.2); `dyn Trait` is checked (§6.4).
+- `todo()` and `unimplemented()` type-check as `never` and panic when reached; `mobius check --release` and `mobius build --release` fail with E1703 if any call to them is present in the package.
+- Errors cannot be swallowed: a `catch` must handle, return, log or rethrow (E0806), and an error union cannot be dropped (E0807).
+- Tests cannot be skipped silently (§17, E1707).
+- `mobius check --json` reports counts of panic sites, catch sites and native calls (§20.2) so a harness can block increases.
+- No `unsafe`, raw pointers, pointer casts or unchecked send; native code only through approved Rust crates (§16). Bounds and overflow checks are always on (§4.2, §19).
+
+---
+
+## 22. Threat model
+
+Mobius aims to make untrusted dependencies and agent-written code safe to run with only the capabilities they are given.
+
+**Protects against:** memory-unsafety in Mobius code (none is expressible); a pure-Mobius dependency or generated code reaching files, env, network, clock or processes it was not passed (capabilities including `Exec`, narrowing); the whole program, including native crates and `./target/app` run directly, exceeding its grant (the self-applied OS sandbox, failing closed); unapproved or tampered native code (out-of-project trust file keyed by the resolved project path, so a clone elsewhere gets no trust; content hashes; fail-closed checks); code running at install or build time (no build scripts); accidental formatting or logging of secrets (`Secret<T>`); shell injection through std APIs, and [Later] SQL and HTML injection through the std `sql`/`html` APIs; one process exhausting memory or CPU, when limits are set (the root's CPU default is unlimited), and a flood of messages or spawns (mailbox budgets, root-wide caps); silently weakened checks (§21).
+
+**Does not protect against:** anyone who can write the approved project path (it is the only trust key); an approved native crate acting outside the capabilities passed to it but within the whole program's grant (it is trusted code; capability confinement is a guarantee only for pure-Mobius code; the sandbox and native packages both land in M2, so no unsandboxed native code runs in M1); host-level network filtering at the OS layer (when `Net` is granted, hosts are enforced only by the runtime's `Net` checks); bugs in approved native Rust crates and their dependencies (including `unsafe`), the Rust standard library, the Mobius runtime and std, the code generator, or the operating system; logic errors in code that holds a capability; side channels; denial of service within granted limits, including a process starving a single receiver by keeping its mailbox full (accepted: the receiver sees `MailboxFull` at senders, not a crash).
+
+Vulnerabilities are reported as described in `SECURITY.md`.
+
+---
+
+## 23. Design questions
+
+The owner accepted the provisional resolutions of Q1–Q7, Q9–Q12 and Q14, and decided Q8, Q13 and Q15 as below.
 
 | # | Topic | Resolution (accepted unless marked decided) |
 |---|---|---|
@@ -912,3 +990,4 @@ The owner accepted the provisional resolutions of Q1–Q7, Q9–Q12 and Q14, and
 | Q12 | `try` scope in chains | `try` covers every error-union call in its operand chain |
 | Q13 | Handling errors | **Decided:** Zig-style `e catch fallback` / `e catch err => body` (§8.4), plus `match` with `ok(..)` / `error.Case` / `error e` patterns |
 | Q14 | `print` without capability | `print`/`eprint` are ambient; other I/O needs `Stdio` |
+| Q15 | Code generation | **Decided:** Cranelift (Rust) backend, no C in the toolchain (§19); a self-hosted Mobius backend may replace it later |

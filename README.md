@@ -1,6 +1,6 @@
 # Mobius
 
-Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and emits C.
+Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and generates native code with Cranelift; there is no C in the toolchain.
 
 > **Status: experimental.** Nothing works yet beyond `mobius --version` and `mobius --help`. Versions before 1.0 make no stability promises.
 
@@ -10,6 +10,7 @@ Mobius is an experimental programming language designed primarily for AI agents 
 - **One way to write each thing.** One formatter with no options, no overloading, no macros, and no extension functions.
 - **Ownership without lifetimes.** Each value has one owner, borrows only live in parameters and locals, and there is one elision rule. Cyclic data uses arenas with generational `Id<T>` handles.
 - **Explicit errors and effects.** Error unions (`E!T`, `try`, `errdefer`), `T?` instead of null, and capabilities (`Fs`, `Net`, `Clock`, …) passed down from `main`.
+- **No unsafe, Rust-only native code.** Mobius has no `unsafe`, raw pointers or C interop of any kind. Low-level code lives in the Rust std and runtime or in native packages: Rust crates with `#![forbid(unsafe_code)]`, approved in a trust file outside the project. Nothing silences a check. See the [threat model](docs/spec.md#22-threat-model) and [SECURITY.md](SECURITY.md).
 - **Erlang-style processes.** Typed mailboxes, links, monitors, and supervisors. Panics kill only the current process.
 - **Machine-readable tooling.** `mobius check --json` reports stable error codes, exact spans, and ready-to-apply fixes.
 
@@ -37,8 +38,9 @@ fn area(s: Shape) f64 = match s {
 ## Roadmap
 
 - **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `T?`, error unions, `defer`, ints/bools/strings, move and borrow checks, capabilities and std I/O. Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
-- **M2:** processes, typed mailboxes, links, supervisors (on OS threads), and generics.
+- **M2:** processes, typed mailboxes, links, supervisors (on OS threads), generics, native packages, and the OS sandbox.
 - **M3:** comptime, derive, the formatter, contracts, an MCP server, and layout sharing.
+- **Self-hosting (later):** a Mobius compiler written in Mobius, built by the Rust stage-0 compiler, with its own native backend in safe Mobius (x86-64, ARM64) replacing Cranelift once it matches it.
 
 ## Building
 
