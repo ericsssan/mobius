@@ -82,6 +82,12 @@ fn check(args: &[String]) -> ExitCode {
             );
             return ExitCode::from(2);
         }
+        // Refuse non-regular files before opening: opening a FIFO with no
+        // writer would block forever.
+        Ok(m) if !m.is_file() => {
+            eprintln!("mobius: cannot read {shown_path}: not a regular file");
+            return ExitCode::from(2);
+        }
         Ok(_) => {}
         Err(e) => {
             eprintln!(

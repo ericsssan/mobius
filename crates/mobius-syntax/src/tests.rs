@@ -262,3 +262,67 @@ fn pipe_fix_only_for_bare_callee() {
     let d = p.diagnostics.iter().find(|d| d.code == "E0005").unwrap();
     assert_eq!(d.fixes.len(), 1);
 }
+
+#[test]
+fn field_attributes() {
+    let src = "@derive(Json)\nstruct Event {\n    @json(\"type\") kind: String\n    @json(\"id\")\n    pub id: i64\n}\n";
+    let p = parse(src);
+    assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
+    let fields: Vec<String> = p
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::FIELD)
+        .map(|n| sexp(&n))
+        .collect();
+    assert_eq!(fields.len(), 2);
+    assert!(
+        fields[0].starts_with("(FIELD (ATTRIBUTE @ json"),
+        "{}",
+        fields[0]
+    );
+    assert!(fields[1].contains("(VISIBILITY pub)"), "{}", fields[1]);
+    // An attribute with no field after it is an error, not a hang.
+    assert_eq!(codes("struct S {\n    @json(\"x\")\n}\n"), ["E0001"]);
+}
+
+#[test]
+fn settled_parser_questions() {
+    // A line starting with `+` is E0003, like any binary operator.
+    assert_eq!(body_codes("let x = a\n    + b"), ["E0003"]);
+    // Prefix binds tighter than `as`.
+    let s = stmt("let y = -x as i64");
+    assert!(s.contains("(CAST_EXPR (PREFIX_EXPR -"), "{s}");
+    // Keywords stay reserved after a dot.
+    assert!(!body_codes("u.ok").is_empty());
+}
+
+#[test]
+fn generic_call_needs_adjacent_paren() {
+    let s = stmt("let t = (a < b, c > (d))");
+    assert!(!s.contains("GENERIC_ARGS"), "{s}");
+    let s = stmt("let t = (a < b, c>(d))");
+    assert!(s.contains("GENERIC_ARGS"), "{s}");
+}
+
+#[test]
+fn space_before_generic_lt_is_ignored() {
+    let s = stmt("let y = f <T>(x)");
+    assert!(s.contains("GENERIC_ARGS"), "{s}");
+}
+
+#[test]
+fn attributes_only_on_items_and_fields() {
+    // Not on an enum case or its payload fields.
+    assert_eq!(
+        codes("enum E {\n    @json(\"a\") A\n}\n").first(),
+        Some(&"E0001")
+    );
+    assert_eq!(
+        codes("enum E {\n    A(@json(\"a\") x: i64)\n}\n").first(),
+        Some(&"E0001")
+    );
+    // Before a statement `@json(...)` is a builtin call, not an attribute.
+    let s = stmt("@json(\"a\")");
+    assert!(!s.contains("ATTRIBUTE"), "{s}");
+    assert!(s.contains("CALL_EXPR") || s.contains("BUILTIN"), "{s}");
+}

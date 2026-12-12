@@ -248,6 +248,39 @@ fn unbounded_devices_are_refused() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+/// A FIFO with no writer is refused before it is opened, so it cannot hang.
+#[cfg(unix)]
+#[test]
+fn writerless_fifo_is_refused() {
+    let tmp = TempDir::new("fifo");
+    let fifo = tmp.0.join("pipe.mob");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let out = mobius(&tmp.0, &["check", "pipe.mob"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a regular file"));
+}
+
+/// A symlink to a writerless FIFO is refused too.
+#[cfg(unix)]
+#[test]
+fn symlink_to_fifo_is_refused() {
+    let tmp = TempDir::new("fifosym");
+    let fifo = tmp.0.join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::os::unix::fs::symlink(&fifo, tmp.0.join("sym.mob")).unwrap();
+    let out = mobius(&tmp.0, &["check", "sym.mob"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a regular file"));
+}
+
 #[cfg(unix)]
 #[test]
 fn non_utf8_file_names_are_refused() {
