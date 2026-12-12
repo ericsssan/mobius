@@ -215,6 +215,17 @@ fn oversized_files_are_refused() {
 }
 
 #[test]
+fn exactly_16_mib_is_read() {
+    let tmp = TempDir::new("size-edge");
+    let f = std::fs::File::create(tmp.0.join("edge.mob")).unwrap();
+    f.set_len(16 << 20).unwrap(); // sparse: no real disk writes
+    let out = mobius(&tmp.0, &["check", "edge.mob"]);
+    // Read and checked (NUL bytes are diagnostics), not refused as a usage error.
+    assert_ne!(out.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("larger than"));
+}
+
+#[test]
 fn many_errors_stay_small() {
     let tmp = TempDir::new("many");
     std::fs::write(
