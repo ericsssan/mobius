@@ -46,7 +46,7 @@ fn dist(x: i64) i64 {
     (-x).max(x)                  // ✓ a statement starting with prefix `-` is parenthesized
 }
 ```
-A line whose first token is a binary operator (including `-`, `&` and `&mut`, which are also prefix operators) is rejected with E0003 (fix: move the operator to the end of the previous line); it is never silently parsed as a new statement. A statement that starts with a prefix `-`, `&` or `&mut` is written in parentheses (`(-x).max(x)`, `(&a ?? &b).len()`); method receivers never need `&`/`&mut` (§7.2). A line ending with `catch` continues like any binary operator; a line starting with `catch` is E0003 (§2.1).
+A line whose first token is a binary operator (including `-`, `&` and `&mut`, which are also prefix operators) is rejected with E0003 (fix: move the operator to the end of the previous line); it is never silently parsed as a new statement. A statement that starts with a prefix `-`, `&` or `&mut` is written in parentheses (`(-x).max(x)`); method receivers never need `&`/`&mut` (§7.2). A line ending with `catch` continues like any binary operator; a line starting with `catch` is E0003 (§2.1).
 
 ### 1.4 Identifiers and keywords
 ```
@@ -353,7 +353,7 @@ for { name, .. } in users { }      // destructuring pattern
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms).
 - Arms are tried top to bottom; guards `if cond`. Unreachable arm is warning W0502.
 - Matching on a value moves out the bound parts unless matching a borrow (`match &x`, or a `&T` scrutinee), in which case bindings are borrows.
-- Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. Arithmetic operators likewise auto-deref a `&T` operand when `T` is a copy type (`x % 2 == 0` with `x: &i64`). These are the only auto-derefs besides method receivers and field access.
+- Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. Arithmetic and compound-assignment operators likewise auto-deref a `&T` or `&mut T` operand when `T` is a copy type (`x % 2 == 0` with `x: &i64`; `x += 1` with `x: &mut i64` updates the referent). These are the only auto-derefs besides method receivers and field access.
 - A lambda passed to a `fn(&T)` parameter receives the borrow as its parameter; no `&` is written (`xs.iter().filter(x => x > 0)`).
 ```
 fn describe(s: &Shape) &str = match s {
@@ -396,7 +396,7 @@ impl Display for User { fn fmt(self, out: &mut Formatter) { out.write(self.name)
 An `impl Trait for Type` must appear in the module of `Trait` or of `Type` (orphan rule, E0602). Traits may give default method bodies. No trait inheritance; a bound may require several traits (`T: Eq + Hash`).
 
 ### 6.3 Operator overloading
-Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`), `Ord` (`< <= > >=`), `Index` (`[]`). No other operators are overloadable.
+Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`), `Ord` (`< <= > >=`), `Index` (`[]`). No other operators are overloadable. Operator traits take `self` (and the right operand) by value, so `a + b` moves non-copy operands. For a non-copy `T`, `&a + &b` uses `impl Add for &T` if one is defined; otherwise it is E0403 with a fix-it suggesting `a.clone() + b.clone()`.
 
 ### 6.4 Structural `dyn` [M2]
 `dyn Trait` is a fat pointer (data + vtable). Any type whose methods structurally match the trait's signatures (name, parameter and return types) coerces to `dyn Trait`, Go-style, without an `impl`. `dyn Trait` values are owned (boxed in the current allocator) unless written `&dyn Trait`. Generic bounds (`T: Trait`) are nominal: they require an `impl`.
@@ -429,7 +429,7 @@ print(&a.name)       // ✗ E0701 use of moved value `a` (moved on line 2); fix:
 Conditional moves: a value moved on any path is treated as moved after the join (E0701).
 
 ### 7.2 Borrows
-`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
+`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`; `let it = makeList().iter()` then iterating `it`); fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
 
 **Where borrows may live.** A borrow type (`&T`, `&mut T`, `[]T`, `&str`, `dyn` borrows, or any type containing one—"borrow-carrying" types such as iterators) may appear only as:
 1. a function parameter type;
@@ -486,18 +486,31 @@ fn f(xs: &List<i64>, p: fn(&i64) bool) Iter<&i64> = xs.iter().filter(p)         
 fn evens(xs: &List<i64>) Iter<&i64> = xs.iter().filter(x => x % 2 == 0)                   // ✓ §7.3: one borrow-carrying param
 fn g(xs: &List<i64>, p: fn(&i64) bool) List<i64> = xs.iter().filter(p).copied().collect()   // ✓ iterator stays local; result owned
 ```
-- Type: a capturing lambda has an anonymous closure type that coerces to `fn(A) R` when passed to a non-escaping parameter and to `escaping fn(A) R` when it captures no borrows. A lambda stored inside a lazy iterator adapter (`.filter`, `.map`) is part of that iterator value; since the iterator is borrow-carrying it is non-escapable (§7.7) and may live in a local, so the lambda is **not** escaping.
+- Type: a capturing lambda has an anonymous closure type that coerces to `fn(A) R` when passed to a non-escaping parameter and to `escaping fn(A) R` when it captures no borrows.
+- A lambda stored inside a lazy iterator adapter (`.filter`, `.map`, ...) is part of that iterator value. While the iterator stays in a local, the lambda is non-escaping and may borrow locals. If the adapter is **returned or stored**, the lambda counts as escaping: its captures are copied or moved in (owned), it may not borrow any local (E0705), and the only borrow it may carry is the parameter the result is tied to under §7.3. Items produced by `map` and similar adapters must likewise be owned or come from the tied parameter (E0705).
 
 ```
 let limit = 18
 let adults = users.iter().filter(u => u.age >= limit)     // ✓ iterator in a local; lambda borrows `limit`
 fn makeAdder(n: i64) escaping fn(i64) i64 = x => x + n    // ✓ copies n
+fn multiples(xs: &List<i64>) Iter<&i64> {
+    let k = 2
+    xs.iter().filter(x => x % k == 0)                      // ✓ returned adapter; `k: i64` is copied in
+}
+fn bad(xs: &List<i64>, names: List<String>) Iter<&i64> {
+    let banned = names.first()!                            // banned: &String, borrows a local
+    xs.iter().filter(x => x.toString() != banned)          // ✗ E0705 returned lambda borrows local `names`
+}
+fn bad2(xs: &List<i64>) Iter<&i64> {
+    let y = 5
+    xs.iter().map(_ => &y)                                 // ✗ E0705 item borrows local `y`, not `xs`
+}
 ```
 
 ### 7.7 Non-escapable values
 Values of borrow-carrying types follow the same placement rules: they live in locals and parameters only.
 - The std iterator and adapter types (`Iter<I>`, and the values returned by `.iter()`, `.iterMut()`, `.filter`, `.map`, `.enumerate`, ...) are built-in **non-escapable** types whose item type `I` may be a borrow. Mobius has no lifetime syntax; such a type is written with its item type only: `list.iter()` on a `List<T>` has type `Iter<&T>`, `list.iterMut()` has type `Iter<&mut T>`, and adapters keep the `Iter<...>` form with their new item type.
-- A borrow item type (`Iter<&T>`) is permitted only for these std iterator types; it is the one exception to the no-borrow generic bound (§13, E1302). Any `Iter<&T>` value is itself borrow-carrying (§7.2): it may not be stored in a field (E0703), sent (E0704), or coerced to an owned `dyn` (§6.4), and it may be returned only under §7.3 (exactly one borrow-carrying parameter).
+- A borrow or borrow-carrying item type (`Iter<&T>`, `Iter<(usize, &T)>`, `Iter<Iter<&T>>`) is permitted only for these std iterator types; it is the one exception to the no-borrow generic bound (§13, E1302). Any `Iter<&T>` value is itself borrow-carrying (§7.2): it may not be stored in a field (E0703), sent (E0704), or coerced to an owned `dyn` (§6.4), and it may be returned only under §7.3 (exactly one borrow-carrying parameter).
 - The exception covers only the std iterator types themselves: a user type parameter can never be bound to a borrow item type. `fn total<T: Add>(it: Iter<T>) T` called with `xs.iter()` binds `T = &i64`, which is E1302. Use `total(xs.iter().copied())` (owned items) or a non-generic function such as `fn total(it: Iter<&i64>) i64`.
 
 ### 7.8 Arenas and handles
@@ -548,10 +561,10 @@ Return an error with `return error.NotFound(path: p)` (the set is taken from the
 `catch` (**Q13**, decided) handles an error inline, Zig-style:
 - `e catch fallback`: if `e: E!T`, evaluates to the success value, or to `fallback` (evaluated lazily, only on error) for any error. `fallback` must have type `T` or diverge (`never`): `let n = parse(s) catch 0`, `let f = fs.open(p) catch return error.Missing`.
 - `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
-- Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler.
+- Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler, and temporaries created by the skipped part of the chain are dropped before the handler runs.
 - Precedence: looser than every binary operator including `??`, tighter than `=>`, left-associative: `a ?? b catch c` is `(a ?? b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. `x catch y catch z` is `(x catch y) catch z` and requires the result type `T` of `x catch y` to be an error union (E0805 otherwise).
 - The handler form wins: `e catch x => body` always binds the error `x`; a fallback that is a lambda is parenthesized (`e catch (x => x + 1)`). `catch` cannot appear unparenthesized in a `match`/`if`/`for`/`while` head: write `match (x catch 0) { ... }`.
-- With `try`: `try` is a prefix and binds tighter, so `try a catch b` is `(try a) catch b`, which is E0805 (the left side is no longer an error union) with fix-it "remove `try`". Re-raise from a handler with `catch e => return e` or wrap: `catch e => return error.Load(e.toString())`. A handler may itself use `try` on a different call.
+- With `try`: `try` is a prefix and binds tighter, so `try a catch b` is `(try a) catch b`, which is E0805 (the left side is no longer an error union) with fix-it "remove `try`" (when present). Re-raise from a handler with `catch e => return e` or wrap: `catch e => return error.Load(e.toString())`. A handler may itself use `try` on a different call.
 ```
 let port = text.parse<u16>() catch 8080
 let cfg = load(fs, p) catch e => {
@@ -761,7 +774,7 @@ test "reads config" {
 }
 ```
 - `test` blocks are module items, compiled only by `mobius test`; they may access private items of their module.
-- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened. Before the walk the path is normalised: `.` components are removed and a trailing `/` is ignored. The empty path and absolute paths are rejected (`FsError.PermissionDenied`); `..` is still rejected.
+- A test body behaves like `fn() !void` with `caps: Caps` in scope (fs is confined to the package root). The root is resolved once at startup (following a symlinked package root) and its directory handle is then the root. Paths are resolved TOCTOU-safely: each component is opened relative to its parent directory handle with `openat` and `O_NOFOLLOW`, so any symlink inside the root and any `..` component fail with `FsError.PermissionDenied`; a path string is never checked and then reopened. Before the walk the path is normalised: `.` components are removed, repeated separators collapse (`a//b` is `a/b`), and a trailing `/` is ignored, except that `file.txt/` naming a regular file is an error (`FsError.NotADirectory`). The empty path and absolute paths are rejected (`FsError.PermissionDenied`); `..` is still rejected.
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
@@ -837,7 +850,9 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | Code | Meaning | Fix-it |
 |---|---|---|
 | E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |
-| E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` |
+| E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` (when present) |
+| E0713 | borrow of a temporary used after its statement (§7.2) | bind the temporary to a local |
+| E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
@@ -888,7 +903,7 @@ The owner accepted the provisional resolutions of Q1–Q7, Q9–Q12 and Q14, and
 | Q3 | Mutable slices | No `[]mut T`; mutate through `&mut List<T>` / `&mut [N]T` |
 | Q4 | `data struct` before derive | M1 `data` derives `Eq` + `Debug` built in; full derive in M3 |
 | Q5 | Omitted return types | Allowed only on private `= expr` functions |
-| Q6 | Which user types copy | None; only primitives, `&T`, capabilities, `Id<T>`, and arrays/tuples of copy types |
+| Q6 | Which user types copy | None; only primitives, `&T`, capabilities, `Id<T>`, `Pid<M>`, `Duration`, `Instant`, and arrays/tuples of copy types |
 | Q7 | Optional patterns | `null` pattern + plain binding in `if let`; no `Some` |
 | Q8 | Call-site borrows | **Decided:** explicit `&x`/`&mut x` at call sites (E0712 with fix-it); method receivers implicit |
 | Q9 | Escaping closures | Function-typed parameters are non-escaping unless typed `escaping fn(...)` |
