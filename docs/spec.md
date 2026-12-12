@@ -55,7 +55,7 @@ ident = (letter | "_") { letter | digit | "_" }      // letter = Unicode XID_Sta
 Reserved keywords:
 ```
 as break catch comptime const continue data defer dyn else ensures enum errdefer error
-escaping false fn for if impl import in let loop match null ok pub requires return
+escaping false fn for if impl import in let loop match null ok pub pure requires return
 self Self struct test trait true try type var while
 ```
 Naming conventions (formatter warns, never changes meaning): `camelCase` functions/variables/fields/modules, `PascalCase` types/traits/enum cases, `SCREAMING_CASE` constants.
@@ -82,7 +82,7 @@ String templates: a string literal containing `${` is a **template** and has typ
 ### 1.6 Operators and punctuation
 ```
 + - * / %   +% -% *%   == != < <= > >=   && || !   & | ^ ~ << >>
-= += -= *= /= %=   . ?. ?? ! ? & &mut => .. ..= ... : , ( ) [ ] { } @
+= += -= *= /= %=   . ?. ?? |> ! ? & &mut => .. ..= ... : , ( ) [ ] { } @
 ```
 
 ---
@@ -102,7 +102,8 @@ attribute   = "@" ident [ "(" args ")" ]                          // e.g. @deriv
                  // `pub`, `test`, or another attribute; otherwise it is a builtin call expression
 visibility  = "pub" [ "(" "pkg" ")" ]
 
-fn_decl     = "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ] [ contracts ] fn_body
+fn_decl     = [ "pure" ] "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ] [ effects ] [ contracts ] fn_body
+effects     = "effects" "(" ident { "," ident } ")"                 // `panic`, `diverge` (§3.1) [M2]
 params      = param { "," param } [ "," ]
 param       = [ "comptime" ] pattern ":" type [ "=" expr ]       // default value
             | [ "var" ] "self" [ ":" type ]                      // receiver, first only (§6.1)
@@ -118,11 +119,11 @@ case        = ident [ "(" field_list ")" ]                       // payload fiel
 field_list  = ident ":" type { "," ident ":" type }
 error_decl  = "error" ident "{" case { "," case } [","] "}"      // an enum usable as an error set (§8)
 trait_decl  = "trait" ident [ generics ] "{" { fn_sig | fn_decl } "}"
-fn_sig      = "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ]
+fn_sig      = [ "pure" ] "fn" ident [ generics ] "(" [ params ] ")" [ ret_type ] [ effects ]
 impl_decl   = "impl" [ generics ] [ path [ generic_args ] "for" ] type "{" { [visibility] fn_decl } "}"
 const_decl  = "const" ident [ ":" type ] "=" expr                // evaluated at comptime
-type_alias  = "type" ident [ generics ] "=" type
-test_decl   = "test" string_lit block
+type_alias  = "type" ident [ generics ] "=" type [ "in" expr ]      // `in range`: refined type (§4.10) [M3]
+test_decl   = "test" string_lit [ "for" "(" params ")" ] [ "deterministic" ] block   // §17; `deterministic` is contextual
 
 generics    = "<" gparam { "," gparam } ">"                     // [M2]
 gparam      = ident [ ":" bound ] | "comptime" ident ":" type
@@ -134,7 +135,7 @@ type        = path [ generic_args ]                              // i32, User, L
             | "[" "]" type                                       // slice
             | "[" expr "]" type                                  // fixed array, size is comptime
             | "(" type { "," type } ")"                          // tuple; "()" = void
-            | [ "escaping" ] "fn" "(" [ type { "," type } ] ")" [ ret_type ]  // function type (§7.6)
+            | [ "escaping" ] [ "pure" ] "fn" "(" [ type { "," type } ] ")" [ ret_type ]  // function type (§7.6)
             | "dyn" path [ generic_args ]                        // [M2]
 generic_args= "<" type { "," type } ">"
 
@@ -151,7 +152,7 @@ expr        = lambda | binary
 lambda      = ( ident | "(" [ lparam { "," lparam } ] ")" ) "=>" ( expr | block )
 lparam      = pattern [ ":" type ]
 binary      = binop_expr { catch_tail }                          // precedence table §2.1
-binop_expr  = unary { binop unary }                              // no `catch`
+binop_expr  = unary { binop unary }                              // no `catch`; binop includes `|>`
 catch_tail  = "catch" ( ident "=>" ( binop_expr | block ) | binop_expr )   // §8.4; left-assoc, looser than `??`
 unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } cast
 cast        = postfix { "as" type }
@@ -209,10 +210,11 @@ A struct destructuring pattern must name every field or end with `..` to ignore 
 | 12 | `&&` | left |
 | 13 | `\|\|` | left |
 | 14 | `??` | right |
-| 15 | `catch` | left |
-| 16 | `=>` (lambda) | right |
+| 15 | `\|>` (pipe) | left |
+| 16 | `catch` | left |
+| 17 | `=>` (lambda) | right |
 
-`try` operand: see §8.3. `as` binds tighter than binary operators: `a + b as i64` is `a + (b as i64)`.
+`try` operand: see §8.3. Pipe [M1]: `x |> f(a)` is exactly `f(x, a)` and `x |> obj.m(a)` is `obj.m(x, a)`: the left operand becomes the first positional argument, evaluated first; the right operand must be a call (`x |> f` is E0005, fix-it `x |> f()`). Chains read left to right: `text |> trim() |> parse() |> double()`; `try` and `&` apply inside an argument as usual (`&cfg |> load(caps.fs)`). `as` binds tighter than binary operators: `a + b as i64` is `a + (b as i64)`.
 
 ### 2.2 Generic-argument disambiguation
 There is no turbofish. On `ident <`, the parser speculatively parses `generic_args`; it commits if the closing `>` is immediately followed by `(`, `.`, `{` (struct literal), `)`, `,`, `]`, `}`, `=`, or end of line; otherwise `<` is less-than. `f<T>(x)` is a generic call. Consequently `(a < b, c > (d))` parses as a one-element tuple holding the generic call `a<b, c>(d)`; write `(a < b, (c > d))` for two comparisons. `a < b > (c)` alone is rejected as chained comparison (E0002).
@@ -250,6 +252,24 @@ fn greet(name: &str, greeting: &str = "Hello") String = "${greeting}, ${name}"
 greet("Ada")                       // ✓ "Hello, Ada"
 greet("Ada", greeting: "Hi")       // ✓
 greet(greeting: "Hi", "Ada")       // ✗ E0303 positional after named
+```
+
+### 3.1 Effects [M2]
+A signature states every effect of its function. Effects are `io`, `panic` and `diverge`:
+- `io` is carried by capabilities (§10): a function can do I/O, spawn, send or read the clock or entropy only through a capability it receives as a parameter, a capture, or a field of one. There is no other source of I/O, so the parameter list is the `io` declaration.
+- `panic`: may panic (§11), including `!` unwraps, overflow, bounds and division traps.
+- `diverge`: may fail to return (`loop`, `while`, recursion, blocking `recv`).
+
+A plain `fn` may have all three. A `pure fn` has none unless it lists them in `effects(...)`: `pure fn clamp(x: i32) i32` must not panic or diverge, while `pure fn mean(xs: &[]f64) f64 effects(panic)` may panic. The compiler checks purity; it never trusts it:
+- a `pure fn` takes, captures and constructs no capability, `Pid`, `Inbox` or native-code value (E0304);
+- it may call only `pure fn`s (or `pure fn(...)`-typed parameters) whose effects are a subset of its own, so a pure function cannot call an effectful one (E0305);
+- without `panic` it uses no `!` unwrap, `panic`/`todo`/`assert`, indexing, `/`, `%` or trapping arithmetic: use wrapping or checked forms and `.get(i)` (E0306); without `diverge` it uses no `loop`, `while` or recursion, only `for` over finite iterators (E0306).
+
+Pure functions are deterministic: same arguments, same result. `comptime` code (§14) and contracts (§17) may call only `pure` functions. A public function's effect set is part of its API (§19, `mobius publish`).
+```
+pure fn area(s: &Shape) f64 = match s { Circle(r) => PI * r * r, Rect(w, h) => w * h }   // ✓ float ops never trap
+pure fn load(fs: Fs) String = ...      // ✗ E0304 pure fn takes a capability
+pure fn half(x: i32) i32 = x / 2       // ✗ E0306 `/` may panic: declare effects(panic) or use x >> 1
 ```
 
 ---
@@ -325,13 +345,21 @@ let s = Shape.Circle(r: 1.0)     // or Circle(1.0) when the expected type is Sha
 Cases are referenced as `Shape.Circle` or, when the expected type is known (patterns, arguments, `let s: Shape = ...`), unqualified `Circle`. Enums are tagged unions; payload fields are named and may be passed positionally.
 
 ### 4.7 Type aliases
-`type UserId = u64` is a transparent alias. For a distinct type use a one-field struct.
+`type UserId = u64` is a transparent alias. For a distinct type use a one-field struct or a refined type (§4.10).
 
 ### 4.8 Type inference
 Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions (**Q5**, accepted).
 
 ### 4.9 Copy vs move
 Copy types: all primitives, `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Q6**, accepted: no user type is copy; there is no opt-in.)
+
+### 4.10 Refined number types [M3]
+`type Percent = u8 in 1..=100` is a distinct type whose values are the integers (or floats, for `f32`/`f64` with a `..=` range) of the base type within the comptime range. It is checked at construction, so every value in hand is in range:
+- a literal or comptime value out of range is E0416 (`let p: Percent = 0`);
+- `Percent.tryFrom(x) Percent?` checks at run time; `x as Percent` traps (panics) when out of range;
+- `p as u8` converts to the base type and never traps (no conversion is implicit, §4.2); operators are those of the base type and yield it, so `p + 1` is a `u8` and must be converted back to be a `Percent`.
+
+Refinements are contracts the compiler knows: a parameter of type `Percent` acts as `requires 1 <= p && p <= 100` and a result as the matching `ensures`, both always checked at construction rather than only in debug builds. A `requires` clause may then use the range without restating it, and property tests (§17) generate only in-range values.
 
 ---
 
@@ -691,8 +719,11 @@ let sup = caps.spawn.supervisor(strategy: OneForOne, maxRestarts: 3, period: 5.s
 sup.child("counter", counter, start: 0)         // same (fn, args) form as spawn.start
 ```
 
-### 12.4 Determinism [Later]
-`mobius test --deterministic` runs processes on a single seeded scheduler for reproducible interleavings.
+### 12.4 Determinism [M2]
+Deterministic simulation testing (§17): a test can run every process on one seeded scheduler with a fake `Clock` and seeded `Random`, so interleavings, timeouts and random choices replay exactly.
+
+### 12.5 Live upgrades [Later]
+A running program can be upgraded to a new build without stopping: each supervisor restarts its children, one at a time per its strategy, running the new build's code. A process that keeps state across the upgrade defines `fn migrate(old: prev.State) State`, typed against the previous build's state type (`prev` names it); a missing or failing `migrate` (E1713 when missing) aborts the upgrade and the old build keeps running. The new build must pass `mobius check`, must be approved by the same trust file (same lock hashes and native approvals, §16), and may not hold any capability the running program lacks (E1714). Only a full Mobius build of the same package can be loaded this way: there is no `eval`, plugin, `dlopen` or other way to load arbitrary code into a running program.
 
 ---
 
@@ -790,7 +821,7 @@ caps = { memory = "8.gib", processes = 20000, threads = 512 }
 
 ---
 
-## 17. Testing [M1; property tests M3]
+## 17. Testing [M1; simulation M2; property and snapshot tests M3]
 
 ```
 test "area of unit circle" {
@@ -807,7 +838,10 @@ test "reads config" {
 - `skip("reason")` ends a test as skipped. Tests cannot be skipped silently: `mobius test` exits 1 when any test is skipped unless the trust file's `[project."<path>"] allowSkip` lists it (§16) (E1707).
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
-- [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; `test "p" for (x: i32, y: i32) { ... }` property tests with generated inputs.
+- [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; they may call only `pure` functions (§3.1).
+- [M2] Deterministic simulation: `test "election" deterministic { ... }` swaps in a single-threaded scheduler that picks the next runnable process from a seeded PRNG, a fake `caps.clock` whose time advances only when every process is blocked or sleeping (so `recv(timeout:)` and sleeps cost no real time), and `caps.random` seeded from the same seed. `Net` and `Exec` are unavailable in such a test (E1004). `mobius test --seeds N` runs each deterministic test with N seeds. A failure prints its seed and the command that replays it exactly (`mobius test "election" --seed 0x5eed1234`).
+- [M3] Property tests: `test "sort is idempotent" for (xs: List<i32>, n: Percent) { ... }` runs the body on generated inputs (256 cases by default, `--cases N`); every type that is `Sendable` and owned has a built-in generator, refined types generate in range (§4.10). On failure the runner shrinks the input to a minimal counterexample and prints it with the seed that replays it.
+- [M3] Snapshot tests: `assertSnapshot("name", value)` compares `value`'s `Debug` form with `snapshots/<module>/<test>/<name>.snap` in the package. A missing or different snapshot fails; `mobius test --update-snapshots` writes the new ones for review in the diff. The runner, not the test, writes these files.
 
 ---
 
@@ -838,22 +872,25 @@ One binary, `mobius`:
 | Command | Purpose |
 |---|---|
 | `mobius build [--release]` | compile to a native executable via Cranelift into `target/` |
-| `mobius run [--no-sandbox] [-- args]` | build and run in the OS sandbox (§10); opting out needs the trust file |
+| `mobius run [--no-sandbox] [--watch] [-- args]` | build and run in the OS sandbox (§10); opting out needs the trust file. `--watch` [M2]: dev hot reload (below) |
 | `mobius test [--no-sandbox] [filter]` | build and run tests in the OS sandbox (§10) |
 | `mobius check [--json] [--release]` | type/borrow check without codegen; also lists approved crates containing `unsafe` (§16) |
 | `mobius audit` [M2] | check locked packages and crates against OSV advisories |
 | `mobius check --explain E0701` | long-form explanation of an error code |
 | `mobius query type-at FILE:LINE:COL` / `defs NAME` / `callers NAME` | semantic queries (M1: `type-at`; rest M2) |
 | `mobius rename FILE:LINE:COL NEW` [M2] | safe rename |
-| `mobius fmt [--check]` [M3] | the formatter; zero options |
+| `mobius fmt [--check]` [M3] | the one official formatter; it has no options and no config file, and its output is the only accepted layout: `mobius check` reports any file that differs as E1802 (fix-it: the formatted text) |
 | `mobius doc` [M2] | generate docs from `///` |
 | `mobius deps fetch/update` [M2] | git-URL dependencies + lockfile |
+| `mobius publish` [Later] | tag a release; compares the public API (items, signatures, effects, error sets, refined ranges, `Sendable`/copy status) with the last release and refuses a breaking change without a major version bump (E1801), listing each break |
 | `mobius mcp` [M3] | MCP server exposing check/query/rename |
 | `mobius --version` | print version |
 
 Exit codes: 0 success, 1 diagnostics with errors, 2 usage error, 101 program panic. A compiled program exits 0 when `main` returns normally; when `main` returns an error it prints the error's `Debug` form to stderr and exits 1.
 
 Build modes: debug (default) and release; both trap on overflow and check bounds, and there is no fast mode that drops these checks. Code generation (Q15): the compiler's IR lowers to Cranelift IR; release builds use Cranelift's optimiser; linking uses the platform linker. Debug info maps machine code to `.mob` sources.
+
+Hot reload [M2]: `mobius run --watch` re-checks on every save and, when the check passes, compiles the changed functions with the Cranelift JIT and swaps them into the running debug program at the next safe point (each process's next receive or call into the changed function). A change to a type's layout or a process's message type restarts the program instead. The reloaded code runs under the same check, OS sandbox and capabilities as the first build; a reload that fails the check is not loaded and the old code keeps running. Watch mode is for development only; production upgrades are supervisor-driven (§12.5).
 
 Self-hosting [Later]: a Mobius compiler written in Mobius, compiled by the Rust stage-0 compiler, with its own native backend written in safe Mobius (x86-64 and ARM64), replacing Cranelift once it matches it.
 
@@ -866,7 +903,7 @@ Performance targets: incremental re-check after a one-function edit in milliseco
 ## 20. Diagnostics [M1]
 
 ### 20.1 Codes
-Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` retired (former `unsafe`), `E17xx` native code and policy. Codes are never reused: E0710, E1401, E1502 and E1601 are retired.
+Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` retired (former `unsafe`), `E17xx` native code and policy, `E18xx` toolchain. Codes are never reused: E0710, E1401, E1502 and E1601 are retired.
 
 Security-relevant codes (this table lists security codes only):
 
@@ -897,6 +934,7 @@ Security-relevant codes (this table lists security codes only):
 | E1711 | trust file has wrong owner or permissions, or resolves into the project |
 | E1707 | skipped test not allowed by the trust file |
 | E1712 | forbidden construct or C/C++ source in a native crate's tree (§16) |
+| E1714 | live upgrade build gains a capability, or is not approved by the same trust file (§12.5) |
 
 Other codes with fix-its referenced above (not security-relevant; codes are defined where they are used):
 
@@ -905,7 +943,16 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |
 | E0713 | borrow of a temporary used after its statement (§7.2) | bind the temporary to a local |
+| E0005 | pipe into something that is not a call (§2.1) | add `()` |
+| E0304 | `pure fn` takes, captures or builds a capability or process handle (§3.1) | remove `pure` |
+| E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
+| E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
+| E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
 | E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` (when present) |
+| E1004 | `Net` or `Exec` used in a deterministic test (§17) | fake the dependency or drop `deterministic` |
+| E1713 | live upgrade of a stateful process without `migrate` (§12.5) | add `fn migrate(old: prev.State) State` |
+| E1801 | `mobius publish` of a breaking API change without a major bump (§19) | bump the major version |
+| E1802 | file differs from `mobius fmt` output (§19) | apply the formatted text |
 
 ### 20.2 JSON format
 `mobius check --json` writes one JSON object to stdout:
