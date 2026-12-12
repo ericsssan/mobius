@@ -1,0 +1,11 @@
+[package]
+name = "mobius-ir"
+description = "Mobius programming language: ir (stub)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+rust-version.workspace = true
+
+[dependencies]

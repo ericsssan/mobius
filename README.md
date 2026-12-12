@@ -1,2 +1,56 @@
-# mobius
-Mobius: an experimental programming language designed for AI agents. Ownership without lifetimes, Erlang-style processes, capabilities. Compiler in Rust, emits C.
+# Mobius
+
+Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and emits C.
+
+> **Status: experimental.** Nothing works yet beyond `mobius --version` and `mobius --help`. Versions before 1.0 make no stability promises.
+
+## Design pillars
+
+- **Learnable from one file.** The whole language spec and stdlib summary stay within roughly 30–50k tokens. [`docs/spec.md`](docs/spec.md) is the source of truth.
+- **One way to write each thing.** One formatter with no options, no overloading, no macros, and no extension functions.
+- **Ownership without lifetimes.** Each value has one owner, borrows only live in parameters and locals, and there is one elision rule. Cyclic data uses arenas with generational `Id<T>` handles.
+- **Explicit errors and effects.** Error unions (`E!T`, `try`, `errdefer`), `T?` instead of null, and capabilities (`Fs`, `Net`, `Clock`, …) passed down from `main`.
+- **Erlang-style processes.** Typed mailboxes, links, monitors, and supervisors. Panics kill only the current process.
+- **Machine-readable tooling.** `mobius check --json` reports stable error codes, exact spans, and ready-to-apply fixes.
+
+## Example
+
+```
+pub fn main(caps: Caps) !void {
+    let users = try loadUsers(caps.fs, "users.json")      // List<User>, defined elsewhere
+    for { name, email, .. } in users.iter().filter(u => u.age >= 18) {
+        let shown: &str = email ?? "none"                 // email: &String? (borrowed)
+        print("Hello ${name} <${shown}>")
+    }
+}
+
+enum Shape { Circle(r: f64), Rect(w: f64, h: f64) }
+
+const PI: f64 = 3.141592653589793
+
+fn area(s: Shape) f64 = match s {
+    Circle(r) => PI * r * r,
+    Rect(w, h) => w * h,
+}
+```
+
+## Roadmap
+
+- **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `T?`, error unions, `defer`, ints/bools/strings, move and borrow checks, capabilities and std I/O. Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
+- **M2:** processes, typed mailboxes, links, supervisors (on OS threads), and generics.
+- **M3:** comptime, derive, the formatter, contracts, an MCP server, and layout sharing.
+
+## Building
+
+```
+cargo build
+cargo run -- --version
+```
+
+## Naming
+
+Always "Mobius" or "the Mobius programming language". Packages publish as `mobius-lang`. This project is unrelated to the Rust agent framework that is also called mobius.
+
+## License
+
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this work, as defined in the Apache-2.0 license, is dual-licensed as above, without any additional terms or conditions.
