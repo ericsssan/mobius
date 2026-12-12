@@ -91,7 +91,27 @@ fn check(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    let src = match std::fs::read(&path) {
+    // Read at most one byte past the cap: devices, FIFOs and /dev/stdin
+    // report a size of 0, so the metadata check above is only a fast path.
+    // Only regular files: checked on the opened handle, so a swap between the
+    // metadata call and the open cannot slip a device or FIFO in.
+    let read = std::fs::File::open(&path).and_then(|f| {
+        use std::io::Read;
+        if !f.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let src = match read {
+        Ok(bytes) if bytes.len() as u64 > MAX_FILE_BYTES => {
+            eprintln!(
+                "mobius: {shown_path} is larger than {} MiB",
+                MAX_FILE_BYTES >> 20
+            );
+            return ExitCode::from(2);
+        }
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(e) => return invalid_utf8(&path, e, json),
@@ -141,15 +161,15 @@ fn check(args: &[String]) -> ExitCode {
 /// in JSON too, so a harness always gets the format it asked for.
 fn invalid_utf8(path: &str, e: std::string::FromUtf8Error, json: bool) -> ExitCode {
     let at = e.utf8_error().valid_up_to();
-    let bytes = e.into_bytes();
-    let bad_len = bytes[at..].len().clamp(1, 4);
+    let bytes = e.as_bytes();
+    let bad = match e.utf8_error().error_len() {
+        Some(n) => format!("a {n}-byte invalid sequence"),
+        None => "a sequence cut off by the end of the file".to_string(),
+    };
     // Diagnostics need a str; use the valid prefix and point just past it.
     let prefix = std::str::from_utf8(&bytes[..at]).unwrap_or("");
-    let d = Diagnostic::error("E0012", format!("invalid UTF-8 at byte {at}"), at..at).with_note(
-        format!(
-            "source files are UTF-8 (spec §1.1); the bad sequence is {bad_len} byte(s) or fewer"
-        ),
-    );
+    let d = Diagnostic::error("E0012", format!("invalid UTF-8 at byte {at}"), at..at)
+        .with_note(format!("source files are UTF-8 (spec §1.1); found {bad}"));
     let diags = [d];
     let fd = FileDiagnostics {
         path,
@@ -172,10 +192,18 @@ fn invalid_utf8(path: &str, e: std::string::FromUtf8Error, json: bool) -> ExitCo
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    let mut args = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => args.push(s),
+            Err(a) => {
+                return usage_error(&format!(
+                    "argument `{}` is not valid UTF-8; rename the file",
+                    a.to_string_lossy()
+                ));
+            }
+        }
+    }
     match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
             println!("mobius {VERSION}");

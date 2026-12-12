@@ -198,6 +198,7 @@ fn invalid_utf8_is_a_json_diagnostic() {
     assert!(json.starts_with("{\"version\":1,"), "{json}");
     assert!(json.contains("\"code\":\"E0012\""), "{json}");
     assert!(json.contains("\"offset\":10"), "{json}");
+    assert!(json.contains("found a 1-byte invalid sequence"), "{json}");
     let out = mobius(&tmp.0, &["check", "bad.mob"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid UTF-8 at byte 10"));
@@ -227,4 +228,70 @@ fn many_errors_stay_small() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("more diagnostics not shown"));
     assert!(stderr.contains("10000 errors"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unbounded_devices_are_refused() {
+    for dev in ["/dev/zero", "/dev/null"] {
+        let out = mobius(&snapshots(), &["check", dev]);
+        assert_eq!(out.status.code(), Some(2), "{dev}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not a regular file"),
+            "{dev}"
+        );
+    }
+    // A symlink to a device is refused too.
+    let tmp = TempDir::new("dev");
+    std::os::unix::fs::symlink("/dev/zero", tmp.0.join("sym.mob")).unwrap();
+    let out = mobius(&tmp.0, &["check", "sym.mob"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_file_names_are_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
+        .arg("check")
+        .arg(std::ffi::OsStr::from_bytes(b"a\xff.mob"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not valid UTF-8"));
+}
+
+#[test]
+fn long_tokens_are_clipped_in_messages() {
+    let tmp = TempDir::new("clip");
+    let name = "x".repeat(10_000);
+    std::fs::write(
+        tmp.0.join("a.mob"),
+        format!("fn f() {{\n    a {name}\n}}\n"),
+    )
+    .unwrap();
+    let out = mobius(&tmp.0, &["check", "--json", "a.mob"]);
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(json.contains("…"), "{json}");
+    assert!(json.len() < 5_000, "{} bytes", json.len());
+}
+
+#[test]
+fn json_positions_with_lone_cr() {
+    let tmp = TempDir::new("cr");
+    std::fs::write(
+        tmp.0.join("cr.mob"),
+        "fn main() {\r let a = 1;\r let b = )\r}",
+    )
+    .unwrap();
+    let out = mobius(&tmp.0, &["check", "--json", "cr.mob"]);
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        json.contains("\"start\":{\"line\":2,\"col\":11,\"offset\":22}"),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"start\":{\"line\":3,\"col\":10,\"offset\":33}"),
+        "{json}"
+    );
 }

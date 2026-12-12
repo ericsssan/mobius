@@ -284,7 +284,7 @@ impl<'s> Parser<'s> {
     pub fn found_token(&mut self) -> String {
         let k = self.current();
         match k {
-            IDENT | INT | FLOAT => format!("`{}`", self.nth_text(0)),
+            IDENT | INT | FLOAT => format!("`{}`", mobius_diagnostics::clip(self.nth_text(0))),
             _ => k.describe().to_string(),
         }
     }

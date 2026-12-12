@@ -158,7 +158,13 @@ const CHECKPOINT: usize = 1024;
 impl<'a> LineIndex<'a> {
     pub fn new(src: &'a str) -> Self {
         let mut line_starts = vec![0];
-        line_starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
+        // Line breaks are `\n`, `\r\n` and a lone `\r`, as in the lexer.
+        let b = src.as_bytes();
+        line_starts.extend((0..b.len()).filter_map(|i| match b[i] {
+            b'\n' => Some(i + 1),
+            b'\r' if b.get(i + 1) != Some(&b'\n') => Some(i + 1),
+            _ => None,
+        }));
         let mut checkpoints = vec![(0, 0)];
         let mut next = CHECKPOINT;
         for (n, (i, _)) in src.char_indices().enumerate() {
@@ -196,10 +202,11 @@ impl<'a> LineIndex<'a> {
     /// Byte range of line `line` (0-based), without its newline.
     pub fn line_range(&self, line: usize) -> Span {
         let start = self.line_starts[line];
-        let end = self
-            .line_starts
-            .get(line + 1)
-            .map_or(self.src.len(), |&n| n - 1);
+        let end = match self.line_starts.get(line + 1) {
+            Some(&n) if n >= 2 && &self.src.as_bytes()[n - 2..n] == b"\r\n" => n - 2,
+            Some(&n) => n - 1,
+            None => self.src.len(),
+        };
         start..end
     }
 
@@ -407,6 +414,15 @@ fn fixed_line(src: &str, idx: &LineIndex, fix: &Fix) -> Option<String> {
     })
 }
 
+/// Source text quoted in a message, cut to 60 characters.
+pub fn clip(s: &str) -> std::borrow::Cow<'_, str> {
+    const MAX: usize = 60;
+    match s.char_indices().nth(MAX) {
+        Some((i, _)) => std::borrow::Cow::Owned(format!("{}…", &s[..i])),
+        None => std::borrow::Cow::Borrowed(s),
+    }
+}
+
 /// Invisible formatting characters that can hide or reorder text: bidi
 /// controls ("Trojan Source"), zero-width characters, the BOM, the soft
 /// hyphen, and the Unicode line and paragraph separators.
@@ -419,7 +435,9 @@ fn is_invisible(c: char) -> bool {
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{180E}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
     )
 }
 
@@ -453,6 +471,26 @@ pub fn sanitize_for_terminal(s: &str) -> std::borrow::Cow<'_, str> {
         Some(o) => std::borrow::Cow::Owned(o),
         None => std::borrow::Cow::Borrowed(s),
     }
+}
+
+/// Source text for display: a lone `\r` (a line break for the lexer) becomes
+/// `\n` so ariadne numbers lines the same way; then [`sanitize_for_terminal`].
+fn sanitize_source(s: &str) -> std::borrow::Cow<'_, str> {
+    let b = s.as_bytes();
+    let lone_cr = (0..b.len()).any(|i| b[i] == b'\r' && b.get(i + 1) != Some(&b'\n'));
+    if !lone_cr {
+        return sanitize_for_terminal(s);
+    }
+    let mut t = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        t.push(if c == '\r' && chars.peek() != Some(&'\n') {
+            '\n'
+        } else {
+            c
+        });
+    }
+    std::borrow::Cow::Owned(sanitize_for_terminal(&t).into_owned())
 }
 
 /// Bytes of context shown on each side of a diagnostic on a long line.
@@ -489,7 +527,7 @@ pub fn render_human(
     let path = sanitize_for_terminal(file.path);
     let path: &str = &path;
     let clean = |s: &str| sanitize_for_terminal(s).into_owned();
-    let full = sanitize_for_terminal(src);
+    let full = sanitize_source(src);
     let mut full_cache = (path.to_string(), Source::from(&*full));
     for d in file.diagnostics.iter().take(MAX_DIAGNOSTICS) {
         let kind = match d.severity {
@@ -517,7 +555,7 @@ pub fn render_human(
             (path.to_string(), 0)
         };
         let excerpt = if shortened {
-            Some(sanitize_for_terminal(&src[ws..we]))
+            Some(sanitize_source(&src[ws..we]))
         } else {
             None
         };
@@ -607,9 +645,11 @@ mod tests {
 
     #[test]
     fn invisible_characters_are_sanitized_and_escaped() {
+        assert_eq!(clip(&"x".repeat(100)).chars().count(), 61);
+        assert_eq!(clip("short"), "short");
         for c in [
-            '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{2028}', '\u{2029}',
-            '\u{202E}',
+            '\u{180E}', '\u{FFF9}', '\u{FFFB}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}',
+            '\u{FEFF}', '\u{2028}', '\u{2029}', '\u{202E}',
         ] {
             let s = format!("a{c}b");
             let clean = sanitize_for_terminal(&s);
@@ -691,6 +731,24 @@ mod tests {
         assert!(out.len() < 5_000, "{} bytes", out.len());
         assert!(
             out.contains("1:1: whole file") && out.contains("50000:1: far away"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn lone_cr_breaks_lines_everywhere() {
+        let src = "fn main() {\r let a = 1;\r let b = )\r}";
+        let idx = LineIndex::new(src);
+        assert_eq!(idx.line_col(22), (2, 11));
+        assert_eq!(idx.line_col(33), (3, 10));
+        let crlf = "a\r\nbc\r\n";
+        let idx = LineIndex::new(crlf);
+        assert_eq!(idx.line_col(3), (2, 1));
+        assert_eq!(idx.line_range(0), 0..1);
+        let d = [Diagnostic::error("E0001", "x", 33..34)];
+        let out = render(src, &d);
+        assert!(
+            out.contains("a.mob:3:10") && out.contains(" 3 │  let b = )"),
             "{out}"
         );
     }

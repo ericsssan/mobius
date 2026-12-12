@@ -3,7 +3,7 @@
 //! raw strings, character literals, tuple indices after `.`, and `&mut`).
 
 use logos::Logos;
-use mobius_diagnostics::{Diagnostic, DiagnosticBag};
+use mobius_diagnostics::{Diagnostic, DiagnosticBag, clip};
 
 use crate::SyntaxKind::{self, *};
 
@@ -281,7 +281,7 @@ impl<'a> Lexer<'a> {
                         if !ok {
                             self.diags.push(Diagnostic::error(
                                 "E0103",
-                                format!("invalid unicode escape `\\u{{{hex}}}`"),
+                                format!("invalid unicode escape `\\u{{{}}}`", clip(hex)),
                                 i..end + 1,
                             ).with_note("`\\u{...}` takes 1 to 6 hex digits naming a Unicode scalar value"));
                         }
@@ -419,7 +419,7 @@ impl<'a> Lexer<'a> {
             self.diags.push(
                 Diagnostic::error(
                     "E0105",
-                    format!("malformed number literal `{}`", &self.src[start..end]),
+                    format!("malformed number literal `{}`", clip(&self.src[start..end])),
                     start..end,
                 )
                 .with_note(
@@ -439,14 +439,17 @@ impl<'a> Lexer<'a> {
             if digits.is_empty() {
                 self.diags.push(Diagnostic::error(
                     "E0105",
-                    format!("`{text}` has no digits"),
+                    format!("`{}` has no digits", clip(text)),
                     start..end,
                 ));
             } else if u128::from_str_radix(&digits, radix).is_err() {
                 self.diags.push(
                     Diagnostic::error(
                         "E0101",
-                        format!("integer literal `{text}` does not fit any integer type"),
+                        format!(
+                            "integer literal `{}` does not fit any integer type",
+                            clip(text)
+                        ),
                         start..end,
                     )
                     .with_note("the largest integer type is u128"),
