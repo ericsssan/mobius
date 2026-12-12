@@ -36,7 +36,7 @@ let names = users
     .filter(u => u.active)       // ✓ continues: next line starts with `.`
     .map(u => u.name)
 let x = a
-    + b                          // ✗ E0001: `+ b` parsed as a new statement; unary `+` does not exist
+    + b                          // ✗ E0003: a line starting with any binary operator, `+` included
 let y = a
     - b                          // ✗ E0003: line starts with an operator after a complete statement
 let y2 = a -
@@ -58,6 +58,8 @@ as break catch comptime const continue data defer dyn effects else ensures enum 
 escaping false fn for if impl import in let loop match null ok pub pure requires return
 self Self struct test trait true try type var while
 ```
+Keywords stay reserved everywhere, including after `.`: `u.ok` is E0001, so a field cannot be named `ok`, `type` or `match` (map outside names with `@json("...")`, §4.5).
+
 Naming conventions (formatter warns, never changes meaning): `camelCase` functions/variables/fields/modules, `PascalCase` types/traits/enum cases, `SCREAMING_CASE` constants.
 
 `_` is the wildcard pattern and cannot be read.
@@ -113,7 +115,7 @@ fn_body     = block | "=" expr
 contracts   = { ( "requires" | "ensures" ) expr }                // [M3]
 
 struct_decl = [ "data" ] "struct" ident [ generics ] "{" [ field { [","] field } [","] ] "}"
-field       = [ visibility ] ident ":" type [ "=" expr ]            // separate with newline or `,`
+field       = { attribute } [ visibility ] ident ":" type [ "=" expr ]  // separate with newline or `,`
 enum_decl   = "enum" ident [ generics ] "{" case { "," case } [","] "}"
 case        = ident [ "(" field_list ")" ]                       // payload fields are named
 field_list  = ident ":" type { "," ident ":" type }
@@ -152,10 +154,10 @@ expr        = lambda | binary
 lambda      = ( ident | "(" [ lparam { "," lparam } ] ")" ) "=>" ( expr | block )
 lparam      = pattern [ ":" type ]
 binary      = binop_expr { catch_tail }                          // precedence table §2.1
-binop_expr  = unary { binop unary }                              // no `catch`; binop includes `|>`
+binop_expr  = cast { binop cast }                                // no `catch`; binop includes `|>`
 catch_tail  = "catch" ( ident "=>" ( binop_expr | block ) | binop_expr )   // §8.4; left-assoc, looser than `??`
-unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } cast
-cast        = postfix { "as" type }
+cast        = unary { "as" type }                               // `-x as i64` is `(-x) as i64` (§2.1)
+unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } postfix
 postfix     = primary { "." ( ident | int_lit ) | "?." ident | call | index | "!" }
 call        = [ generic_args ] "(" [ arg { "," arg } [","] ] ")"
 arg         = [ ident ":" ] expr | "..." expr                    // named arg, spread
@@ -217,7 +219,7 @@ A struct destructuring pattern must name every field or end with `..` to ignore 
 `try` operand: see §8.3. Pipe [M1]: `x |> f(a)` is exactly `f(x, a)` and `x |> obj.m(a)` is `obj.m(x, a)`: the left operand becomes the first positional argument, evaluated first; the right operand must be a call (`x |> f` is E0005, fix-it `x |> f()`). Chains read left to right: `text |> trim() |> toUpper() |> print()`; `try` and `&` apply as usual (`try (&cfg |> load(caps.fs))`).
 
 ### 2.2 Generic-argument disambiguation
-There is no turbofish. On `ident <`, the parser speculatively parses `generic_args`; it commits if the closing `>` is immediately followed by `(`, `.`, `{` (struct literal), `)`, `,`, `]`, `}`, `=`, or end of line; otherwise `<` is less-than. `f<T>(x)` is a generic call. Consequently `(a < b, c > (d))` parses as a one-element tuple holding the generic call `a<b, c>(d)`; write `(a < b, (c > d))` for two comparisons. `a < b > (c)` alone is rejected as chained comparison (E0002).
+There is no turbofish. On `ident <`, the parser speculatively parses `generic_args`; it commits if the closing `>` is followed by `(` with no space between, `.`, `{` (struct literal), `)`, `,`, `]`, `}`, `=`, or end of line; otherwise `<` is less-than. `f<T>(x)` is a generic call; `f<T> (x)` is not. So `(a < b, c > (d))` is two comparisons, while `(a < b, c>(d))` is a one-element tuple holding the generic call `a<b, c>(d)`. `a < b > (c)` alone is rejected as chained comparison (E0002).
 
 ### 2.3 Expression orientation
 Blocks, `if`, `match`, and `loop` (via `break value`) are expressions. `if` without `else` has type `void`. `fn f() T = expr` is shorthand for `fn f() T { expr }`. `return`, `break`, `continue`, and `panic(...)` have type `never`, which coerces to any type. Assignment is a statement, not an expression: `x = y` has no value and cannot appear where an expression is required (E0004); use a block, as in `=> { n += by }`.
@@ -336,6 +338,7 @@ let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: 
 ```
 A value literal of type `T` coerces to `T?` wherever `T?` is expected (`email: null` above, `next: a` in §7.8); this is the only implicit coercion besides `never`.
 - Fields are private to the module unless `pub`.
+- `@json("name")` before a field sets its JSON key for `@derive(Json)` (§18 `std.json`), so outside names that are keywords still map: `@json("type") kind: String`. Other derives ignore it.
 - `data struct` is sugar: it auto-derives `Debug, Eq, Hash, Clone` (**[M3]** with derive; in M1 `data` is accepted and derives `Eq` and `Debug` built in; **Q4**, accepted).
 
 ### 4.6 Enums

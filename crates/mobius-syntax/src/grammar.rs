@@ -305,8 +305,7 @@ fn item(p: &mut Parser) {
     });
 }
 
-fn item_unguarded(p: &mut Parser) {
-    let m = p.start();
+fn attributes(p: &mut Parser) {
     while p.at(AT) {
         let a = p.start();
         p.bump(AT);
@@ -316,6 +315,11 @@ fn item_unguarded(p: &mut Parser) {
         }
         a.complete(p, ATTRIBUTE);
     }
+}
+
+fn item_unguarded(p: &mut Parser) {
+    let m = p.start();
+    attributes(p);
     if p.at(PUB_KW) {
         let v = p.start();
         p.bump(PUB_KW);
@@ -638,7 +642,10 @@ fn brace_list(p: &mut Parser, kind: SyntaxKind, what: &str, elem: fn(&mut Parser
 }
 
 fn field(p: &mut Parser) {
+    let before = p.index();
     let m = p.start();
+    // Field attributes such as `@json("type")` (spec §4.5).
+    attributes(p);
     if p.at(PUB_KW) {
         let v = p.start();
         p.bump(PUB_KW);
@@ -650,7 +657,12 @@ fn field(p: &mut Parser) {
         v.complete(p, VISIBILITY);
     }
     if !p.at(IDENT) {
-        m.abandon(p);
+        if p.index() == before {
+            m.abandon(p);
+        } else {
+            p.error_expected("a field name");
+            m.complete(p, FIELD);
+        }
         return;
     }
     p.bump(IDENT);
