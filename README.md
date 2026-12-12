@@ -1,6 +1,6 @@
 # Mobius
 
-Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and emits C.
+Mobius is an experimental programming language designed primarily for AI agents and agentic coding. The compiler is written in Rust and generates native code with Cranelift; there is no C in the toolchain.
 
 > **Status: experimental.** Nothing works yet beyond `mobius --version` and `mobius --help`. Versions before 1.0 make no stability promises.
 
@@ -40,6 +40,7 @@ fn area(s: Shape) f64 = match s {
 - **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `T?`, error unions, `defer`, ints/bools/strings, move and borrow checks, capabilities and std I/O. Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
 - **M2:** processes, typed mailboxes, links, supervisors (on OS threads), generics, native packages, and the OS sandbox.
 - **M3:** comptime, derive, the formatter, contracts, an MCP server, and layout sharing.
+- **Self-hosting (later):** a Mobius compiler written in Mobius, built by the Rust stage-0 compiler, with its own native backend in safe Mobius (x86-64, ARM64) replacing Cranelift once it matches it.
 
 ## Building
 
