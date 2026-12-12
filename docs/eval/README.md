@@ -33,7 +33,7 @@ Kinds:
 ## How models get the spec
 
 1. The system prompt contains the full `docs/spec.md` at the commit being evaluated, plus a fixed instruction block (tools available, output format). No other Mobius material is given. Models must not have network access.
-2. The model works in a sandbox with `mobius check --json`, `mobius test`, and file read/write. A **fix round** is one cycle: the model edits files, then runs `mobius check` or `mobius test` and gets the output back.
+2. The model works in a sandbox (the harness and `mobius` itself run under the OS sandbox, §10 of the spec) with `mobius check --json`, `mobius test`, and file read/write. A **fix round** is one cycle: the model edits files, then runs `mobius check` or `mobius test` and gets the output back.
 3. The run ends when the hidden tests pass, `max_fix_rounds` is reached, or the timeout expires.
 4. Each task runs N times per model (default 5) at a fixed temperature, with the spec commit and model ID recorded.
 
