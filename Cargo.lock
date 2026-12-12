@@ -105,14 +105,14 @@ name = "mobius-cli"
 version = "0.0.1"
 dependencies = [
  "mobius-check",
- "mobius-codegen-c",
+ "mobius-codegen",
  "mobius-diagnostics",
  "mobius-ir",
  "mobius-syntax",
 ]
 
 [[package]]
-name = "mobius-codegen-c"
+name = "mobius-codegen"
 version = "0.0.1"
 
 [[package]]

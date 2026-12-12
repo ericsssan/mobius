@@ -16,5 +16,5 @@ path = "src/main.rs"
 mobius-syntax = { path = "../mobius-syntax" }
 mobius-check = { path = "../mobius-check" }
 mobius-ir = { path = "../mobius-ir" }
-mobius-codegen-c = { path = "../mobius-codegen-c" }
+mobius-codegen = { path = "../mobius-codegen" }
 mobius-diagnostics = { path = "../mobius-diagnostics" }
