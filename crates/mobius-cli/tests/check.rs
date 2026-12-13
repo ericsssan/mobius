@@ -221,7 +221,7 @@ fn exactly_16_mib_is_read() {
     f.set_len(16 << 20).unwrap(); // sparse: no real disk writes
     let out = mobius(&tmp.0, &["check", "edge.mob"]);
     // Read and checked (NUL bytes are diagnostics), not refused as a usage error.
-    assert_ne!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("larger than"));
 }
 
