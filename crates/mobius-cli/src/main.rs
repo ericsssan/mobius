@@ -17,7 +17,7 @@ fn usage() -> String {
         mobius_syntax::COMPONENT,
         mobius_check::COMPONENT,
         mobius_ir::COMPONENT,
-        mobius_codegen_c::COMPONENT,
+        mobius_codegen::COMPONENT,
         mobius_diagnostics::COMPONENT,
     )
 }

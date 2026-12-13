@@ -2,9 +2,9 @@
 
 Version 0.1 (draft). Status: experimental, no stability promise before 1.0.
 
-Mobius is a statically typed, compiled language designed primarily for AI agents. Goals: one way to write each thing, ownership without lifetime syntax, explicit errors and effects, Erlang-style processes, and machine-readable diagnostics. The compiler is written in Rust and generates native code with Cranelift; there is no C anywhere in the toolchain.
+Mobius is a statically typed, compiled language designed primarily for AI agents. Goals: one way to write each thing, ownership without lifetime syntax, explicit errors and effects, Erlang-style processes, and machine-readable diagnostics. The compiler is written in Rust and generates native code with Cranelift.
 
-This document is normative. Semantics are defined here, not by the generated code. Each section is tagged with the milestone that implements it: **[M1]**, **[M2]**, **[M3]**, or **[Later]**. Items marked **Open question** are provisional resolutions awaiting owner approval; they are collected in §23. Mobius has no `unsafe`: no Mobius source can perform a memory-unsafe operation, and native code is Rust only (§16, §21, §22).
+This document is normative. Semantics are defined here, not by the generated code. Each section is tagged with the milestone that implements it: **[M1]**, **[M2]**, **[M3]**, or **[Later]**. Open design questions are listed in §23. Mobius has no `unsafe`: no Mobius source can perform a memory-unsafe operation, and native code is Rust only (§16, §21, §22).
 
 Notation: grammar uses EBNF (`|` choice, `[ ]` optional, `{ }` zero or more, `( )` grouping, `"x"` literal token). `✓` marks accepted code, `✗` marks code the compiler rejects, with the error code.
 
@@ -27,7 +27,7 @@ There are no semicolons. A newline ends a statement **unless** the line's last t
 - a binary operator (`+ - * / % +% -% *% == != < <= > >= && || ?? catch = += -= *= /= %= & | ^ << >> ..  ..=`),
 - `,` `(` `[` `{` `.` `?.` `=>` `:`,
 
-or the next line's first non-blank token is `.` or `?.` (method-chain continuation; **Q1**, accepted). Newlines inside `( )` and `[ ]` are ignored. Inside `{ }` newlines separate statements/fields/arms; `,` may also separate.
+or the next line's first non-blank token is `.` or `?.` (method-chain continuation). Newlines inside `( )` and `[ ]` are ignored. Inside `{ }` newlines separate statements/fields/arms; `,` may also separate.
 
 ```
 let total = price +
@@ -309,18 +309,18 @@ let d: u8 = 255 +% 1     // ✓ 0
 
 ### 4.3 Strings [M1]
 - `String`: owned, growable, UTF-8. `&str`: borrowed UTF-8 slice. String literals without templates have type `&str` (static); template literals have type `String` (§1.5).
-- Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected. At call sites the `&` is explicit (Q8): `greet(&name)` with `name: String`; passing `name` is E0712. A returned place is borrowed by the result type (`fn name(self: &User) &str = self.name`, §7.3).
+- Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected. At call sites the `&` is explicit: `greet(&name)` with `name: String`; passing `name` is E0712. A returned place is borrowed by the result type (`fn name(self: &User) &str = self.name`, §7.3).
 - Byte-range slicing: `s[a..b]` yields `&str`; traps if `a`/`b` are not on char boundaries. `s.len()` is the byte length.
 - Iteration: `for c in s.chars()` (chars), `s.bytes()` (u8). `s[i]` is E0402 (no char indexing; fix suggests `s.chars().nth(i)` or `s.bytes()[i]`).
-- `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (**Q2**, accepted: `&str` is canonical; `str` is only an alias).
+- `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (`&str` is canonical; `str` is only an alias).
 - Concatenation uses templates or `String.push(&str)`; `+` is not defined on strings.
 
 ### 4.4 Composite types
 - Tuples `(A, B)`; access `t.0`, `t.1`.
 - Fixed arrays `[N]T`, `N` comptime-known. Value type; copies if `T` copies.
-- Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T` (**Q3**, accepted).
+- Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T`.
 - `List<T>`, `Map<K, V>`, `Set<T>`: owned std collections. Literal `[1, 2, 3]` has type `List<T>` unless the expected type is `[N]T`.
-- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `(&T)?`, an optional borrow (§7.8, Q10).
+- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `(&T)?`, an optional borrow (§7.8).
 
 In M1 the std collection types and `T?`/error unions are compiler-provided generics; user-defined generics arrive in M2.
 
@@ -345,7 +345,7 @@ A value literal of type `T` coerces to `T?` wherever `T?` is expected (`email: n
   - `@derive(Json)` on a type with a capability, `Pid` or `Inbox` field, directly or nested, is an error.
   
   `@json` changes only the key: visibility and type checks are unchanged, and a `Secret` field is E0414 under any key. Derived JSON covers every field, private ones included (deriving is the module's opt-in): `@derive(Json)` serialises private fields too, so data that must not go out belongs in a `Secret` (E0414 under any serialiser). Decoding rejects unknown and duplicate keys. The serialiser escapes keys like any JSON string.
-- `data struct` is sugar: it auto-derives `Debug, Eq, Hash, Clone` (**[M3]** with derive; in M1 `data` is accepted and derives `Eq` and `Debug` built in; **Q4**, accepted).
+- `data struct` is sugar: it auto-derives `Debug, Eq, Hash, Clone` (**[M3]** with derive; in M1 `data` is accepted and derives `Eq` and `Debug` built in).
 
 ### 4.6 Enums
 ```
@@ -358,10 +358,10 @@ Cases are referenced as `Shape.Circle` or, when the expected type is known (patt
 `type UserId = u64` is a transparent alias. For a distinct type use a one-field struct or a refined type (§4.10).
 
 ### 4.8 Type inference
-Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions (**Q5**, accepted).
+Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions.
 
 ### 4.9 Copy vs move
-Copy types: all primitives and refined number types (§4.10), `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). (**Q6**, accepted: no user type is copy; there is no opt-in.)
+Copy types: all primitives and refined number types (§4.10), `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). No user type is copy; there is no opt-in.
 
 ### 4.10 Refined number types [M3]
 `type Percent = u8 in 1..=100` is a distinct, non-generic type (`type R<T> = T in ...` is E0417), copy because its base is (§4.9), whose values are the integers (or floats, for `f32`/`f64` with a `..=` range) of the base type within the comptime range. It is checked at construction, so every value in hand is in range:
@@ -379,7 +379,7 @@ Refinements are contracts the compiler knows: a parameter of type `Percent` acts
 ```
 if x > 0 { a() } else if x < 0 { b() } else { c() }
 if let Circle(r) = shape { print("${r}") }
-while let line = reader.next() { ... }   // binds while the optional is present (Q7)
+while let line = reader.next() { ... }   // binds while the optional is present
 for i in 0..10 { }            // range, exclusive
 for (i, x) in xs.enumerate() { }
 for { name, .. } in users { }      // destructuring pattern
@@ -405,7 +405,7 @@ fn describe(s: &Shape) &str = match s {
 Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and `for`. Refutable patterns need `if let`, `while let`, `match`, or the `let ... else`-style forms in §9 (`let x = opt ?? return`).
 
 ### 5.4 Optional patterns
-In patterns, `null` matches the absent case and a plain binding against `T?` in `if let` binds the present value: `if let v = opt { ... }`. (**Q7**, accepted: there is no `Some`; this is the minimal form.)
+In patterns, `null` matches the absent case and a plain binding against `T?` in `if let` binds the present value: `if let v = opt { ... }`. There is no `Some`.
 
 ---
 
@@ -466,7 +466,7 @@ print(&a.name)       // ✗ E0701 use of moved value `a` (moved on line 2); fix:
 Conditional moves: a value moved on any path is treated as moved after the join (E0701).
 
 ### 7.2 Borrows
-`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)` (**Q8**, decided). Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`). This includes a temporary auto-borrowed as a method receiver: `let it = makeList().iter()` then iterating `it` is E0713, as is `let n = makeUser().name()` when `name` returns `&str`; fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
+`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)`. Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`). This includes a temporary auto-borrowed as a method receiver: `let it = makeList().iter()` then iterating `it` is E0713, as is `let n = makeUser().name()` when `name` returns `&str`; fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
 
 **Where borrows may live.** A borrow type (`&T`, `&mut T`, `[]T`, `&str`, `dyn` borrows, or any type containing one—"borrow-carrying" types such as iterators) may appear only as:
 1. a function parameter type;
@@ -515,7 +515,7 @@ A value is dropped when its owner goes out of scope (reverse declaration order),
 
 ### 7.6 Closures
 A lambda may capture locals. Captures are by **move** for non-copy types unless the lambda is non-escaping.
-- **Non-escaping** lambda: passed directly as an argument to a parameter of function type and not stored (every function-typed parameter is non-escaping unless its type is `escaping fn(...)`; **Q9**, accepted). Non-escaping lambdas may capture borrows and refer to locals by reference.
+- **Non-escaping** lambda: passed directly as an argument to a parameter of function type and not stored (every function-typed parameter is non-escaping unless its type is `escaping fn(...)`). Non-escaping lambdas may capture borrows and refer to locals by reference.
 - **Escaping** lambda: stored in a field, returned, sent, or passed to an `escaping fn` parameter. It must not capture borrows (E0705); non-copy captures are moved in.
 - A non-escaping function value is borrow-carrying (§7.2): it may not be stored inside a value that is returned or stored in a field. Only `escaping fn` values (owning their captures) may be.
 ```
@@ -551,7 +551,7 @@ Values of borrow-carrying types follow the same placement rules: they live in lo
 - The exception covers only the std iterator types themselves: a user type parameter can never be bound to a borrow item type. `fn total<T: Add>(it: Iter<T>) T` called with `xs.iter()` binds `T = &i64`, which is E1302. Use `total(xs.iter().copied())` (owned items) or a non-generic function such as `fn total(it: Iter<&i64>) i64`.
 
 ### 7.8 Arenas and handles
-For graphs, caches, and cyclic structures use `std.arena.Arena<T>`, which owns its elements and hands out generational handles `Id<T>` (copy type: index + generation). `arena.get(id) (&T)?` returns an optional borrow (absent if the slot was freed and reused). There are no `Rc`, `RefCell`, `Arc`, `Send`, or `Sync`.
+For graphs, caches, and cyclic structures use `std.arena.Arena<T>`, which owns its elements and hands out generational handles `Id<T>` (copy type: index + generation). `arena.get(id) (&T)?` returns an optional borrow (absent if the slot was freed and reused). There is no shared ownership or interior mutability; `&T` never permits mutation.
 ```
 struct Node { value: i64, next: Id<Node>? }
 var nodes = Arena<Node>.new()
@@ -561,7 +561,7 @@ if let n = nodes.getMut(a) {       // n: &mut Node
     n.next = b                     // cycle via handles ✓ (b: Id<Node> coerces to Id<Node>?)
 }
 ```
-(**Q10**, accepted: optional-borrow spelling `(&T)?`.)
+An optional borrow is spelled `(&T)?`.
 
 ### 7.9 Allocators
 Each process has an implicit default allocator: a per-process arena (growable, freed when the process ends). All std allocations use it unless an explicit `Allocator` is passed (`List<T>.withAllocator(a)`). `Allocator` is a trait; std provides `PageAllocator`, `FixedBuffer`, `Arena`. Individual drops return memory to the current allocator.
@@ -582,7 +582,7 @@ pub error LoadError {
 Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801).
 
 ### 8.2 Error unions
-`E!T` is "either an error of set `E` or a value of `T`". `!T` (no set) means **inferred** error set and is allowed only on private functions (E0802 on `pub`). Exception: `main` may use `!T` (**Q11**, accepted: the decisions' example has `pub fn main(...) !void`).
+`E!T` is "either an error of set `E` or a value of `T`". `!T` (no set) means **inferred** error set and is allowed only on private functions (E0802 on `pub`). Exception: `main` may use `!T`.
 
 ```
 pub fn load(fs: Fs, path: &str) LoadError!User { ... }   // ✓
@@ -592,10 +592,10 @@ fn helper() !i32 { ... }                                 // ✓ inferred
 Return an error with `return error.NotFound(path: p)` (the set is taken from the expected type) or `return LoadError.PermissionDenied`. Inside a function returning `E!T`, a bare value of `T` is implicitly wrapped as success, and returning (or yielding as the body's value) a value whose type is an error set in `E` is an error return. If `T` is itself an error-set type (`E1!E2`), a value of a set named in `E1` is an error return and a value of `E2` is success; when the sets overlap, write `ok(v)` to force success.
 
 ### 8.3 `try`
-`try e` evaluates `e`; if any error-union-typed call in `e` produces an error, the current function returns that error (coerced into the function's error set, E0803 if not a subset); otherwise the success value is used. `try` covers every error-union-producing call in its operand's postfix chain, so `try load(fs, p).filter(f)` unwraps `load(...)` before calling `.filter` (**Q12**, accepted: Swift-style coverage resolves the decisions' example). `try` is only valid in functions returning an error union (E0804).
+`try e` evaluates `e`; if any error-union-typed call in `e` produces an error, the current function returns that error (coerced into the function's error set, E0803 if not a subset); otherwise the success value is used. `try` covers every error-union-producing call in its operand's postfix chain, so `try load(fs, p).filter(f)` unwraps `load(...)` before calling `.filter`. `try` is only valid in functions returning an error union (E0804).
 
 ### 8.4 Handling errors
-`catch` (**Q13**, decided) handles an error inline, Zig-style:
+`catch` handles an error inline, Zig-style:
 - `e catch fallback`: if `e: E!T`, evaluates to the success value, or to `fallback` (evaluated lazily, only on error) for any error. `fallback` must have type `T` or diverge (`never`): `let n = parse(s) catch 0`, `let f = fs.open(p) catch return error.Missing`.
 - `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
 - A catch must handle the error: produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error meaningfully (log, wrap or rethrow it); `let _ = e` or a bare `e` statement does not count. A handler that discards it is E0806: `catch _ => {}`, `catch {}`, `catch ()`, and any handler on an `E!void` operand that neither diverges nor uses the bound error. Discarding an error union unhandled (`f()` as a statement, `let _ = f()`) is E0807.
@@ -671,8 +671,8 @@ pub fn main(caps: Caps) !void { ... }
 - OS sandbox [M2; before M2 nothing is sandboxed, and native packages, which need it, are also M2]: every program **sandboxes itself**. The runtime of every binary built by `mobius build` (so `./target/app` too, as well as `mobius run` and `mobius test`) applies the OS sandbox in its first constructor, before any other runtime or native-crate code and before `main`, from the capabilities `main` declares (or a test is granted): Landlock and seccomp on Linux, the sandbox profile on macOS. File access follows each `Fs`, including narrowed paths (`fs.subdir("data/")`, `readOnly()`); `Exec` maps to the resolved program paths; `print`/`eprint` and `Stdio` keep stdout, stderr and stdin. `Net`: when `main` is granted no `Net`, the OS sandbox denies all network on every supported platform (Landlock and seccomp on Linux, Seatbelt on macOS). When `Net` is narrowed, Linux also filters ports at the OS layer; host restrictions (`net.only`) are enforced only by the runtime inside `Net`, which resolves the name, pins the resolved address for the connection, treats IP literals as hosts, and re-checks on each redirect (no DNS rebinding). The sandbox always denies writes to `~/.mobius` (trust file included) and the toolchain folders whatever `Fs` grants, and denies `/proc/self/mem`. This is what limits approved native crates, which are safe Rust but can still call Rust's `std::fs`, `std::net`, `std::env` or `std::process` (§16, §22).
 - Failing closed: if the sandbox cannot be applied (old kernel without Landlock, seccomp blocked, unsupported OS), the program refuses to run (E1710). Running unsandboxed (`--no-sandbox` for `mobius run`/`test`, `MOBIUS_NO_SANDBOX=1` for a built binary) or without an available sandbox is allowed only when the trust file permits it for the project (`[project."<path>"] allowOff = true`, `allowNoSandbox = true`), checked by the binary at startup (E1709). A built binary's trust key is its project's resolved path, recorded at build time; at startup the binary checks that its own resolved location is inside that project's `target/`, and otherwise gets no per-project trust. Capabilities remain the primary mechanism.
 - `mobius build`, `mobius check`, `mobius mcp` and the eval harness themselves run sandboxed (read the project, write only `target/`, no network except `mobius deps fetch`).
-- TLS, crypto and randomness are built into std and the runtime, written in pure Rust, with no C compiled or linked by Mobius anywhere, the runtime included (libc and the OS syscall layer are the only exception). Pinned: `rustls` with `default-features = false` and a RustCrypto provider (no `aws-lc-rs`, no `ring`), and no `asm` features on `sha2`, `sha1` or `md-5`; CI runs the E1712 scan (and a `cargo tree` gate) on the runtime and std lockfile too. `core::arch` intrinsics are allowed in the runtime and std (they are not `asm!`; AES-NI and CLMUL keep AES-GCM constant-time); they need `unsafe`, so `#![forbid(unsafe_code)]` native crates never use them. TLS [Later, with `Net`] is reached only through `Net` (`net.tls`, the `std.http` https client); `net.only` checks apply to the TLS host too. `Random` [M2] is the only source of OS entropy for Mobius code (the runtime reads it from the OS); `SeededRng` is a separate type that needs no capability and that no crypto API accepts. Native code gets no OS entropy in practice: stable Rust std has no public RNG, and the `getrandom` crate needs `extern`, banned by E1712. `std.crypto` [M2] is pure computation and needs no capability (§18).
-- `print(s)` / `eprint(s)` are ambient for convenience (**Q14**, accepted); all other I/O goes through `caps.stdio`.
+- TLS, crypto and randomness are built into std and the runtime, written in pure Rust; Mobius compiles or links no non-Rust code anywhere, the runtime included (the only exception is the platform's standard system library — libc / libSystem / the Windows system DLLs — and the OS syscall layer). Pinned: `rustls` with `default-features = false` and a RustCrypto provider (no `aws-lc-rs`, no `ring`), and no `asm` features on `sha2`, `sha1` or `md-5`; CI runs the E1712 scan (and a `cargo tree` gate) on the runtime and std lockfile too. `core::arch` intrinsics are allowed in the runtime and std (they are not `asm!`; AES-NI and CLMUL keep AES-GCM constant-time); they need `unsafe`, so `#![forbid(unsafe_code)]` native crates never use them. TLS [Later, with `Net`] is reached only through `Net` (`net.tls`, the `std.http` https client); `net.only` checks apply to the TLS host too. `Random` [M2] is the only source of OS entropy for Mobius code (the runtime reads it from the OS); `SeededRng` is a separate type that needs no capability and that no crypto API accepts. Native code gets no OS entropy in practice: stable Rust std has no public RNG, and the `getrandom` crate needs `extern`, banned by E1712. `std.crypto` [M2] is pure computation and needs no capability (§18).
+- `print(s)` / `eprint(s)` are ambient for convenience; all other I/O goes through `caps.stdio`.
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
 
 ---
@@ -734,7 +734,7 @@ Deterministic simulation testing (§17): a test can run every process on one see
 
 ### 12.5 Live upgrades [Later]
 A running program can be upgraded to a new build without stopping: each supervisor restarts its children, one at a time per its strategy, running the new build's code.
-- Trigger and delivery: only `mobius upgrade`, run as the same OS user on the same machine, can start an upgrade; it talks to the program over a local socket the runtime creates in `target/` with mode 0600, checks the peer's uid, and has no network form. It hands over a build that `mobius build` produced from the same approved project path (the trust key, §16), never a file path chosen by the program or a remote party. The runtime opens the build once and hashes it: on Linux and FreeBSD it execs that same descriptor (`fexecve`); on macOS and Windows it copies it into a file created with `O_EXCL` (or `CREATE_NEW`) in a fresh runtime-private 0700 directory outside `target/`, with no rename, re-hashes the copy and execs it by path, and the sandbox allows exec only from that directory. The hash `mobius build` records is kept next to the trust file and is a consistency check, not a security control: the boundary is the trust file plus E1714. Authority comes from the trust file, re-read at that moment, plus E1714: that snapshot applies, and an upgrade is refused if the new build's lock hashes or native approvals differ from the running one's (E1714).
+- Trigger and delivery: only `mobius upgrade`, run as the same OS user on the same machine, can start an upgrade; it talks to the program over a local socket the runtime creates in `target/` with mode 0600, checks the peer's uid, and has no network form. It hands over a build that `mobius build` produced from the same approved project path (the trust key, §16), never a file path chosen by the program or a remote party. The runtime opens the build once and hashes it: on Linux and FreeBSD it execs that same descriptor (`fexecve`); on macOS and Windows it copies it into a file created with `O_EXCL` (or `CREATE_NEW`) in a fresh runtime-private 0700 directory outside `target/`, with no rename, re-hashes the copy and execs it by path, and the sandbox allows exec only from that directory. The hash `mobius build` records, kept next to the trust file, is only a consistency check; authority is the trust file, re-read at that moment, plus E1714: an upgrade is refused if the new build's lock hashes or native approvals differ from the running one's.
 - Mapping the code: the new build runs as a fresh OS process started by the runtime, sandboxed from its first constructor like any binary (§10); process state is handed across as messages through `migrate`, so the running sandbox never maps new executable pages.
 - Handles across the upgrade: capability, `Pid` and `Inbox` values in state or queued messages are carried over by the runtime unchanged by identity, and `Pid`s stay valid in the new OS process. `migrate` receives them as opaque values it can only move, never build, inspect, invoke, or pass to a derived `Clone`/`Eq`/`Hash`/`Debug` of `prev.State`, so E0304 is unchanged (they are not capabilities inside `migrate`); a `Pid<M>` may move only into a field of the same type, a capability only into a field of the same kind and still goes through the E1714 check, and a new field of these types is filled from the new build's process arguments instead.
 - State: a process that keeps state across the upgrade defines `pure fn migrate(old: prev.State) State effects(panic)`, typed against the previous build's state type (`prev` names it); a missing `migrate` is E1803 and a panicking one aborts the upgrade, leaving the old build running. A process whose message type changed must provide `migrate` for queued messages too (`pure fn migrateMsg(old: prev.Msg) Msg?`, `null` drops the message) or it is restarted fresh, not upgraded (E1803 if it also keeps state).
@@ -804,18 +804,18 @@ sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }   # a nativ
 
 ## 16. Native code [M2]
 
-Mobius has no `unsafe`, raw pointers, pointer casts or foreign-function declarations. Low-level code lives in two places, both written in Rust (never C):
+Mobius has no `unsafe`, raw pointers, pointer casts or foreign-function declarations. Low-level code lives in two places, both written in Rust:
 1. The **standard library and runtime**, shipped with the toolchain.
-2. **Native packages**: a Mobius package whose `native/` directory is a Rust crate with `#![forbid(unsafe_code)]` at its root (checked by the build; E1704 if missing; this forbids `unsafe` in that crate only, not ambient OS access via Rust's std nor `unsafe` in its dependencies; C is banned separately, below) plus `native.mob`, a declared interface of ordinary safe Mobius signatures without bodies (`pub fn open(fs: Fs, path: &str) DbError!Db`); body-less functions are allowed only there. The build checks that the crate exports exactly these signatures with matching types (E1705). By convention a native function that does I/O takes the matching capability, so callers see the effect; the compiler cannot verify what the Rust code does, which is why the OS sandbox (§10) is on by default.
+2. **Native packages**: a Mobius package whose `native/` directory is a Rust crate with `#![forbid(unsafe_code)]` at its root (checked by the build; E1704 if missing; this forbids `unsafe` in that crate only, not ambient OS access via Rust's std nor `unsafe` in its dependencies; foreign code is banned separately, below) plus `native.mob`, a declared interface of ordinary safe Mobius signatures without bodies (`pub fn open(fs: Fs, path: &str) DbError!Db`); body-less functions are allowed only there. The build checks that the crate exports exactly these signatures with matching types (E1705). By convention a native function that does I/O takes the matching capability, so callers see the effect; the compiler cannot verify what the Rust code does, which is why programs run under the OS sandbox unless the user opts out and the trust file allows it (§10).
 
 Trust:
 - Every native package, and every Rust crate in its dependency tree, must be approved, with a content hash, in a **trust file outside the project** (this includes path and git dependencies of crates): `~/.mobius/trust.toml`, or a CI policy file passed with `--trust FILE` (kept outside the repository: a CI secret, protected variable or separate repo). A repository cannot grant itself trust: `--trust` naming a path inside the project tree is refused (E1708), and a trust file found inside the tree is ignored. The trust file is found from the home directory given by `getpwuid` (never `$HOME`), opened with `O_NOFOLLOW` and checked with `fstat` on the open file; a symlinked `~/.mobius` is rejected. It must be owned by the user, not group- or world-writable, and resolve (after symlinks) outside the project tree even if `$HOME` points into it; otherwise it is ignored with an error (E1711).
 - Entries are keyed by git URL plus commit (`{ git = "...", commit = "3f9c2e1a7b..." }`) or by crates.io name, version and checksum. A changed commit, version or checksum needs a new approval. Any mismatch between lock, resolved graph and trust file fails closed (E1701); the toolchain never rewrites the lock or trust file to make them agree.
 - `mobius check` lists every approved crate that contains `unsafe` (in the crate itself, not counting its dependencies, which are listed separately). Only the Rust standard library's own `unsafe` is trusted by default.
 - Project identity: per-project entries (`allowOff`, `allowSkip`, `limits`) are keyed by the project's canonical on-disk path on that machine (realpath, with the on-disk case on case-insensitive filesystems), resolved once at startup and then used only through the opened directory handle, optionally with the expected git URL as an advisory second check. The resolved path is the only trust key: whoever can write that path is trusted, and a clone elsewhere gets no trust.
-- Native builds are done by `mobius` itself, never by cargo with project configuration: every `.cargo/config.toml` is ignored, rustc flags are fixed, approved crates get no `--cap-lints`, and `#![forbid(unsafe_code)]` is verified on every crate that is not explicitly listed as containing `unsafe`. A source scan of every crate in the tree, run after macro expansion, rejects `include_bytes!`, `include_str!`, `env!`, `option_env!`, `asm!`, `global_asm!`, `#[link]`, `#[link_section]`, `#[export_name]`, `#[no_mangle]`, `extern` blocks and C/C++ source files (E1712). Constructors are thereby impossible: `.init_array` entries need `#[link_section]` (E1712) and the `ctor` crate is a procedural macro (E1702). Banning `env!` rejects many common crates (`env!("CARGO_PKG_VERSION")`) by design. Procedural-macro crates are banned (E1702), so expansion runs only std's built-in macros and `macro_rules!`. rustc and the linker run in a build sandbox: sources read-only, no network, no home directory.
+- Native builds are done by `mobius` itself, never by cargo with project configuration: every `.cargo/config.toml` is ignored, rustc flags are fixed, approved crates get no `--cap-lints`, and `#![forbid(unsafe_code)]` is verified on every crate that is not explicitly listed as containing `unsafe`. A source scan of every crate in the tree, run after macro expansion, rejects `include_bytes!`, `include_str!`, `env!`, `option_env!`, `asm!`, `global_asm!`, `#[link]`, `#[link_section]`, `#[export_name]`, `#[no_mangle]`, `extern` blocks and source files in any compiled or assembled language other than Rust (E1712). Constructors are thereby impossible: `.init_array` entries need `#[link_section]` (E1712) and the `ctor` crate is a procedural macro (E1702). Procedural-macro crates are banned (E1702), so expansion runs only std's built-in macros and `macro_rules!`. rustc and the linker run in a build sandbox: sources read-only, no network, no home directory.
 - An approved native crate is trusted code: these checks narrow what it can do at build time and the OS sandbox at run time, but within the program's grant it can do anything.
-- No C, ever: there is no C header import and no linking of C or C++ libraries. No crate anywhere in a native package's tree may contain `#[link]`, `extern` blocks or C/C++ sources (E1712, no exemption); pure-Rust replacements are the only route. Native packages never need crypto, TLS or `getrandom` crates: std provides TLS (through `Net`), crypto (`std.crypto`) and randomness (through `Random`).
+- No foreign code: no foreign imports or linking; no crate anywhere in a native package's tree may contain `#[link]`, `extern` blocks or source files in any compiled or assembled language other than Rust (E1712, no exemption); pure-Rust replacements are the only route. Native packages never need crypto, TLS or `getrandom` crates: std provides TLS (through `Net`), crypto (`std.crypto`) and randomness (through `Random`).
 
 ```
 # ~/.mobius/trust.toml
@@ -904,13 +904,13 @@ One binary, `mobius`:
 
 Exit codes: 0 success, 1 diagnostics with errors, 2 usage error, 101 program panic. A compiled program exits 0 when `main` returns normally; when `main` returns an error it prints the error's `Debug` form to stderr and exits 1.
 
-Build modes: debug (default) and release; both trap on overflow and check bounds, and there is no fast mode that drops these checks. Code generation (Q15): the compiler's IR lowers to Cranelift IR; release builds use Cranelift's optimiser; linking uses the platform linker. Debug info maps machine code to `.mob` sources.
+Build modes: debug (default) and release; both trap on overflow and check bounds, and there is no fast mode that drops these checks. Code generation: the compiler's IR lowers to Cranelift IR; release builds use Cranelift's optimiser; linking uses the platform linker. Debug info maps machine code to `.mob` sources.
 
 Hot reload [M2]: `mobius run --watch` re-checks on every save and, when the check passes, compiles the changed function bodies with the Cranelift JIT and swaps them into the running debug program at the next safe point (each process's next receive or call into the changed function). The program restarts instead, from a fresh process, when any of these change: a function's signature or effects (then all its callers would need recompiling), a type's layout, a process's message type, `main`, `mobius.toml`, `mobius.lock`, the trust file or any native package; a restart re-runs every build-time check (lock hashes, trust-file approval, E1701–E1712). The reloaded code runs under the same check, OS sandbox and capabilities as the first build; a reload that fails the check is not loaded and the old code keeps running. JIT pages are W^X: written while non-executable, then flipped to execute-only; the sandbox allows that mapping only in a `--watch` debug run, never in `mobius build` output, release builds or `mobius run` without `--watch`. Production upgrades are supervisor-driven (§12.5).
 
 Self-hosting [Later]: a Mobius compiler written in Mobius, compiled by the Rust stage-0 compiler, with its own native backend written in safe Mobius (x86-64 and ARM64), replacing Cranelift once it matches it.
 
-Editions: from 1.0, `edition = "2027"` etc. in `mobius.toml`. Before 1.0 there are no stability promises. Language changes go through a GitHub issue plus design note approved by the owner.
+Editions: from 1.0, `edition = "2027"` etc. in `mobius.toml`. Before 1.0 there are no stability promises.
 
 Performance targets: incremental re-check after a one-function edit in milliseconds; 100k-line debug build < 10 s (checked in CI).
 
@@ -919,7 +919,7 @@ Performance targets: incremental re-check after a one-function edit in milliseco
 ## 20. Diagnostics [M1]
 
 ### 20.1 Codes
-Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` retired (former `unsafe`), `E17xx` native code and policy, `E18xx` toolchain and testing. Codes are never reused: E0710, E1401, E1502, E1601 and E1713 are retired.
+Every diagnostic has a stable code: `E` + 4 digits (errors), `W` + 4 digits (warnings). Ranges: `E00xx` syntax, `E01xx` literals, `E03xx` bindings/functions, `E04xx` types, `E05xx` patterns, `E06xx` methods/traits, `E07xx` ownership/borrows, `E08xx` errors, `E10xx` capabilities, `E13xx` generics, `E14xx` comptime, `E15xx` modules, `E16xx` reserved, `E17xx` native code and policy, `E18xx` toolchain and testing. Codes are never reused: E0710, E1401, E1502, E1601 and E1713 are retired.
 
 Security-relevant codes (this table lists security codes only):
 
@@ -950,7 +950,7 @@ Security-relevant codes (this table lists security codes only):
 | E1709 | sandbox disabled without trust-file approval |
 | E1710 | OS sandbox unavailable and not allowed off by the trust file |
 | E1711 | trust file has wrong owner or permissions, or resolves into the project |
-| E1712 | forbidden construct or C/C++ source in a native crate's tree (§16) |
+| E1712 | forbidden construct or foreign-language source in a native crate's tree (§16) |
 | E1714 | live upgrade build gains a capability, raises caps/limits/sandbox, or its lock hashes or native approvals differ (§12.5) |
 | E1804 | snapshot name outside `[A-Za-z0-9_-]`, or an escaped path component over 255 bytes (§17) |
 
@@ -1067,23 +1067,8 @@ Vulnerabilities are reported as described in `SECURITY.md`.
 
 ## 23. Design questions
 
-The owner accepted the provisional resolutions of Q1–Q7, Q9–Q12 and Q14, and decided Q8, Q13 and Q15 as below.
+Open questions:
 
-| # | Topic | Resolution (accepted unless marked decided) |
+| # | Topic | Status |
 |---|---|---|
-| Q1 | Line continuation | A line also continues if the next line starts with `.`/`?.` (method chains) |
-| Q2 | `str` vs `&str` | `&str` is canonical; `str` in type position is an alias |
-| Q3 | Mutable slices | No `[]mut T`; mutate through `&mut List<T>` / `&mut [N]T` |
-| Q4 | `data struct` before derive | M1 `data` derives `Eq` + `Debug` built in; full derive in M3 |
-| Q5 | Omitted return types | Allowed only on private `= expr` functions |
-| Q6 | Which user types copy | None; only primitives, `&T`, capabilities, `Id<T>`, `Pid<M>`, `Duration`, `Instant`, and arrays/tuples of copy types |
-| Q7 | Optional patterns | `null` pattern + plain binding in `if let`; no `Some` |
-| Q8 | Call-site borrows | **Decided:** explicit `&x`/`&mut x` at call sites (E0712 with fix-it); method receivers implicit |
-| Q9 | Escaping closures | Function-typed parameters are non-escaping unless typed `escaping fn(...)` |
-| Q10 | Optional borrow spelling | `(&T)?` |
-| Q11 | `pub fn main` with `!void` | `main` is exempt from the listed-error-set rule |
-| Q12 | `try` scope in chains | `try` covers every error-union call in its operand chain |
-| Q13 | Handling errors | **Decided:** Zig-style `e catch fallback` / `e catch err => body` (§8.4), plus `match` with `ok(..)` / `error.Case` / `error e` patterns |
-| Q14 | `print` without capability | `print`/`eprint` are ambient; other I/O needs `Stdio` |
-| Q15 | Code generation | **Decided:** Cranelift (Rust) backend, no C in the toolchain (§19); a self-hosted Mobius backend may replace it later |
 | Q16 | TLS trust roots, custom CA and client certificates | **Open:** `rustls-rustcrypto` is experimental and unaudited (pinned to an exact version meanwhile); bundled `webpki-roots` (no extra grant) vs the OS store (needs `Fs`/Keychain access in the sandbox); API for custom CAs and client certs undecided |
