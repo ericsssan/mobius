@@ -130,7 +130,8 @@ literals have no suffix (spec §1.5).",
         explain: "`@json(\"key\")` takes one non-empty string literal, at most once per field, and only on a \
 struct with `@derive(Json)`. JSON keys must be unique after renaming, so one field cannot be written \
 through another field's name. Unknown field attributes are errors, and `@derive(Json)` refuses \
-capability, `Pid` and `Inbox` fields (spec §4.5).",
+capability, `Pid` and `Inbox` fields (spec §4.5). Status: the checker does not emit E0418 yet; \
+the parser accepts field attributes.",
     },
 ];
 
