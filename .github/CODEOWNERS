@@ -1,4 +1,8 @@
-# Changes to the C-backed crate allowlist or the runtime lockfile need owner approval (spec §10).
+# Changes to these paths need owner approval (spec §10). Enforced when branch
+# protection on main requires code-owner review.
 /Cargo.lock @ericsssan
 /runtime-c-allowlist.toml @ericsssan
+/.github/workflows/ @ericsssan
+/crates/mobius-native-check/ @ericsssan
 /.github/CODEOWNERS @ericsssan
+# A future separate std lockfile needs the same line here.
