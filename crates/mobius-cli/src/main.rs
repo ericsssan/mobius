@@ -13,7 +13,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> String {
     format!(
-        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <file> [--json]    report syntax errors (type checking is not implemented yet)\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n\nNot yet implemented: build, run, test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
+        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <file> [--json]    report syntax, name and type errors\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n\nNot yet implemented: build, run, test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
         mobius_syntax::COMPONENT,
         mobius_check::COMPONENT,
         mobius_ir::COMPONENT,

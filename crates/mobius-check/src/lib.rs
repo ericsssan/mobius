@@ -1,8 +1,11 @@
 //! Mobius compiler: `mobius-check`.
 //!
-//! M1 slice 1 checks syntax only: it parses a file and reports lexical and
-//! syntax diagnostics plus the syntactic counts of spec §20.2. Type and
-//! borrow checking come in later slices.
+//! M1 slices 1 and 2: a file is parsed (lexical and syntax diagnostics plus
+//! the counts of spec §20.2); a file without syntax errors then gets name
+//! resolution and type checking for functions, `let`/`var` and
+//! ints/bools/strings (`typeck`). Borrow checking comes in a later slice.
+
+mod typeck;
 
 use mobius_diagnostics::{Counts, Diagnostic};
 use mobius_syntax::{SyntaxKind, SyntaxNode};
@@ -20,9 +23,15 @@ pub struct CheckResult {
 /// Check one source file.
 pub fn check_source(src: &str) -> CheckResult {
     let parse = mobius_syntax::parse(src);
-    let counts = count(&parse.syntax());
+    let root = parse.syntax();
+    let counts = count(&root);
+    let mut diagnostics = parse.diagnostics;
+    if diagnostics.is_empty() && parse.dropped == 0 {
+        diagnostics = typeck::check(&root);
+        diagnostics.sort_by_key(|d| (d.span.start, d.span.end));
+    }
     CheckResult {
-        diagnostics: parse.diagnostics,
+        diagnostics,
         counts,
         dropped: parse.dropped,
     }
@@ -52,13 +61,16 @@ fn count(root: &SyntaxNode) -> Counts {
 }
 
 #[cfg(test)]
+mod typeck_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn counts_sites() {
         let r = check_source(
-            "fn f() !i32 {\n    let a = x!\n    let b = parse(s) catch 0\n    todo()\n    panic(\"no\")\n    a.b()!\n}\n",
+            "fn parse(s: i32) i32 = s\nfn f(x: i32, s: i32) !i32 {\n    let a = x!\n    let b = parse(s) catch 0\n    todo()\n    panic(\"no\")\n    a.b()!\n}\n",
         );
         assert!(r.diagnostics.is_empty());
         assert_eq!(
