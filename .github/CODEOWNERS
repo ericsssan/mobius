@@ -1,0 +1,4 @@
+# Changes to the C-backed crate allowlist or the runtime lockfile need owner approval (spec §10).
+/Cargo.lock @ericsssan
+/runtime-c-allowlist.toml @ericsssan
+/.github/CODEOWNERS @ericsssan
