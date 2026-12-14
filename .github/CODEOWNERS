@@ -2,7 +2,8 @@
 # protection on main requires code-owner review.
 /Cargo.lock @ericsssan
 /Cargo.toml @ericsssan
-/crates/*/Cargo.toml @ericsssan
+**/Cargo.toml @ericsssan
+/.cargo/ @ericsssan
 # Planned; created with the M2 TLS work.
 /runtime-c-allowlist.toml @ericsssan
 /.github/workflows/ @ericsssan
