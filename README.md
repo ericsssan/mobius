@@ -45,6 +45,8 @@ fn area(s: Shape) f64 = match s {
 
 ## Building
 
+The Mobius runtime ships prebuilt with the `mobius` toolchain. Compiling and running Mobius code needs no C compiler, and Mobius code never passes through one (native packages need the Rust toolchain, not C). Linking programs still needs a system linker: on Linux it is typically reached through the `cc` driver, and on macOS it comes from the Xcode command line tools. A C compiler is needed only to build Mobius itself, because the runtime uses `aws-lc-rs`.
+
 ```
 cargo build
 cargo run -- --version
