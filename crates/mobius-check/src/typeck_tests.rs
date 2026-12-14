@@ -149,9 +149,37 @@ fn e0101_literal_out_of_range() {
     assert_eq!(codes("fn f() {\n    let a: u8 = 256\n}\n"), ["E0101"]);
     assert_eq!(codes("fn f() {\n    let a: i8 = -129\n}\n"), ["E0101"]);
     assert_eq!(codes("fn f() {\n    let a: u8 = -1\n}\n"), ["E0101"]);
+    // An untyped literal defaults to `int` (i64).
+    assert_eq!(
+        codes("fn f() {\n    let a = 9223372036854775808\n}\n"),
+        ["E0101"]
+    );
+    assert!(codes("fn f() {\n    let a = -9223372036854775808\n}\n").is_empty());
+    // Above u128's maximum is out of range in every context.
+    assert_eq!(
+        codes("fn g(x: i32) {}\nfn f() {\n    g(340282366920938463463374607431768211456)\n}\n"),
+        ["E0101"]
+    );
 }
 
 #[test]
 fn syntax_errors_skip_type_checking() {
     assert_eq!(codes("fn f() {\n    let x = 1;\n    x = y\n}\n"), ["E0006"]);
+}
+
+#[test]
+fn e0401_body_without_value() {
+    assert_eq!(codes("fn f() i32 {\n    let x = 1\n}\n"), ["E0401"]);
+    assert_eq!(codes("fn f() i32 {\n}\n"), ["E0401"]);
+    assert_eq!(
+        codes("fn f(a: bool) i32 {\n    while a { }\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn f(a: bool) i32 {\n    if a { return 1 }\n}\n"),
+        ["E0401"]
+    );
+    assert!(codes("fn g() i32 {\n    return 1\n}\n").is_empty());
+    assert!(codes("fn g() {\n    let x = 1\n}\n").is_empty());
+    assert!(codes("fn g() i32 {\n    panic(\"no\")\n}\n").is_empty());
 }

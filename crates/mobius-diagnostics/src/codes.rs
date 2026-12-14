@@ -134,8 +134,8 @@ declared `var x: T`.",
     CodeInfo {
         code: "E0302",
         title: "name defined more than once",
-        explain: "There is no function overloading: a module has one item per name (spec §3). Rename \
-one of the definitions.",
+        explain: "No function overloading: one name per scope (spec §3). Rename one of the \
+definitions.",
     },
     CodeInfo {
         code: "E0308",

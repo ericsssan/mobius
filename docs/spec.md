@@ -300,6 +300,7 @@ pure fn half(x: i32) i32 = x / 2       // ✗ E0306 `/` may panic: declare effec
 - Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) T?`.
 - Shifts: the shift amount has the left operand's type; an amount that is negative or ≥ bit width traps. `>>` on signed integers is arithmetic (sign-extending), on unsigned it is logical.
 - Comparisons require identical types.
+- Unary `-` on an unsigned type is E0401.
 
 ```
 let a: i32 = 5
@@ -964,8 +965,8 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0304 | `pure fn` takes, captures or builds a capability or process handle (§3.1) | remove `pure` |
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
-| E0308 | unknown name (§3) | the closest name in scope |
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, or effectful impl of a `pure` trait method (§3.1) | remove the effect |
+| E0308 | unknown name (§3) | the closest name in scope |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
 | E0417 | generic refined type (§4.10) | use a concrete base type |

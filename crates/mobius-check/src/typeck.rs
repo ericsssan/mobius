@@ -401,8 +401,25 @@ impl Checker {
         self.scopes.push(scope);
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block(&body);
-            if let Some(tail) = tail {
-                self.expect(sig.ret, ty, &tail);
+            match tail {
+                Some(tail) => self.expect(sig.ret, ty, &tail),
+                None if ty != Ty::Never && !fits(sig.ret, Ty::Void) => {
+                    let at = body
+                        .last_token()
+                        .filter(|t| t.kind() == K::R_BRACE)
+                        .map_or_else(|| span(&body), |t| tspan(&t));
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0401",
+                            format!("mismatched types: expected {}, found void", sig.ret.name()),
+                            at,
+                        )
+                        .with_note(
+                            "the body ends without a value; end it with an expression or `return`",
+                        ),
+                    );
+                }
+                None => {}
             }
         } else if let Some(body) = child(f, K::FN_BODY) {
             if let Some(e) = body.children().find(|c| is_expr(c.kind())) {
@@ -475,7 +492,13 @@ impl Checker {
                 d
             }
             (Some(d), None) => d,
-            (None, _) => found.defaulted(),
+            (None, Some(e)) => {
+                if found == Ty::IntLit {
+                    self.literal_range(Int::I64, e);
+                }
+                found.defaulted()
+            }
+            (None, None) => found.defaulted(),
         };
         let mutable = s.kind() == K::VAR_STMT;
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
