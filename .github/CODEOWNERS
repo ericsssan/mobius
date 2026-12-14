@@ -7,6 +7,7 @@
 # Planned; created with the M2 TLS work.
 /runtime-c-allowlist.toml @ericsssan
 /.github/workflows/ @ericsssan
+# Planned E1712 scanner.
 /crates/mobius-native-check/ @ericsssan
 /.github/CODEOWNERS @ericsssan
 # A future separate std lockfile needs the same line here.
