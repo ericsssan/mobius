@@ -45,6 +45,8 @@ fn area(s: Shape) f64 = match s {
 
 ## Building
 
+The Mobius runtime ships prebuilt, so compiling Mobius code needs no C compiler and your code never passes through one. Building Mobius itself does need a C compiler (and the Rust toolchain), because the runtime uses `aws-lc-rs`.
+
 ```
 cargo build
 cargo run -- --version
