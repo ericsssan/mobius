@@ -245,7 +245,7 @@ let first = loop {
 - Function parameters are immutable bindings unless declared `var x: T` (the callee then owns a mutable copy/moved value).
 - Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones; parameters with defaults may be omitted. Defaults are evaluated at each call. Passing more arguments than parameters, or fewer than the parameters without defaults, is E0309.
 - No function overloading: one name per scope (E0302).
-- Every name must resolve to a local binding, a parameter, an item, an import or a built-in; an unknown name or type name is E0308 (the fix suggests a close name in scope).
+- Every name must resolve to a local binding, a parameter, an item, an import, a generic parameter or a built-in; an unknown name or type name is E0308 (the fix suggests a close name in scope).
 - Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`. There is no implicit `it` parameter and no trailing-lambda call syntax.
 - Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6.
 - A block-bodied function without a return type returns `void` (`fn log(s: &str) { ... }`).
@@ -996,7 +996,7 @@ Syntax and literal codes (§1–§2):
 | E0011 | unclosed delimiter | |
 | E0012 | invalid character, or a file that is not valid UTF-8 | |
 | E0013 | expression, type or pattern nested more than 128 levels deep | |
-| E0101 | integer literal out of range for its type (without a type: above u128's maximum) (§1.5) | |
+| E0101 | integer literal out of range for its type (untyped literals are `int`, i64; any literal above u128's maximum) (§1.5) | |
 | E0102 | unterminated string or character literal (§1.5) | |
 | E0103 | invalid escape sequence (§1.5) | |
 | E0104 | empty or multi-character character literal (§1.5) | |
