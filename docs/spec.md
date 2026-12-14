@@ -245,6 +245,7 @@ let first = loop {
 - Function parameters are immutable bindings unless declared `var x: T` (the callee then owns a mutable copy/moved value).
 - Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones; parameters with defaults may be omitted. Defaults are evaluated at each call.
 - No function overloading: one name per scope (E0302).
+- Every name must resolve to a local binding, a parameter, an item, an import or a built-in; an unknown name is E0308 (the fix suggests a close name in scope).
 - Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`. There is no implicit `it` parameter and no trailing-lambda call syntax.
 - Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6.
 - A block-bodied function without a return type returns `void` (`fn log(s: &str) { ... }`).
@@ -963,6 +964,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0304 | `pure fn` takes, captures or builds a capability or process handle (§3.1) | remove `pure` |
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
+| E0308 | unknown name (§3) | the closest name in scope |
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, or effectful impl of a `pure` trait method (§3.1) | remove the effect |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |

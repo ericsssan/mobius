@@ -125,6 +125,35 @@ Use a string literal for text (spec §1.5).",
 literals have no suffix (spec §1.5).",
     },
     CodeInfo {
+        code: "E0301",
+        title: "assignment to an immutable binding",
+        explain: "`let` binds immutably; re-assigning it (with `=` or a compound `+=`) is rejected. \
+Declare the binding with `var` to make it mutable (spec §3). Parameters are immutable unless \
+declared `var x: T`.",
+    },
+    CodeInfo {
+        code: "E0302",
+        title: "name defined more than once",
+        explain: "There is no function overloading: a module has one item per name (spec §3). Rename \
+one of the definitions.",
+    },
+    CodeInfo {
+        code: "E0308",
+        title: "unknown name",
+        explain: "The name is not a local binding, a parameter, an item of this file, an import or a \
+built-in. Check the spelling (the fix suggests a close name in scope), declare it with `let`/`var` \
+before its use, or import it (spec §3, §15).",
+    },
+    CodeInfo {
+        code: "E0401",
+        title: "mismatched types",
+        explain: "A value's type differs from the type required here. There are no implicit \
+conversions, not even widening: convert integers with `x as T` (spec §4.2). Operands of arithmetic \
+and comparisons must have identical types; `!`, `&&`, `||` and `if` conditions need `bool`; `+` is \
+not defined on strings (use a template, spec §4.3). String literals are `&str`; templates are \
+`String`.",
+    },
+    CodeInfo {
         code: "E0418",
         title: "invalid JSON field mapping",
         explain: "`@json(\"key\")` takes one non-empty string literal, at most once per field, and only on a \

@@ -339,3 +339,10 @@ fn json_positions_with_lone_cr() {
         "{json}"
     );
 }
+
+#[test]
+fn type_errors_json() {
+    let out = mobius(&snapshots(), &["check", "--json", "types.mob"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_snapshot("types.json", &String::from_utf8(out.stdout).unwrap());
+}
