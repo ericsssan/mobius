@@ -183,3 +183,40 @@ fn e0401_body_without_value() {
     assert!(codes("fn g() {\n    let x = 1\n}\n").is_empty());
     assert!(codes("fn g() i32 {\n    panic(\"no\")\n}\n").is_empty());
 }
+
+#[test]
+fn e0308_unknown_type_name() {
+    assert_eq!(codes("fn f() {\n    let x: Foo = \"s\"\n}\n"), ["E0308"]);
+    let src = "fn g(x: Strng) {}\n";
+    assert_eq!(codes(src), ["E0308"]);
+    assert_eq!(fixed(src), "fn g(x: String) {}\n");
+    assert_eq!(codes("fn g() Foo? = null\n"), ["E0308"]);
+    let ok = "struct User { age: i32 }\nfn g<T>(u: &User, t: T, fs: Fs, xs: List<i32>) User = u\n";
+    assert!(codes(ok).is_empty(), "{:?}", codes(ok));
+}
+
+#[test]
+fn e0309_argument_count() {
+    let defs = "fn f(a: i32, b: i32) {}\nfn h(a: i32, b: i32 = 2) {}\n";
+    let call = |c: &str| codes(&format!("{defs}fn m() {{\n    {c}\n}}\n"));
+    assert_eq!(call("f(1, 2, 3)"), ["E0309"]);
+    assert_eq!(call("f()"), ["E0309"]);
+    assert_eq!(call("f(\"s\", 2, 3)"), ["E0309", "E0401"]);
+    assert_eq!(call("f(\"s\")"), ["E0309", "E0401"]);
+    assert!(call("h(1)").is_empty());
+    assert_eq!(call("h()"), ["E0309"]);
+    assert!(call("h(1, b: 3)").is_empty());
+    assert_eq!(call("h(true, b: 3)"), ["E0401"]);
+    let r = check_source(&format!("{defs}fn m() {{\n    h(1, 2, 3)\n}}\n"));
+    assert_eq!(
+        r.diagnostics[0].message,
+        "`h` takes 1 to 2 arguments, found 3"
+    );
+}
+
+#[test]
+fn fn_value_is_not_a_primitive() {
+    assert_eq!(codes("fn g() i32 = 1\nfn f() bool = g\n"), ["E0401"]);
+    assert_eq!(codes("fn g() i32 = 1\nfn f() i32 = g + 1\n"), ["E0401"]);
+    assert!(codes("fn g() i32 = 1\nfn f() {\n    let h = g\n}\n").is_empty());
+}

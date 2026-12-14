@@ -140,9 +140,15 @@ definitions.",
     CodeInfo {
         code: "E0308",
         title: "unknown name",
-        explain: "The name is not a local binding, a parameter, an item of this file, an import or a \
-built-in. Check the spelling (the fix suggests a close name in scope), declare it with `let`/`var` \
+        explain: "The name, or type name, is not a local binding, a parameter, an item of this file, \
+an import, a generic parameter or a built-in. Check the spelling (the fix suggests a close name in scope), declare it with `let`/`var` \
 before its use, or import it (spec §3, §15).",
+    },
+    CodeInfo {
+        code: "E0309",
+        title: "wrong number of arguments",
+        explain: "A call passes more arguments than the function has parameters, or fewer than \
+its parameters without a default value (spec §3). The message gives the expected count.",
     },
     CodeInfo {
         code: "E0401",

@@ -80,6 +80,9 @@ pub enum Ty {
     String,
     Void,
     Never,
+    /// A named function used as a value. Opaque in this slice: it matches
+    /// only another function value.
+    Fn,
     /// Outside the typed subset; compatible with everything.
     Unknown,
 }
@@ -94,6 +97,7 @@ impl Ty {
             Ty::String => "String",
             Ty::Void => "void",
             Ty::Never => "never",
+            Ty::Fn => "a function",
             Ty::Unknown => "_",
         }
     }
@@ -153,6 +157,28 @@ fn prim(name: &str) -> Option<Ty> {
         "void" => Ty::Void,
         "never" => Ty::Never,
         _ => return None,
+    })
+}
+
+const PRIM_NAMES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "int", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+    "f32", "f64", "bool", "char", "void", "never", "String", "str",
+];
+
+/// Std types usable without an import (spec §4.9, §10, §18). Typed by later
+/// slices; until then they are opaque.
+const STD_TYPES: &[&str] = &[
+    "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net",
+    "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set",
+];
+
+fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
+    n.ancestors().any(|a| {
+        child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
+            g.descendants_with_tokens()
+                .filter_map(|e| e.into_token())
+                .any(|t| t.kind() == K::IDENT && t.text() == name)
+        })
     })
 }
 
@@ -254,6 +280,8 @@ fn lower_type(n: &SyntaxNode) -> Ty {
 
 struct FnSig {
     params: Vec<Ty>,
+    /// Parameters without a default value.
+    required: usize,
     ret: Ty,
 }
 
@@ -283,6 +311,7 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         ret: Ty::Unknown,
     };
     c.collect(root);
+    c.type_names(root);
     for item in root.children() {
         c.item(&item);
     }
@@ -330,10 +359,76 @@ impl Checker {
         }
     }
 
+    /// E0308 for a single-segment type name that is not a primitive, an item,
+    /// an import, a generic parameter in scope or a std prelude type. Paths
+    /// with generic arguments or several segments, and types inside generic
+    /// arguments, are left to the generics and modules slices.
+    fn type_names(&mut self, root: &SyntaxNode) {
+        for t in root.descendants().filter(|n| n.kind() == K::PATH_TYPE) {
+            let owner = t.ancestors().skip(1).find(|a| !is_type(a.kind()));
+            if !owner.is_some_and(|o| {
+                matches!(
+                    o.kind(),
+                    K::PARAM | K::RET_TYPE | K::LET_STMT | K::VAR_STMT | K::CAST_EXPR | K::FIELD
+                )
+            }) {
+                continue;
+            }
+            let Some(path) = child(&t, K::PATH) else {
+                continue;
+            };
+            if child(&t, K::GENERIC_ARGS).is_some() || child(&path, K::GENERIC_ARGS).is_some() {
+                continue;
+            }
+            let Some(tok) = single_ident(&path) else {
+                continue;
+            };
+            let name = tok.text();
+            if prim(name).is_some()
+                || self.items.contains_key(name)
+                || STD_TYPES.contains(&name)
+                || generic_in_scope(&t, name)
+            {
+                continue;
+            }
+            let mut d = Diagnostic::error(
+                "E0308",
+                format!("cannot find type `{name}` in this scope"),
+                tspan(&tok),
+            );
+            let len = name.chars().count();
+            let limit = if len < 4 { 1 } else { (len / 3).max(2) };
+            let best = PRIM_NAMES
+                .iter()
+                .copied()
+                .chain(STD_TYPES.iter().copied())
+                .chain(self.items.keys().map(String::as_str))
+                .map(|c| (edit_distance(name, c), c))
+                .filter(|&(d, _)| d <= limit)
+                .min()
+                .map(|(_, c)| c.to_string());
+            if let Some(best) = best {
+                d = d.with_fix(
+                    format!("did you mean `{best}`?"),
+                    Applicability::MaybeIncorrect,
+                    vec![Edit {
+                        span: tspan(&tok),
+                        replacement: best,
+                    }],
+                );
+            }
+            self.diags.push(d);
+        }
+    }
+
     fn signature(&self, f: &SyntaxNode) -> FnSig {
         let mut params = Vec::new();
+        let mut required = 0;
         if let Some(list) = child(f, K::PARAM_LIST) {
             for p in list.children() {
+                if first_token(&p, K::EQ).is_none() {
+                    required += 1;
+                }
                 match p.kind() {
                     K::PARAM => params.push(
                         p.children()
@@ -354,7 +449,11 @@ impl Checker {
             None if child(f, K::BLOCK).is_some() => Ty::Void,
             None => Ty::Unknown,
         };
-        FnSig { params, ret }
+        FnSig {
+            params,
+            required,
+            ret,
+        }
     }
 
     fn item(&mut self, item: &SyntaxNode) {
@@ -817,6 +916,9 @@ impl Checker {
         if let Some(l) = self.lookup(name) {
             return if simple { l.ty } else { Ty::Unknown };
         }
+        if simple && self.fns.contains_key(name) {
+            return Ty::Fn;
+        }
         if self.items.contains_key(name)
             || BUILTIN_FNS.contains(&name)
             || prim(name).is_some()
@@ -1006,7 +1108,7 @@ impl Checker {
             .as_deref()
             .filter(|_| !local_shadows)
             .and_then(|n| self.fns.get(n))
-            .map(|s| (s.params.clone(), s.ret));
+            .map(|s| (s.params.clone(), s.required, s.ret));
         let named = args.iter().any(|a| first_token(a, K::COLON).is_some());
         let mut arg_tys = Vec::new();
         for a in &args {
@@ -1022,20 +1124,49 @@ impl Checker {
                 return Ty::Never;
             }
         }
-        let Some((params, ret)) = sig else {
+        let Some((params, required, ret)) = sig else {
             return Ty::Unknown;
         };
-        // Named and default arguments come with a later slice; only plain
-        // positional calls with the full count are checked here.
-        if !named && params.len() == arg_tys.len() {
-            for (p, a) in params.iter().zip(arg_tys) {
-                if let Some((t, v)) = a {
-                    self.expect(*p, t, &v);
-                }
+        let found = arg_tys.len();
+        // Named arguments (slice 8) may fill parameters in any order, so the
+        // count is checked only for plain positional calls.
+        if !named && (found < required || found > params.len()) {
+            let n = if required == params.len() {
+                plural(required)
+            } else {
+                format!("{required} to {}", plural(params.len()))
+            };
+            let name = name.unwrap_or_default();
+            self.diags.push(Diagnostic::error(
+                "E0309",
+                format!("`{name}` takes {n}, found {found}"),
+                child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l)),
+            ));
+        }
+        // Positional arguments precede named ones (§3), so the leading
+        // positional arguments line up with the leading parameters.
+        for (p, a) in params.iter().zip(arg_tys) {
+            match a {
+                Some((t, v)) if !named_arg(&v) => self.expect(*p, t, &v),
+                _ => break,
             }
         }
         ret
     }
+}
+
+fn plural(n: usize) -> String {
+    if n == 1 {
+        "1 argument".into()
+    } else {
+        format!("{n} arguments")
+    }
+}
+
+/// Whether an argument expression belongs to a named argument `name: value`.
+fn named_arg(v: &SyntaxNode) -> bool {
+    v.parent()
+        .is_some_and(|a| first_token(&a, K::COLON).is_some())
 }
 
 fn single_ident(e: &SyntaxNode) -> Option<SyntaxToken> {

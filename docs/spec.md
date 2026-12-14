@@ -243,9 +243,9 @@ let first = loop {
 - `let` binds immutably; `var` binds mutably. Re-assigning a `let` is E0301. Shadowing with a new `let` in an inner or same block is allowed.
 - Every binding must be initialized at declaration.
 - Function parameters are immutable bindings unless declared `var x: T` (the callee then owns a mutable copy/moved value).
-- Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones; parameters with defaults may be omitted. Defaults are evaluated at each call.
+- Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones; parameters with defaults may be omitted. Defaults are evaluated at each call. Passing more arguments than parameters, or fewer than the parameters without defaults, is E0309.
 - No function overloading: one name per scope (E0302).
-- Every name must resolve to a local binding, a parameter, an item, an import or a built-in; an unknown name is E0308 (the fix suggests a close name in scope).
+- Every name must resolve to a local binding, a parameter, an item, an import or a built-in; an unknown name or type name is E0308 (the fix suggests a close name in scope).
 - Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`. There is no implicit `it` parameter and no trailing-lambda call syntax.
 - Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6.
 - A block-bodied function without a return type returns `void` (`fn log(s: &str) { ... }`).
@@ -966,7 +966,8 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, or effectful impl of a `pure` trait method (§3.1) | remove the effect |
-| E0308 | unknown name (§3) | the closest name in scope |
+| E0308 | unknown name or type name (§3) | the closest name in scope |
+| E0309 | wrong number of arguments (§3) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
 | E0417 | generic refined type (§4.10) | use a concrete base type |
@@ -1040,6 +1041,7 @@ Syntax and literal codes (§1–§2):
 - At most 100 diagnostics are listed per file; `truncated` counts the rest, which `summary` still includes.
 - Text is JSON-escaped, and so are control, bidirectional and zero-width characters (`\u` escapes).
 - `counts` reports panic sites (`panic`, `!` unwraps, `todo`/`unimplemented`), `catch` sites and native-package calls in the checked package, so a harness can block changes that increase them.
+- Name resolution and type checking run only on a file that parses without errors, so a syntax error hides type errors until it is fixed.
 - Without `--json`, the same diagnostics are rendered for humans (ariadne/codespan style).
 
 ---
