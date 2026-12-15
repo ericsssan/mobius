@@ -339,7 +339,7 @@ let { name, .. } = older                  // moves `name` out; `older` is partia
 let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: no `..`
 ```
 A value literal of type `T` coerces to `T?` wherever `T?` is expected (`email: null` above, `next: a` in §7.8); this is the only implicit coercion besides `never`.
-- A literal gives each field at most once (E0310) and every field without a default unless a `...old` spread supplies the rest (E0404); a field name the struct does not declare, in a literal or in `x.f`, is E0308 (the fix suggests a close field name). Assigning to a field (`u.age = 41`) requires the binding that owns the struct to be `var` (E0301).
+- A literal gives each field at most once (E0310) and every field without a default unless a `...old` spread supplies the rest (E0404); a struct declares each field name once (E0302); a field name the struct does not declare, in a literal or in `x.f`, is E0308 (the fix suggests a close field name). Assigning to a field (`u.age = 41`) requires the binding that owns the struct to be `var` (E0301).
 - Fields are private to the module unless `pub`.
 - `@json("name")` before a struct field sets its JSON key for `@derive(Json)` (§18 `std.json`), so outside names that are keywords still map: `@json("type") kind: String`. Other derives ignore it; on a field whose type has its own derive, `@json` sets only the key under which the outer struct writes that field, and the field's value is encoded by its own type's derive. Keys are compared as exact decoded strings: case-sensitive, after JSON unescaping, with no Unicode normalisation; this applies both to uniqueness and to matching input keys when decoding. Rules, each violation E0418 (**[Later]**: the checker does not emit E0418 yet):
   - the argument is exactly one non-empty string literal (no template, no comptime expression); `@json` appears at most once per field;
@@ -968,8 +968,11 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, or effectful impl of a `pure` trait method (§3.1) | remove the effect |
 | E0308 | unknown name or type name (§3) | the closest name in scope |
+| E0303 | positional argument after a named argument (§3) | |
 | E0309 | wrong number of arguments (§3) | |
+| E0310 | argument or struct field given more than once (§3, §4.5) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
+| E0404 | struct literal missing a field without a default (§4.5) | add the field or a `...old` spread |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
 | E0417 | generic refined type (§4.10) | use a concrete base type |
 | E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |

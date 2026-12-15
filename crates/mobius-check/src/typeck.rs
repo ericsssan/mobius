@@ -438,9 +438,10 @@ impl Checker {
             seen.insert(text.clone(), tspan(&name));
             let tnode = f.children().find(|c| is_type(c.kind()));
             if let Some(t) = &tnode {
-                let borrow = std::iter::once(t.clone())
-                    .chain(t.descendants())
-                    .find(|d| matches!(d.kind(), K::REF_TYPE | K::SLICE_TYPE));
+                let borrow = std::iter::once(t.clone()).chain(t.descendants()).find(|d| {
+                    matches!(d.kind(), K::REF_TYPE | K::SLICE_TYPE)
+                        || (d.kind() == K::PATH_TYPE && d.text().to_string().trim() == "str")
+                });
                 if let Some(b) = borrow {
                     self.diags.push(
                         Diagnostic::error(
@@ -800,7 +801,7 @@ impl Checker {
         // it owns the struct (§3, §4.5). Through a borrow the binding's type
         // is not a struct here, and borrows are a later slice.
         let mut root = target.clone();
-        while root.kind() == K::FIELD_EXPR {
+        while matches!(root.kind(), K::FIELD_EXPR | K::PAREN_EXPR) {
             match root.children().find(|c| is_expr(c.kind())) {
                 Some(r) => root = r,
                 None => break,

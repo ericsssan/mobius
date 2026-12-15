@@ -301,6 +301,9 @@ fn e0301_field_assign_on_let() {
         format!("{USER}fn f(n: String) {{\n    let u = User {{ name: n }}\n    u.age = 2\n}}\n");
     assert_eq!(codes(&src), ["E0301"]);
     assert!(codes(&fixed(&src)).is_empty());
+    let paren =
+        format!("{USER}fn f(n: String) {{\n    let u = User {{ name: n }}\n    (u).age = 41\n}}\n");
+    assert_eq!(codes(&paren), ["E0301"]);
     let param = format!("{USER}fn f(u: User) {{\n    u.age = 2\n}}\n");
     assert_eq!(codes(&param), ["E0301"]);
     let var_param = format!("{USER}fn f(var u: User) {{\n    u.age = 2\n}}\n");
@@ -318,6 +321,7 @@ fn e0703_borrow_field() {
         codes("struct S {\n    name: &str\n    xs: []i32\n}\n"),
         ["E0703", "E0703"]
     );
+    assert_eq!(codes("struct S {\n    name: str\n}\n"), ["E0703"]);
 }
 
 const GREET: &str =
