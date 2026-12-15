@@ -316,6 +316,8 @@ struct StructDef {
 /// A single case (variant) of an enum.
 struct EnumCase {
     name: String,
+    /// Span of the case name token (for error reporting).
+    name_span: Span,
     /// Payload field types (empty for unit cases like `Empty`).
     payload: Vec<Ty>,
 }
@@ -542,7 +544,7 @@ impl Checker {
                         .collect()
                 });
 
-            cases.push(EnumCase { name: text, payload });
+            cases.push(EnumCase { name: text, name_span: tspan(&name_tok), payload });
         }
         self.enums[id as usize].cases = cases;
     }
@@ -1525,19 +1527,20 @@ impl Checker {
             return Ty::Unknown;
         };
 
-        let enum_def = &self.enums[id as usize];
+        let _enum_id = id;
         // Collect all match arms.
         let Some(case_list) = child(e, K::CASE_LIST) else {
             return Ty::Unknown;
         };
 
         // For each arm, check that its pattern is compatible with the enum.
-        for arm in case_list.children().filter(|c| c.kind() == K::MATCH_ARM) {
-            self.check_arm_pattern(&arm, id);
+        let arms: Vec<SyntaxNode> = case_list.children().filter(|c| c.kind() == K::MATCH_ARM).collect();
+        for arm in &arms {
+            self.check_arm_pattern(arm, id);
         }
 
         // ── Exhaustiveness checking ────────────────────────────────────────
-        let all_cases: Vec<&EnumCase> = enum_def.cases.iter().collect();
+        let all_cases: Vec<&EnumCase> = self.enums[id as usize].cases.iter().collect();
         // Track which case indices are covered by at least one arm.
         let mut covered: Vec<bool> = vec![false; all_cases.len()];
 
@@ -1547,13 +1550,13 @@ impl Checker {
             }) else {
                 continue;
             };
-            self.cases_covered_by_pattern(pat, id, &all_cases, &mut covered);
+            self.cases_covered_by_pattern(&pat, id, &all_cases, &mut covered);
         }
 
         // Emit E0502 for each uncovered case.
         for (idx, &case) in all_cases.iter().enumerate() {
             if !covered[idx] {
-                let span = tspan(&case.name_span);
+                let span = case.name_span.clone();
                 self.diags.push(
                     Diagnostic::error("E0502", format!("missing case `{}` in match expression", case.name), span)
                 );
@@ -1595,7 +1598,7 @@ impl Checker {
             K::OR_PAT => {
                 for child in pat.children() {
                     if child.kind() != K::PIPE {
-                        self.cases_covered_by_pattern(child, enum_id, all_cases, covered);
+                        self.cases_covered_by_pattern(&child, enum_id, all_cases, covered);
                     }
                 }
             }
@@ -1662,15 +1665,17 @@ impl Checker {
             };
 
             // If the pattern has payload fields, check they match.
-            if let Some(pat_field_list) = child(&pat, K::FIELD_LIST) {
-                let pat_fields: Vec<_> = pat_field_list.children().filter(|c| c.kind() == K::FIELD).collect();
-                if pat_fields.len() != matching_case.payload.len() {
-                    let Some(tok) = first_token(&pat, K::IDENT) else { return; };
-                    let span = tspan(&tok);
-                    self.diags.push(
-                        Diagnostic::error("E0501", format!("case `{}` expects {} payload field(s), found {}", case_name, matching_case.payload.len(), pat_fields.len()), span)
-                    );
-                }
+            // Case patterns store their payload as direct pattern children inside parentheses,
+            // not wrapped in a FIELD_LIST (the grammar uses pattern_list for this).
+            let pat_fields: Vec<SyntaxNode> = pat.children().filter(|c| {
+                matches!(c.kind(), K::IDENT_PAT | K::WILDCARD_PAT | K::REST_PAT)
+            }).collect();
+            if pat_fields.len() != matching_case.payload.len() {
+                let Some(tok) = first_token(&pat, K::IDENT) else { return; };
+                let span = tspan(&tok);
+                self.diags.push(
+                    Diagnostic::error("E0501", format!("case `{}` expects {} payload field(s), found {}", case_name, matching_case.payload.len(), pat_fields.len()), span)
+                );
             } else if !matching_case.payload.is_empty() {
                 // Case has payload but pattern doesn't destructure it.
                 // This is allowed (e.g., `Empty` on an enum with payload cases).
