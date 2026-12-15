@@ -1525,7 +1525,7 @@ impl Checker {
             return Ty::Unknown;
         };
 
-        let _enum_def = &self.enums[id as usize];
+        let enum_def = &self.enums[id as usize];
         // Collect all match arms.
         let Some(case_list) = child(e, K::CASE_LIST) else {
             return Ty::Unknown;
@@ -1534,6 +1534,30 @@ impl Checker {
         // For each arm, check that its pattern is compatible with the enum.
         for arm in case_list.children().filter(|c| c.kind() == K::MATCH_ARM) {
             self.check_arm_pattern(&arm, id);
+        }
+
+        // ── Exhaustiveness checking ────────────────────────────────────────
+        let all_cases: Vec<&EnumCase> = enum_def.cases.iter().collect();
+        // Track which case indices are covered by at least one arm.
+        let mut covered: Vec<bool> = vec![false; all_cases.len()];
+
+        for arm in case_list.children().filter(|c| c.kind() == K::MATCH_ARM) {
+            let Some(pat) = arm.children().find(|c| {
+                !is_expr(c.kind()) && c.kind() != K::MATCH_GUARD
+            }) else {
+                continue;
+            };
+            self.cases_covered_by_pattern(pat, id, &all_cases, &mut covered);
+        }
+
+        // Emit E0502 for each uncovered case.
+        for (idx, &case) in all_cases.iter().enumerate() {
+            if !covered[idx] {
+                let span = tspan(&case.name_span);
+                self.diags.push(
+                    Diagnostic::error("E0502", format!("missing case `{}` in match expression", case.name), span)
+                );
+            }
         }
 
         // Compute the common type of all arm bodies.
@@ -1552,6 +1576,54 @@ impl Checker {
 
         // Find the common type across all arm bodies.
         body_types.into_iter().reduce(|a, b| join(a, b).unwrap_or(Ty::Unknown)).unwrap_or(Ty::Unknown)
+    }
+
+    /// Return which enum case indices a pattern can match.
+    fn cases_covered_by_pattern(
+        &self,
+        pat: &SyntaxNode,
+        enum_id: u32,
+        all_cases: &[&EnumCase],
+        covered: &mut Vec<bool>,
+    ) {
+        match pat.kind() {
+            // Wildcard and identifier patterns cover all cases.
+            K::WILDCARD_PAT | K::IDENT_PAT => {
+                for c in covered.iter_mut() { *c = true; }
+            }
+            // OR_PAT: union of both sides.
+            K::OR_PAT => {
+                for child in pat.children() {
+                    if child.kind() != K::PIPE {
+                        self.cases_covered_by_pattern(child, enum_id, all_cases, covered);
+                    }
+                }
+            }
+            // CASE_PAT: covers exactly the named case (if it exists in this enum).
+            K::CASE_PAT => {
+                let Some(case_name) = first_token(pat, K::IDENT).map(|t| t.text().to_string()) else {
+                    return;
+                };
+                for (idx, &case) in all_cases.iter().enumerate() {
+                    if case.name == case_name {
+                        covered[idx] = true;
+                    }
+                }
+            }
+            // LITERAL_PAT / RANGE_PAT / NULL_PAT: may match unit cases (cases with no payload).
+            K::LITERAL_PAT | K::RANGE_PAT | K::NULL_PAT => {
+                for (idx, &case) in all_cases.iter().enumerate() {
+                    if case.payload.is_empty() {
+                        covered[idx] = true;
+                    }
+                }
+            }
+            // REST_PAT: matches all (like wildcard).
+            K::REST_PAT => {
+                for c in covered.iter_mut() { *c = true; }
+            }
+            _ => {} // struct/tuple/slice patterns: no enum cases matched.
+        }
     }
 
     /// Check that a match arm's pattern is compatible with the given enum.

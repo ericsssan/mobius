@@ -199,6 +199,12 @@ case of the enum is handled (spec §5). The fix inserts placeholder arms for mis
 `&mut T`, `[]T`, `&str`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
     },
     CodeInfo {
+        code: "E0502",
+        title: "incomplete match",
+        explain: "A match expression on an enum must cover every case. Add arms for the missing \
+case(s) (spec §5).",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \
