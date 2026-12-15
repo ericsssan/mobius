@@ -346,3 +346,10 @@ fn type_errors_json() {
     assert_eq!(out.status.code(), Some(1));
     assert_snapshot("types.json", &String::from_utf8(out.stdout).unwrap());
 }
+
+#[test]
+fn struct_errors_json() {
+    let out = mobius(&snapshots(), &["check", "--json", "structs.mob"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_snapshot("structs.json", &String::from_utf8(out.stdout).unwrap());
+}
