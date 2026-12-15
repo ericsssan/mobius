@@ -220,3 +220,147 @@ fn fn_value_is_not_a_primitive() {
     assert_eq!(codes("fn g() i32 = 1\nfn f() i32 = g + 1\n"), ["E0401"]);
     assert!(codes("fn g() i32 = 1\nfn f() {\n    let h = g\n}\n").is_empty());
 }
+
+const USER: &str = "struct User {\n    name: String\n    age: i32 = 0\n}\n";
+
+#[test]
+fn structs_clean() {
+    let src = format!(
+        "{USER}struct Pair {{\n    a: User\n    b: User\n}}\nfn age(u: User) i32 = u.age
+fn f(name: String) i32 {{
+    var u = User {{ name, age: 3 }}
+    u.age = 4
+    u.age += 1
+    let v = User {{ age: 5, ...u }}
+    let p = Pair {{ a: v, b: User {{ name: \"x\".toString() }} }}
+    let n: String = p.a.name
+    let m = User.new(name: \"y\".toString())
+    age(p.b) + v.age
+}}
+"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn e0308_unknown_field_in_literal_and_access() {
+    let src = format!(
+        "{USER}fn f() i32 {{\n    let u = User {{ name: \"a\".toString(), agee: 1 }}\n    u.aeg\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0308", "E0308"]);
+    let r = check_source(&src);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "struct `User` has no field named `agee`"
+    );
+    assert_eq!(r.diagnostics[1].message, "no field `aeg` on type `User`");
+    let once = fixed(&src);
+    assert!(once.contains("age: 1"), "{once}");
+}
+
+#[test]
+fn e0308_unknown_shorthand_field_value() {
+    let src = format!("{USER}fn f() {{\n    let u = User {{ name }}\n}}\n");
+    assert_eq!(codes(&src), ["E0308"]);
+}
+
+#[test]
+fn e0310_field_twice() {
+    let src =
+        format!("{USER}fn f(n: String) {{\n    let u = User {{ name: n, age: 1, age: 2 }}\n}}\n");
+    assert_eq!(codes(&src), ["E0310"]);
+}
+
+#[test]
+fn e0404_missing_field() {
+    let src = format!("{USER}fn f() {{\n    let u = User {{ age: 1 }}\n}}\n");
+    assert_eq!(codes(&src), ["E0404"]);
+    let r = check_source(&src);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "missing field `name` in `User` literal"
+    );
+}
+
+#[test]
+fn e0401_field_types() {
+    let src = format!(
+        "{USER}fn f(n: String) bool {{\n    let u = User {{ name: n, age: true }}\n    let w = User {{ ...5 }}\n    u.age\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0401", "E0401", "E0401"]);
+    let lit = format!("{USER}fn f() {{\n    let u = User {{ name: \"a\" }}\n}}\n");
+    assert_eq!(codes(&lit), ["E0401"]);
+    assert!(codes(&fixed(&lit)).is_empty());
+    assert_eq!(codes("struct S {\n    a: i32 = true\n}\n"), ["E0401"]);
+    assert_eq!(codes("struct S {\n    a: u8 = 256\n}\n"), ["E0101"]);
+}
+
+#[test]
+fn e0301_field_assign_on_let() {
+    let src =
+        format!("{USER}fn f(n: String) {{\n    let u = User {{ name: n }}\n    u.age = 2\n}}\n");
+    assert_eq!(codes(&src), ["E0301"]);
+    assert!(codes(&fixed(&src)).is_empty());
+    let param = format!("{USER}fn f(u: User) {{\n    u.age = 2\n}}\n");
+    assert_eq!(codes(&param), ["E0301"]);
+    let var_param = format!("{USER}fn f(var u: User) {{\n    u.age = 2\n}}\n");
+    assert!(codes(&var_param).is_empty());
+}
+
+#[test]
+fn e0302_duplicate_field_decl() {
+    assert_eq!(codes("struct S {\n    a: i32\n    a: bool\n}\n"), ["E0302"]);
+}
+
+#[test]
+fn e0703_borrow_field() {
+    assert_eq!(
+        codes("struct S {\n    name: &str\n    xs: []i32\n}\n"),
+        ["E0703", "E0703"]
+    );
+}
+
+const GREET: &str =
+    "fn greet(name: &str, greeting: &str = \"Hello\") String = \"${greeting}, ${name}\"\n";
+
+#[test]
+fn named_args_clean() {
+    let src = format!(
+        "{GREET}fn f() {{\n    let a = greet(\"Ada\")\n    let b = greet(\"Ada\", greeting: \"Hi\")\n    let c = greet(greeting: \"Hi\", name: \"Ada\")\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn e0303_positional_after_named() {
+    let src = format!("{GREET}fn f() {{\n    let a = greet(greeting: \"Hi\", \"Ada\")\n}}\n");
+    assert_eq!(codes(&src), ["E0303"]);
+}
+
+#[test]
+fn e0308_unknown_parameter_name() {
+    let src = format!("{GREET}fn f() {{\n    let a = greet(\"Ada\", greting: \"Hi\")\n}}\n");
+    assert_eq!(codes(&src), ["E0308"]);
+    assert!(codes(&fixed(&src)).is_empty());
+}
+
+#[test]
+fn e0310_parameter_twice() {
+    let src = format!("{GREET}fn f() {{\n    let a = greet(\"Ada\", name: \"Bo\")\n}}\n");
+    assert_eq!(codes(&src), ["E0310"]);
+    let twice = format!("{GREET}fn f() {{\n    let a = greet(name: \"Ada\", name: \"Bo\")\n}}\n");
+    assert_eq!(codes(&twice), ["E0310"]);
+}
+
+#[test]
+fn e0309_missing_named_and_types() {
+    let src = format!("{GREET}fn f() {{\n    let a = greet(greeting: \"Hi\")\n}}\n");
+    assert_eq!(codes(&src), ["E0309"]);
+    let r = check_source(&src);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "`greet` is missing an argument for `name`"
+    );
+    let ty = format!("{GREET}fn f() {{\n    let a = greet(\"Ada\", greeting: 1)\n}}\n");
+    assert_eq!(codes(&ty), ["E0401"]);
+}

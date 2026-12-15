@@ -1,8 +1,9 @@
-//! Name resolution and type checking for the M1 core: functions, `let`/`var`,
-//! and ints, bools and strings (spec §3, §4.1–§4.3, §4.8).
+//! Name resolution and type checking for the M1 core: functions (with named
+//! and default arguments), `let`/`var`, ints, bools and strings, and
+//! non-generic structs (spec §3, §4.1–§4.5, §4.8).
 //!
 //! Only this subset is typed. Every other expression has the unknown type,
-//! which unifies with anything, so constructs that later slices type (structs,
+//! which unifies with anything, so constructs that later slices type (generic structs,
 //! enums, optionals, error unions, methods, std) never produce false errors
 //! here. Names, though, are resolved everywhere.
 
@@ -83,6 +84,9 @@ pub enum Ty {
     /// A named function used as a value. Opaque in this slice: it matches
     /// only another function value.
     Fn,
+    /// A non-generic struct declared in this file, by index into the
+    /// checker's struct table.
+    Struct(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
 }
@@ -98,6 +102,7 @@ impl Ty {
             Ty::Void => "void",
             Ty::Never => "never",
             Ty::Fn => "a function",
+            Ty::Struct(_) => "a struct",
             Ty::Unknown => "_",
         }
     }
@@ -257,12 +262,16 @@ fn is_expr(k: K) -> bool {
     )
 }
 
-/// Resolve a type written in the source. Only the M1 core types are known.
-fn lower_type(n: &SyntaxNode) -> Ty {
+/// Resolve a type written in the source. Only the M1 core types and the
+/// file's own non-generic structs are known.
+fn lower_type(n: &SyntaxNode, structs: &HashMap<String, u32>) -> Ty {
     match n.kind() {
         K::PATH_TYPE => {
             let text = n.text().to_string();
-            prim(text.trim()).unwrap_or(Ty::Unknown)
+            let text = text.trim();
+            prim(text)
+                .or_else(|| structs.get(text).map(|&i| Ty::Struct(i)))
+                .unwrap_or(Ty::Unknown)
         }
         K::REF_TYPE => {
             let inner = n.children().find(|c| is_type(c.kind()));
@@ -280,9 +289,24 @@ fn lower_type(n: &SyntaxNode) -> Ty {
 
 struct FnSig {
     params: Vec<Ty>,
+    /// Parameter names, for named arguments (§3).
+    names: Vec<Option<String>>,
+    /// Whether each parameter has a default value.
+    defaults: Vec<bool>,
     /// Parameters without a default value.
     required: usize,
     ret: Ty,
+}
+
+struct Field {
+    name: String,
+    ty: Ty,
+    has_default: bool,
+}
+
+struct StructDef {
+    name: String,
+    fields: Vec<Field>,
 }
 
 struct Local {
@@ -297,6 +321,8 @@ struct Checker {
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
+    structs: Vec<StructDef>,
+    struct_ids: HashMap<String, u32>,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
 }
@@ -307,6 +333,8 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         diags: Vec::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
+        structs: Vec::new(),
+        struct_ids: HashMap::new(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
     };
@@ -352,10 +380,95 @@ impl Checker {
                 continue;
             }
             self.items.insert(text.clone(), tspan(&name));
-            if item.kind() == K::FN_DECL {
-                let sig = self.signature(&item);
-                self.fns.insert(text, sig);
+            if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_none() {
+                self.struct_ids
+                    .insert(text.clone(), self.structs.len() as u32);
+                self.structs.push(StructDef {
+                    name: text,
+                    fields: Vec::new(),
+                });
             }
+        }
+        // Signatures and field types may name any struct of the file.
+        for item in root.children() {
+            let Some(name) = first_token(&item, K::IDENT) else {
+                continue;
+            };
+            match item.kind() {
+                K::FN_DECL if !self.fns.contains_key(name.text()) => {
+                    let sig = self.signature(&item);
+                    self.fns.insert(name.text().to_string(), sig);
+                }
+                K::STRUCT_DECL => {
+                    if let Some(&id) = self.struct_ids.get(name.text()) {
+                        if self.items.get(name.text()) == Some(&tspan(&name)) {
+                            self.struct_fields(&item, id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Record a struct's fields: E0302 for a repeated field name, E0703 for
+    /// a borrow-carrying field type (§7.2).
+    fn struct_fields(&mut self, decl: &SyntaxNode, id: u32) {
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut fields = Vec::new();
+        let Some(list) = child(decl, K::FIELD_LIST) else {
+            return;
+        };
+        for f in list.children().filter(|c| c.kind() == K::FIELD) {
+            let Some(name) = first_token(&f, K::IDENT) else {
+                continue;
+            };
+            let text = name.text().to_string();
+            if let Some(prev) = seen.get(&text) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0302",
+                        format!("field `{text}` is declared more than once"),
+                        tspan(&name),
+                    )
+                    .with_label(prev.clone(), "first declared here"),
+                );
+                continue;
+            }
+            seen.insert(text.clone(), tspan(&name));
+            let tnode = f.children().find(|c| is_type(c.kind()));
+            if let Some(t) = &tnode {
+                let borrow = std::iter::once(t.clone())
+                    .chain(t.descendants())
+                    .find(|d| matches!(d.kind(), K::REF_TYPE | K::SLICE_TYPE));
+                if let Some(b) = borrow {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0703",
+                            format!("field `{text}` has a borrow type"),
+                            span(&b),
+                        )
+                        .with_note(
+                            "struct fields own their values; store an owned type such as `String` instead of `&str` (spec §7.2)",
+                        ),
+                    );
+                }
+            }
+            let ty = tnode.map_or(Ty::Unknown, |t| lower_type(&t, &self.struct_ids));
+            fields.push(Field {
+                name: text,
+                ty,
+                has_default: first_token(&f, K::EQ).is_some(),
+            });
+        }
+        self.structs[id as usize].fields = fields;
+    }
+
+    /// A type's name for messages.
+    fn tn(&self, t: Ty) -> String {
+        match t {
+            Ty::Struct(i) => self.structs[i as usize].name.clone(),
+            t => t.name().to_string(),
         }
     }
 
@@ -423,17 +536,34 @@ impl Checker {
 
     fn signature(&self, f: &SyntaxNode) -> FnSig {
         let mut params = Vec::new();
+        let mut names = Vec::new();
+        let mut defaults = Vec::new();
         let mut required = 0;
         if let Some(list) = child(f, K::PARAM_LIST) {
             for p in list.children() {
-                if first_token(&p, K::EQ).is_none() {
+                let has_default = first_token(&p, K::EQ).is_some();
+                if !has_default {
                     required += 1;
                 }
+                defaults.push(has_default);
+                names.push(if first_token(&p, K::SELF_KW).is_some() {
+                    Some("self".to_string())
+                } else {
+                    match p
+                        .children()
+                        .find(|c| !is_type(c.kind()) && !is_expr(c.kind()))
+                    {
+                        Some(pat) if pat.kind() == K::IDENT_PAT => {
+                            first_token(&pat, K::IDENT).map(|t| t.text().to_string())
+                        }
+                        _ => None,
+                    }
+                });
                 match p.kind() {
                     K::PARAM => params.push(
                         p.children()
                             .find(|c| is_type(c.kind()))
-                            .map_or(Ty::Unknown, |t| lower_type(&t)),
+                            .map_or(Ty::Unknown, |t| lower_type(&t, &self.struct_ids)),
                     ),
                     _ => params.push(Ty::Unknown),
                 }
@@ -443,7 +573,7 @@ impl Checker {
             Some(r) => r
                 .children()
                 .find(|c| is_type(c.kind()))
-                .map_or(Ty::Unknown, |t| lower_type(&t)),
+                .map_or(Ty::Unknown, |t| lower_type(&t, &self.struct_ids)),
             // A block body without a return type returns void (§3); an
             // `= expr` body may omit it and infer it (§4.8).
             None if child(f, K::BLOCK).is_some() => Ty::Void,
@@ -451,6 +581,8 @@ impl Checker {
         };
         FnSig {
             params,
+            names,
+            defaults,
             required,
             ret,
         }
@@ -465,6 +597,31 @@ impl Checker {
                         self.item(&f);
                     }
                 }
+            }
+            K::STRUCT_DECL => {
+                let id = first_token(item, K::IDENT)
+                    .and_then(|t| self.struct_ids.get(t.text()).copied());
+                let Some(list) = child(item, K::FIELD_LIST) else {
+                    return;
+                };
+                self.scopes.push(HashMap::new());
+                self.ret = Ty::Unknown;
+                for f in list.children().filter(|c| c.kind() == K::FIELD) {
+                    let Some(v) = f.children().find(|c| is_expr(c.kind())) else {
+                        continue;
+                    };
+                    let found = self.expr(&v);
+                    let name = first_token(&f, K::IDENT).map(|t| t.text().to_string());
+                    let want = id.and_then(|i| {
+                        self.structs[i as usize]
+                            .fields
+                            .iter()
+                            .find(|x| Some(&x.name) == name.as_ref())
+                            .map(|x| x.ty)
+                    });
+                    self.expect(want.unwrap_or(Ty::Unknown), found, &v);
+                }
+                self.scopes.pop();
             }
             K::CONST_DECL | K::TEST_DECL => {
                 self.scopes.push(HashMap::new());
@@ -510,7 +667,10 @@ impl Checker {
                     self.diags.push(
                         Diagnostic::error(
                             "E0401",
-                            format!("mismatched types: expected {}, found void", sig.ret.name()),
+                            format!(
+                                "mismatched types: expected {}, found void",
+                                self.tn(sig.ret)
+                            ),
                             at,
                         )
                         .with_note(
@@ -582,7 +742,7 @@ impl Checker {
         let declared = s
             .children()
             .find(|c| is_type(c.kind()))
-            .map(|t| lower_type(&t));
+            .map(|t| lower_type(&t, &self.struct_ids));
         let init = s.children().find(|c| is_expr(c.kind()));
         let found = init.as_ref().map_or(Ty::Unknown, |e| self.expr(e));
         let ty = match (declared, &init) {
@@ -636,16 +796,31 @@ impl Checker {
             });
         let target_ty = self.expr(&target);
         let value_ty = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
-        if target.kind() == K::PATH_EXPR {
-            if let Some(name) = single_ident(&target) {
+        // `u.a.b = v` writes into the binding `u`, which must be `var` when
+        // it owns the struct (§3, §4.5). Through a borrow the binding's type
+        // is not a struct here, and borrows are a later slice.
+        let mut root = target.clone();
+        while root.kind() == K::FIELD_EXPR {
+            match root.children().find(|c| is_expr(c.kind())) {
+                Some(r) => root = r,
+                None => break,
+            }
+        }
+        let through_field = root != target;
+        if root.kind() == K::PATH_EXPR {
+            if let Some(name) = single_ident(&root) {
                 if let Some(local) = self.lookup(name.text()) {
-                    if !local.mutable {
-                        let mut d = Diagnostic::error(
-                            "E0301",
-                            format!("cannot assign twice to immutable binding `{}`", name.text()),
-                            span(&target),
-                        )
-                        .with_note(
+                    let owned_struct = matches!(local.ty, Ty::Struct(_));
+                    if !local.mutable && (!through_field || owned_struct) {
+                        let msg = if through_field {
+                            format!(
+                                "cannot assign to a field of immutable binding `{}`",
+                                name.text()
+                            )
+                        } else {
+                            format!("cannot assign twice to immutable binding `{}`", name.text())
+                        };
+                        let mut d = Diagnostic::error("E0301", msg, span(&target)).with_note(
                             "`let` binds immutably; use `var` for a mutable binding (spec §3)",
                         );
                         if let Some(kw) = local.let_kw.clone() {
@@ -672,7 +847,7 @@ impl Checker {
                     "E0401",
                     format!(
                         "mismatched types: expected an integer, found {}",
-                        target_ty.name()
+                        self.tn(target_ty)
                     ),
                     span(&target),
                 ));
@@ -707,8 +882,8 @@ impl Checker {
             "E0401",
             format!(
                 "mismatched types: expected {}, found {}",
-                expected.name(),
-                found.name()
+                self.tn(expected),
+                self.tn(found)
             ),
             span(at),
         );
@@ -820,9 +995,11 @@ impl Checker {
                 self.walk(e);
                 e.children()
                     .find(|c| is_type(c.kind()))
-                    .map_or(Ty::Unknown, |t| lower_type(&t))
+                    .map_or(Ty::Unknown, |t| lower_type(&t, &self.struct_ids))
             }
             K::CALL_EXPR => self.call(e),
+            K::STRUCT_LIT => self.struct_lit(e),
+            K::FIELD_EXPR => self.field(e),
             K::RETURN_EXPR => {
                 match e.children().find(|c| is_expr(c.kind())) {
                     Some(v) => {
@@ -835,7 +1012,7 @@ impl Checker {
                                 "E0401",
                                 format!(
                                     "mismatched types: expected {}, found void",
-                                    self.ret.name()
+                                    self.tn(self.ret)
                                 ),
                                 span(e),
                             ));
@@ -926,21 +1103,163 @@ impl Checker {
         {
             return Ty::Unknown;
         }
-        let mut d = Diagnostic::error(
+        self.unknown_name(&first);
+        Ty::Unknown
+    }
+
+    fn unknown_name(&mut self, tok: &SyntaxToken) {
+        let name = tok.text();
+        let d = Diagnostic::error(
             "E0308",
             format!("cannot find `{name}` in this scope"),
-            tspan(&first),
+            tspan(tok),
         );
-        if let Some(best) = self.suggest(name) {
-            d = d.with_fix(
-                format!("did you mean `{best}`?"),
-                Applicability::MaybeIncorrect,
-                vec![Edit {
-                    span: tspan(&first),
-                    replacement: best,
-                }],
-            );
+        let d = with_suggestion(d, tok, self.suggest(name));
+        self.diags.push(d);
+    }
+
+    /// The type of a shorthand field initializer `U { name }`: the binding
+    /// `name` in scope.
+    fn shorthand(&mut self, tok: &SyntaxToken) -> Ty {
+        let name = tok.text();
+        if let Some(l) = self.lookup(name) {
+            return l.ty;
         }
+        if self.fns.contains_key(name) {
+            return Ty::Fn;
+        }
+        if !self.items.contains_key(name) {
+            self.unknown_name(tok);
+        }
+        Ty::Unknown
+    }
+
+    /// `S { f: v, g, ...old }` (§4.5): every field named once, each value of
+    /// its field's type, and every field without a default given unless a
+    /// spread fills the rest.
+    fn struct_lit(&mut self, e: &SyntaxNode) -> Ty {
+        let path = e.children().find(|c| is_expr(c.kind()));
+        if let Some(p) = &path {
+            self.expr(p);
+        }
+        let id = path
+            .as_ref()
+            .and_then(single_ident)
+            .filter(|t| self.lookup(t.text()).is_none())
+            .and_then(|t| self.struct_ids.get(t.text()).copied());
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut spread = false;
+        for c in e.children() {
+            match c.kind() {
+                K::FIELD_INIT => {
+                    let Some(tok) = first_token(&c, K::IDENT) else {
+                        continue;
+                    };
+                    let value = c.children().find(|x| is_expr(x.kind()));
+                    let found = match &value {
+                        Some(v) => self.expr(v),
+                        None => self.shorthand(&tok),
+                    };
+                    let Some(id) = id else { continue };
+                    let name = tok.text().to_string();
+                    let def = &self.structs[id as usize];
+                    let Some(field) = def.fields.iter().find(|f| f.name == name) else {
+                        let best = closest(&name, def.fields.iter().map(|f| f.name.as_str()));
+                        let d = Diagnostic::error(
+                            "E0308",
+                            format!("struct `{}` has no field named `{name}`", def.name),
+                            tspan(&tok),
+                        );
+                        let d = with_suggestion(d, &tok, best);
+                        self.diags.push(d);
+                        continue;
+                    };
+                    let want = field.ty;
+                    if let Some(prev) = seen.get(&name) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0310",
+                                format!("field `{name}` is given more than once"),
+                                tspan(&tok),
+                            )
+                            .with_label(prev.clone(), "first given here"),
+                        );
+                        continue;
+                    }
+                    seen.insert(name, tspan(&tok));
+                    self.expect(want, found, value.as_ref().unwrap_or(&c));
+                }
+                K::SPREAD => {
+                    spread = true;
+                    if let Some(v) = c.children().find(|x| is_expr(x.kind())) {
+                        let t = self.expr(&v);
+                        if let Some(id) = id {
+                            self.expect(Ty::Struct(id), t, &v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(id) = id else {
+            return Ty::Unknown;
+        };
+        if !spread {
+            let def = &self.structs[id as usize];
+            let missing: Vec<String> = def
+                .fields
+                .iter()
+                .filter(|f| !f.has_default && !seen.contains_key(&f.name))
+                .map(|f| format!("`{}`", f.name))
+                .collect();
+            if !missing.is_empty() {
+                let s = if missing.len() == 1 { "" } else { "s" };
+                let d = Diagnostic::error(
+                    "E0404",
+                    format!(
+                        "missing field{s} {} in `{}` literal",
+                        missing.join(", "),
+                        def.name
+                    ),
+                    path.as_ref().map_or_else(|| span(e), span),
+                )
+                .with_note(
+                    "every field without a default must be given; a `...old` spread fills the rest (spec §4.5)",
+                );
+                self.diags.push(d);
+            }
+        }
+        Ty::Struct(id)
+    }
+
+    /// `x.f`: a field of a struct value. Method calls (`x.f()`) are left to
+    /// method resolution, a later slice.
+    fn field(&mut self, e: &SyntaxNode) -> Ty {
+        let recv = e.children().find(|c| is_expr(c.kind()));
+        let rt = recv.as_ref().map_or(Ty::Unknown, |r| self.expr(r));
+        let callee = e.parent().is_some_and(|p| {
+            p.kind() == K::CALL_EXPR && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
+        });
+        let Ty::Struct(id) = rt else {
+            return Ty::Unknown;
+        };
+        let Some(tok) = first_token(e, K::IDENT) else {
+            return Ty::Unknown;
+        };
+        if callee {
+            return Ty::Unknown;
+        }
+        let def = &self.structs[id as usize];
+        if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
+            return f.ty;
+        }
+        let best = closest(tok.text(), def.fields.iter().map(|f| f.name.as_str()));
+        let d = Diagnostic::error(
+            "E0308",
+            format!("no field `{}` on type `{}`", tok.text(), def.name),
+            tspan(&tok),
+        );
+        let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
     }
@@ -953,13 +1272,7 @@ impl Checker {
             .chain(self.items.keys())
             .map(String::as_str)
             .chain(BUILTIN_FNS.iter().copied());
-        let len = name.chars().count();
-        let limit = if len < 4 { 1 } else { (len / 3).max(2) };
-        candidates
-            .map(|c| (edit_distance(name, c), c))
-            .filter(|&(d, _)| d <= limit)
-            .min()
-            .map(|(_, c)| c.to_string())
+        closest(name, candidates)
     }
 
     fn prefix(&mut self, e: &SyntaxNode) -> Ty {
@@ -1037,7 +1350,7 @@ impl Checker {
                             "E0401",
                             format!(
                                 "mismatched types: `{optext}` needs integers, found {}",
-                                t.name()
+                                self.tn(t)
                             ),
                             span(n),
                         );
@@ -1108,12 +1421,28 @@ impl Checker {
             .as_deref()
             .filter(|_| !local_shadows)
             .and_then(|n| self.fns.get(n))
-            .map(|s| (s.params.clone(), s.required, s.ret));
-        let named = args.iter().any(|a| first_token(a, K::COLON).is_some());
+            .map(|s| {
+                (
+                    s.params.clone(),
+                    s.names.clone(),
+                    s.defaults.clone(),
+                    s.required,
+                    s.ret,
+                )
+            });
+        let spread =
+            child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
         let mut arg_tys = Vec::new();
         for a in &args {
             let v = a.children().find(|c| is_expr(c.kind()));
             arg_tys.push(v.as_ref().map(|v| (self.expr(v), v.clone())));
+        }
+        if spread {
+            for s in child(e, K::ARG_LIST).iter().flat_map(|l| l.children()) {
+                if s.kind() == K::SPREAD {
+                    self.walk(&s);
+                }
+            }
         }
         if let Some(n) = name.as_deref() {
             if BUILTIN_FNS.contains(&n)
@@ -1124,34 +1453,138 @@ impl Checker {
                 return Ty::Never;
             }
         }
-        let Some((params, required, ret)) = sig else {
+        let Some((params, names, defaults, required, ret)) = sig else {
             return Ty::Unknown;
         };
-        let found = arg_tys.len();
-        // Named arguments (slice 8) may fill parameters in any order, so the
-        // count is checked only for plain positional calls.
-        if !named && (found < required || found > params.len()) {
-            let n = if required == params.len() {
-                plural(required)
-            } else {
-                format!("{required} to {}", plural(params.len()))
+        if spread {
+            return ret;
+        }
+        let fname = name.unwrap_or_default();
+        // Match arguments to parameters (§3): positional ones in order, then
+        // named ones by parameter name.
+        let mut filled: Vec<Option<Span>> = vec![None; params.len()];
+        let mut first_named: Option<Span> = None;
+        let mut positional = 0;
+        // An unmatched argument makes a missing-argument error noise.
+        let mut bad_name = false;
+        for (a, ty) in args.iter().zip(arg_tys) {
+            let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
+            let slot = match &label {
+                None => {
+                    if let Some(named) = &first_named {
+                        bad_name = true;
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0303",
+                                "positional argument after a named argument",
+                                span(a),
+                            )
+                            .with_label(named.clone(), "named argument here")
+                            .with_note("positional arguments must precede named ones (spec §3)"),
+                        );
+                        continue;
+                    }
+                    positional += 1;
+                    if positional > params.len() {
+                        continue;
+                    }
+                    positional - 1
+                }
+                Some(tok) => {
+                    first_named.get_or_insert_with(|| span(a));
+                    let Some(i) = names.iter().position(|n| n.as_deref() == Some(tok.text()))
+                    else {
+                        bad_name = true;
+                        let best = closest(tok.text(), names.iter().flatten().map(String::as_str));
+                        let d = Diagnostic::error(
+                            "E0308",
+                            format!("`{fname}` has no parameter named `{}`", tok.text()),
+                            tspan(tok),
+                        );
+                        let d = with_suggestion(d, tok, best);
+                        self.diags.push(d);
+                        continue;
+                    };
+                    i
+                }
             };
-            let name = name.unwrap_or_default();
+            if let Some(prev) = &filled[slot] {
+                let pname = names[slot].clone().unwrap_or_default();
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0310",
+                        format!("parameter `{pname}` is given more than once"),
+                        span(a),
+                    )
+                    .with_label(prev.clone(), "first given here"),
+                );
+                continue;
+            }
+            filled[slot] = Some(span(a));
+            if let Some((t, v)) = ty {
+                self.expect(params[slot], t, &v);
+            }
+        }
+        let list_span = child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l));
+        let n = if required == params.len() {
+            plural(required)
+        } else {
+            format!("{required} to {}", plural(params.len()))
+        };
+        if positional > params.len() {
             self.diags.push(Diagnostic::error(
                 "E0309",
-                format!("`{name}` takes {n}, found {found}"),
-                child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l)),
+                format!("`{fname}` takes {n}, found {}", args.len()),
+                list_span,
             ));
-        }
-        // Positional arguments precede named ones (§3), so the leading
-        // positional arguments line up with the leading parameters.
-        for (p, a) in params.iter().zip(arg_tys) {
-            match a {
-                Some((t, v)) if !named_arg(&v) => self.expect(*p, t, &v),
-                _ => break,
+        } else if !bad_name {
+            let missing: Vec<String> = (0..params.len())
+                .filter(|&i| filled[i].is_none() && !defaults[i])
+                .map(|i| format!("`{}`", names[i].as_deref().unwrap_or("_")))
+                .collect();
+            if !missing.is_empty() {
+                let msg = if first_named.is_none() {
+                    format!("`{fname}` takes {n}, found {}", args.len())
+                } else {
+                    format!(
+                        "`{fname}` is missing {} for {}",
+                        if missing.len() == 1 {
+                            "an argument"
+                        } else {
+                            "arguments"
+                        },
+                        missing.join(", ")
+                    )
+                };
+                self.diags.push(Diagnostic::error("E0309", msg, list_span));
             }
         }
         ret
+    }
+}
+
+/// The candidate closest to `name` by edit distance, if close enough.
+fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
+    let len = name.chars().count();
+    let limit = if len < 4 { 1 } else { (len / 3).max(2) };
+    candidates
+        .map(|c| (edit_distance(name, c), c))
+        .filter(|&(d, _)| d <= limit)
+        .min()
+        .map(|(_, c)| c.to_string())
+}
+
+fn with_suggestion(d: Diagnostic, tok: &SyntaxToken, best: Option<String>) -> Diagnostic {
+    match best {
+        Some(best) => d.with_fix(
+            format!("did you mean `{best}`?"),
+            Applicability::MaybeIncorrect,
+            vec![Edit {
+                span: tspan(tok),
+                replacement: best,
+            }],
+        ),
+        None => d,
     }
 }
 
@@ -1161,12 +1594,6 @@ fn plural(n: usize) -> String {
     } else {
         format!("{n} arguments")
     }
-}
-
-/// Whether an argument expression belongs to a named argument `name: value`.
-fn named_arg(v: &SyntaxNode) -> bool {
-    v.parent()
-        .is_some_and(|a| first_token(&a, K::COLON).is_some())
 }
 
 fn single_ident(e: &SyntaxNode) -> Option<SyntaxToken> {

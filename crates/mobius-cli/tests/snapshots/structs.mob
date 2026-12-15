@@ -1,0 +1,11 @@
+struct User {
+    name: String
+    age: i32 = 0
+}
+fn greet(name: &str, greeting: &str = "Hello") String = "${greeting}, ${name}"
+fn f() i32 {
+    let u = User { agee: 1 }
+    u.age = 2
+    let s = greet(greting: "Hi", "Ada")
+    u.aeg
+}

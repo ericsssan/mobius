@@ -138,6 +138,12 @@ declared `var x: T`.",
 definitions.",
     },
     CodeInfo {
+        code: "E0303",
+        title: "positional argument after a named argument",
+        explain: "Positional arguments come first; once an argument is passed by name, every later \
+argument must be named too: `greet(\"Ada\", greeting: \"Hi\")` (spec §3).",
+    },
+    CodeInfo {
         code: "E0308",
         title: "unknown name",
         explain: "The name, or type name, is not a local binding, a parameter, an item of this file, \
@@ -151,6 +157,12 @@ before its use, or import it (spec §3, §15).",
 its parameters without a default value (spec §3). The message gives the expected count.",
     },
     CodeInfo {
+        code: "E0310",
+        title: "argument or field given more than once",
+        explain: "A call passes the same parameter twice (positionally and by name, or by name twice), \
+or a struct literal names the same field twice (spec §3, §4.5). Remove one of them.",
+    },
+    CodeInfo {
         code: "E0401",
         title: "mismatched types",
         explain: "A value's type differs from the type required here. There are no implicit \
@@ -160,6 +172,12 @@ not defined on strings (use a template, spec §4.3). String literals are `&str`;
 `String`.",
     },
     CodeInfo {
+        code: "E0404",
+        title: "missing field in struct literal",
+        explain: "A struct literal must give every field that has no default value, unless a `...old` \
+spread fills the remaining fields from another value of the same struct (spec §4.5).",
+    },
+    CodeInfo {
         code: "E0418",
         title: "invalid JSON field mapping",
         explain: "`@json(\"key\")` takes one non-empty string literal, at most once per field, and only on a \
@@ -167,6 +185,12 @@ struct with `@derive(Json)`. JSON keys must be unique after renaming, so one fie
 through another field's name. Unknown field attributes are errors, and `@derive(Json)` refuses \
 capability, `Pid` and `Inbox` fields (spec §4.5). Status: the checker does not emit E0418 yet; \
 the parser accepts field attributes.",
+    },
+    CodeInfo {
+        code: "E0703",
+        title: "borrow in a field",
+        explain: "A struct field owns its value, so its type cannot be or contain a borrow (`&T`, \
+`&mut T`, `[]T`, `&str`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
     },
 ];
 
