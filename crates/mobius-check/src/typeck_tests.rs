@@ -57,6 +57,10 @@ fn e0301_assign_to_let_fix_var() {
 fn e0301_compound_and_param() {
     assert_eq!(codes("fn f() {\n    let x = 1\n    x += 2\n}\n"), ["E0301"]);
     assert_eq!(codes("fn f(a: i32) {\n    a = 2\n}\n"), ["E0301"]);
+    assert_eq!(
+        codes("fn f() {\n    let x = 5\n    (x) = 6\n}\n"),
+        ["E0301"]
+    );
     assert!(codes("fn f(var a: i32) {\n    a = 2\n}\n").is_empty());
 }
 
