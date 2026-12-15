@@ -801,13 +801,14 @@ impl Checker {
         // it owns the struct (§3, §4.5). Through a borrow the binding's type
         // is not a struct here, and borrows are a later slice.
         let mut root = target.clone();
+        let mut through_field = false;
         while matches!(root.kind(), K::FIELD_EXPR | K::PAREN_EXPR) {
+            through_field |= root.kind() == K::FIELD_EXPR;
             match root.children().find(|c| is_expr(c.kind())) {
                 Some(r) => root = r,
                 None => break,
             }
         }
-        let through_field = root != target;
         if root.kind() == K::PATH_EXPR {
             if let Some(name) = single_ident(&root) {
                 if let Some(local) = self.lookup(name.text()) {

@@ -963,12 +963,12 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | Code | Meaning | Fix-it |
 |---|---|---|
 | E0005 | pipe into something that is not a call (§2.1) | add `()` |
+| E0303 | positional argument after a named argument (§3) | |
 | E0304 | `pure fn` takes, captures or builds a capability or process handle (§3.1) | remove `pure` |
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, or effectful impl of a `pure` trait method (§3.1) | remove the effect |
 | E0308 | unknown name or type name (§3) | the closest name in scope |
-| E0303 | positional argument after a named argument (§3) | |
 | E0309 | wrong number of arguments (§3) | |
 | E0310 | argument or struct field given more than once (§3, §4.5) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
