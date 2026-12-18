@@ -839,10 +839,19 @@ impl Checker {
                     return match self.instantiate(g, args) {
                         Some(id) => Ty::Enum(id),
                         None => {
+                            let limit = if self.instance_count >= MAX_INSTANCES {
+                                format!(
+                                    "the file needs more than {MAX_INSTANCES} generic enum types"
+                                )
+                            } else {
+                                format!(
+                                    "generic enum types nest more than {MAX_INSTANCE_DEPTH} deep"
+                                )
+                            };
                             let d = Diagnostic::error(
                                 "E0311",
                                 format!(
-                                    "type `{}` is too large: generic enum types nest more than {MAX_INSTANCE_DEPTH} deep or need more than {MAX_INSTANCES} instances",
+                                    "type `{}` is too large: {limit}",
                                     n.text().to_string().trim()
                                 ),
                                 span(n),
@@ -1585,6 +1594,29 @@ impl Checker {
                 Ty::Unknown
             }
             K::MATCH_EXPR => self.match_expr(e, Ty::Unknown),
+            K::LIST_EXPR => {
+                // `List<T>` is typed by a later slice. A bare `None` element
+                // expects the first known element type, or stays untyped.
+                let mut first = Ty::Unknown;
+                let mut late = Vec::new();
+                for c in e.children() {
+                    if is_expr(c.kind()) && self.defers(&c) {
+                        late.push(c);
+                    } else if is_expr(c.kind()) {
+                        let t = self.expr(&c);
+                        if first == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
+                            first = t;
+                        }
+                    } else {
+                        self.walk(&c);
+                    }
+                }
+                for c in late {
+                    let t = self.deferred(&c, first);
+                    self.expect(first.defaulted(), t, &c);
+                }
+                Ty::Unknown
+            }
             _ => {
                 self.walk(e);
                 Ty::Unknown
@@ -1899,8 +1931,17 @@ impl Checker {
             }
             return Ty::Unknown;
         }
-        let lt = self.expr(l);
-        let rt = self.expr(r);
+        // `o == None`: a bare generic case takes the other operand's type.
+        let (lt, rt) = if self.defers(l) && !self.defers(r) {
+            let rt = self.expr(r);
+            (self.deferred(l, rt), rt)
+        } else if self.defers(r) {
+            let lt = self.expr(l);
+            let w = if self.defers(l) { Ty::Unknown } else { lt };
+            (lt, self.deferred(r, w))
+        } else {
+            (self.expr(l), self.expr(r))
+        };
         let optext = op.text().to_string();
         match optext.as_str() {
             "&&" | "||" => {
@@ -1961,8 +2002,22 @@ impl Checker {
         };
         let ct = self.expr(cond);
         self.expect(Ty::Bool, ct, cond);
-        let then = parts.get(1).map(|b| self.expr_as(b, want));
-        let els = parts.get(2).map(|b| (self.expr_as(b, want), b.clone()));
+        // With no expected type, a bare `None` branch takes the other's type.
+        let (then, els) = match (parts.get(1), parts.get(2)) {
+            (Some(t), Some(b)) if want == Ty::Unknown && self.defers(t) && !self.defers(b) => {
+                let et = self.expr(b);
+                (Some(self.deferred(t, et)), Some((et, b.clone())))
+            }
+            (Some(t), Some(b)) if want == Ty::Unknown && self.defers(b) => {
+                let tt = self.expr_as(t, want);
+                let w = if self.defers(t) { Ty::Unknown } else { tt };
+                (Some(tt), Some((self.deferred(b, w), b.clone())))
+            }
+            (t, b) => (
+                t.map(|t| self.expr_as(t, want)),
+                b.map(|b| (self.expr_as(b, want), b.clone())),
+            ),
+        };
         match (then, els) {
             (Some(t), Some((et, eb))) => match join(t, et) {
                 Some(j) => j,
@@ -1990,21 +2045,48 @@ impl Checker {
         };
         let arms: Vec<SyntaxNode> = e.children().filter(|c| c.kind() == K::MATCH_ARM).collect();
 
-        let mut bodies = Vec::new();
-        for arm in &arms {
-            self.scopes.push(HashMap::new());
-            if let Some(pat) = arm_pattern(arm) {
-                self.declare_pattern(&pat, scrut_ty);
-            }
-            for c in arm.children() {
-                if c.kind() == K::MATCH_GUARD {
-                    self.walk(&c);
-                } else if is_expr(c.kind()) {
-                    bodies.push((self.expr_as(&c, want), c));
+        // With no expected type, arms that are a bare `None` are typed last,
+        // expecting the first known type of the other arms.
+        let late: Vec<bool> = arms
+            .iter()
+            .map(|a| {
+                want == Ty::Unknown
+                    && a.children()
+                        .filter(|c| is_expr(c.kind()))
+                        .last()
+                        .is_some_and(|b| self.defers(&b))
+            })
+            .collect();
+        let mut bodies: Vec<Option<(Ty, SyntaxNode)>> = vec![None; arms.len()];
+        let mut first_known = Ty::Unknown;
+        for pass in [false, true] {
+            for (i, arm) in arms.iter().enumerate() {
+                if late[i] != pass {
+                    continue;
                 }
+                self.scopes.push(HashMap::new());
+                if let Some(pat) = arm_pattern(arm) {
+                    self.declare_pattern(&pat, scrut_ty);
+                }
+                for c in arm.children() {
+                    if c.kind() == K::MATCH_GUARD {
+                        self.walk(&c);
+                    } else if is_expr(c.kind()) {
+                        let t = if pass {
+                            self.deferred(&c, first_known)
+                        } else {
+                            self.expr_as(&c, want)
+                        };
+                        if first_known == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
+                            first_known = t;
+                        }
+                        bodies[i] = Some((t, c));
+                    }
+                }
+                self.scopes.pop();
             }
-            self.scopes.pop();
         }
+        let bodies: Vec<(Ty, SyntaxNode)> = bodies.into_iter().flatten().collect();
 
         let Some(id) = enum_id else {
             // Patterns must still fit a known scrutinee type: a case
@@ -2016,7 +2098,17 @@ impl Checker {
                     }
                 }
             }
-            return Ty::Unknown;
+            // Exhaustiveness is only checked on enums, so arm types are not
+            // reported here. When the arms agree on an enum (`Some(1)` and
+            // `None`), the match has that type; anything else stays unknown,
+            // as before matches on non-enums are typed.
+            return match bodies
+                .iter()
+                .try_fold(Ty::Never, |acc, (t, _)| join(acc, *t))
+            {
+                Some(t @ Ty::Enum(_)) => t,
+                _ => Ty::Unknown,
+            };
         };
         if !self.match_cases(e, &arms, id) {
             // Don't report the arms' types on top of a broken pattern.
@@ -2335,6 +2427,68 @@ impl Checker {
             "give it an expected type, as in `let x: {example} = ...` (spec §4.6, §9)"
         ));
         self.diags.push(d);
+    }
+
+    /// Whether `e` is a payload-less generic case (`None`, `(None)`,
+    /// `{ None }`, `Option.None`) that needs an expected type: typed after
+    /// its siblings so that they can supply one.
+    fn defers(&self, e: &SyntaxNode) -> bool {
+        let mut e = e.clone();
+        loop {
+            let inner = match e.kind() {
+                K::PAREN_EXPR => e.children().find(|c| is_expr(c.kind())),
+                K::BLOCK => {
+                    let stmts: Vec<_> = e.children().collect();
+                    match stmts.as_slice() {
+                        [s] if s.kind() == K::EXPR_STMT => s.children().find(|c| is_expr(c.kind())),
+                        [s] if is_expr(s.kind()) => Some(s.clone()),
+                        _ => None,
+                    }
+                }
+                _ => break,
+            };
+            match inner {
+                Some(i) => e = i,
+                None => return false,
+            }
+        }
+        if !matches!(e.kind(), K::PATH_EXPR | K::FIELD_EXPR) {
+            return false;
+        }
+        let toks: Vec<SyntaxToken> = e
+            .descendants_with_tokens()
+            .filter_map(|x| x.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .collect();
+        let found = match toks.as_slice() {
+            [t] if t.kind() == K::IDENT => self.generic_case(t.text()),
+            [q, d, t] if d.kind() == K::DOT && self.lookup(q.text()).is_none() => {
+                self.generic_ids.get(q.text()).and_then(|&g| {
+                    let c = self.generics[g as usize]
+                        .cases
+                        .iter()
+                        .position(|(n, _)| n == t.text())?;
+                    Some((g, c))
+                })
+            }
+            _ => None,
+        };
+        found.is_some_and(|(g, c)| {
+            self.generics[g as usize].cases[c].1.is_empty()
+                && !self.generics[g as usize].params.is_empty()
+        })
+    }
+
+    /// Type `e` where its siblings' first known type `want` is expected;
+    /// with none known, it stays untyped without an error.
+    fn deferred(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        if matches!(want, Ty::Unknown | Ty::Never) {
+            self.loose += 1;
+            let t = self.expr(e);
+            self.loose -= 1;
+            return t;
+        }
+        self.expr_as(e, want)
     }
 
     /// Whether `name` is a case of any enum, generic or not.

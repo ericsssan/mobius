@@ -617,8 +617,10 @@ fn match_ok_error_patterns() {
 
 #[test]
 fn match_error_bind_pattern() {
-    // Error bind pattern (|e|) on an error union, untyped until its slice.
-    // (On a declared generic enum it is E0501: the enum is not an error union.)
+    // Error bind pattern (|e|) parses and binds on a scrutinee the checker
+    // does not type yet: `List<i32>` is a std generic, opaque until its slice,
+    // so its patterns are not checked. (A declared generic enum would be
+    // typed, and an error-union pattern on it is E0501.)
     let src = "fn f(r: List<i32>) i32 {\n    match r {\n        Ok(v) => v\n        error e => 0\n    }\n}\n".to_string();
     assert_eq!(codes(&src), Vec::<&str>::new());
 }
@@ -1198,7 +1200,6 @@ fn generic_enum_unfixed_type_params() {
     for (body, case) in [
         ("let x = 1 + None", "None"),
         ("let x = if true { None } else { None }", "None"),
-        ("let x = [None, None]", "None"),
         ("let x = One(1)", "One"),
         ("let x = Option.None", "None"),
     ] {
@@ -1306,4 +1307,38 @@ fn two_parameter_enum_payload_types() {
     let src =
         "enum P<A, B> { Both(a: A, b: B), One(a: A) }\nfn g() P<i64, bool> = Both(1, \"x\")\n";
     assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn none_branch_takes_type_of_other_branch() {
+    for body in [
+        "let r = if b { Some(1) } else { None }",
+        "let r = if b { None } else { Some(1) }",
+        "let r = match b {\n        true => Some(1),\n        false => None,\n    }",
+        "let r = match b {\n        true => None,\n        false => Some(1),\n    }",
+    ] {
+        let src = format!(
+            "fn f(b: bool) i64 {{\n    {body}\n    match r {{\n        Some(v) => v,\n        None => 0,\n    }}\n}}\n"
+        );
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{body}");
+        // r is an Option<i64>: matching it without `None` is not exhaustive.
+        let src = format!(
+            "fn f(b: bool) i64 {{\n    {body}\n    match r {{\n        Some(v) => v,\n    }}\n}}\n"
+        );
+        assert_eq!(codes(&src), ["E0501"], "{body}");
+    }
+}
+
+#[test]
+fn none_compared_with_option() {
+    let src = "fn f(o: Option<i64>) bool = o == None\nfn g(o: Option<i64>) bool = None != o\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src = "fn f() bool = None == None\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn list_literal_none_elements() {
+    let src = "fn f(a: Option<i64>) {\n    let xs = [a, None]\n    let ys = [None, None]\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
 }
