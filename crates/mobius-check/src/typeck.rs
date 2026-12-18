@@ -2,7 +2,9 @@
 //! and default arguments), `let`/`var`, ints, bools and strings, and
 //! non-generic structs (spec §3, §4.1–§4.5, §4.8), enums and generic enums
 //! (§4.6, §5.2, §9), and error sets and error unions with `try`, `catch`
-//! and `x!` (§8.1–§8.4).
+//! and `x!` (§8.1–§8.4), `defer`/`errdefer` (§8.5), and function types,
+//! function values and lambdas (§3, §7.6; capture ownership is left to the
+//! ownership slices).
 //!
 //! Only this subset is typed. Every other expression has the unknown type,
 //! which unifies with anything, so constructs that later slices type (generic structs,
@@ -546,7 +548,7 @@ struct Checker {
     depth: usize,
     /// Instances created so far, against `MAX_INSTANCES`.
     instance_count: usize,
-    /// Inside a construct the checker does not type (lambdas, `for`,
+    /// Inside a construct the checker does not type (`for`,
     /// `if let`): an uninferred generic case there is not reported.
     loose: usize,
     /// (code, span) of diagnostics reported from code that runs more than
@@ -1270,8 +1272,7 @@ impl Checker {
             // Parameters are invariant; the result may coerce (`never`, a
             // set into a wider union).
             return a.params.len() == b.params.len()
-                && a
-                    .params
+                && a.params
                     .iter()
                     .zip(&b.params)
                     .all(|(&x, &y)| self.fits(x, y) && self.fits(y, x))
@@ -1883,7 +1884,10 @@ impl Checker {
         n.ancestors()
             .find(|a| a.kind() == K::FN_DECL)
             .and_then(|f| first_token(&f, K::IDENT))
-            .map_or_else(|| "function".to_string(), |t| format!("function `{}`", t.text()))
+            .map_or_else(
+                || "function".to_string(),
+                |t| format!("function `{}`", t.text()),
+            )
     }
 
     /// A lambda (§3, §7.6), where a value of type `want` is expected. It is
@@ -1898,7 +1902,10 @@ impl Checker {
             _ => None,
         };
         let lparams: Vec<SyntaxNode> = child(e, K::PARAM_LIST)
-            .map_or_else(|| e.children().collect::<Vec<_>>(), |l| l.children().collect())
+            .map_or_else(
+                || e.children().collect::<Vec<_>>(),
+                |l| l.children().collect(),
+            )
             .into_iter()
             .filter(|c| c.kind() == K::LAMBDA_PARAM)
             .collect();
@@ -4445,7 +4452,13 @@ impl Checker {
                 Ty::Func(f) => {
                     let def = &self.fn_tys[f as usize];
                     let n = def.params.len();
-                    sig = Some((def.params.clone(), vec![None; n], vec![false; n], n, def.ret));
+                    sig = Some((
+                        def.params.clone(),
+                        vec![None; n],
+                        vec![false; n],
+                        n,
+                        def.ret,
+                    ));
                 }
                 Ty::Unknown | Ty::Never | Ty::Enum(_) => {}
                 other => {

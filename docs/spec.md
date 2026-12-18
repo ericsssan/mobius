@@ -243,8 +243,10 @@ let first = loop {
 - Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones (E0303); parameters with defaults may be omitted. Defaults are evaluated at each call. Passing more arguments than parameters, or leaving a parameter without a default unfilled, is E0309. A name that is not a parameter is E0308; a parameter passed twice (positionally and by name, or by name twice) is E0310.
 - No function overloading: one name per scope (E0302).
 - Every name must resolve to a local binding, a parameter, an item, an import, a generic parameter or a built-in; an unknown name or type name is E0308 (the fix suggests a close name in scope).
-- Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`. There is no implicit `it` parameter and no trailing-lambda call syntax.
-- Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6.
+- A default value must have its parameter's type (E0401). It is evaluated at the call, before the callee runs, so it may use items but not the other parameters (E0308).
+- Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`, `() => expr`. There is no implicit `it` parameter, no trailing-lambda call syntax, and no `|x| expr` form (E0001).
+- A lambda is its own function. Where a function type `fn(A) R` is expected (an argument, an annotated `let`, a return value), a parameter without a type takes its type from `A` and the body must produce `R`; a parameter with a type must match `A` exactly, and the number of parameters must match (E0401 for each). Without an expected type, parameters take their annotations and the result is the body's type. Inside the body, `return`, `try` (E0803, E0804) and `errdefer` (E0808, and the type of `errdefer |e|`) refer to the lambda's return type, not the enclosing function's, and a discarded error union is E0807 as anywhere else.
+- Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6. A named function used as a value has every parameter in its type, defaulted ones included. Function types match when their parameter types are identical and the result coerces (`never` into any type); anything else is E0401. A function value is called positionally: its type has no parameter names or defaults, so a named argument is E0308 and every argument is required (E0309). Calling a value that is not a function is E0401.
 - A block-bodied function without a return type returns `void` (`fn log(s: &str) { ... }`).
 
 ```
@@ -543,6 +545,8 @@ fn bad2(xs: &List<i64>) Iter<&i64> {
 }
 ```
 
+Known gaps in the M1 checker: captures are typed (a captured local keeps its type, and re-assigning a captured `let` is E0301), but the capture rules above are not checked yet: move-or-borrow captures, E0705, `escaping fn` versus `fn`, and the borrow-carrying rules for function values belong to the ownership and borrowing slices. `pure fn` types (E0307) belong to the effects work (§3.1).
+
 ### 7.7 Non-escapable values
 Values of borrow-carrying types follow the same placement rules: they live in locals and parameters only.
 - The std iterator and adapter types (`Iter<I>`, and the values returned by `.iter()`, `.iterMut()`, `.filter`, `.map`, `.enumerate`, ...) are built-in **non-escapable** types whose item type `I` may be a borrow. Mobius has no lifetime syntax; such a type is written with its item type only: `list.iter()` on a `List<T>` has type `Iter<&T>`, `list.iterMut()` has type `Iter<&mut T>`, and adapters keep the `Iter<...>` form with their new item type.
@@ -625,7 +629,7 @@ A fallback without a binding on an `E!void` operand cannot use the error, so it 
 Known gaps in the M1 checker:
 - Inferred `!T` sets are not computed from the body. Their membership is not checked, so `try` on a `!T` value in a function with a named set is rejected (E0803, with a note saying the set is not known), and a `match` on a `!T` value needs `error e` or `_`.
 - `try` through a method in a postfix chain (`try load(p).filter(f)`) is not checked while methods are untyped.
-- Lambdas do not parse yet. Once they do, `try` inside a lambda (against the lambda's return type) and E0807 in lambda bodies must be checked.
+- A lambda with no expected function type and no annotations has parameters of unknown type, so its body is checked only where types are known. A lambda passed to an untyped method (`xs.iter().filter(x => ...)`) is in this position until methods are typed.
 
 ### 8.5 `defer` and `errdefer`
 `defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena could leak; the runtime closes std `File`s, sockets and native-package handles (via their Rust `Drop`) of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.

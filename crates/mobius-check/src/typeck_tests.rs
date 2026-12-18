@@ -1820,7 +1820,6 @@ fn defer_rules_through_branches() {
 
 // Slice 8: named and default arguments, lambdas, function values (§3).
 
-
 fn greet(call: &str) -> Vec<&'static str> {
     codes(&format!("{GREET}fn main() {{\n    let s = {call}\n}}\n"))
 }
@@ -1833,7 +1832,10 @@ fn named_and_default_arguments() {
     assert_eq!(greet("greet(greeting: \"Hi\", \"Ada\")"), ["E0303"]);
     assert_eq!(greet("greet(\"Ada\", gretting: \"Hi\")"), ["E0308"]);
     assert_eq!(greet("greet(\"Ada\", name: \"Bo\")"), ["E0310"]);
-    assert_eq!(greet("greet(greeting: \"Hi\", greeting: \"Yo\", name: \"A\")"), ["E0310"]);
+    assert_eq!(
+        greet("greet(greeting: \"Hi\", greeting: \"Yo\", name: \"A\")"),
+        ["E0310"]
+    );
     assert_eq!(greet("greet(greeting: \"Hi\")"), ["E0309"]);
     assert_eq!(greet("greet(\"a\", \"b\", \"c\")"), ["E0309"]);
     assert_eq!(greet("greet(name: 1)"), ["E0401"]);
@@ -1841,7 +1843,9 @@ fn named_and_default_arguments() {
 
 #[test]
 fn unknown_argument_name_suggests_parameter() {
-    let r = check_source(&format!("{GREET}fn main() {{\n    let s = greet(\"Ada\", greting: \"Hi\")\n}}\n"));
+    let r = check_source(&format!(
+        "{GREET}fn main() {{\n    let s = greet(\"Ada\", greting: \"Hi\")\n}}\n"
+    ));
     assert_eq!(r.diagnostics[0].code, "E0308");
     let fixed = apply_fix(
         &format!("{GREET}fn main() {{\n    let s = greet(\"Ada\", greting: \"Hi\")\n}}\n"),
@@ -1883,12 +1887,19 @@ fn function_types_and_values() {
     // Calling a value that is not a function.
     assert_eq!(f("let n = 1\n    let x = n(2)"), ["E0401"]);
     // `never` coerces in the result.
-    assert!(codes("fn stop(x: i64) never = panic(\"x\")\nfn main() {\n    let g: fn(i64) i64 = stop\n}\n").is_empty());
+    assert!(
+        codes(
+            "fn stop(x: i64) never = panic(\"x\")\nfn main() {\n    let g: fn(i64) i64 = stop\n}\n"
+        )
+        .is_empty()
+    );
 }
 
 #[test]
 fn function_type_message_names_the_types() {
-    let r = check_source("fn inc(x: i64) i64 = x + 1\nfn main() {\n    let g: escaping fn(i64) bool = inc\n}\n");
+    let r = check_source(
+        "fn inc(x: i64) i64 = x + 1\nfn main() {\n    let g: escaping fn(i64) bool = inc\n}\n",
+    );
     assert_eq!(r.diagnostics.len(), 1);
     assert_eq!(
         r.diagnostics[0].message,
@@ -1906,7 +1917,10 @@ fn lambdas_take_types_from_the_expected_function() {
         ))
     };
     // The parameter's type comes from the function type.
-    assert_eq!(f("let a = apply(x => if x == true { 1 } else { 2 }, 1)"), ["E0401"]);
+    assert_eq!(
+        f("let a = apply(x => if x == true { 1 } else { 2 }, 1)"),
+        ["E0401"]
+    );
     // The body must produce the result type.
     assert_eq!(f("let a = apply(x => true, 1)"), ["E0401"]);
     assert_eq!(f("let a = apply(x => { let y = x }, 1)"), ["E0401"]);
@@ -1916,7 +1930,10 @@ fn lambdas_take_types_from_the_expected_function() {
     assert_eq!(f("let a = apply((x, y) => x, 1)"), ["E0401"]);
     assert_eq!(f("let a = apply(() => 1, 1)"), ["E0401"]);
     // A lambda without an expected type is typed from its annotations.
-    assert_eq!(f("let g = (x: i64) => x\n    let b: bool = g(1)"), ["E0401"]);
+    assert_eq!(
+        f("let g = (x: i64) => x\n    let b: bool = g(1)"),
+        ["E0401"]
+    );
     assert_eq!(f("let g = (x: i64) => x\n    let b = g(true)"), ["E0401"]);
 }
 
@@ -1928,10 +1945,16 @@ fn lambdas_capture_locals_with_their_types() {
         ))
     };
     assert!(f("let k = 3\n    let a = apply(x => x * k, 1)").is_empty());
-    assert_eq!(f("let k = true\n    let a = apply(x => x * k, 1)"), ["E0401"]);
+    assert_eq!(
+        f("let k = true\n    let a = apply(x => x * k, 1)"),
+        ["E0401"]
+    );
     assert_eq!(f("let a = apply(x => x * nope, 1)"), ["E0308"]);
     // Re-assigning a captured `let` is still E0301.
-    assert_eq!(f("let k = 3\n    let a = apply(x => {\n        k = 4\n        x\n    }, 1)"), ["E0301"]);
+    assert_eq!(
+        f("let k = 3\n    let a = apply(x => {\n        k = 4\n        x\n    }, 1)"),
+        ["E0301"]
+    );
 }
 
 #[test]
@@ -1956,7 +1979,10 @@ fn return_and_try_in_a_lambda_refer_to_the_lambda() {
     assert_eq!(f("let a = run(x => try io())"), ["E0803"]);
     // `return` returns from the lambda.
     assert!(f("let a = each(x => {\n        if x > 0 { return 1 }\n        2\n    })").is_empty());
-    assert_eq!(f("let a = each(x => {\n        if x > 0 { return true }\n        2\n    })"), ["E0401"]);
+    assert_eq!(
+        f("let a = each(x => {\n        if x > 0 { return true }\n        2\n    })"),
+        ["E0401"]
+    );
     // A `return` in the lambda is not checked against `main`.
     assert!(f("let a = each(x => {\n        return 1\n    })").is_empty());
 }
@@ -1968,9 +1994,17 @@ fn discarded_union_in_a_lambda_body_is_e0807() {
             "fn each(f: fn(i32) i32) i32 = 0\nfn main() {{\n    {body}\n}}\n"
         ))
     };
-    assert_eq!(f("let a = each(x => {\n        load(x)\n        x\n    })"), ["E0807"]);
-    assert_eq!(f("let g = (x: i32) => {\n        let _ = load(x)\n    }"), ["E0807"]);
-    assert!(f("let a = each(x => {\n        load(x) catch e => return 0\n        x\n    })").is_empty());
+    assert_eq!(
+        f("let a = each(x => {\n        load(x)\n        x\n    })"),
+        ["E0807"]
+    );
+    assert_eq!(
+        f("let g = (x: i32) => {\n        let _ = load(x)\n    }"),
+        ["E0807"]
+    );
+    assert!(
+        f("let a = each(x => {\n        load(x) catch e => return 0\n        x\n    })").is_empty()
+    );
 }
 
 #[test]
@@ -1981,10 +2015,15 @@ fn errdefer_in_a_lambda_follows_the_lambda() {
         ))
     };
     assert!(f("let a = run(x => {\n        errdefer |e| eprint(\"${e:?}\")\n        try load(x)\n    })").is_empty());
-    assert_eq!(f("let a = each(x => {\n        errdefer eprint(\"x\")\n        x\n    })"), ["E0808"]);
+    assert_eq!(
+        f("let a = each(x => {\n        errdefer eprint(\"x\")\n        x\n    })"),
+        ["E0808"]
+    );
     // The binding has the lambda's error set.
     assert_eq!(
-        f("let a = run(x => {\n        errdefer |e| {\n            let n: i32 = e\n        }\n        try load(x)\n    })"),
+        f(
+            "let a = run(x => {\n        errdefer |e| {\n            let n: i32 = e\n        }\n        try load(x)\n    })"
+        ),
         ["E0401"]
     );
 }
