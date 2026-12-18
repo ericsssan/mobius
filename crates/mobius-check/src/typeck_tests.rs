@@ -1636,7 +1636,7 @@ fn union_mismatch_names_extra_set() {
         r.diagnostics[0]
             .notes
             .iter()
-            .any(|n| n.contains("`LoadError`"))
+            .any(|n| n.contains("error set `LoadError` is not in FsError!i32"))
     );
 }
 
@@ -1645,4 +1645,36 @@ fn alias_before_bang_suggests_inlining() {
     let src = format!("{LOAD}type Errs = LoadError\nfn f() Errs!i32 = 1\n");
     assert_eq!(codes(&src), ["E0401"]);
     assert!(fixed(&src).contains("fn f() LoadError!i32 = 1"));
+}
+
+#[test]
+fn inferred_set_does_not_coerce_to_named_set() {
+    let g = "fn g() !i32 {\n    try io()\n}\n";
+    for f in [
+        "fn f() LoadError!i32 {\n    g()\n}\n",
+        "fn f() LoadError!i32 {\n    return g()\n}\n",
+        "fn f() {\n    let x: LoadError!i32 = g()\n    let y = x!\n}\n",
+    ] {
+        let r = check_source(&format!("{LOAD}{g}{f}"));
+        let c: Vec<_> = r.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(c, ["E0401"], "{f}");
+        assert!(
+            r.diagnostics[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("not known")),
+            "{f}"
+        );
+    }
+    assert!(with_load(&format!("{g}fn f() !i32 {{\n    g()\n}}\n")).is_empty());
+}
+
+#[test]
+fn alias_fix_only_for_error_sets() {
+    let chain = format!("{LOAD}type A = LoadError\ntype B = A\nfn f() B!i32 = 1\n");
+    assert!(fixed(&chain).contains("fn f() A!i32 = 1"));
+    let plain = format!("{LOAD}type N = i32\nfn f() N!i32 = 1\n");
+    let r = check_source(&plain);
+    assert_eq!(r.diagnostics[0].code, "E0401");
+    assert!(r.diagnostics[0].fixes.is_empty());
 }

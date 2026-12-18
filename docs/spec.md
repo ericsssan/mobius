@@ -577,7 +577,7 @@ pub error LoadError {
     PermissionDenied,
 }
 ```
-Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801). Only sets declared with `error` may appear before `!`; an `enum`, a struct, a primitive or a type alias there is E0401, and for an alias the fix inlines its target. A set listed twice (`A | A!T`) is warning W0801, whose fix removes the repeat.
+Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801). Only sets declared with `error` may appear before `!`; an `enum`, a struct, a primitive or a type alias there is E0401; when the alias resolves (through any number of aliases) to an error set, the fix inlines it. A set listed twice (`A | A!T`) is warning W0801, whose fix removes the repeat.
 
 ### 8.2 Error unions
 `E!T` is "either an error of set `E` or a value of `T`". `!T` (no set) means **inferred** error set and is allowed only as the return type of a private function (E0802 on `pub`, and E0802 anywhere else: a parameter, a `let` type, a field or a function type has no body to infer from). Exception: `main` may use `!T`. The success type `T` may not itself be an error set or an error union (`LoadError!LoadError`, `LoadError!(FsError!i32)` are E0401); list every set before `!`.
@@ -589,7 +589,7 @@ fn helper() !i32 { ... }                                 // ✓ inferred
 ```
 Return an error with `return error.NotFound(path: p)` (the set is taken from the expected type) or `return LoadError.PermissionDenied`. Inside a function returning `E!T`, a bare value of `T` is implicitly wrapped as success, and returning (or yielding as the body's value) a value whose type is an error set in `E` is an error return. If `T` is itself an error-set type (`E1!E2`), a value of a set named in `E1` is an error return and a value of `E2` is success; when the sets overlap, write `ok(v)` to force success.
 
-One union converts to another only when the success types match and every set of the source is in the target (subset rule). The rule applies to every coercion, not only `try`: a `return`, a typed `let`, an argument. A mismatch is E0401 and names the extra sets.
+One union converts to another only when the success types match and every set of the source is in the target (subset rule). The rule applies to every coercion, not only `try`: a `return`, a typed `let`, an argument. A `!T` value has no known set yet, so it converts only to another `!T` union; into a named set it is E0401 (and `try` on it is E0803). A mismatch is E0401 and names the extra sets.
 
 ### 8.3 `try`
 `try e` evaluates `e`; if any error-union-typed call in `e` produces an error, the current function returns that error (coerced into the function's error set, E0803 if not a subset); otherwise the success value is used. `try` covers every error-union-producing call in its operand's postfix chain, so `try load(fs, p).filter(f)` unwraps `load(...)` before calling `.filter`. `try` is only valid in functions returning an error union (E0804). `try` on a `!T` value inside a function with a named set is E0803 until inferred sets are computed (see the known gaps below); `try` into another `!T` function is allowed.
