@@ -1678,3 +1678,87 @@ fn alias_fix_only_for_error_sets() {
     assert_eq!(r.diagnostics[0].code, "E0401");
     assert!(r.diagnostics[0].fixes.is_empty());
 }
+
+#[test]
+fn defer_clean() {
+    let src = "fn close(n: i32) {}\nfn a(n: i32) LoadError!i32 {\n    let v = try load(n)\n    defer close(v)\n    errdefer close(v)\n    errdefer |e| eprint(\"${e:?}\")\n    defer {\n        var i = 0\n        while i < 3 {\n            i += 1\n            if i == 2 { break }\n        }\n        load(1) catch e => eprint(\"${e:?}\")\n    }\n    var m = 0\n    defer m += 1\n    v\n}\nfn b() !i32 {\n    errdefer close(1)\n    try load(1)\n}\nfn c() {\n    defer close(1)\n    while true {\n        defer close(2)\n        break\n    }\n}\n";
+    assert_eq!(with_load(src), Vec::<&str>::new());
+}
+
+#[test]
+fn e0808_errdefer_outside_error_union_function() {
+    let r = check_source(&format!(
+        "{LOAD}fn f() i32 {{\n    errdefer eprint(\"x\")\n    1\n}}\n"
+    ));
+    let c: Vec<_> = r.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(c, ["E0808"]);
+    assert!(r.diagnostics[0].message.contains("`f`"));
+    assert_eq!(
+        with_load("fn f() {\n    errdefer |e| eprint(\"x\")\n}\n"),
+        ["E0808"]
+    );
+    // `defer` is fine anywhere.
+    assert!(with_load("fn f() i32 {\n    defer eprint(\"x\")\n    1\n}\n").is_empty());
+}
+
+#[test]
+fn e0809_control_flow_leaves_defer() {
+    let f = |body: &str| with_load(&format!("fn f() LoadError!i32 {{\n    {body}\n    1\n}}\n"));
+    assert_eq!(f("defer return"), ["E0809"]);
+    assert_eq!(f("defer { return 2 }"), ["E0809"]);
+    // `try` reports E0809, not E0804.
+    assert_eq!(f("errdefer try bump()"), ["E0809"]);
+    assert_eq!(f("defer load(1) catch e => return e"), ["E0809"]);
+    assert_eq!(f("while true {\n        defer break\n    }"), ["E0809"]);
+    assert_eq!(
+        f("while true {\n        defer { continue }\n    }"),
+        ["E0809"]
+    );
+    // A loop inside the body may break out of itself.
+    assert!(f("defer while true { break }").is_empty());
+    // `try` inside a defer of a function that does not return a union.
+    assert_eq!(with_load("fn g() {\n    defer try bump()\n}\n"), ["E0809"]);
+}
+
+#[test]
+fn e0810_defer_inside_defer() {
+    let f = |body: &str| with_load(&format!("fn f() LoadError!i32 {{\n    {body}\n    1\n}}\n"));
+    assert_eq!(f("defer { defer eprint(\"x\") }"), ["E0810"]);
+    assert_eq!(f("defer { errdefer eprint(\"x\") }"), ["E0810"]);
+    assert_eq!(f("errdefer { defer eprint(\"x\") }"), ["E0810"]);
+}
+
+#[test]
+fn defer_body_is_void() {
+    // An error union discarded in a defer body is E0807.
+    assert_eq!(with_load("fn f() {\n    defer bump()\n}\n"), ["E0807"]);
+    assert_eq!(
+        with_load("fn f() {\n    defer {\n        load(1)\n    }\n}\n"),
+        ["E0807"]
+    );
+    // A defer is not a block's value.
+    assert_eq!(with_load("fn f() i32 {\n    defer 1\n}\n"), ["E0401"]);
+    // The body is typed: unknown names, bad assignments.
+    assert_eq!(with_load("fn f() {\n    defer nope()\n}\n"), ["E0308"]);
+    assert_eq!(
+        with_load("fn f() {\n    let x = 1\n    defer x = 2\n}\n"),
+        ["E0301"]
+    );
+}
+
+#[test]
+fn errdefer_binding_has_the_error_set() {
+    // `e` is the function's single error set: a case of another set does not fit.
+    assert_eq!(
+        with_load(
+            "fn f() LoadError!i32 {\n    errdefer |e| {\n        let x: FsError = e\n    }\n    1\n}\n"
+        ),
+        ["E0401"]
+    );
+    assert!(with_load("fn f() LoadError!i32 {\n    errdefer |e| {\n        let x: LoadError = e\n    }\n    1\n}\n").is_empty());
+    // The binding is scoped to the body.
+    assert_eq!(
+        with_load("fn f() LoadError!i32 {\n    errdefer |e| eprint(\"x\")\n    e\n}\n"),
+        ["E0308"]
+    );
+}
