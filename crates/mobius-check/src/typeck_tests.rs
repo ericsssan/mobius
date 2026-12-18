@@ -1596,3 +1596,53 @@ fn match_on_union_patterns() {
         ["E0501"]
     );
 }
+
+#[test]
+fn e0803_try_inferred_set_into_named_set() {
+    let src = "fn g() !i32 {\n    try io()\n}\nfn f() LoadError!i32 {\n    try g()\n}\n";
+    assert_eq!(with_load(src), ["E0803"]);
+    let r = check_source(&format!("{LOAD}{src}"));
+    assert!(
+        r.diagnostics[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("not computed"))
+    );
+    // Into another inferred set it stays allowed.
+    assert!(with_load("fn g() !i32 = io()\nfn f() !i32 {\n    try g()\n}\n").is_empty());
+}
+
+#[test]
+fn w0801_duplicate_set_fix() {
+    let src = format!("{LOAD}fn f() LoadError | LoadError!i32 = 1\n");
+    assert_eq!(codes(&src), ["W0801"]);
+    let out = fixed(&src);
+    assert!(out.contains("fn f() LoadError!i32 = 1"), "{out}");
+    assert!(codes(&out).is_empty());
+}
+
+#[test]
+fn success_type_not_set_or_union() {
+    assert_eq!(with_load("fn f() LoadError!LoadError = 1\n"), ["E0401"]);
+    assert_eq!(with_load("fn f() LoadError!(FsError!i32) = 1\n"), ["E0401"]);
+}
+
+#[test]
+fn union_mismatch_names_extra_set() {
+    let src = format!("{LOAD}fn g() LoadError | FsError!i32 = 1\nfn f() FsError!i32 = g()\n");
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics.len(), 1);
+    assert!(
+        r.diagnostics[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("`LoadError`"))
+    );
+}
+
+#[test]
+fn alias_before_bang_suggests_inlining() {
+    let src = format!("{LOAD}type Errs = LoadError\nfn f() Errs!i32 = 1\n");
+    assert_eq!(codes(&src), ["E0401"]);
+    assert!(fixed(&src).contains("fn f() LoadError!i32 = 1"));
+}
