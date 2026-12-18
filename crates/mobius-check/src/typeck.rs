@@ -223,30 +223,147 @@ fn arm_pattern(arm: &SyntaxNode) -> Option<SyntaxNode> {
         .find(|c| !is_expr(c.kind()) && c.kind() != K::MATCH_GUARD)
 }
 
-/// The horizontal whitespace before `n` on its line.
-fn indent_before(n: &SyntaxNode) -> String {
-    match n.prev_sibling_or_token().and_then(|p| p.into_token()) {
-        Some(t) if t.kind() == K::WHITESPACE => t.text().to_string(),
-        _ => String::new(),
+/// The case name token of a case pattern (`Circle` in `Shape.Circle(r)`).
+fn case_name(pat: &SyntaxNode) -> Option<SyntaxToken> {
+    path_idents(pat).pop()
+}
+
+/// The enum named before the case in a qualified case pattern
+/// (`Shape` in `Shape.Circle(r)`).
+fn case_qualifier(pat: &SyntaxNode) -> Option<SyntaxToken> {
+    let mut ids = path_idents(pat);
+    (ids.len() >= 2).then(|| ids.swap_remove(ids.len() - 2))
+}
+
+fn path_idents(pat: &SyntaxNode) -> Vec<SyntaxToken> {
+    match child(pat, K::PATH) {
+        Some(p) => p
+            .descendants_with_tokens()
+            .filter_map(|x| x.into_token())
+            .filter(|t| t.kind() == K::IDENT)
+            .collect(),
+        None => first_token(pat, K::IDENT).into_iter().collect(),
     }
 }
 
-/// The enum cases a match arm's pattern matches.
-enum Cover {
-    All,
-    Cases(Vec<usize>),
+/// The payload sub-patterns of a case pattern.
+fn case_fields(pat: &SyntaxNode) -> Vec<SyntaxNode> {
+    pat.children().filter(|c| c.kind() != K::PATH).collect()
 }
 
-impl Cover {
-    fn union(self, other: Cover) -> Cover {
-        match (self, other) {
-            (Cover::Cases(mut a), Cover::Cases(b)) => {
-                a.extend(b);
-                Cover::Cases(a)
-            }
-            _ => Cover::All,
+/// Pair each payload sub-pattern (other than `..`) with the index of the
+/// field it matches, for a case with `n` fields.
+fn field_slots(fields: &[SyntaxNode], n: usize) -> Vec<(SyntaxNode, usize)> {
+    let rest = fields.iter().position(|f| f.kind() == K::REST_PAT);
+    let after = rest.map_or(0, |r| fields.len() - r - 1);
+    fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.kind() != K::REST_PAT)
+        .filter_map(|(i, f)| {
+            let k = match rest {
+                Some(r) if i > r => (n + i).checked_sub(after + r + 1)?,
+                _ => i,
+            };
+            (k < n).then(|| (f.clone(), k))
+        })
+        .collect()
+}
+
+/// Where and what to insert so `arms` follow the match arm `last`, in the
+/// layout the match already uses: one arm per line, or `,`-separated.
+fn insert_arms(last: &SyntaxNode, arms: &[String]) -> (usize, String) {
+    let mut prev = last.prev_sibling_or_token();
+    let mut indent = String::new();
+    if let Some(t) = prev.as_ref().and_then(|p| p.as_token().cloned()) {
+        if t.kind() == K::WHITESPACE {
+            indent = t.text().to_string();
+            prev = t.prev_sibling_or_token();
         }
     }
+    let own_line = prev
+        .as_ref()
+        .and_then(|p| p.as_token().cloned())
+        .is_some_and(|t| t.kind() == K::NEWLINE);
+    let mut next = last.next_sibling_or_token();
+    let mut comma = None;
+    while let Some(t) = next.as_ref().and_then(|n| n.as_token().cloned()) {
+        if t.kind() == K::COMMA {
+            comma = Some(tspan(&t).end);
+            break;
+        }
+        if t.kind() != K::WHITESPACE {
+            break;
+        }
+        next = t.next_sibling_or_token();
+    }
+    let lead = if own_line {
+        format!("\n{indent}")
+    } else {
+        " ".to_string()
+    };
+    match comma {
+        Some(end) => (end, arms.iter().map(|a| format!("{lead}{a},")).collect()),
+        None if own_line => (
+            span(last).end,
+            arms.iter().map(|a| format!("{lead}{a}")).collect(),
+        ),
+        None => (
+            span(last).end,
+            arms.iter().map(|a| format!(",{lead}{a}")).collect(),
+        ),
+    }
+}
+
+/// A match pattern lowered for the exhaustiveness check.
+#[derive(Clone)]
+enum Pat {
+    /// Matches every value.
+    Wild,
+    /// Matches some values of a type with no finite set of cases.
+    Lit,
+    /// Case `.1` of enum `.0`, with one pattern per payload field.
+    Ctor(u32, usize, Vec<Pat>),
+    Or(Vec<Pat>),
+}
+
+/// Rows with or-patterns in the first column split into one row per
+/// alternative.
+fn expand_or(row: &[Pat], out: &mut Vec<Vec<Pat>>) {
+    match row.first() {
+        Some(Pat::Or(alts)) => {
+            for a in alts {
+                let r: Vec<Pat> = std::iter::once(a.clone())
+                    .chain(row[1..].iter().cloned())
+                    .collect();
+                expand_or(&r, out);
+            }
+        }
+        _ => out.push(row.to_vec()),
+    }
+}
+
+/// The rows that match case `c` (with `n` fields) in the first column, with
+/// that column replaced by the case's payload patterns.
+fn specialize(rows: &[Vec<Pat>], c: usize, n: usize) -> Vec<Vec<Pat>> {
+    rows.iter()
+        .filter_map(|r| {
+            let head: Vec<Pat> = match &r[0] {
+                Pat::Ctor(_, c2, fs) if *c2 == c => fs.clone(),
+                Pat::Wild => vec![Pat::Wild; n],
+                _ => return None,
+            };
+            Some(head.into_iter().chain(r[1..].iter().cloned()).collect())
+        })
+        .collect()
+}
+
+/// The rows whose first column matches everything, without that column.
+fn default_rows(rows: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
+    rows.iter()
+        .filter(|r| matches!(r[0], Pat::Wild))
+        .map(|r| r[1..].to_vec())
+        .collect()
 }
 
 fn is_type(k: K) -> bool {
@@ -1569,7 +1686,7 @@ impl Checker {
         for arm in &arms {
             self.scopes.push(HashMap::new());
             if let Some(pat) = arm_pattern(arm) {
-                self.declare_pattern(&pat, enum_id);
+                self.declare_pattern(&pat, scrut_ty);
             }
             for c in arm.children() {
                 if c.kind() == K::MATCH_GUARD {
@@ -1602,33 +1719,80 @@ impl Checker {
         ty
     }
 
-    /// Declare the bindings of a pattern. A bare identifier naming a case of
-    /// the scrutinee's enum is that case, not a binding.
-    fn declare_pattern(&mut self, pat: &SyntaxNode, enum_id: Option<u32>) {
-        for d in std::iter::once(pat.clone()).chain(pat.descendants()) {
-            let idents: Vec<SyntaxToken> = match d.kind() {
-                K::IDENT_PAT => first_token(&d, K::IDENT)
-                    .filter(|t| !enum_id.is_some_and(|id| self.case_index(id, t.text()).is_some()))
-                    .into_iter()
-                    .collect(),
-                K::ERROR_BIND_PAT => d
-                    .children_with_tokens()
-                    .filter_map(|x| x.into_token())
-                    .filter(|t| t.kind() == K::IDENT)
-                    .collect(),
-                _ => Vec::new(),
-            };
-            for t in idents {
-                self.declare(
-                    t.text(),
-                    Local {
-                        mutable: false,
-                        ty: Ty::Unknown,
-                        let_kw: None,
-                    },
-                );
+    /// Declare the bindings of a pattern matched against a value of type
+    /// `ty`. A bare identifier naming a case of `ty`'s enum is that case, not
+    /// a binding; a case's payload bindings get the payload field types.
+    fn declare_pattern(&mut self, pat: &SyntaxNode, ty: Ty) {
+        match pat.kind() {
+            K::IDENT_PAT => {
+                let Some(tok) = first_token(pat, K::IDENT) else {
+                    return;
+                };
+                if let Ty::Enum(id) = ty {
+                    if self.case_index(id, tok.text()).is_some() {
+                        return;
+                    }
+                }
+                self.bind(tok.text(), ty);
+            }
+            K::CASE_PAT => {
+                let case = match ty {
+                    Ty::Enum(id) => case_name(pat)
+                        .and_then(|t| self.case_index(id, t.text()))
+                        .map(|c| (id, c)),
+                    _ => None,
+                };
+                let fields = case_fields(pat);
+                match case {
+                    Some((id, c)) => {
+                        let payload = self.enums[id as usize].cases[c].payload.clone();
+                        for (f, k) in field_slots(&fields, payload.len()) {
+                            let t = payload.get(k).copied().unwrap_or(Ty::Unknown);
+                            self.declare_pattern(&f, t);
+                        }
+                    }
+                    None => {
+                        for f in fields {
+                            self.declare_pattern(&f, Ty::Unknown);
+                        }
+                    }
+                }
+            }
+            K::OR_PAT => {
+                for alt in pat.children() {
+                    self.declare_pattern(&alt, ty);
+                }
+            }
+            K::ERROR_BIND_PAT => {
+                if let Some(tok) = first_token(pat, K::IDENT) {
+                    self.bind(tok.text(), Ty::Unknown);
+                }
+            }
+            K::FIELD_PAT => match pat.children().next() {
+                Some(sub) => self.declare_pattern(&sub, Ty::Unknown),
+                None => {
+                    if let Some(tok) = first_token(pat, K::IDENT) {
+                        self.bind(tok.text(), Ty::Unknown);
+                    }
+                }
+            },
+            _ => {
+                for c in pat.children() {
+                    self.declare_pattern(&c, Ty::Unknown);
+                }
             }
         }
+    }
+
+    fn bind(&mut self, name: &str, ty: Ty) {
+        self.declare(
+            name,
+            Local {
+                mutable: false,
+                ty,
+                let_kw: None,
+            },
+        );
     }
 
     /// The type of a bare case name used as a value: the enum for a unit
@@ -1653,104 +1817,173 @@ impl Checker {
             .position(|c| c.name == name)
     }
 
-    /// The cases of enum `id` that `pat` matches, or `None` after reporting
-    /// a pattern that cannot match a value of the enum.
-    fn pattern_cover(&mut self, pat: &SyntaxNode, id: u32) -> Option<Cover> {
+    fn bad_pattern(&mut self, pat: &SyntaxNode, what: &str, id: u32) {
+        self.diags.push(Diagnostic::error(
+            "E0501",
+            format!(
+                "{what} pattern cannot match a value of enum `{}`",
+                self.enums[id as usize].name
+            ),
+            span(pat),
+        ));
+    }
+
+    /// Lower a pattern matched against a value of type `ty` for the
+    /// exhaustiveness check, reporting (E0501) a pattern that cannot match
+    /// a value of an enum. `None` after an error.
+    fn lower_pattern(&mut self, pat: &SyntaxNode, ty: Ty) -> Option<Pat> {
+        let on_enum = match ty {
+            Ty::Enum(id) => Some(id),
+            _ => None,
+        };
         match pat.kind() {
-            K::WILDCARD_PAT | K::REST_PAT => Some(Cover::All),
+            K::WILDCARD_PAT | K::REST_PAT => Some(Pat::Wild),
             K::IDENT_PAT => {
                 let tok = first_token(pat, K::IDENT)?;
+                let Some(id) = on_enum else {
+                    return Some(Pat::Wild);
+                };
                 match self.case_index(id, tok.text()) {
-                    Some(i) => self.case_payload(&tok, i, id, &[], false),
+                    Some(c) => {
+                        self.check_arity(&tok, id, c, 0, false, false)?;
+                        Some(Pat::Ctor(id, c, Vec::new()))
+                    }
                     // Case names are capitalised; a capitalised name that is
                     // not a case of this enum is a typo, not a binding.
                     None if tok.text().starts_with(|c: char| c.is_ascii_uppercase()) => {
                         self.no_such_case(&tok, id);
                         None
                     }
-                    None => Some(Cover::All),
+                    None => Some(Pat::Wild),
                 }
             }
             K::CASE_PAT => {
-                let path = child(pat, K::PATH);
-                let tok = path
-                    .as_ref()
-                    .and_then(|p| {
-                        p.descendants_with_tokens()
-                            .filter_map(|x| x.into_token())
-                            .filter(|t| t.kind() == K::IDENT)
-                            .last()
-                    })
-                    .or_else(|| first_token(pat, K::IDENT))?;
-                let Some(i) = self.case_index(id, tok.text()) else {
+                let fields = case_fields(pat);
+                let Some(id) = on_enum else {
+                    // Outside the typed subset: refutable, contents unknown.
+                    for f in &fields {
+                        self.lower_pattern(f, Ty::Unknown)?;
+                    }
+                    return Some(Pat::Lit);
+                };
+                let tok = case_name(pat)?;
+                if let Some(q) = case_qualifier(pat) {
+                    let name = self.enums[id as usize].name.clone();
+                    if q.text() != name {
+                        self.diags.push(Diagnostic::error(
+                            "E0501",
+                            format!(
+                                "pattern names enum `{}`, but the value is of enum `{name}`",
+                                q.text()
+                            ),
+                            tspan(&q),
+                        ));
+                        return None;
+                    }
+                }
+                let Some(c) = self.case_index(id, tok.text()) else {
                     self.no_such_case(&tok, id);
                     return None;
                 };
-                let fields: Vec<SyntaxNode> =
-                    pat.children().filter(|c| c.kind() != K::PATH).collect();
-                let has_parens = first_token(pat, K::L_PAREN).is_some();
-                self.case_payload(&tok, i, id, &fields, has_parens)
-            }
-            K::OR_PAT => {
-                let mut cover = Cover::Cases(Vec::new());
+                let rest = fields.iter().any(|f| f.kind() == K::REST_PAT);
+                let got = fields.iter().filter(|f| f.kind() != K::REST_PAT).count();
+                let parens = first_token(pat, K::L_PAREN).is_some();
+                self.check_arity(&tok, id, c, got, rest, parens)?;
+                let payload = self.enums[id as usize].cases[c].payload.clone();
+                let mut sub = vec![Pat::Wild; payload.len()];
                 let mut ok = true;
-                for alt in pat.children() {
-                    match self.pattern_cover(&alt, id) {
-                        Some(c) => cover = cover.union(c),
+                for (f, k) in field_slots(&fields, payload.len()) {
+                    match self.lower_pattern(&f, payload[k]) {
+                        Some(p) => sub[k] = p,
                         None => ok = false,
                     }
                 }
-                ok.then_some(cover)
+                ok.then_some(Pat::Ctor(id, c, sub))
             }
-            // A literal, range or null pattern can only stand for a unit case.
+            K::OR_PAT => {
+                let mut alts = Vec::new();
+                let mut ok = true;
+                for alt in pat.children() {
+                    match self.lower_pattern(&alt, ty) {
+                        Some(p) => alts.push(p),
+                        None => ok = false,
+                    }
+                }
+                ok.then_some(Pat::Or(alts))
+            }
             K::LITERAL_PAT | K::RANGE_PAT | K::NULL_PAT => {
-                let units = self.enums[id as usize]
-                    .cases
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.payload.is_empty())
-                    .map(|(i, _)| i)
-                    .collect();
-                Some(Cover::Cases(units))
+                if let Some(id) = on_enum {
+                    let what = match pat.kind() {
+                        K::LITERAL_PAT => "a literal",
+                        K::RANGE_PAT => "a range",
+                        _ => "a `null`",
+                    };
+                    self.bad_pattern(pat, what, id);
+                    return None;
+                }
+                Some(Pat::Lit)
             }
             K::STRUCT_PAT | K::TUPLE_PAT | K::SLICE_PAT => {
-                let what = match pat.kind() {
-                    K::STRUCT_PAT => "a struct",
-                    K::TUPLE_PAT => "a tuple",
-                    _ => "a slice",
-                };
+                if let Some(id) = on_enum {
+                    let what = match pat.kind() {
+                        K::STRUCT_PAT => "a struct",
+                        K::TUPLE_PAT => "a tuple",
+                        _ => "a slice",
+                    };
+                    self.bad_pattern(pat, what, id);
+                    return None;
+                }
+                if pat.kind() == K::SLICE_PAT {
+                    return Some(Pat::Lit);
+                }
+                // A struct or tuple pattern is irrefutable when its parts are.
+                let mut all_wild = true;
+                for c in pat.children() {
+                    let sub = if c.kind() == K::FIELD_PAT {
+                        c.children().next()
+                    } else {
+                        Some(c)
+                    };
+                    if let Some(s) = sub {
+                        all_wild &= matches!(self.lower_pattern(&s, Ty::Unknown)?, Pat::Wild);
+                    }
+                }
+                Some(if all_wild { Pat::Wild } else { Pat::Lit })
+            }
+            K::OK_PAT | K::ERROR_CASE_PAT | K::ERROR_BIND_PAT => {
+                if let Some(id) = on_enum {
+                    self.bad_pattern(pat, "an error-union", id);
+                    return None;
+                }
+                Some(Pat::Lit)
+            }
+            _ => {
                 self.diags.push(Diagnostic::error(
                     "E0501",
-                    format!(
-                        "{what} pattern cannot match a value of enum `{}`",
-                        self.enums[id as usize].name
-                    ),
+                    "unexpected pattern in a match arm",
                     span(pat),
                 ));
                 None
             }
-            _ => Some(Cover::Cases(Vec::new())),
         }
     }
 
-    /// Check a case pattern's payload against the case's fields. `fields`
-    /// are the pattern's payload sub-patterns; `..` matches any rest.
-    fn case_payload(
+    /// E0501 unless a case pattern gives `got` payload patterns (`rest`:
+    /// with `..`) for case `c`. `Empty()` on a unit case is as good as `Empty`.
+    fn check_arity(
         &mut self,
         tok: &SyntaxToken,
-        i: usize,
         id: u32,
-        fields: &[SyntaxNode],
-        has_parens: bool,
-    ) -> Option<Cover> {
-        let case = &self.enums[id as usize].cases[i];
+        c: usize,
+        got: usize,
+        rest: bool,
+        parens: bool,
+    ) -> Option<()> {
+        let case = &self.enums[id as usize].cases[c];
         let want = case.payload.len();
-        let rest = fields.iter().any(|f| f.kind() == K::REST_PAT);
-        let got = fields.iter().filter(|f| f.kind() != K::REST_PAT).count();
         let fits = if rest { got <= want } else { got == want };
-        // `Empty()` on a unit case is as good as `Empty`.
-        if fits || (want == 0 && has_parens && got == 0) {
-            return Some(Cover::Cases(vec![i]));
+        if fits || (want == 0 && parens && got == 0) {
+            return Some(());
         }
         let name = case.name.clone();
         self.diags.push(Diagnostic::error(
@@ -1780,50 +2013,98 @@ impl Checker {
         );
     }
 
+    /// Whether pattern row `q` (columns typed `tys`) matches a value that no
+    /// row of `rows` matches: the usefulness check behind exhaustiveness and
+    /// reachability. Only enum columns have a known, finite set of values.
+    fn useful(&self, rows: &[Vec<Pat>], q: &[Pat], tys: &[Ty]) -> bool {
+        let Some((head, rest)) = q.split_first() else {
+            return rows.is_empty();
+        };
+        let mut flat = Vec::new();
+        for r in rows {
+            expand_or(r, &mut flat);
+        }
+        let concat = |a: &[Pat], b: &[Pat]| -> Vec<Pat> { a.iter().chain(b).cloned().collect() };
+        let concat_ty = |a: &[Ty], b: &[Ty]| -> Vec<Ty> { a.iter().chain(b).copied().collect() };
+        match head {
+            Pat::Or(alts) => alts
+                .iter()
+                .any(|a| self.useful(&flat, &concat(std::slice::from_ref(a), rest), tys)),
+            Pat::Ctor(e, c, fs) => {
+                let payload = &self.enums[*e as usize].cases[*c].payload;
+                self.useful(
+                    &specialize(&flat, *c, fs.len()),
+                    &concat(fs, rest),
+                    &concat_ty(payload, &tys[1..]),
+                )
+            }
+            Pat::Lit => self.useful(&default_rows(&flat), rest, &tys[1..]),
+            Pat::Wild => {
+                if let Ty::Enum(e) = tys[0] {
+                    let cases = &self.enums[e as usize].cases;
+                    let mut seen = vec![false; cases.len()];
+                    for r in &flat {
+                        if let Pat::Ctor(_, c, _) = &r[0] {
+                            seen[*c] = true;
+                        }
+                    }
+                    if !cases.is_empty() && seen.iter().all(|&s| s) {
+                        return cases.iter().enumerate().any(|(c, case)| {
+                            let n = case.payload.len();
+                            self.useful(
+                                &specialize(&flat, c, n),
+                                &concat(&vec![Pat::Wild; n], rest),
+                                &concat_ty(&case.payload, &tys[1..]),
+                            )
+                        });
+                    }
+                }
+                self.useful(&default_rows(&flat), rest, &tys[1..])
+            }
+        }
+    }
+
     /// Exhaustiveness (E0501) and reachability (W0502) of a match on enum
     /// `id`. Skipped, returning false, when an arm's pattern is invalid.
     fn match_cases(&mut self, e: &SyntaxNode, arms: &[SyntaxNode], id: u32) -> bool {
-        let mut covers = Vec::new();
+        let ty = Ty::Enum(id);
+        let mut pats = Vec::new();
         let mut valid = true;
         for arm in arms {
-            let cover = match arm_pattern(arm) {
-                Some(p) => self.pattern_cover(&p, id),
-                None => Some(Cover::Cases(Vec::new())),
+            let p = match arm_pattern(arm) {
+                Some(p) => self.lower_pattern(&p, ty),
+                None => Some(Pat::Lit),
             };
-            valid &= cover.is_some();
-            covers.push(cover);
+            valid &= p.is_some();
+            pats.push(p);
         }
         if !valid {
             return false;
         }
-        let n = self.enums[id as usize].cases.len();
-        let mut covered = vec![false; n];
-        for (arm, cover) in arms.iter().zip(covers) {
-            let Some(cover) = cover else { continue };
-            let cases: Vec<usize> = match cover {
-                Cover::All => (0..n).collect(),
-                Cover::Cases(c) => c,
-            };
-            if covered.iter().all(|&c| c)
-                || (!cases.is_empty() && cases.iter().all(|&i| covered[i]))
-            {
+        let mut rows: Vec<Vec<Pat>> = Vec::new();
+        for (arm, p) in arms.iter().zip(pats.into_iter().flatten()) {
+            if !self.useful(&rows, std::slice::from_ref(&p), &[ty]) {
                 self.unreachable_arm(arm);
                 continue;
             }
             // A guarded arm may fail, so it covers nothing for exhaustiveness.
             if child(arm, K::MATCH_GUARD).is_none() {
-                for i in cases {
-                    covered[i] = true;
-                }
+                rows.push(vec![p]);
             }
         }
         let def = &self.enums[id as usize];
         let missing: Vec<&EnumCase> = def
             .cases
             .iter()
-            .zip(&covered)
-            .filter(|(_, c)| !**c)
-            .map(|(c, _)| c)
+            .enumerate()
+            .filter(|(c, case)| {
+                self.useful(
+                    &rows,
+                    &[Pat::Ctor(id, *c, vec![Pat::Wild; case.payload.len()])],
+                    &[ty],
+                )
+            })
+            .map(|(_, case)| case)
             .collect();
         if missing.is_empty() {
             return true;
@@ -1846,20 +2127,19 @@ impl Checker {
             d = d.with_label(c.name_span.clone(), format!("`{}` declared here", c.name));
         }
         if let Some(last) = arms.last() {
-            let indent = indent_before(last);
-            let text: String = missing
+            let arms_text: Vec<String> = missing
                 .iter()
                 .map(|c| {
                     let payload = if c.payload.is_empty() { "" } else { "(..)" };
-                    format!("\n{indent}{}{payload} => todo()", c.name)
+                    format!("{}{payload} => todo()", c.name)
                 })
                 .collect();
-            let end = span(last).end;
+            let (at, text) = insert_arms(last, &arms_text);
             d = d.with_fix(
                 "add arms for the missing cases",
                 Applicability::MachineApplicable,
                 vec![Edit {
-                    span: end..end,
+                    span: at..at,
                     replacement: text,
                 }],
             );
