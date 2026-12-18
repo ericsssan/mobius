@@ -1116,9 +1116,10 @@ fn expr_no_lambda(p: &mut Parser) -> Option<CompletedMarker> {
         }
         let m = lhs.precede(p);
         p.bump(CATCH_KW);
-        if p.at(IDENT) && p.nth(1) == FAT_ARROW {
+        if matches!(p.current(), IDENT | UNDERSCORE) && p.nth(1) == FAT_ARROW {
             let h = p.start();
-            p.bump(IDENT);
+            let name = p.current();
+            p.bump(name);
             p.bump(FAT_ARROW);
             expr_bp(p, 1);
             h.complete(p, CATCH_HANDLER);

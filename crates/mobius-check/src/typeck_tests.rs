@@ -940,13 +940,13 @@ fn match_qualified_case_path() {
 #[test]
 fn match_error_union_patterns() {
     // `ok(p)`, `error.Case` and `error e` on `E!T` (§8.4) bind their names.
-    let src = "enum FileError {\n    NotFound\n    Denied\n}\nfn f(r: FileError!i32) i32 {\n    match r {\n        ok(v) => v\n        error.NotFound => 0\n        error e => 1\n    }\n}\n";
+    let src = "error FileError {\n    NotFound\n    Denied\n}\nfn f(r: FileError!i32) i32 {\n    match r {\n        ok(v) => v\n        error.NotFound => 0\n        error e => 1\n    }\n}\n";
     assert_eq!(codes(src), Vec::<&str>::new());
 }
 
 #[test]
 fn match_error_bind_in_scope() {
-    let src = "enum FileError {\n    NotFound\n}\nfn f(r: FileError!i32) {\n    match r {\n        ok(v) => print(\"${v}\")\n        error e => eprint(\"${e:?}\")\n    }\n}\n";
+    let src = "error FileError {\n    NotFound\n}\nfn f(r: FileError!i32) {\n    match r {\n        ok(v) => print(\"${v}\")\n        error e => eprint(\"${e:?}\")\n    }\n}\n";
     assert_eq!(codes(src), Vec::<&str>::new());
 }
 
@@ -1341,4 +1341,340 @@ fn none_compared_with_option() {
 fn list_literal_none_elements() {
     let src = "fn f(a: Option<i64>) {\n    let xs = [a, None]\n    let ys = [None, None]\n}\n";
     assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+// ---- §8 errors: error sets, error unions, try, catch ----
+
+const LOAD: &str = "error LoadError {\n    NotFound(path: String)\n    Parse(line: i32)\n    Denied\n}\nerror FsError {\n    Io\n}\nfn load(n: i32) LoadError!i32 = n\nfn io() FsError!i32 = 1\nfn bump() LoadError!void = ok(())\n";
+
+fn with_load(body: &str) -> Vec<&'static str> {
+    codes(&format!("{LOAD}{body}"))
+}
+
+#[test]
+fn error_unions_clean() {
+    let src = "fn a(n: i32) LoadError!i32 {\n    if n < 0 { return error.Denied }\n    if n == 0 { return LoadError.Denied }\n    let v = try load(n)\n    let w = load(n) catch 0\n    let x = load(n) catch e => {\n        eprint(\"${e:?}\")\n        1\n    }\n    let y = load(n)!\n    v + w + x + y\n}\nfn b(n: i32) LoadError | FsError!i32 {\n    let v = try load(n)\n    let w = try io()\n    error.Parse(line: v + w)\n}\nfn c() !i32 {\n    try load(1)\n}\nfn d() LoadError!i32 = error.NotFound(\"x\".toString())\nfn e() {\n    load(1) catch e => return\n    bump() catch e => eprint(\"${e:?}\")\n    try2() catch e => panic(\"no\")\n}\nfn try2() LoadError!void = bump()\n";
+    assert_eq!(with_load(src), Vec::<&str>::new());
+}
+
+#[test]
+fn unwrap_gives_success_type() {
+    assert_eq!(with_load("fn f() bool = load(1)!\n"), ["E0401"]);
+    assert_eq!(with_load("fn f() i32 = load(1)!\n"), Vec::<&str>::new());
+    // `x!` on anything that is not an error union stays E0401.
+    assert_eq!(with_load("fn f(x: i32) i32 = x!\n"), ["E0401"]);
+}
+
+#[test]
+fn union_coercions() {
+    // A value of T wraps as success; a value of a set in E is an error.
+    assert_eq!(with_load("fn f() LoadError!i32 = 3\n"), Vec::<&str>::new());
+    assert_eq!(with_load("fn f() LoadError!i32 = true\n"), ["E0401"]);
+    // A set that is not in E does not coerce.
+    assert_eq!(with_load("fn f() LoadError!i32 = FsError.Io\n"), ["E0401"]);
+    // A narrower union coerces into a wider one, not the other way round.
+    assert_eq!(
+        with_load("fn f() LoadError | FsError!i32 = io()\n"),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        with_load("fn g() LoadError | FsError!i32 = 1\nfn f() FsError!i32 = g()\n"),
+        ["E0401"]
+    );
+    // Only an error set may come before `!`.
+    assert_eq!(with_load("fn f() i32!i32 = 1\n"), ["E0401"]);
+    let enum_set = "enum Plain {\n    A\n}\nfn f() Plain!i32 = 1\n";
+    assert_eq!(codes(enum_set), ["E0401"]);
+    // `if` and `match` arms meet at the expected union.
+    assert_eq!(
+        with_load("fn f(b: bool) LoadError!i32 {\n    if b { 1 } else { error.Denied }\n}\n"),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn error_case_lookup() {
+    assert_eq!(
+        with_load("fn f() LoadError!i32 = error.Missing\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        with_load("fn f() LoadError!i32 = error.Parse(\"x\")\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        with_load("fn f() LoadError!i32 = error.Parse(1, 2)\n"),
+        ["E0309"]
+    );
+    assert_eq!(with_load("fn f() i32 = error.Denied\n"), ["E0401"]);
+    // `ok(v)` forces success.
+    assert_eq!(
+        with_load("fn f() LoadError!i32 = ok(1)\n"),
+        Vec::<&str>::new()
+    );
+    assert_eq!(with_load("fn f() LoadError!i32 = ok(true)\n"), ["E0401"]);
+}
+
+#[test]
+fn e0801_sets_share_a_case() {
+    let src = "error A {\n    Gone\n}\nerror B {\n    Gone\n}\nfn f() A | B!i32 = 1\n";
+    assert_eq!(codes(src), ["E0801"]);
+    let ok = "error A {\n    Gone\n}\nerror B {\n    Lost\n}\nfn f() A | B!i32 = 1\n";
+    assert!(codes(ok).is_empty());
+}
+
+#[test]
+fn e0802_pub_fn_inferred_set() {
+    assert_eq!(codes("pub fn f() !i32 = 1\n"), ["E0802"]);
+    assert!(codes("fn f() !i32 = 1\n").is_empty());
+    assert!(codes("pub fn main() !void {\n}\n").is_empty());
+    // `!T` anywhere but a return type has nothing to infer from.
+    assert_eq!(codes("fn f(x: !i32) {\n}\n"), ["E0802"]);
+    assert_eq!(codes("fn f() {\n    let x: !i32 = 1\n}\n"), ["E0802"]);
+}
+
+#[test]
+fn e0803_try_set_not_in_return_type() {
+    let src = "fn f() LoadError!i32 {\n    try io()\n}\n";
+    assert_eq!(with_load(src), ["E0803"]);
+    let r = check_source(&format!("{LOAD}{src}"));
+    assert!(r.diagnostics[0].message.contains("`FsError`"));
+    // Inferred sets take whatever `try` brings.
+    assert!(with_load("fn f() !i32 {\n    try io()\n}\n").is_empty());
+}
+
+#[test]
+fn e0804_try_outside_error_union_function() {
+    let src = "fn f() i32 {\n    try load(1)\n}\n";
+    assert_eq!(with_load(src), ["E0804"]);
+    assert_eq!(
+        with_load("fn f() {\n    let x = try load(1)\n}\n"),
+        ["E0804"]
+    );
+    // `try` on a value that is not an error union.
+    assert_eq!(with_load("fn f(x: i32) LoadError!i32 = try x\n"), ["E0401"]);
+}
+
+#[test]
+fn e0805_catch_on_non_union_fix_removes_try() {
+    let src = format!("{LOAD}fn f() LoadError!i32 {{\n    try load(1) catch 0\n}}\n");
+    assert_eq!(codes(&src), ["E0805"]);
+    let out = fixed(&src);
+    assert!(out.contains("    load(1) catch 0\n"), "{out}");
+    assert!(codes(&out).is_empty());
+    assert_eq!(with_load("fn f(x: i32) i32 = x catch 0\n"), ["E0805"]);
+    // `x catch y catch z`: `x catch y` is `i32`, not a union.
+    assert_eq!(
+        with_load("fn f() i32 = load(1) catch 0 catch 1\n"),
+        ["E0805"]
+    );
+}
+
+#[test]
+fn catch_types() {
+    assert_eq!(with_load("fn f() i32 = load(1) catch true\n"), ["E0401"]);
+    assert_eq!(
+        with_load("fn f() i32 = load(1) catch e => true\n"),
+        ["E0401"]
+    );
+    // The bound error has the operand's set.
+    assert_eq!(
+        with_load("fn f() i32 = load(1) catch e => {\n    let x: FsError = e\n    0\n}\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn e0806_catch_swallows() {
+    for h in ["catch _ => {}", "catch {}", "catch ()", "catch e => {}"] {
+        assert_eq!(
+            with_load(&format!("fn f() {{\n    bump() {h}\n}}\n")),
+            ["E0806"],
+            "{h}"
+        );
+    }
+    // On `E!void`, a handler must diverge or use the error.
+    assert_eq!(
+        with_load("fn f() {\n    bump() catch e => print(\"x\")\n}\n"),
+        ["E0806"]
+    );
+    assert_eq!(
+        with_load("fn f() {\n    bump() catch e => {\n        let _ = e\n    }\n}\n"),
+        ["E0806"]
+    );
+    assert_eq!(
+        with_load("fn f() {\n    bump() catch print(\"x\")\n}\n"),
+        ["E0806"]
+    );
+    assert!(with_load("fn f() {\n    bump() catch e => eprint(\"${e:?}\")\n}\n").is_empty());
+    assert!(with_load("fn f() {\n    bump() catch return\n}\n").is_empty());
+    // A fallback value handles a non-void error.
+    assert!(with_load("fn f() i32 = load(1) catch _ => 0\n").is_empty());
+}
+
+#[test]
+fn e0807_union_discarded() {
+    assert_eq!(
+        with_load("fn f() {\n    load(1)\n    print(\"x\")\n}\n"),
+        ["E0807"]
+    );
+    assert_eq!(with_load("fn f() {\n    bump()\n}\n"), ["E0807"]);
+    assert_eq!(with_load("fn f() {\n    let _ = load(1)\n}\n"), ["E0807"]);
+    assert_eq!(
+        with_load("fn f(b: bool) {\n    if b { load(1) } else { load(2) }\n    print(\"x\")\n}\n"),
+        ["E0807", "E0807"]
+    );
+    assert!(with_load("fn f() LoadError!i32 {\n    load(1)\n}\n").is_empty());
+    assert!(with_load("fn f() {\n    let x = load(1)\n    let y = x!\n}\n").is_empty());
+}
+
+#[test]
+fn match_on_union_exhaustive() {
+    let all = "fn f() i32 = match load(1) {\n    ok(v) => v\n    error.NotFound(_) => 0\n    error.Parse(l) => l\n    error.Denied => 2\n}\n";
+    assert!(with_load(all).is_empty());
+    let bind = "fn f() i32 = match load(1) {\n    ok(v) => v\n    error.NotFound(_) => 0\n    error e => 1\n}\n";
+    assert!(with_load(bind).is_empty());
+    let missing =
+        format!("{LOAD}fn f() i32 = match load(1) {{\n    ok(v) => v\n    error.Denied => 2\n}}\n");
+    let r = check_source(&missing);
+    assert_eq!(r.diagnostics.len(), 1);
+    let d = &r.diagnostics[0];
+    assert_eq!(d.code, "E0501");
+    assert!(
+        d.message.contains("`error.NotFound`") && d.message.contains("`error.Parse`"),
+        "{}",
+        d.message
+    );
+    let out = fixed(&missing);
+    assert!(codes(&out).is_empty(), "{out}");
+    // The success case is required too.
+    let no_ok = "fn f() i32 = match load(1) {\n    error e => 1\n}\n";
+    let r = check_source(&format!("{LOAD}{no_ok}"));
+    assert_eq!(r.diagnostics[0].code, "E0501");
+    assert!(r.diagnostics[0].message.contains("`ok`"));
+}
+
+#[test]
+fn match_on_union_patterns() {
+    // Unknown error case, case pattern without `error.`, wrong arity.
+    let bad = |arm: &str| {
+        with_load(&format!(
+            "fn f() i32 = match load(1) {{\n    ok(v) => v\n    {arm} => 0\n    error e => 1\n}}\n"
+        ))
+    };
+    assert_eq!(bad("error.Io"), ["E0501"]);
+    assert_eq!(bad("Denied"), ["E0501"]);
+    assert_eq!(bad("error.Parse(a, b)"), ["E0501"]);
+    // Unreachable after `error e`.
+    let late = "fn f() i32 = match load(1) {\n    ok(v) => v\n    error e => 1\n    error.Denied => 0\n}\n";
+    assert_eq!(with_load(late), ["W0502"]);
+    // Nested patterns in `ok`: `ok(Some(x))` needs `ok(None)` too.
+    let nested = "fn g() LoadError!Option<i32> = Some(1)\nfn f() i32 = match g() {\n    ok(Some(x)) => x\n    error e => 1\n}\n";
+    let r = check_source(&format!("{LOAD}{nested}"));
+    assert_eq!(
+        r.diagnostics.len(),
+        1,
+        "{:?}",
+        r.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+    );
+    assert!(
+        r.diagnostics[0].message.contains("`ok(None)`"),
+        "{}",
+        r.diagnostics[0].message
+    );
+    // Bindings take the payload types.
+    assert_eq!(
+        with_load("fn f() bool = match load(1) {\n    ok(v) => v\n    error e => true\n}\n"),
+        ["E0401"]
+    );
+    // An inferred set needs `error e` (or `_`).
+    let inferred = "fn g() !i32 = load(1)\nfn f() i32 = match g() {\n    ok(v) => v\n    error.Denied => 0\n}\n";
+    assert_eq!(with_load(inferred), ["E0501"]);
+    // Error-union patterns on a plain value.
+    assert_eq!(
+        codes("fn f(x: i32) i32 = match x {\n    ok(v) => v\n    _ => 0\n}\n"),
+        ["E0501"]
+    );
+}
+
+#[test]
+fn e0803_try_inferred_set_into_named_set() {
+    let src = "fn g() !i32 {\n    try io()\n}\nfn f() LoadError!i32 {\n    try g()\n}\n";
+    assert_eq!(with_load(src), ["E0803"]);
+    let r = check_source(&format!("{LOAD}{src}"));
+    assert!(
+        r.diagnostics[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("not computed"))
+    );
+    // Into another inferred set it stays allowed.
+    assert!(with_load("fn g() !i32 = io()\nfn f() !i32 {\n    try g()\n}\n").is_empty());
+}
+
+#[test]
+fn w0801_duplicate_set_fix() {
+    let src = format!("{LOAD}fn f() LoadError | LoadError!i32 = 1\n");
+    assert_eq!(codes(&src), ["W0801"]);
+    let out = fixed(&src);
+    assert!(out.contains("fn f() LoadError!i32 = 1"), "{out}");
+    assert!(codes(&out).is_empty());
+}
+
+#[test]
+fn success_type_not_set_or_union() {
+    assert_eq!(with_load("fn f() LoadError!LoadError = 1\n"), ["E0401"]);
+    assert_eq!(with_load("fn f() LoadError!(FsError!i32) = 1\n"), ["E0401"]);
+}
+
+#[test]
+fn union_mismatch_names_extra_set() {
+    let src = format!("{LOAD}fn g() LoadError | FsError!i32 = 1\nfn f() FsError!i32 = g()\n");
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics.len(), 1);
+    assert!(
+        r.diagnostics[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("error set `LoadError` is not in FsError!i32"))
+    );
+}
+
+#[test]
+fn alias_before_bang_suggests_inlining() {
+    let src = format!("{LOAD}type Errs = LoadError\nfn f() Errs!i32 = 1\n");
+    assert_eq!(codes(&src), ["E0401"]);
+    assert!(fixed(&src).contains("fn f() LoadError!i32 = 1"));
+}
+
+#[test]
+fn inferred_set_does_not_coerce_to_named_set() {
+    let g = "fn g() !i32 {\n    try io()\n}\n";
+    for f in [
+        "fn f() LoadError!i32 {\n    g()\n}\n",
+        "fn f() LoadError!i32 {\n    return g()\n}\n",
+        "fn f() {\n    let x: LoadError!i32 = g()\n    let y = x!\n}\n",
+    ] {
+        let r = check_source(&format!("{LOAD}{g}{f}"));
+        let c: Vec<_> = r.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(c, ["E0401"], "{f}");
+        assert!(
+            r.diagnostics[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("not known")),
+            "{f}"
+        );
+    }
+    assert!(with_load(&format!("{g}fn f() !i32 {{\n    g()\n}}\n")).is_empty());
+}
+
+#[test]
+fn alias_fix_only_for_error_sets() {
+    let chain = format!("{LOAD}type A = LoadError\ntype B = A\nfn f() B!i32 = 1\n");
+    assert!(fixed(&chain).contains("fn f() A!i32 = 1"));
+    let plain = format!("{LOAD}type N = i32\nfn f() N!i32 = 1\n");
+    let r = check_source(&plain);
+    assert_eq!(r.diagnostics[0].code, "E0401");
+    assert!(r.diagnostics[0].fixes.is_empty());
 }
