@@ -642,8 +642,9 @@ Rules (checked in M1):
 - The body is a statement or block of type void, in its own scope. Its statements follow the usual rules: an error union discarded there is E0807, so a fallible cleanup is written `defer f.close() catch e => log(e)`. A `defer` is never a block's value.
 - The body may not leave itself: `return`, `try`, and a `break` or `continue` that targets a loop outside the body are E0809 (a loop inside the body may break out of itself). `try` in a defer body is E0809, not E0804, even in a function returning an error union.
 - A `defer` or `errdefer` inside a defer body is E0810.
-- In `errdefer |e|`, `e` has the function's error set when it names exactly one set; with several sets or an inferred set its type is not known yet. `e` is scoped to the body.
-- Lambdas inside a defer body are their own functions; their `return` and `try` are not checked against the defer.
+- In `errdefer |e|`, `e` has the function's error set when it names exactly one set and is scoped to the body. With several sets or an inferred set its type is not known yet, and any use of `e` is E0401 (note: error type not known yet; use `catch` or name one error set) until those bindings are typed.
+- A cleanup that can fail handles its error in place with `catch`, since the body cannot `try` (E0809) or drop the union (E0807).
+- Lambdas inside a defer body are their own functions; their `return`, `try`, `defer` and `errdefer` are not checked against the enclosing defer or function.
 
 ---
 

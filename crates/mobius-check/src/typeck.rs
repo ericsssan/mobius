@@ -514,6 +514,9 @@ struct Local {
     ty: Ty,
     /// The `let` keyword, for the E0301 fix.
     let_kw: Option<Span>,
+    /// An `errdefer |e|` binding whose error set is not known yet: any use
+    /// is rejected until inferred and multi-set bindings are typed.
+    untyped_err: bool,
 }
 
 struct Checker {
@@ -1585,6 +1588,7 @@ impl Checker {
                             mutable,
                             ty: *ty,
                             let_kw: None,
+                            untyped_err: false,
                         },
                     );
                 }
@@ -1706,7 +1710,8 @@ impl Checker {
         let errdefer = kw.as_ref().is_some_and(|t| t.kind() == K::ERRDEFER_KW);
         let kw_span = kw.as_ref().map_or_else(|| span(s), tspan);
         let word = if errdefer { "errdefer" } else { "defer" };
-        if errdefer && !matches!(self.ret, Ty::Union(_) | Ty::Unknown) {
+        let in_lambda = s.ancestors().any(|a| a.kind() == K::LAMBDA);
+        if errdefer && !in_lambda && !matches!(self.ret, Ty::Union(_) | Ty::Unknown) {
             let fname = s
                 .ancestors()
                 .find(|a| a.kind() == K::FN_DECL)
@@ -1726,7 +1731,11 @@ impl Checker {
                 ),
             );
         }
-        if s.ancestors().skip(1).any(|a| a.kind() == K::DEFER_STMT) {
+        if s.ancestors()
+            .skip(1)
+            .take_while(|a| a.kind() != K::LAMBDA)
+            .any(|a| a.kind() == K::DEFER_STMT)
+        {
             self.diags.push(
                 Diagnostic::error(
                     "E0810",
@@ -1752,7 +1761,16 @@ impl Checker {
                     },
                     _ => Ty::Unknown,
                 };
-                self.bind(b.text(), ty);
+                let untyped_err = ty == Ty::Unknown && matches!(self.ret, Ty::Union(_));
+                self.declare(
+                    b.text(),
+                    Local {
+                        mutable: false,
+                        ty,
+                        let_kw: None,
+                        untyped_err,
+                    },
+                );
             }
         }
         self.escapes(s, s, word);
@@ -1898,6 +1916,7 @@ impl Checker {
                         mutable,
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
+                        untyped_err: false,
                     },
                 );
             }
@@ -2307,6 +2326,7 @@ impl Checker {
                             mutable: true,
                             ty: Ty::Unknown,
                             let_kw: None,
+                            untyped_err: false,
                         },
                     );
                 }
@@ -2320,6 +2340,7 @@ impl Checker {
                                 mutable: false,
                                 ty: Ty::Unknown,
                                 let_kw: None,
+                                untyped_err: false,
                             },
                         );
                     }
@@ -2664,6 +2685,19 @@ impl Checker {
         let name = first.text();
         let simple = single_ident(e).is_some();
         if let Some(l) = self.lookup(name) {
+            if l.untyped_err {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0401",
+                        format!("the type of `errdefer` binding `{name}` is not known"),
+                        tspan(&first),
+                    )
+                    .with_note(
+                        "error type not known yet; use catch or name one error set (spec §8.5)",
+                    ),
+                );
+                return Ty::Unknown;
+            }
             return if simple { l.ty } else { Ty::Unknown };
         }
         if simple && self.fns.contains_key(name) {
@@ -3270,6 +3304,7 @@ impl Checker {
                 mutable: false,
                 ty,
                 let_kw: None,
+                untyped_err: false,
             },
         );
     }

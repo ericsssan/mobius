@@ -1762,3 +1762,58 @@ fn errdefer_binding_has_the_error_set() {
         ["E0308"]
     );
 }
+
+#[test]
+fn defer_rules_stop_at_lambdas() {
+    // A lambda is its own function: a defer in its body is not nested in
+    // the outer defer (E0810), and its `errdefer` is not checked against
+    // the outer function's return type (E0808).
+    assert!(
+        with_load("fn f() {\n    defer {\n        let g = x => {\n            defer eprint(\"x\")\n        }\n    }\n}\n")
+            .is_empty()
+    );
+    assert!(
+        with_load("fn f() {\n    let g = x => {\n        errdefer eprint(\"x\")\n    }\n}\n")
+            .is_empty()
+    );
+}
+
+#[test]
+fn untyped_errdefer_binding_is_rejected_on_use() {
+    let r = check_source(&format!(
+        "{LOAD}fn f() LoadError | FsError!i32 {{\n    errdefer |e| eprint(\"${{e:?}}\")\n    1\n}}\n"
+    ));
+    let c: Vec<_> = r.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(c, ["E0401"]);
+    assert!(r.diagnostics[0].notes[0].contains("error type not known yet"));
+    assert_eq!(
+        with_load(
+            "fn f() !i32 {\n    errdefer |e| {\n        let x = e\n    }\n    try load(1)\n}\n"
+        ),
+        ["E0401"]
+    );
+    // Binding it without a use is fine.
+    assert!(
+        with_load("fn f() !i32 {\n    errdefer |e| eprint(\"x\")\n    try load(1)\n}\n").is_empty()
+    );
+}
+
+#[test]
+fn defer_rules_through_branches() {
+    let f = |body: &str| {
+        with_load(&format!(
+            "fn f(c: bool) LoadError!i32 {{\n    {body}\n    1\n}}\n"
+        ))
+    };
+    // A fallible cleanup must be handled.
+    assert_eq!(f("defer bump()"), ["E0807"]);
+    assert!(f("defer bump() catch e => eprint(\"${e:?}\")").is_empty());
+    assert_eq!(f("defer if c { return 1 }"), ["E0809"]);
+    assert_eq!(
+        f("defer match c {\n        true => return 1,\n        false => eprint(\"x\"),\n    }"),
+        ["E0809"]
+    );
+    assert_eq!(f("defer if c { defer eprint(\"x\") }"), ["E0810"]);
+    // `x!` panics rather than leaving the body, so it is allowed.
+    assert!(f("defer {\n        let v = load(1)!\n    }").is_empty());
+}
