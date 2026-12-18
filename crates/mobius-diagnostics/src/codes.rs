@@ -274,6 +274,27 @@ diverges nor uses the bound error; `let _ = e` or a bare `e` statement does not 
 `match f() { ... }`, or `f()!` to panic on error.",
     },
     CodeInfo {
+        code: "E0808",
+        title: "`errdefer` outside an error-union function",
+        explain: "`errdefer` runs only when the function returns an error, so it is allowed only \
+in a function whose return type is an error union `E!T` or `!T`. Use `defer` for cleanup that runs \
+on every exit (spec §8.5).",
+    },
+    CodeInfo {
+        code: "E0809",
+        title: "control flow leaves a defer body",
+        explain: "A `defer` or `errdefer` body runs while its block is already exiting, so it may \
+not `return`, propagate an error with `try`, or `break`/`continue` a loop outside the body. Handle \
+errors inside the body with `catch` (spec §8.5).",
+    },
+    CodeInfo {
+        code: "E0810",
+        title: "`defer` inside a defer body",
+        explain: "A `defer` or `errdefer` body may not register another `defer` or `errdefer`: \
+the body runs while its block exits, so the inner defer has nothing left to guard. Write the \
+cleanup directly (spec §8.5).",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \

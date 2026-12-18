@@ -514,6 +514,9 @@ struct Local {
     ty: Ty,
     /// The `let` keyword, for the E0301 fix.
     let_kw: Option<Span>,
+    /// An `errdefer |e|` binding whose error set is not known yet: any use
+    /// is rejected until inferred and multi-set bindings are typed.
+    untyped_err: bool,
 }
 
 struct Checker {
@@ -1585,6 +1588,7 @@ impl Checker {
                             mutable,
                             ty: *ty,
                             let_kw: None,
+                            untyped_err: false,
                         },
                     );
                 }
@@ -1668,7 +1672,7 @@ impl Checker {
                     }
                 }
                 K::DEFER_STMT => {
-                    self.walk(s);
+                    self.defer_stmt(s);
                     ty = Ty::Void;
                 }
                 _ => {
@@ -1693,6 +1697,131 @@ impl Checker {
         }
         self.scopes.pop();
         (ty, tail)
+    }
+
+    /// `defer` / `errdefer` (§8.5). The body is a void statement list in its
+    /// own scope; it may not leave the defer (E0809) or register another
+    /// defer (E0810), and `errdefer` needs an error-union function (E0808).
+    fn defer_stmt(&mut self, s: &SyntaxNode) {
+        let kw = s
+            .children_with_tokens()
+            .filter_map(|x| x.into_token())
+            .find(|t| t.kind() == K::DEFER_KW || t.kind() == K::ERRDEFER_KW);
+        let errdefer = kw.as_ref().is_some_and(|t| t.kind() == K::ERRDEFER_KW);
+        let kw_span = kw.as_ref().map_or_else(|| span(s), tspan);
+        let word = if errdefer { "errdefer" } else { "defer" };
+        let in_lambda = s.ancestors().any(|a| a.kind() == K::LAMBDA);
+        if errdefer && !in_lambda && !matches!(self.ret, Ty::Union(_) | Ty::Unknown) {
+            let fname = s
+                .ancestors()
+                .find(|a| a.kind() == K::FN_DECL)
+                .and_then(|f| first_token(&f, K::IDENT))
+                .map_or_else(String::new, |t| format!(" `{}`", t.text()));
+            self.diags.push(
+                Diagnostic::error(
+                    "E0808",
+                    format!(
+                        "`errdefer` in function{fname}, which returns {}, not an error union",
+                        self.tn(self.ret)
+                    ),
+                    kw_span.clone(),
+                )
+                .with_note(
+                    "`errdefer` runs only on an error return, so it needs a return type `E!T`; use `defer` instead (spec §8.5)",
+                ),
+            );
+        }
+        if s.ancestors()
+            .skip(1)
+            .take_while(|a| a.kind() != K::LAMBDA)
+            .any(|a| a.kind() == K::DEFER_STMT)
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0810",
+                    format!("`{word}` inside the body of a `defer` or `errdefer`"),
+                    kw_span,
+                )
+                .with_note(
+                    "a defer body runs while its block exits, so a defer registered there has nothing left to guard (spec §8.5)",
+                ),
+            );
+        }
+        self.scopes.push(HashMap::new());
+        if errdefer {
+            let bound = s
+                .children_with_tokens()
+                .filter_map(|x| x.into_token())
+                .find(|t| t.kind() == K::IDENT);
+            if let Some(b) = bound {
+                let ty = match self.ret {
+                    Ty::Union(u) => match self.unions[u as usize].set.as_deref() {
+                        Some([one]) => Ty::Enum(*one),
+                        _ => Ty::Unknown,
+                    },
+                    _ => Ty::Unknown,
+                };
+                let untyped_err = ty == Ty::Unknown && matches!(self.ret, Ty::Union(_));
+                self.declare(
+                    b.text(),
+                    Local {
+                        mutable: false,
+                        ty,
+                        let_kw: None,
+                        untyped_err,
+                    },
+                );
+            }
+        }
+        self.escapes(s, s, word);
+        // A `return` or `try` here is E0809; do not also check it against
+        // the function's return type.
+        let ret = std::mem::replace(&mut self.ret, Ty::Unknown);
+        let body = child(s, K::BLOCK).unwrap_or_else(|| s.clone());
+        self.block_as(&body, Ty::Void);
+        self.ret = ret;
+        self.scopes.pop();
+    }
+
+    /// E0809 for control flow in `n` that leaves the defer body `d`:
+    /// `return`, `try`, and `break`/`continue` not inside a loop of the body.
+    /// Lambdas are their own functions and are skipped.
+    fn escapes(&mut self, d: &SyntaxNode, n: &SyntaxNode, word: &str) {
+        for c in n.children() {
+            let what = match c.kind() {
+                K::LAMBDA => continue,
+                K::RETURN_EXPR => Some("return"),
+                K::PREFIX_EXPR if first_token(&c, K::TRY_KW).is_some() => Some("try"),
+                K::BREAK_EXPR | K::CONTINUE_EXPR => {
+                    let in_loop =
+                        c.ancestors().skip(1).take_while(|a| a != d).any(|a| {
+                            matches!(a.kind(), K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR)
+                        });
+                    if in_loop {
+                        None
+                    } else if c.kind() == K::BREAK_EXPR {
+                        Some("break")
+                    } else {
+                        Some("continue")
+                    }
+                }
+                _ => None,
+            };
+            if let Some(what) = what {
+                let at = c.first_token().map_or_else(|| span(&c), |t| tspan(&t));
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0809",
+                        format!("`{what}` leaves the body of `{word}`"),
+                        at,
+                    )
+                    .with_note(
+                        "a defer body runs while its block is already exiting; it cannot return, propagate an error with `try`, or break out of it. Handle errors inside with `catch` (spec §8.5)",
+                    ),
+                );
+            }
+            self.escapes(d, &c, word);
+        }
     }
 
     /// E0807 when the value of statement-position expression `e` (or of a
@@ -1787,6 +1916,7 @@ impl Checker {
                         mutable,
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
+                        untyped_err: false,
                     },
                 );
             }
@@ -2196,6 +2326,7 @@ impl Checker {
                             mutable: true,
                             ty: Ty::Unknown,
                             let_kw: None,
+                            untyped_err: false,
                         },
                     );
                 }
@@ -2209,6 +2340,7 @@ impl Checker {
                                 mutable: false,
                                 ty: Ty::Unknown,
                                 let_kw: None,
+                                untyped_err: false,
                             },
                         );
                     }
@@ -2553,6 +2685,19 @@ impl Checker {
         let name = first.text();
         let simple = single_ident(e).is_some();
         if let Some(l) = self.lookup(name) {
+            if l.untyped_err {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0401",
+                        format!("the type of `errdefer` binding `{name}` is not known"),
+                        tspan(&first),
+                    )
+                    .with_note(
+                        "error type not known yet; use catch or name one error set (spec §8.5)",
+                    ),
+                );
+                return Ty::Unknown;
+            }
             return if simple { l.ty } else { Ty::Unknown };
         }
         if simple && self.fns.contains_key(name) {
@@ -3159,6 +3304,7 @@ impl Checker {
                 mutable: false,
                 ty,
                 let_kw: None,
+                untyped_err: false,
             },
         );
     }
