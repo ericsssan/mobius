@@ -1659,6 +1659,19 @@ impl Checker {
 
     fn function(&mut self, f: &SyntaxNode) {
         let sig = self.signature(f);
+        // A default is evaluated at each call, before the callee runs (§2.4),
+        // so it sees items but not the other parameters.
+        self.ret = Ty::Unknown;
+        if let Some(list) = child(f, K::PARAM_LIST) {
+            for (p, &ty) in list.children().zip(sig.params.iter()) {
+                if let Some(d) = p.children().find(|c| is_expr(c.kind())) {
+                    self.scopes.push(HashMap::new());
+                    let t = self.expr_as(&d, ty);
+                    self.expect(ty, t, &d);
+                    self.scopes.pop();
+                }
+            }
+        }
         self.ret = sig.ret;
         let mut scope = HashMap::new();
         if let Some(list) = child(f, K::PARAM_LIST) {
@@ -1889,8 +1902,10 @@ impl Checker {
             .into_iter()
             .filter(|c| c.kind() == K::LAMBDA_PARAM)
             .collect();
+        let mut reported = false;
         if let Some(x) = &expected {
             if x.params.len() != lparams.len() {
+                reported = true;
                 let at = child(e, K::PARAM_LIST)
                     .or_else(|| lparams.first().cloned())
                     .map_or_else(|| span(e), |n| span(&n));
@@ -1918,6 +1933,9 @@ impl Checker {
                 .as_ref()
                 .and_then(|x| x.params.get(i).copied())
                 .unwrap_or(Ty::Unknown);
+            // On a mismatch the lambda still counts as the expected type,
+            // so the use is not reported a second time.
+            let mut as_param = None;
             let ty = match lp.children().find(|c| is_type(c.kind())) {
                 Some(t) => {
                     let declared = self.lower(&t);
@@ -1934,6 +1952,7 @@ impl Checker {
                             )
                             .with_note(format!("the lambda is used as {}", self.tn(want))),
                         );
+                        as_param = Some(from);
                     }
                     declared
                 }
@@ -1954,7 +1973,7 @@ impl Checker {
                     );
                 }
             }
-            params.push(ty);
+            params.push(as_param.unwrap_or(ty));
         }
         let ret_want = expected.as_ref().map_or(Ty::Unknown, |x| x.ret);
         let saved = std::mem::replace(&mut self.ret, ret_want);
@@ -1982,6 +2001,9 @@ impl Checker {
             r => r,
         };
         let params = params.into_iter().map(Ty::defaulted).collect();
+        if reported {
+            return want;
+        }
         let escaping = expected.is_some_and(|x| x.escaping);
         self.fn_ty(params, ret, escaping)
     }
@@ -4401,11 +4423,9 @@ impl Checker {
             .as_ref()
             .and_then(single_ident)
             .map(|t| t.text().to_string());
-        if let Some(c) = &callee {
-            self.expr(c);
-        }
+        let callee_ty = callee.as_ref().map_or(Ty::Unknown, |c| self.expr(c));
         let local_shadows = name.as_deref().is_some_and(|n| self.lookup(n).is_some());
-        let sig = name
+        let mut sig = name
             .as_deref()
             .filter(|_| !local_shadows)
             .and_then(|n| self.fns.get(n))
@@ -4418,6 +4438,30 @@ impl Checker {
                     s.ret,
                 )
             });
+        // A function value (§3): its type has no parameter names or
+        // defaults, so every argument is positional and required.
+        if sig.is_none() {
+            match callee_ty {
+                Ty::Func(f) => {
+                    let def = &self.fn_tys[f as usize];
+                    let n = def.params.len();
+                    sig = Some((def.params.clone(), vec![None; n], vec![false; n], n, def.ret));
+                }
+                Ty::Unknown | Ty::Never | Ty::Enum(_) => {}
+                other => {
+                    if let Some(c) = &callee {
+                        self.diags.push(Diagnostic::error(
+                            "E0401",
+                            format!(
+                                "mismatched types: expected a function, found {}",
+                                self.tn(other)
+                            ),
+                            span(c),
+                        ));
+                    }
+                }
+            }
+        }
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
         let mut arg_tys = Vec::new();
@@ -4461,7 +4505,11 @@ impl Checker {
         if spread {
             return ret;
         }
-        let fname = name.unwrap_or_default();
+        let fname = name.unwrap_or_else(|| {
+            callee
+                .as_ref()
+                .map_or_else(String::new, |c| c.text().to_string().trim().to_string())
+        });
         // Match arguments to parameters (§3): positional ones in order, then
         // named ones by parameter name.
         let mut filled: Vec<Option<Span>> = vec![None; params.len()];

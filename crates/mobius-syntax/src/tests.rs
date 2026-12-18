@@ -362,3 +362,24 @@ fn nested_optional_types_get_one_fix() {
         assert_eq!(mobius_diagnostics::apply_fix(src, &d.fixes[0]), want);
     }
 }
+
+#[test]
+fn lambda_forms() {
+    for src in [
+        "let f = x => x",
+        "let f = () => 1",
+        "let f = (a, b) => a + b",
+        "let f = (x: i32, _) => { x }",
+        "let f = x => y => x + y",
+        "let a = ap(f: x => x + 1, x: 2)",
+        "let a = ap((x: i64) => {\n        let y = x\n        y\n    }, 3)",
+        "let f = ({ a, b }) => a",
+    ] {
+        assert!(body_codes(src).is_empty(), "{src}");
+    }
+    // `|x| body` is not lambda syntax; the note shows the Mobius form.
+    let p = parse("fn main() {\n    let f = |x| x\n}\n");
+    assert_eq!(p.diagnostics[0].code, "E0001");
+    assert!(p.diagnostics[0].notes[0].contains("x => body"));
+    assert_eq!(body_codes("let f = || 1")[0], "E0001");
+}
