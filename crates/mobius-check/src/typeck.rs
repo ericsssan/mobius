@@ -193,6 +193,9 @@ fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
 /// Functions in scope everywhere: the panicking built-ins of §11 and §21.
 const BUILTIN_FNS: &[&str] = &["panic", "todo", "unimplemented", "assert"];
 
+/// Output functions every program may call without a capability (spec §10).
+const AMBIENT_FNS: &[&str] = &["print", "eprint"];
+
 fn span(n: &SyntaxNode) -> Span {
     let r = n.text_range();
     r.start().into()..r.end().into()
@@ -1206,6 +1209,7 @@ impl Checker {
         }
         if self.items.contains_key(name)
             || BUILTIN_FNS.contains(&name)
+            || AMBIENT_FNS.contains(&name)
             || prim(name).is_some()
             || name == "std"
         {
@@ -1379,7 +1383,8 @@ impl Checker {
             .flat_map(|s| s.keys())
             .chain(self.items.keys())
             .map(String::as_str)
-            .chain(BUILTIN_FNS.iter().copied());
+            .chain(BUILTIN_FNS.iter().copied())
+            .chain(AMBIENT_FNS.iter().copied());
         closest(name, candidates)
     }
 
