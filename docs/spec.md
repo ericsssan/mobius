@@ -408,7 +408,7 @@ fn describe(s: &Shape) &str = match s {
 Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and `for`. Refutable patterns need `if let`, `while let`, `match`, or the `let ... else`-style forms in §9 (`let x = opt ?? return`).
 
 ### 5.4 Optional patterns
-In patterns, `null` matches the absent case and a plain binding against `T?` in `if let` binds the present value: `if let v = opt { ... }`. There is no `Some`.
+In patterns, `null` matches the absent case and a plain binding against `T?` binds the present value: `if let v = opt { ... }`. There is no `Some`. This holds everywhere a pattern meets a `T?`: in `if let`, in `match` arms and inside case payloads, so `A(v)` on `A(x: i64?)` matches only a present `x`. Only `_` matches both cases; otherwise the absent case must be written out with `null` (`match opt { null => 0, v => v }`, or `A(null)` beside `A(v)`), and a match that leaves it out is not exhaustive (E0501).
 
 ---
 
@@ -639,7 +639,7 @@ fn openBoth(fs: Fs) !(File, File) {
 ## 9. Optionals [M1]
 
 `T?` is either a value of `T` or `null`. There is no other null; non-optional types can never be null.
-- `x ?? d`: value of `x` if present else `d` (lazy). `d` may be a diverging expression: `let u = find(id) ?? return error.NotFound`.
+- `x ?? d`: value of `x` if present else `d` (lazy). `x` is `T?` and `d` is `T`, giving `T`; when `d` is itself `T?` the result stays `T?` (`a ?? b ?? c`). `d` may be a diverging expression: `let u = find(id) ?? return error.NotFound`.
 - `x?.f` / `x?.m()`: member access that yields `null` if `x` is null; the result type is optional (flattened: `T??` does not exist).
 - `x!`: unwrap or panic.
 - Smart casts: after `if x != null { ... }`, or after `if x == null { return }`, `x` has type `T` in the guarded region, provided `x` is a **local** binding (`let`, or a `var` not reassigned or mutably borrowed in between). Field paths are not smart-cast; bind them first with `if let`.
