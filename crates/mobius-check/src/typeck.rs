@@ -1258,6 +1258,25 @@ impl Checker {
             K::CALL_EXPR => self.call(e),
             K::STRUCT_LIT => self.struct_lit(e),
             K::FIELD_EXPR => self.field(e),
+            K::UNWRAP_EXPR => {
+                let t = match e.children().find(|c| is_expr(c.kind())) {
+                    Some(v) => self.expr(&v),
+                    None => Ty::Unknown,
+                };
+                // Error unions are typed by a later slice and are Unknown
+                // until then; any type known here is not one.
+                if !matches!(t, Ty::Unknown | Ty::Never) {
+                    self.diags.push(Diagnostic::error(
+                        "E0401",
+                        format!(
+                            "mismatched types: `!` unwraps an error union, found {}",
+                            self.tn(t)
+                        ),
+                        span(e),
+                    ));
+                }
+                Ty::Unknown
+            }
             K::RETURN_EXPR => {
                 match e.children().find(|c| is_expr(c.kind())) {
                     Some(v) => {

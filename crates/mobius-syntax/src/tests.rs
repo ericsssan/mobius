@@ -338,3 +338,27 @@ fn no_optional_syntax() {
     // `null` is an ordinary name; the checker reports it as unknown.
     assert!(body_codes("let y = null").is_empty());
 }
+
+#[test]
+fn nested_optional_types_get_one_fix() {
+    for (src, want) in [
+        (
+            "fn f(x: i64??) i32 = 0\n",
+            "fn f(x: Option<Option<i64>>) i32 = 0\n",
+        ),
+        (
+            "fn f(x: i64? ?) i32 = 0\n",
+            "fn f(x: Option<Option<i64>>) i32 = 0\n",
+        ),
+        (
+            "fn f(x: i64???) i32 = 0\n",
+            "fn f(x: Option<Option<Option<i64>>>) i32 = 0\n",
+        ),
+    ] {
+        let p = parse(src);
+        assert_eq!(codes(src), ["E0014"], "{src}");
+        let d = &p.diagnostics[0];
+        assert_eq!(d.fixes.len(), 1);
+        assert_eq!(mobius_diagnostics::apply_fix(src, &d.fixes[0]), want);
+    }
+}

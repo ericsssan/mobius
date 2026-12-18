@@ -1230,7 +1230,7 @@ fn expr_bp(p: &mut Parser, min: u8) -> Option<CompletedMarker> {
                         )
                     } else {
                         d.with_note(
-                            "`|>` binds looser than every other binary operator: parenthesize the pipe, as in `(x |> f()) ?? y`",
+                            "`|>` binds looser than every other binary operator: parenthesize the pipe, as in `(x |> f()) || y`",
                         )
                     };
                     p.push_diag(d);
@@ -1920,30 +1920,38 @@ fn ty_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
 
 /// `T?`: not Mobius syntax (E0014); parsed for recovery.
 fn optional_suffix(p: &mut Parser, mut t: CompletedMarker, start: usize) -> CompletedMarker {
+    // One diagnostic and one fix for the whole run: `T??` is `Option<Option<T>>`.
+    let first = p.cur_span();
+    let ty = p.src[start..first.start].trim_end().to_string();
+    let mut depth = 0;
+    let mut end = first.start;
     let base = p.depth;
-    while p.at(QUESTION) && !p.at_nl() {
+    while matches!(p.current(), QUESTION | QQ) && !p.at_nl() {
         if !nest(p) {
             break;
         }
-        let q = p.cur_span();
-        let ty = p.src[start..q.start].trim_end().to_string();
-        p.push_diag(
-            Diagnostic::error("E0014", "Mobius has no optional types", q.clone())
-                .with_note("a value that may be missing is an `Option<T>` (`Some(value)` or `None`), handled with `match` (spec §9)")
-                .with_fix(
-                    format!("use `Option<{ty}>`"),
-                    Applicability::MaybeIncorrect,
-                    vec![Edit {
-                        span: start..q.end,
-                        replacement: format!("Option<{ty}>"),
-                    }],
-                ),
-        );
+        depth += if p.at(QQ) { 2 } else { 1 };
+        end = p.cur_span().end;
         let m = t.precede(p);
-        p.bump(QUESTION);
+        p.bump_any();
         t = m.complete(p, ERROR);
     }
     p.depth = base;
+    if depth > 0 {
+        let fixed = format!("{}{ty}{}", "Option<".repeat(depth), ">".repeat(depth));
+        p.push_diag(
+            Diagnostic::error("E0014", "Mobius has no optional types", first.start..end)
+                .with_note("a value that may be missing is an `Option<T>` (`Some(value)` or `None`), handled with `match` (spec §9)")
+                .with_fix(
+                    format!("use `{fixed}`"),
+                    Applicability::MaybeIncorrect,
+                    vec![Edit {
+                        span: start..end,
+                        replacement: fixed,
+                    }],
+                ),
+        );
+    }
     t
 }
 

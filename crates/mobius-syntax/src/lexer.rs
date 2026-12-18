@@ -585,6 +585,8 @@ mod tests {
         assert_eq!(ks("x!=y"), [IDENT, NEQ, IDENT]);
         assert_eq!(ks("a ..= b ... c"), [IDENT, DOT2EQ, IDENT, DOT3, IDENT]);
         assert_eq!(ks("&mut x &mutex"), [AMP_MUT, IDENT, AMP, IDENT]);
+        // `??` and `?.` are not Mobius syntax; they are lexed so the parser
+        // can report E0014 and recover.
         assert_eq!(
             ks("x |> f() ?? y?.z"),
             [

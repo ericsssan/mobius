@@ -98,6 +98,8 @@ pub enum SyntaxKind {
     SLASH_EQ,
     PERCENT_EQ,
     DOT,
+    // `?.` and `??` are not Mobius syntax (spec §9); they are lexed only so
+    // the parser can report E0014 and recover.
     QDOT,
     QQ,
     PIPE_GT,

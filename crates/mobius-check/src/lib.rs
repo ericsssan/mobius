@@ -70,7 +70,7 @@ mod tests {
     #[test]
     fn counts_sites() {
         let r = check_source(
-            "fn parse(s: i32) i32 = s\nfn f(x: i32, s: i32) !i32 {\n    let a = x!\n    let b = parse(s) catch 0\n    todo()\n    panic(\"no\")\n    a.b()!\n}\n",
+            "fn parse(s: i32) i32 = s\nfn load() !i32 = 1\nfn f(x: i32, s: i32) !i32 {\n    let a = load()!\n    let b = parse(s) catch 0\n    todo()\n    panic(\"no\")\n    a.b()!\n}\n",
         );
         assert!(r.diagnostics.is_empty());
         assert_eq!(
