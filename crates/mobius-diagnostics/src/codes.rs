@@ -176,7 +176,8 @@ or a struct literal names the same field twice (spec §3, §4.5). Remove one of 
 conversions, not even widening: convert integers with `x as T` (spec §4.2). Operands of arithmetic \
 and comparisons must have identical types; `!`, `&&`, `||` and `if` conditions need `bool`; `+` is \
 not defined on strings (use a template, spec §4.3). String literals are `&str`; templates are \
-`String`.",
+`String`. A generic enum case with no payload, such as `None`, needs an expected type to fix its \
+type arguments: `let x = None` is an error, `let x: Option<i64> = None` is not (spec §9).",
     },
     CodeInfo {
         code: "E0404",
