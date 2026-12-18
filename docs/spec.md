@@ -24,10 +24,10 @@ There are no block comments.
 
 ### 1.3 Newlines and statement termination
 There are no semicolons. A newline ends a statement **unless** the line's last token is one of:
-- a binary operator (`+ - * / % +% -% *% == != < <= > >= && || ?? catch = += -= *= /= %= & | ^ << >> ..  ..=`),
-- `,` `(` `[` `{` `.` `?.` `=>` `:`,
+- a binary operator (`+ - * / % +% -% *% == != < <= > >= && || catch = += -= *= /= %= & | ^ << >> ..  ..=`),
+- `,` `(` `[` `{` `.` `=>` `:`,
 
-or the next line's first non-blank token is `.` or `?.` (method-chain continuation). Newlines inside `( )` and `[ ]` are ignored. Inside `{ }` newlines separate statements/fields/arms; `,` may also separate.
+or the next line's first non-blank token is `.` (method-chain continuation). Newlines inside `( )` and `[ ]` are ignored. Inside `{ }` newlines separate statements/fields/arms; `,` may also separate.
 
 ```
 let total = price +
@@ -55,7 +55,7 @@ ident = (letter | "_") { letter | digit | "_" }      // letter = Unicode XID_Sta
 Reserved keywords:
 ```
 as break catch comptime const continue data defer dyn effects else ensures enum errdefer error
-escaping false fn for if impl import in let loop match null ok pub pure requires return
+escaping false fn for if impl import in let loop match ok pub pure requires return
 self Self struct test trait true try type var while
 ```
 Keywords stay reserved everywhere, including after `.`: `u.ok` is E0001, so a field cannot be named `ok`, `type` or `match` (map outside names with `@json("...")`, §4.5).
@@ -79,12 +79,12 @@ A `.` after an integer is part of a float literal only when followed by a digit:
 
 Integer literals have no suffix; their type comes from context, defaulting to `int` (i64). Float literals default to `f64`. A literal that does not fit its type is error E0101.
 
-String templates: a string literal containing `${` is a **template** and has type `String` (owned); a literal without templates has type `&str` (static). Grammar: `template_part = "${" expr [ ":?" ] "}"`. The lexer tracks brace depth inside `${ }`, so nested string literals are allowed: `"${email ?? "none"}"`. `${x}` formats with `Display`, `${x:?}` with `Debug` (§6.6). `${` must be escaped as `\${` to appear literally.
+String templates: a string literal containing `${` is a **template** and has type `String` (owned); a literal without templates has type `&str` (static). Grammar: `template_part = "${" expr [ ":?" ] "}"`. The lexer tracks brace depth inside `${ }`, so nested string literals are allowed: `"${names.join(", ")}"`. `${x}` formats with `Display`, `${x:?}` with `Debug` (§6.6). `${` must be escaped as `\${` to appear literally.
 
 ### 1.6 Operators and punctuation
 ```
 + - * / %   +% -% *%   == != < <= > >=   && || !   & | ^ ~ << >>
-= += -= *= /= %=   . ?. ?? |> ! ? & &mut => .. ..= ... : , ( ) [ ] { } @
+= += -= *= /= %=   . |> ! ? & &mut => .. ..= ... : , ( ) [ ] { } @
 ```
 
 ---
@@ -133,7 +133,6 @@ bound       = path [ generic_args ] { "+" path [ generic_args ] }
 
 type        = path [ generic_args ]                              // i32, User, List<User>
             | "&" type | "&mut" type                             // borrow (params/locals only, §7)
-            | type "?"                                           // optional; `&T?` is `&(T?)`, `(&T)?` an optional borrow
             | "[" "]" type                                       // slice
             | "[" expr "]" type                                  // fixed array, size is comptime
             | "(" type { "," type } ")"                          // tuple; "()" = void
@@ -155,14 +154,14 @@ lambda      = ( ident | "(" [ lparam { "," lparam } ] ")" ) "=>" ( expr | block 
 lparam      = pattern [ ":" type ]
 binary      = binop_expr { catch_tail }                          // precedence table §2.1
 binop_expr  = cast { binop cast }                                // no `catch`; binop includes `|>`
-catch_tail  = "catch" ( ident "=>" ( binop_expr | block ) | binop_expr )   // §8.4; left-assoc, looser than `??`
+catch_tail  = "catch" ( ident "=>" ( binop_expr | block ) | binop_expr )   // §8.4; left-assoc, looser than every binary operator
 cast        = unary { "as" type }                               // `-x as i64` is `(-x) as i64` (§2.1)
 unary       = { "!" | "-" | "~" | "&" | "&mut" | "try" } postfix
-postfix     = primary { "." ( ident | int_lit ) | "?." ident | call | index | "!" }
+postfix     = primary { "." ( ident | int_lit ) | call | index | "!" }
 call        = [ generic_args ] "(" [ arg { "," arg } [","] ] ")"
 arg         = [ ident ":" ] expr | "..." expr                    // named arg, spread
 index       = "[" expr "]" | "[" [expr] ".." ["="] [expr] "]"    // slicing (no char indexing on strings)
-primary     = literal | "null" | ident | "self" | "(" expr ")" | tuple | list_lit | struct_lit
+primary     = literal | ident | "self" | "(" expr ")" | tuple | list_lit | struct_lit
             | block | if_expr | match_expr | for_expr | while_expr | loop_expr
             | "return" [ expr ] | "break" [ expr ] | "continue"
             | "comptime" ( block | expr )
@@ -187,7 +186,6 @@ pattern     = "_" | literal | range_pat | [ "var" ] ident
             | "(" pattern { "," pattern } ")"                    // tuple
             | "[" [ pattern { "," pattern } ] [ "," "..." ident ] "]" // slice
             | pattern "|" pattern
-            | "null"
 fpat        = ident [ ":" pattern ]
 range_pat   = [ "-" ] literal ( ".." | "..=" ) [ "-" ] literal   // e.g. -10..=-1
 ```
@@ -198,7 +196,7 @@ A struct destructuring pattern must name every field or end with `..` to ignore 
 ### 2.1 Operator precedence (highest first)
 | Level | Operators | Assoc |
 |---|---|---|
-| 1 | postfix `.` `?.` call index `!` (unwrap-or-panic) | left |
+| 1 | postfix `.` call index `!` (unwrap an error union or panic, §8) | left |
 | 2 | prefix `!` `-` `~` `&` `&mut` `try` | right |
 | 3 | `as` | left |
 | 4 | `*` `/` `%` `*%` | left |
@@ -211,7 +209,6 @@ A struct destructuring pattern must name every field or end with `..` to ignore 
 | 11 | `==` `!=` `<` `<=` `>` `>=` | none (chaining is E0002) |
 | 12 | `&&` | left |
 | 13 | `\|\|` | left |
-| 14 | `??` | right |
 | 15 | `\|>` (pipe) | left |
 | 16 | `catch` | left |
 | 17 | `=>` (lambda) | right |
@@ -225,7 +222,7 @@ There is no turbofish. On `ident <`, the parser speculatively parses `generic_ar
 Blocks, `if`, `match`, and `loop` (via `break value`) are expressions. `if` without `else` has type `void`. `fn f() T = expr` is shorthand for `fn f() T { expr }`. `return`, `break`, `continue`, and `panic(...)` have type `never`, which coerces to any type. Assignment is a statement, not an expression: `x = y` has no value and cannot appear where an expression is required (E0004); use a block, as in `=> { n += by }`.
 
 ### 2.4 Evaluation order
-Left to right, always: the callee, then arguments in **source order** (named arguments included), then omitted defaults in parameter order; binary operands left then right (`&&`, `||`, `??`, `catch` short-circuit); struct literal fields in source order (the `...old` spread last); `list[i()] += f()` evaluates the place (`list`, `i()`) once, then `f()`. At scope exit, `defer`s and drops interleave in reverse order of registration/declaration (§7.5).
+Left to right, always: the callee, then arguments in **source order** (named arguments included), then omitted defaults in parameter order; binary operands left then right (`&&`, `||`, `catch` short-circuit); struct literal fields in source order (the `...old` spread last); `list[i()] += f()` evaluates the place (`list`, `i()`) once, then `f()`. At scope exit, `defer`s and drops interleave in reverse order of registration/declaration (§7.5).
 
 ```
 let label = if n > 0 { "pos" } else { "non-pos" }
@@ -293,11 +290,11 @@ pure fn half(x: i32) i32 = x / 2       // ✗ E0306 `/` may panic: declare effec
 | `never` | no values; type of diverging expressions |
 
 ### 4.2 Numeric rules
-- No implicit conversions, including widening. Convert with `x as T` (numeric only): int→int traps if the value does not fit; float→int traps on NaN/out of range; int→float rounds to nearest. Lossless checked helpers: `T.from(x)` (compile-time-proven lossless) and `T.tryFrom(x) T?`.
+- No implicit conversions, including widening. Convert with `x as T` (numeric only): int→int traps if the value does not fit; float→int traps on NaN/out of range; int→float rounds to nearest. Lossless checked helpers: `T.from(x)` (compile-time-proven lossless) and `T.tryFrom(x) Option<T>`.
 - `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); no build mode, flag or attribute disables overflow or bounds checks; this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
 - Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
 - Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
-- Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) T?`.
+- Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) Option<T>`.
 - Shifts: the shift amount has the left operand's type; an amount that is negative or ≥ bit width traps. `>>` on signed integers is arithmetic (sign-extending), on unsigned it is logical.
 - Comparisons require identical types.
 - Unary `-` on an unsigned type is E0401.
@@ -322,23 +319,23 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Fixed arrays `[N]T`, `N` comptime-known. Value type; copies if `T` copies.
 - Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T`.
 - `List<T>`, `Map<K, V>`, `Set<T>`: owned std collections. Literal `[1, 2, 3]` has type `List<T>` unless the expected type is `[N]T`.
-- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `(&T)?`, an optional borrow (§7.8).
+- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `Option<&T>` (§9).
 
-In M1 the std collection types and `T?`/error unions are compiler-provided generics; user-defined generics arrive in M2.
+In M1 the std collection types, `Option<T>` and error unions are compiler-provided generics; user-defined generics arrive in M2.
 
 ### 4.5 Structs
 ```
 struct User {
     name: String
-    email: String?
+    email: Option<String>
     age: i32 = 0          // default used when omitted in a literal
 }
-let u = User { name: "Ada".toString(), email: null }
+let u = User { name: "Ada".toString(), email: None }
 let older = User { age: 40, ...u }        // spread: remaining fields moved from u; u is consumed
 let { name, .. } = older                  // moves `name` out; `older` is partially moved
 let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: no `..`
 ```
-A value literal of type `T` coerces to `T?` wherever `T?` is expected (`email: null` above, `next: a` in §7.8); this is the only implicit coercion besides `never`.
+There are no implicit coercions besides `never`: a missing field value is written `None` and a present one `Some(x)` (§9).
 - A literal gives each field at most once (E0310) and every field without a default unless a `...old` spread supplies the rest (E0404); a struct declares each field name once (E0302); a field name the struct does not declare, in a literal or in `x.f`, is E0308 (the fix suggests a close field name). Assigning to a field (`u.age = 41`) requires the binding that owns the struct to be `var` (E0301).
 - Fields are private to the module unless `pub`.
 - `@json("name")` before a struct field sets its JSON key for `@derive(Json)` (§18 `std.json`), so outside names that are keywords still map: `@json("type") kind: String`. Other derives ignore it; on a field whose type has its own derive, `@json` sets only the key under which the outer struct writes that field, and the field's value is encoded by its own type's derive. Keys are compared as exact decoded strings: case-sensitive, after JSON unescaping, with no Unicode normalisation; this applies both to uniqueness and to matching input keys when decoding. Rules, each violation E0418 (**[Later]**: the checker does not emit E0418 yet):
@@ -369,7 +366,7 @@ Copy types: all primitives and refined number types (§4.10), `&T` (shared borro
 ### 4.10 Refined number types [M3]
 `type Percent = u8 in 1..=100` is a distinct, non-generic type (`type R<T> = T in ...` is E0417), copy because its base is (§4.9), whose values are the integers (or floats, for `f32`/`f64` with a `..=` range) of the base type within the comptime range. It is checked at construction, so every value in hand is in range:
 - a literal or comptime value out of range is E0416 (`let p: Percent = 0`);
-- `Percent.tryFrom(x) Percent?` checks at run time; `x as Percent` traps (panics) when out of range;
+- `Percent.tryFrom(x) Option<Percent>` checks at run time; `x as Percent` traps (panics) when out of range;
 - `p as u8` converts to the base type and never traps (no conversion is implicit, §4.2); operators are those of the base type and yield it, so `p + 1` is a `u8` and must be converted back to be a `Percent`.
 
 Refinements are contracts the compiler knows: a parameter of type `Percent` acts as `requires 1 <= p && p <= 100` and a result as the matching `ensures`, both always checked at construction rather than only in debug builds. A `requires` clause may then use the range without restating it, and property tests (§17) generate only in-range values.
@@ -382,7 +379,7 @@ Refinements are contracts the compiler knows: a parameter of type `Percent` acts
 ```
 if x > 0 { a() } else if x < 0 { b() } else { c() }
 if let Circle(r) = shape { print("${r}") }
-while let line = reader.next() { ... }   // binds while the optional is present
+while let Some(line) = reader.next() { ... }   // loops while there is a next line
 for i in 0..10 { }            // range, exclusive
 for (i, x) in xs.enumerate() { }
 for { name, .. } in users { }      // destructuring pattern
@@ -405,10 +402,7 @@ fn describe(s: &Shape) &str = match s {
 ```
 
 ### 5.3 Patterns in let, params, lambdas
-Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and `for`. Refutable patterns need `if let`, `while let`, `match`, or the `let ... else`-style forms in §9 (`let x = opt ?? return`).
-
-### 5.4 Optional patterns
-In patterns, `null` matches the absent case and a plain binding against `T?` in `if let` binds the present value: `if let v = opt { ... }`. There is no `Some`.
+Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and `for`. Refutable patterns need `if let`, `while let` or `match`.
 
 ---
 
@@ -418,7 +412,7 @@ In patterns, `null` matches the absent case and a plain binding against `T?` in 
 Methods live in `impl Type { ... }` blocks in the **same module** as the type. The receiver is the first parameter named `self` with type `Self`, `&Self`, or `&mut Self`; the type may be omitted (`self` = `&Self`, `var self`/`mut self` not allowed—write `self: &mut Self`).
 ```
 impl User {
-    pub fn new(name: String) User = User { name, email: null }
+    pub fn new(name: String) User = User { name, email: None }
     pub fn greet(self) String = "Hi ${self.name}"        // template: String
     pub fn rename(self: &mut Self, n: String) { self.name = n }   // no return type: void
     pub fn intoName(self: Self) String = self.name      // consumes
@@ -538,7 +532,7 @@ fn multiples(xs: &List<i64>) Iter<&i64> {
     xs.iter().filter(x => x % k == 0)                      // ✓ returned adapter; `k: i64` is copied in
 }
 fn bad(xs: &List<i64>, names: List<String>) Iter<&i64> {
-    let banned = names.first()!                            // banned: &String, borrows a local
+    let banned = names[0]                                  // banned: &String, borrows a local
     xs.iter().filter(x => x.toString() != banned)          // ✗ E0705 returned lambda borrows local `names`
 }
 fn bad2(xs: &List<i64>) Iter<&i64> {
@@ -554,17 +548,16 @@ Values of borrow-carrying types follow the same placement rules: they live in lo
 - The exception covers only the std iterator types themselves: a user type parameter can never be bound to a borrow item type. `fn total<T: Add>(it: Iter<T>) T` called with `xs.iter()` binds `T = &i64`, which is E1302. Use `total(xs.iter().copied())` (owned items) or a non-generic function such as `fn total(it: Iter<&i64>) i64`.
 
 ### 7.8 Arenas and handles
-For graphs, caches, and cyclic structures use `std.arena.Arena<T>`, which owns its elements and hands out generational handles `Id<T>` (copy type: index + generation). `arena.get(id) (&T)?` returns an optional borrow (absent if the slot was freed and reused). There is no shared ownership or interior mutability; `&T` never permits mutation.
+For graphs, caches, and cyclic structures use `std.arena.Arena<T>`, which owns its elements and hands out generational handles `Id<T>` (copy type: index + generation). `arena.get(id) Option<&T>` is `None` if the slot was freed and reused. There is no shared ownership or interior mutability; `&T` never permits mutation.
 ```
-struct Node { value: i64, next: Id<Node>? }
+struct Node { value: i64, next: Option<Id<Node>> }
 var nodes = Arena<Node>.new()
-let a = nodes.insert(Node { value: 1, next: null })
-let b = nodes.insert(Node { value: 2, next: a })
-if let n = nodes.getMut(a) {       // n: &mut Node
-    n.next = b                     // cycle via handles ✓ (b: Id<Node> coerces to Id<Node>?)
+let a = nodes.insert(Node { value: 1, next: None })
+let b = nodes.insert(Node { value: 2, next: Some(a) })
+if let Some(n) = nodes.getMut(a) {   // n: &mut Node
+    n.next = Some(b)                   // cycle via handles ✓
 }
 ```
-An optional borrow is spelled `(&T)?`.
 
 ### 7.9 Allocators
 Each process has an implicit default allocator: a per-process arena (growable, freed when the process ends). All std allocations use it unless an explicit `Allocator` is passed (`List<T>.withAllocator(a)`). `Allocator` is a trait; std provides `PageAllocator`, `FixedBuffer`, `Arena`. Individual drops return memory to the current allocator.
@@ -603,7 +596,7 @@ Return an error with `return error.NotFound(path: p)` (the set is taken from the
 - `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
 - A catch must handle the error: produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error meaningfully (log, wrap or rethrow it); `let _ = e` or a bare `e` statement does not count. A handler that discards it is E0806: `catch _ => {}`, `catch {}`, `catch ()`, and any handler on an `E!void` operand that neither diverges nor uses the bound error. Discarding an error union unhandled (`f()` as a statement, `let _ = f()`) is E0807.
 - Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler, and temporaries created by the skipped part of the chain are dropped before the handler runs.
-- Precedence: looser than every binary operator including `??`, tighter than `=>`, left-associative: `a ?? b catch c` is `(a ?? b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. `x catch y catch z` is `(x catch y) catch z` and requires the result type `T` of `x catch y` to be an error union (E0805 otherwise).
+- Precedence: looser than every binary operator, tighter than `=>`, left-associative: `a || b catch c` is `(a || b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. `x catch y catch z` is `(x catch y) catch z` and requires the result type `T` of `x catch y` to be an error union (E0805 otherwise).
 - The handler form wins: `e catch x => body` always binds the error `x`; a fallback that is a lambda is parenthesized (`e catch (x => x + 1)`). `catch` cannot appear unparenthesized in a `match`/`if`/`for`/`while` head: write `match (x catch 0) { ... }`.
 - With `try`: `try` is a prefix and binds tighter, so `try a catch b` is `(try a) catch b`, which is E0805 (the left side is no longer an error union) with fix-it "remove `try`" (when present). Re-raise from a handler with `catch e => return e` or wrap: `catch e => return error.Load(e.toString())`. A handler may itself use `try` on a different call.
 ```
@@ -621,7 +614,7 @@ let user = match load(fs, p) {
     error e => return e,
 }
 ```
-Patterns on `E!T`: `ok(p)` matches success, `error.Case(...)` matches one case, `error e` binds any error. `x!` unwraps or panics. `??` is not defined on error unions; use `catch`.
+Patterns on `E!T`: `ok(p)` matches success, `error.Case(...)` matches one case, `error e` binds any error. `x!` unwraps or panics; use `catch` for a default.
 
 ### 8.5 `defer` and `errdefer`
 `defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena could leak; the runtime closes std `File`s, sockets and native-package handles (via their Rust `Drop`) of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
@@ -636,20 +629,24 @@ fn openBoth(fs: Fs) !(File, File) {
 
 ---
 
-## 9. Optionals [M1]
+## 9. Absence: Option [M1, with the generic enums it needs; other generics M2]
 
-`T?` is either a value of `T` or `null`. There is no other null; non-optional types can never be null.
-- `x ?? d`: value of `x` if present else `d` (lazy). `d` may be a diverging expression: `let u = find(id) ?? return error.NotFound`.
-- `x?.f` / `x?.m()`: member access that yields `null` if `x` is null; the result type is optional (flattened: `T??` does not exist).
-- `x!`: unwrap or panic.
-- Smart casts: after `if x != null { ... }`, or after `if x == null { return }`, `x` has type `T` in the guarded region, provided `x` is a **local** binding (`let`, or a `var` not reassigned or mutably borrowed in between). Field paths are not smart-cast; bind them first with `if let`.
-- On a borrowed optional (`&T?`), `??`, `?.` and `if let` yield borrows (`&T`), never moving out.
+Mobius has no null. A value that may be missing is an `Option<T>`, an ordinary enum from the prelude (usable without an import):
 ```
-fn label(u: &User) String {
-    let email = &u.email ?? return "anonymous".toString()   // email: &String
-    "user ${email}"
+pub enum Option<T> { Some(value: T), None }
+```
+Every other type always holds a value. There is no special syntax for absence: `T?`, `??` and `?.` do not exist (E0014, whose fix rewrites `T?` to `Option<T>`), and `null` is an unknown name (E0308).
+- Handle an `Option` with `match`, `if let` or `while let`, like any enum. A `match` must cover both `Some(..)` and `None` (or use `_`); a missing case is E0501 and the fix inserts its arm. Patterns nest: `Some(None)` matches an `Option<Option<T>>` that holds an empty inner option.
+- Matching a borrow (`match &opt`, or an `&Option<T>` scrutinee) binds borrows (`&T`), never moving out (§5.2).
+```
+fn label(u: &User) String = match &u.email {
+    Some(e) => "user ${e}",            // e: &String
+    None => "anonymous".toString(),
 }
-if let e = &u.email { send(e.clone()) }   // ✓ no move out of the borrow
+fn port(cfg: &Config) i64 {
+    if let Some(p) = cfg.port { return p }
+    8080
+}
 ```
 
 ---
@@ -717,7 +714,7 @@ pub fn main(caps: Caps) !void {
 ```
 - `Pid<M>` (declared `Pid<M: Sendable>`) is a copy handle. `send` moves the message, never blocks, and returns `SendError!void` with `error SendError { Dead, MailboxFull }`: `Dead` if the process has ended, `MailboxFull` if its mailbox is full. Mailboxes are bounded (default 1024 messages and 8 MiB, set per spawn with `mailbox: n, mailboxBytes: b`) and never grow past it: `send` returns `MailboxFull` when a message would exceed either budget, so a flood cannot push the receiver over its memory limit. A non-Sendable `M` in `Pid<M>` is E0704.
 - Messages and spawn arguments must be **sendable**: owned and containing no borrows (E0704). There is no unchecked send. Ownership moves to the receiver's arena (deep copy into the receiver's allocator at the boundary; implementation detail).
-- Resource limits [M2]: `spawn.start` and `supervisor.child` accept `limits: Limits { memory: 64.mib, cpu: 2.seconds }`, where `struct Limits { memory: Size, cpu: Duration? }` (memory is the process's arena plus its mailbox contents; cpu is CPU time, including runtime time spent copying messages into its mailbox). `cpu: null` means no CPU limit. The root process defaults to `Limits { memory: 1.gib, cpu: null }`, overridable per project in the trust file (`limits`, §16). A process exceeding a limit is killed with `ExitReason.Killed`, and its supervisor or monitor decides what happens next. Children default to their parent's limits. The runtime also sets OS rlimits (address space, thread count) from the root caps, so native-crate and `std::thread` allocations are covered too; such an allocation is not tied to one Mobius process, so going over the OS `RLIMIT_AS` aborts the whole program, not just the calling process; this is an OS-level abort (the allocator fails and the process aborts), not the exit 101 below. Root-wide caps bound the whole program: total memory (default 4 GiB), live processes (default 10,000) and OS threads (default 256, including `exec` children); exceeding the process or thread cap makes `spawn.start`/`exec.run` return an error rather than killing anyone, while a process allocation that would exceed the total memory cap kills only that process (the one whose allocation crossed the cap, not the largest) with `ExitReason.Killed`, as the per-process limit does (only a runtime-internal allocation over the total memory cap aborts the whole program). If the root is killed by any limit (the total memory cap or its own `Limits`), it has no supervisor, so the whole program ends: the runtime prints the limit that was hit to stderr and exits 101, as for a panic in `main`. The runtime counts its own threads and `exec` children against the thread cap; `RLIMIT_NPROC` is only a backstop (on Linux it counts all of the user's processes). All defaults are overridable per project in the trust file.
+- Resource limits [M2]: `spawn.start` and `supervisor.child` accept `limits: Limits { memory: 64.mib, cpu: 2.seconds }`, where `struct Limits { memory: Size, cpu: Option<Duration> }` (memory is the process's arena plus its mailbox contents; cpu is CPU time, including runtime time spent copying messages into its mailbox). `cpu: None` means no CPU limit. The root process defaults to `Limits { memory: 1.gib, cpu: None }`, overridable per project in the trust file (`limits`, §16). A process exceeding a limit is killed with `ExitReason.Killed`, and its supervisor or monitor decides what happens next. Children default to their parent's limits. The runtime also sets OS rlimits (address space, thread count) from the root caps, so native-crate and `std::thread` allocations are covered too; such an allocation is not tied to one Mobius process, so going over the OS `RLIMIT_AS` aborts the whole program, not just the calling process; this is an OS-level abort (the allocator fails and the process aborts), not the exit 101 below. Root-wide caps bound the whole program: total memory (default 4 GiB), live processes (default 10,000) and OS threads (default 256, including `exec` children); exceeding the process or thread cap makes `spawn.start`/`exec.run` return an error rather than killing anyone, while a process allocation that would exceed the total memory cap kills only that process (the one whose allocation crossed the cap, not the largest) with `ExitReason.Killed`, as the per-process limit does (only a runtime-internal allocation over the total memory cap aborts the whole program). If the root is killed by any limit (the total memory cap or its own `Limits`), it has no supervisor, so the whole program ends: the runtime prints the limit that was hit to stderr and exits 101, as for a panic in `main`. The runtime counts its own threads and `exec` children against the thread cap; `RLIMIT_NPROC` is only a backstop (on Linux it counts all of the user's processes). All defaults are overridable per project in the trust file.
 - `inbox.recv() M`, `inbox.recv(timeout: d) TimeoutError!M`, `for msg in inbox`.
 
 ### 12.2 Links, monitors, exit signals
@@ -741,7 +738,7 @@ A running program can be upgraded to a new build without stopping: each supervis
 - Trigger and delivery: only `mobius upgrade`, run as the same OS user on the same machine, can start an upgrade; it talks to the program over a local socket the runtime creates in `target/` with mode 0600, checks the peer's uid, and has no network form. It hands over a build that `mobius build` produced from the same approved project path (the trust key, §16), never a file path chosen by the program or a remote party. The runtime opens the build once and hashes it: on Linux and FreeBSD it execs that same descriptor (`fexecve`); on macOS and Windows it copies it into a file created with `O_EXCL` (or `CREATE_NEW`) in a fresh runtime-private directory outside `target/` (mode 0700, or on Windows an ACL restricted to the user), with no rename, re-hashes the copy and execs it by path, and the sandbox allows exec only from that directory. The hash `mobius build` records, kept next to the trust file, is only a consistency check; authority is the trust file, re-read at that moment, plus E1714: an upgrade is refused if the new build's lock hashes or native approvals differ from the running one's.
 - Mapping the code: the new build runs as a fresh OS process started by the runtime, sandboxed from its first constructor like any binary (§10); process state is handed across as messages through `migrate`, so the running sandbox never maps new executable pages.
 - Handles across the upgrade: capability, `Pid` and `Inbox` values in state or queued messages are carried over by the runtime unchanged by identity, and `Pid`s stay valid in the new OS process. `migrate` receives them as opaque values it can only move, never build, inspect, invoke, or pass to a derived `Clone`/`Eq`/`Hash`/`Debug` of `prev.State`, so E0304 is unchanged (they are not capabilities inside `migrate`); a `Pid<M>` may move only into a field of the same type, a capability only into a field of the same kind and still goes through the E1714 check, and a new field of these types is filled from the new build's process arguments instead.
-- State: a process that keeps state across the upgrade defines `pure fn migrate(old: prev.State) State effects(panic)`, typed against the previous build's state type (`prev` names it); a missing `migrate` is E1803 and a panicking one aborts the upgrade, leaving the old build running. A process whose message type changed must provide `migrate` for queued messages too (`pure fn migrateMsg(old: prev.Msg) Msg?`, `null` drops the message) or it is restarted fresh, not upgraded (E1803 if it also keeps state).
+- State: a process that keeps state across the upgrade defines `pure fn migrate(old: prev.State) State effects(panic)`, typed against the previous build's state type (`prev` names it); a missing `migrate` is E1803 and a panicking one aborts the upgrade, leaving the old build running. A process whose message type changed must provide `migrate` for queued messages too (`pure fn migrateMsg(old: prev.Msg) Option<Msg>`, `None` drops the message) or it is restarted fresh, not upgraded (E1803 if it also keeps state).
 - No new authority: the new build must pass `mobius check` and may not gain a capability, where "gains" means any capability kind or grant (path, host, port, env name, `Exec` program) not held by the running program after all runtime narrowing, as well as higher root caps, `Limits` or a looser sandbox (E1714).
 - Only a full Mobius build of the same package can be loaded this way: there is no `eval`, plugin, `dlopen` or other way to load arbitrary code into a running program.
 
@@ -872,7 +869,7 @@ test "reads config" {
 | `std.core` (prelude) | primitives, `String`, `List`, `Map`, `Set`, `print`, `panic`, `todo`, `unimplemented`, `assert`, `assertEq`, `skip`, built-in traits |
 | `std.fs` [M1] | `Fs.open/create/readToString/writeString/listDir/remove`, `File.read/write/close` |
 | `std.io` [M1] | `Reader`, `Writer`, `Stdio.out/err/in` |
-| `std.env` [M1] | `Env.get(name) String?`, `Env.args() List<String>` |
+| `std.env` [M1] | `Env.get(name) Option<String>`, `Env.args() List<String>` |
 | `std.time` [M1] | `Clock.now()`, `Instant`, `Duration` (`5.seconds`, `200.millis`) |
 | `std.json` [M1] | `json.parse(&str) JsonError!Value`, `json.stringify`, `Value` enum; typed decode with derive [M3] |
 | `std.arena` [M1] | `Arena<T>`, `Id<T>` |
@@ -1000,6 +997,7 @@ Syntax and literal codes (§1–§2):
 | E0011 | unclosed delimiter | |
 | E0012 | invalid character, or a file that is not valid UTF-8 | |
 | E0013 | expression, type or pattern nested more than 128 levels deep | |
+| E0014 | `T?`, `??` or `?.`: Mobius has no optional syntax (§9) | `Option<T>` |
 | E0101 | integer literal out of range for its type (untyped literals are `int`, i64; any literal above u128's maximum) (§1.5) | |
 | E0102 | unterminated string or character literal (§1.5) | |
 | E0103 | invalid escape sequence (§1.5) | |

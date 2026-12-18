@@ -22,7 +22,7 @@ fn exprs(caps: Caps) !void {
     let m = Map<String, List<i32>>.new()
     let s = x >> 2 << 1
     let w = 255 +% 1 -% 2 *% 3
-    let c = a ?? b ?? c
+    let c = a || b || c
     let port = text.parse<u16>() catch 8080
     let cfg = load(fs, p) catch e => {
         eprint("using defaults: ${e:?}")
@@ -31,14 +31,14 @@ fn exprs(caps: Caps) !void {
     let r = text |> trim() |> toUpper()
     try (&cfg |> load(caps.fs))
     let n = try load(fs, p).filter(f)
-    let v = x! + y?.z + (k as i64)
+    let v = x! + y.z + (k as i64)
     let o = User { age: 40, ...u }
     let xs = [1, 2, ...rest]
-    let e = &u.email ?? return "anonymous".toString()
+    let e = match &u.email { Some(e) => e, None => return "anonymous".toString() }
     let sl = s[1..3] + s[..2] + s[2..] + s[..=4]
     let f = (a: i32, b) => { a + b }
     let unit = ()
-    let tpl = "a ${email ?? "none"} b ${n:?}"
+    let tpl = "a ${email} b ${n:?}"
     let raw = """
         raw ${not} \n
         """
@@ -70,7 +70,7 @@ fn exprs(caps: Caps) !void {
         -10..=-1 => "neg"
         [a, b, ...rest] => "slice"
         { x, y: _, .. } => "struct"
-        null => "none"
+        None => "none"
     }
     !done
     xs.forEach(x => { total += x })

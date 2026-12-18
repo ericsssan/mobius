@@ -49,7 +49,6 @@ pub enum SyntaxKind {
     LET_KW,
     LOOP_KW,
     MATCH_KW,
-    NULL_KW,
     OK_KW,
     PUB_KW,
     PURE_KW,
@@ -99,6 +98,8 @@ pub enum SyntaxKind {
     SLASH_EQ,
     PERCENT_EQ,
     DOT,
+    // `?.` and `??` are not Mobius syntax (spec §9); they are lexed only so
+    // the parser can report E0014 and recover.
     QDOT,
     QQ,
     PIPE_GT,
@@ -160,7 +161,6 @@ pub enum SyntaxKind {
 
     PATH_TYPE,
     REF_TYPE,
-    OPTIONAL_TYPE,
     SLICE_TYPE,
     ARRAY_TYPE,
     TUPLE_TYPE,
@@ -207,7 +207,6 @@ pub enum SyntaxKind {
     PREFIX_EXPR,
     CAST_EXPR,
     FIELD_EXPR,
-    OPT_FIELD_EXPR,
     CALL_EXPR,
     ARG_LIST,
     ARG,
@@ -230,7 +229,6 @@ pub enum SyntaxKind {
     SLICE_PAT,
     REST_PAT,
     OR_PAT,
-    NULL_PAT,
 
     #[doc(hidden)]
     __LAST,
@@ -275,7 +273,6 @@ impl SyntaxKind {
             "let" => LET_KW,
             "loop" => LOOP_KW,
             "match" => MATCH_KW,
-            "null" => NULL_KW,
             "ok" => OK_KW,
             "pub" => PUB_KW,
             "pure" => PURE_KW,
@@ -331,7 +328,6 @@ impl SyntaxKind {
             LET_KW => "`let`",
             LOOP_KW => "`loop`",
             MATCH_KW => "`match`",
-            NULL_KW => "`null`",
             OK_KW => "`ok`",
             PUB_KW => "`pub`",
             PURE_KW => "`pure`",
@@ -474,7 +470,6 @@ static ALL_KINDS: &[SyntaxKind] = all_kinds![
     LET_KW,
     LOOP_KW,
     MATCH_KW,
-    NULL_KW,
     OK_KW,
     PUB_KW,
     PURE_KW,
@@ -576,7 +571,6 @@ static ALL_KINDS: &[SyntaxKind] = all_kinds![
     GENERIC_ARGS,
     PATH_TYPE,
     REF_TYPE,
-    OPTIONAL_TYPE,
     SLICE_TYPE,
     ARRAY_TYPE,
     TUPLE_TYPE,
@@ -621,7 +615,6 @@ static ALL_KINDS: &[SyntaxKind] = all_kinds![
     PREFIX_EXPR,
     CAST_EXPR,
     FIELD_EXPR,
-    OPT_FIELD_EXPR,
     CALL_EXPR,
     ARG_LIST,
     ARG,
@@ -643,7 +636,6 @@ static ALL_KINDS: &[SyntaxKind] = all_kinds![
     SLICE_PAT,
     REST_PAT,
     OR_PAT,
-    NULL_PAT,
 ];
 
 #[cfg(test)]

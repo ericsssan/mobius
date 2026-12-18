@@ -49,10 +49,6 @@ fn precedence() {
         "(LET_STMT let (IDENT_PAT v) = (CAST_EXPR (PREFIX_EXPR - (PATH_EXPR x)) as (PATH_TYPE (PATH i64))))"
     );
     assert_eq!(
-        stmt("a ?? b ?? c"),
-        "(EXPR_STMT (BIN_EXPR (PATH_EXPR a) ?? (BIN_EXPR (PATH_EXPR b) ?? (PATH_EXPR c))))"
-    );
-    assert_eq!(
         stmt("x >> 2"),
         "(EXPR_STMT (BIN_EXPR (PATH_EXPR x) >> (LITERAL 2)))"
     );
@@ -61,8 +57,8 @@ fn precedence() {
 #[test]
 fn catch_binds_loosest() {
     assert_eq!(
-        stmt("a ?? b catch c"),
-        "(EXPR_STMT (CATCH_EXPR (BIN_EXPR (PATH_EXPR a) ?? (PATH_EXPR b)) catch (PATH_EXPR c)))"
+        stmt("a || b catch c"),
+        "(EXPR_STMT (CATCH_EXPR (BIN_EXPR (PATH_EXPR a) || (PATH_EXPR b)) catch (PATH_EXPR c)))"
     );
     assert_eq!(
         stmt("parse(s) catch 0 + 1"),
@@ -83,10 +79,10 @@ fn catch_binds_loosest() {
 }
 
 #[test]
-fn pipe_is_looser_than_coalesce() {
+fn pipe_is_looser_than_or() {
     assert_eq!(
-        stmt("a ?? b |> f()"),
-        "(EXPR_STMT (BIN_EXPR (BIN_EXPR (PATH_EXPR a) ?? (PATH_EXPR b)) |> (CALL_EXPR (PATH_EXPR f) (ARG_LIST ( )))))"
+        stmt("a || b |> f()"),
+        "(EXPR_STMT (BIN_EXPR (BIN_EXPR (PATH_EXPR a) || (PATH_EXPR b)) |> (CALL_EXPR (PATH_EXPR f) (ARG_LIST ( )))))"
     );
 }
 
@@ -130,7 +126,7 @@ fn newline_rules() {
     // A call on the next line is a new statement.
     assert!(body_codes("log(x)\n(-x).max(x)").is_empty());
     assert_eq!(body_codes("let x = a\n  + b"), ["E0003"]);
-    assert_eq!(body_codes("let x = a\n  ?? b"), ["E0003"]);
+    assert_eq!(body_codes("let x = a\n  || b"), ["E0003"]);
     assert_eq!(body_codes("let x = a\n  |> f()"), ["E0003"]);
     assert_eq!(body_codes("-x"), ["E0003"]);
     assert!(body_codes("let x = f(a,\n b)\nlet y = [1,\n 2]").is_empty());
@@ -171,7 +167,7 @@ fn applying_fixes_clears_errors() {
 #[test]
 fn items_and_types() {
     let p = parse(
-        "pub fn f(x: &Map<K, V>?, g: escaping fn(i32) E!i32) LoadError | FsError!(i32, []u8) effects(panic) = 1\n",
+        "pub fn f(x: &Map<K, V>, g: escaping fn(i32) E!i32) LoadError | FsError!(i32, []u8) effects(panic) = 1\n",
     );
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
     assert!(codes("fn f() {}\nfn g() {}\n").is_empty());
@@ -255,7 +251,7 @@ fn lone_carriage_return_is_a_newline() {
 
 #[test]
 fn pipe_fix_only_for_bare_callee() {
-    let p = parse("fn f() {\n    x |> g ?? y\n}\n");
+    let p = parse("fn f() {\n    x |> g || y\n}\n");
     let d = p.diagnostics.iter().find(|d| d.code == "E0005").unwrap();
     assert!(d.fixes.is_empty(), "{:?}", d.fixes);
     let p = parse("fn f() {\n    x |> a.g\n}\n");
@@ -325,4 +321,44 @@ fn attributes_only_on_items_and_fields() {
     let s = stmt("@json(\"a\")");
     assert!(!s.contains("ATTRIBUTE"), "{s}");
     assert!(s.contains("CALL_EXPR") || s.contains("BUILTIN"), "{s}");
+}
+
+#[test]
+fn no_optional_syntax() {
+    // Mobius has no null and no `T?`; a missing value is `Option<T>` (§9).
+    assert_eq!(codes("fn f(x: i32?) i32 = 0\n"), ["E0014"]);
+    assert_eq!(body_codes("let y = x ?? 0"), ["E0014"]);
+    assert_eq!(body_codes("let y = u?.name"), ["E0014"]);
+    let src = "fn f(x: Id<Node>?) i32 = 0\n";
+    let d = &parse(src).diagnostics[0];
+    assert_eq!(
+        mobius_diagnostics::apply_fix(src, &d.fixes[0]),
+        "fn f(x: Option<Id<Node>>) i32 = 0\n"
+    );
+    // `null` is an ordinary name; the checker reports it as unknown.
+    assert!(body_codes("let y = null").is_empty());
+}
+
+#[test]
+fn nested_optional_types_get_one_fix() {
+    for (src, want) in [
+        (
+            "fn f(x: i64??) i32 = 0\n",
+            "fn f(x: Option<Option<i64>>) i32 = 0\n",
+        ),
+        (
+            "fn f(x: i64? ?) i32 = 0\n",
+            "fn f(x: Option<Option<i64>>) i32 = 0\n",
+        ),
+        (
+            "fn f(x: i64???) i32 = 0\n",
+            "fn f(x: Option<Option<Option<i64>>>) i32 = 0\n",
+        ),
+    ] {
+        let p = parse(src);
+        assert_eq!(codes(src), ["E0014"], "{src}");
+        let d = &p.diagnostics[0];
+        assert_eq!(d.fixes.len(), 1);
+        assert_eq!(mobius_diagnostics::apply_fix(src, &d.fixes[0]), want);
+    }
 }

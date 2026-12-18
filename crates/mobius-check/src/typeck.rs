@@ -168,6 +168,9 @@ fn prim(name: &str) -> Option<Ty> {
     })
 }
 
+const NO_NULL: &str = "Mobius has no null; a value that may be missing is an `Option<T>` \
+(`Some(value)` or `None`), handled with `match` (spec §9)";
+
 const PRIM_NAMES: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "int", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
     "f32", "f64", "bool", "char", "void", "never", "String", "str",
@@ -371,7 +374,6 @@ fn is_type(k: K) -> bool {
         k,
         K::PATH_TYPE
             | K::REF_TYPE
-            | K::OPTIONAL_TYPE
             | K::SLICE_TYPE
             | K::ARRAY_TYPE
             | K::TUPLE_TYPE
@@ -409,7 +411,6 @@ fn is_expr(k: K) -> bool {
             | K::PREFIX_EXPR
             | K::CAST_EXPR
             | K::FIELD_EXPR
-            | K::OPT_FIELD_EXPR
             | K::CALL_EXPR
             | K::INDEX_EXPR
             | K::UNWRAP_EXPR
@@ -1257,6 +1258,25 @@ impl Checker {
             K::CALL_EXPR => self.call(e),
             K::STRUCT_LIT => self.struct_lit(e),
             K::FIELD_EXPR => self.field(e),
+            K::UNWRAP_EXPR => {
+                let t = match e.children().find(|c| is_expr(c.kind())) {
+                    Some(v) => self.expr(&v),
+                    None => Ty::Unknown,
+                };
+                // Error unions are typed by a later slice and are Unknown
+                // until then; any type known here is not one.
+                if !matches!(t, Ty::Unknown | Ty::Never) {
+                    self.diags.push(Diagnostic::error(
+                        "E0401",
+                        format!(
+                            "mismatched types: `!` unwraps an error union, found {}",
+                            self.tn(t)
+                        ),
+                        span(e),
+                    ));
+                }
+                Ty::Unknown
+            }
             K::RETURN_EXPR => {
                 match e.children().find(|c| is_expr(c.kind())) {
                     Some(v) => {
@@ -1371,11 +1391,14 @@ impl Checker {
 
     fn unknown_name(&mut self, tok: &SyntaxToken) {
         let name = tok.text();
-        let d = Diagnostic::error(
+        let mut d = Diagnostic::error(
             "E0308",
             format!("cannot find `{name}` in this scope"),
             tspan(tok),
         );
+        if name == "null" {
+            d = d.with_note(NO_NULL);
+        }
         let d = with_suggestion(d, tok, self.suggest(name));
         self.diags.push(d);
     }
@@ -1728,6 +1751,14 @@ impl Checker {
                 let Some(tok) = first_token(pat, K::IDENT) else {
                     return;
                 };
+                if tok.text() == "null" {
+                    // Not a binding: `null =>` would silently match everything.
+                    self.diags.push(
+                        Diagnostic::error("E0308", "cannot find `null` in this scope", tspan(&tok))
+                            .with_note(NO_NULL),
+                    );
+                    return;
+                }
                 if let Ty::Enum(id) = ty {
                     if self.case_index(id, tok.text()).is_some() {
                         return;
@@ -1840,6 +1871,10 @@ impl Checker {
             K::WILDCARD_PAT | K::REST_PAT => Some(Pat::Wild),
             K::IDENT_PAT => {
                 let tok = first_token(pat, K::IDENT)?;
+                if tok.text() == "null" {
+                    // Reported when the arm's bindings are declared.
+                    return None;
+                }
                 let Some(id) = on_enum else {
                     return Some(Pat::Wild);
                 };
@@ -1911,12 +1946,11 @@ impl Checker {
                 }
                 ok.then_some(Pat::Or(alts))
             }
-            K::LITERAL_PAT | K::RANGE_PAT | K::NULL_PAT => {
+            K::LITERAL_PAT | K::RANGE_PAT => {
                 if let Some(id) = on_enum {
                     let what = match pat.kind() {
                         K::LITERAL_PAT => "a literal",
-                        K::RANGE_PAT => "a range",
-                        _ => "a `null`",
+                        _ => "a range",
                     };
                     self.bad_pattern(pat, what, id);
                     return None;
@@ -2093,7 +2127,7 @@ impl Checker {
             }
         }
         let def = &self.enums[id as usize];
-        let missing: Vec<&EnumCase> = def
+        let missing: Vec<(&EnumCase, Option<String>)> = def
             .cases
             .iter()
             .enumerate()
@@ -2104,14 +2138,14 @@ impl Checker {
                     &[ty],
                 )
             })
-            .map(|(_, case)| case)
+            .map(|(c, case)| (case, self.case_witness(&rows, id, c)))
             .collect();
         if missing.is_empty() {
             return true;
         }
         let names = missing
             .iter()
-            .map(|c| format!("`{}`", c.name))
+            .map(|(c, w)| format!("`{}`", w.as_deref().unwrap_or(&c.name)))
             .collect::<Vec<_>>()
             .join(", ");
         let at = first_token(e, K::MATCH_KW).map_or_else(|| span(e), |t| tspan(&t));
@@ -2123,15 +2157,18 @@ impl Checker {
             ),
             at,
         );
-        for c in &missing {
+        for (c, _) in &missing {
             d = d.with_label(c.name_span.clone(), format!("`{}` declared here", c.name));
         }
         if let Some(last) = arms.last() {
             let arms_text: Vec<String> = missing
                 .iter()
-                .map(|c| {
-                    let payload = if c.payload.is_empty() { "" } else { "(..)" };
-                    format!("{}{payload} => todo()", c.name)
+                .map(|(c, w)| match w {
+                    Some(w) => format!("{w} => todo()"),
+                    None => {
+                        let payload = if c.payload.is_empty() { "" } else { "(..)" };
+                        format!("{}{payload} => todo()", c.name)
+                    }
                 })
                 .collect();
             let (at, text) = insert_arms(last, &arms_text);
@@ -2146,6 +2183,83 @@ impl Checker {
         }
         self.diags.push(d);
         true
+    }
+
+    /// For case `c` of enum `id` that `rows` do not fully cover, the payload
+    /// patterns no row matches (`Wrap(Blue)` when only `Wrap(Red)` is
+    /// written), or None when the whole case is missing.
+    fn case_witness(&self, rows: &[Vec<Pat>], id: u32, c: usize) -> Option<String> {
+        let mut flat = Vec::new();
+        for r in rows {
+            expand_or(r, &mut flat);
+        }
+        let payload = &self.enums[id as usize].cases[c].payload;
+        let fields = self.witness(&specialize(&flat, c, payload.len()), payload)?;
+        if fields.iter().all(|f| f == "_") {
+            return None;
+        }
+        Some(self.render(id, c, &fields))
+    }
+
+    /// A value no row of `rows` matches, as one pattern per column of
+    /// types `tys` (`_` where any value will do), or None if every value is
+    /// matched.
+    fn witness(&self, rows: &[Vec<Pat>], tys: &[Ty]) -> Option<Vec<String>> {
+        let Some((&t, rest)) = tys.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        let mut flat = Vec::new();
+        for r in rows {
+            expand_or(r, &mut flat);
+        }
+        let default = |this: &Self| -> Option<Vec<String>> {
+            let w = this.witness(&default_rows(&flat), rest)?;
+            Some(std::iter::once("_".to_string()).chain(w).collect())
+        };
+        let Ty::Enum(e) = t else {
+            return default(self);
+        };
+        let cases = &self.enums[e as usize].cases;
+        let mut seen = vec![false; cases.len()];
+        for r in &flat {
+            if let Pat::Ctor(_, c, _) = &r[0] {
+                seen[*c] = true;
+            }
+        }
+        if cases.is_empty() || !seen.iter().all(|&s| s) {
+            let mut w = default(self)?;
+            if let Some(c) = seen
+                .iter()
+                .position(|&s| !s)
+                .filter(|_| seen.contains(&true))
+            {
+                w[0] = self.render(e, c, &vec!["_".to_string(); cases[c].payload.len()]);
+            }
+            return Some(w);
+        }
+        cases.iter().enumerate().find_map(|(c, case)| {
+            let n = case.payload.len();
+            let tys: Vec<Ty> = case.payload.iter().chain(rest).copied().collect();
+            let w = self.witness(&specialize(&flat, c, n), &tys)?;
+            let head = self.render(e, c, &w[..n]);
+            Some(
+                std::iter::once(head)
+                    .chain(w[n..].iter().cloned())
+                    .collect(),
+            )
+        })
+    }
+
+    /// Case `c` of enum `e` as a pattern with payload patterns `fields`.
+    fn render(&self, e: u32, c: usize, fields: &[String]) -> String {
+        let name = &self.enums[e as usize].cases[c].name;
+        if fields.is_empty() {
+            name.clone()
+        } else if fields.iter().all(|f| f == "_") {
+            format!("{name}(..)")
+        } else {
+            format!("{name}({})", fields.join(", "))
+        }
     }
 
     fn unreachable_arm(&mut self, arm: &SyntaxNode) {
