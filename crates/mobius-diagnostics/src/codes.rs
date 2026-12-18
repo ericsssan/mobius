@@ -188,21 +188,17 @@ the parser accepts field attributes.",
     },
     CodeInfo {
         code: "E0501",
-        title: "incomplete match",
-        explain: "A `match` on an enum does not cover all cases. Add missing case arms so every \
-case of the enum is handled (spec §5). The fix inserts placeholder arms for missing cases.",
+        title: "non-exhaustive match or invalid enum pattern",
+        explain: "A `match` on an enum must handle every case (spec §5.2). The message lists the \
+missing cases and the fix inserts an arm for each. The same code covers a pattern that cannot \
+match the enum: an unknown case name, a payload with the wrong number of fields, or a struct, \
+tuple or slice pattern.",
     },
     CodeInfo {
         code: "E0703",
         title: "borrow in a field",
         explain: "A struct field owns its value, so its type cannot be or contain a borrow (`&T`, \
 `&mut T`, `[]T`, `&str`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
-    },
-    CodeInfo {
-        code: "E0502",
-        title: "incomplete match",
-        explain: "A match expression on an enum must cover every case. Add arms for the missing \
-case(s) (spec §5).",
     },
     CodeInfo {
         code: "W0502",

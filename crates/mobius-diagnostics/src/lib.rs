@@ -100,6 +100,14 @@ impl Diagnostic {
         }
     }
 
+    /// A warning with `code`. Panics in debug builds if `code` is not registered.
+    pub fn warning(code: &'static str, message: impl Into<String>, span: Span) -> Self {
+        Diagnostic {
+            severity: Severity::Warning,
+            ..Diagnostic::error(code, message, span)
+        }
+    }
+
     pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Self {
         self.labels.push(Label {
             span,
