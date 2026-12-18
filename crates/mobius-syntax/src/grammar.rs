@@ -54,7 +54,6 @@ fn is_expr_start(k: SyntaxKind) -> bool {
             | CHAR
             | TRUE_KW
             | FALSE_KW
-            | NULL_KW
             | IDENT
             | SELF_KW
             | SELF_TYPE_KW
@@ -1175,6 +1174,12 @@ fn expr_bp(p: &mut Parser, min: u8) -> Option<CompletedMarker> {
         }
         let op_span = p.cur_span().start..p.nth_span(n as usize - 1).end;
         let op_text = p.src[op_span.clone()].to_string();
+        if kind == QQ {
+            p.push_diag(
+                Diagnostic::error("E0014", "Mobius has no `??` operator", op_span.clone())
+                    .with_note("a value that may be missing is an `Option<T>` (`Some(value)` or `None`), handled with `match` (spec §9)"),
+            );
+        }
         if nonassoc {
             if let Some((level, prev)) = &last_nonassoc {
                 if *level == l {
@@ -1344,11 +1349,13 @@ fn postfix_expr(p: &mut Parser) -> Option<CompletedMarker> {
                 if p.at(COLON2) && p.at_nl() {
                     break;
                 }
-                let kind = if p.at(QDOT) {
-                    OPT_FIELD_EXPR
-                } else {
-                    FIELD_EXPR
-                };
+                if p.at(QDOT) {
+                    p.push_diag(
+                        Diagnostic::error("E0014", "Mobius has no `?.` operator", p.cur_span())
+                            .with_note("a value that may be missing is an `Option<T>` (`Some(value)` or `None`), handled with `match` (spec §9)"),
+                    );
+                }
+                let kind = FIELD_EXPR;
                 let m = lhs.precede(p);
                 if p.at(COLON2) {
                     colon2(p);
@@ -1365,9 +1372,6 @@ fn postfix_expr(p: &mut Parser) -> Option<CompletedMarker> {
                     path_like = false;
                 } else {
                     p.error_expected("a field or method name");
-                }
-                if kind == OPT_FIELD_EXPR {
-                    path_like = false;
                 }
                 lhs = m.complete(p, kind);
             }
@@ -1408,7 +1412,7 @@ fn postfix_expr(p: &mut Parser) -> Option<CompletedMarker> {
                 let start = chain_start;
                 p.push_diag(
                     Diagnostic::error("E0010", "Mobius has no postfix `?` operator", span.clone())
-                        .with_note("propagate errors with the prefix `try`; `T?` is an optional type and `?.` optional chaining")
+                        .with_note("propagate errors with the prefix `try`")
                         .with_fix(
                             "use `try`",
                             Applicability::MaybeIncorrect,
@@ -1521,7 +1525,7 @@ fn arg_list(p: &mut Parser) {
 fn primary(p: &mut Parser) -> Option<(CompletedMarker, bool)> {
     let m = p.start();
     let kind = match p.current() {
-        INT | FLOAT | STRING | RAW_STRING | CHAR | TRUE_KW | FALSE_KW | NULL_KW => {
+        INT | FLOAT | STRING | RAW_STRING | CHAR | TRUE_KW | FALSE_KW => {
             p.bump_any();
             LITERAL
         }
@@ -1830,6 +1834,7 @@ fn ty(p: &mut Parser) -> Option<CompletedMarker> {
 }
 
 fn ty_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
+    let start = p.cur_span().start;
     let m = p.start();
     let kind = match p.current() {
         AMP | AMP_MUT => {
@@ -1901,7 +1906,7 @@ fn ty_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
         IDENT | SELF_TYPE_KW => {
             m.abandon(p);
             let t = path_type(p);
-            return Some(optional_suffix(p, t));
+            return Some(optional_suffix(p, t, start));
         }
         _ => {
             m.abandon(p);
@@ -1910,18 +1915,33 @@ fn ty_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
         }
     };
     let t = m.complete(p, kind);
-    Some(optional_suffix(p, t))
+    Some(optional_suffix(p, t, start))
 }
 
-fn optional_suffix(p: &mut Parser, mut t: CompletedMarker) -> CompletedMarker {
+/// `T?`: not Mobius syntax (E0014); parsed for recovery.
+fn optional_suffix(p: &mut Parser, mut t: CompletedMarker, start: usize) -> CompletedMarker {
     let base = p.depth;
     while p.at(QUESTION) && !p.at_nl() {
         if !nest(p) {
             break;
         }
+        let q = p.cur_span();
+        let ty = p.src[start..q.start].trim_end().to_string();
+        p.push_diag(
+            Diagnostic::error("E0014", "Mobius has no optional types", q.clone())
+                .with_note("a value that may be missing is an `Option<T>` (`Some(value)` or `None`), handled with `match` (spec §9)")
+                .with_fix(
+                    format!("use `Option<{ty}>`"),
+                    Applicability::MaybeIncorrect,
+                    vec![Edit {
+                        span: start..q.end,
+                        replacement: format!("Option<{ty}>"),
+                    }],
+                ),
+        );
         let m = t.precede(p);
         p.bump(QUESTION);
-        t = m.complete(p, OPTIONAL_TYPE);
+        t = m.complete(p, ERROR);
     }
     p.depth = base;
     t
@@ -2027,10 +2047,6 @@ fn pattern_single_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
             } else {
                 LITERAL_PAT
             }
-        }
-        NULL_KW => {
-            p.bump(NULL_KW);
-            NULL_PAT
         }
         VAR_KW => {
             p.bump(VAR_KW);

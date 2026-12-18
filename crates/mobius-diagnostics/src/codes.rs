@@ -94,6 +94,13 @@ start with a Unicode XID_Start character or `_` (spec §1.4).",
 to bound its stack use. Split the expression with `let` bindings or helper functions.",
     },
     CodeInfo {
+        code: "E0014",
+        title: "optional syntax",
+        explain: "Mobius has no null and no optional types, so `T?`, `??` and `?.` are not syntax. \
+A value that may be missing is an `Option<T>`, an ordinary enum with the cases `Some(value)` and `None`, \
+handled with `match` (spec §9). The fix for `T?` rewrites it to `Option<T>`.",
+    },
+    CodeInfo {
         code: "E0101",
         title: "literal out of range",
         explain: "An integer literal does not fit its type. Without a known type, a literal above \

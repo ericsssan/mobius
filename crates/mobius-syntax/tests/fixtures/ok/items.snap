@@ -1,5 +1,5 @@
 ---
-SOURCE_FILE@0..1589
+SOURCE_FILE@0..1596
   DOC_COMMENT@0..27 "/// Module doc for an item."
   NEWLINE@27..28 "\n"
   IMPORT@28..43
@@ -81,12 +81,12 @@ SOURCE_FILE@0..1589
       R_BRACE@174..175 "}"
   NEWLINE@175..176 "\n"
   NEWLINE@176..177 "\n"
-  STRUCT_DECL@177..249
+  STRUCT_DECL@177..256
     STRUCT_KW@177..183 "struct"
     WHITESPACE@183..184 " "
     IDENT@184..188 "User"
     WHITESPACE@188..189 " "
-    FIELD_LIST@189..249
+    FIELD_LIST@189..256
       L_BRACE@189..190 "{"
       NEWLINE@190..191 "\n"
       WHITESPACE@191..195 "    "
@@ -99,1049 +99,1053 @@ SOURCE_FILE@0..1589
             IDENT@201..207 "String"
       NEWLINE@207..208 "\n"
       WHITESPACE@208..212 "    "
-      FIELD@212..226
+      FIELD@212..233
         IDENT@212..217 "email"
         COLON@217..218 ":"
         WHITESPACE@218..219 " "
-        OPTIONAL_TYPE@219..226
-          PATH_TYPE@219..225
-            PATH@219..225
-              IDENT@219..225 "String"
-          QUESTION@225..226 "?"
-      NEWLINE@226..227 "\n"
-      WHITESPACE@227..231 "    "
-      FIELD@231..247
-        VISIBILITY@231..234
-          PUB_KW@231..234 "pub"
-        WHITESPACE@234..235 " "
-        IDENT@235..238 "age"
-        COLON@238..239 ":"
-        WHITESPACE@239..240 " "
-        PATH_TYPE@240..243
-          PATH@240..243
-            IDENT@240..243 "i32"
-        WHITESPACE@243..244 " "
-        EQ@244..245 "="
-        WHITESPACE@245..246 " "
-        LITERAL@246..247
-          INT@246..247 "0"
-      NEWLINE@247..248 "\n"
-      R_BRACE@248..249 "}"
-  NEWLINE@249..250 "\n"
-  NEWLINE@250..251 "\n"
-  STRUCT_DECL@251..296
-    VISIBILITY@251..259
-      PUB_KW@251..254 "pub"
-      L_PAREN@254..255 "("
-      IDENT@255..258 "pkg"
-      R_PAREN@258..259 ")"
-    WHITESPACE@259..260 " "
-    DATA_KW@260..264 "data"
-    WHITESPACE@264..265 " "
-    STRUCT_KW@265..271 "struct"
+        PATH_TYPE@219..233
+          PATH@219..225
+            IDENT@219..225 "Option"
+          GENERIC_ARGS@225..233
+            LT@225..226 "<"
+            PATH_TYPE@226..232
+              PATH@226..232
+                IDENT@226..232 "String"
+            GT@232..233 ">"
+      NEWLINE@233..234 "\n"
+      WHITESPACE@234..238 "    "
+      FIELD@238..254
+        VISIBILITY@238..241
+          PUB_KW@238..241 "pub"
+        WHITESPACE@241..242 " "
+        IDENT@242..245 "age"
+        COLON@245..246 ":"
+        WHITESPACE@246..247 " "
+        PATH_TYPE@247..250
+          PATH@247..250
+            IDENT@247..250 "i32"
+        WHITESPACE@250..251 " "
+        EQ@251..252 "="
+        WHITESPACE@252..253 " "
+        LITERAL@253..254
+          INT@253..254 "0"
+      NEWLINE@254..255 "\n"
+      R_BRACE@255..256 "}"
+  NEWLINE@256..257 "\n"
+  NEWLINE@257..258 "\n"
+  STRUCT_DECL@258..303
+    VISIBILITY@258..266
+      PUB_KW@258..261 "pub"
+      L_PAREN@261..262 "("
+      IDENT@262..265 "pkg"
+      R_PAREN@265..266 ")"
+    WHITESPACE@266..267 " "
+    DATA_KW@267..271 "data"
     WHITESPACE@271..272 " "
-    IDENT@272..277 "Point"
-    WHITESPACE@277..278 " "
-    FIELD_LIST@278..296
-      L_BRACE@278..279 "{"
-      WHITESPACE@279..280 " "
-      FIELD@280..286
-        IDENT@280..281 "x"
-        COLON@281..282 ":"
-        WHITESPACE@282..283 " "
-        PATH_TYPE@283..286
-          PATH@283..286
-            IDENT@283..286 "f64"
-      COMMA@286..287 ","
-      WHITESPACE@287..288 " "
-      FIELD@288..294
-        IDENT@288..289 "y"
-        COLON@289..290 ":"
-        WHITESPACE@290..291 " "
-        PATH_TYPE@291..294
-          PATH@291..294
-            IDENT@291..294 "f64"
+    STRUCT_KW@272..278 "struct"
+    WHITESPACE@278..279 " "
+    IDENT@279..284 "Point"
+    WHITESPACE@284..285 " "
+    FIELD_LIST@285..303
+      L_BRACE@285..286 "{"
+      WHITESPACE@286..287 " "
+      FIELD@287..293
+        IDENT@287..288 "x"
+        COLON@288..289 ":"
+        WHITESPACE@289..290 " "
+        PATH_TYPE@290..293
+          PATH@290..293
+            IDENT@290..293 "f64"
+      COMMA@293..294 ","
       WHITESPACE@294..295 " "
-      R_BRACE@295..296 "}"
-  NEWLINE@296..297 "\n"
-  NEWLINE@297..298 "\n"
-  ENUM_DECL@298..356
-    ENUM_KW@298..302 "enum"
-    WHITESPACE@302..303 " "
-    IDENT@303..308 "Shape"
-    WHITESPACE@308..309 " "
-    CASE_LIST@309..356
-      L_BRACE@309..310 "{"
-      WHITESPACE@310..311 " "
-      CASE@311..325
-        IDENT@311..317 "Circle"
-        FIELD_LIST@317..325
-          L_PAREN@317..318 "("
-          FIELD@318..324
-            IDENT@318..319 "r"
-            COLON@319..320 ":"
-            WHITESPACE@320..321 " "
-            PATH_TYPE@321..324
-              PATH@321..324
-                IDENT@321..324 "f64"
-          R_PAREN@324..325 ")"
-      COMMA@325..326 ","
-      WHITESPACE@326..327 " "
-      CASE@327..347
-        IDENT@327..331 "Rect"
-        FIELD_LIST@331..347
-          L_PAREN@331..332 "("
-          FIELD@332..338
-            IDENT@332..333 "w"
-            COLON@333..334 ":"
-            WHITESPACE@334..335 " "
-            PATH_TYPE@335..338
-              PATH@335..338
-                IDENT@335..338 "f64"
-          COMMA@338..339 ","
-          WHITESPACE@339..340 " "
-          FIELD@340..346
-            IDENT@340..341 "h"
-            COLON@341..342 ":"
-            WHITESPACE@342..343 " "
-            PATH_TYPE@343..346
-              PATH@343..346
-                IDENT@343..346 "f64"
-          R_PAREN@346..347 ")"
-      COMMA@347..348 ","
-      WHITESPACE@348..349 " "
-      CASE@349..354
-        IDENT@349..354 "Empty"
-      WHITESPACE@354..355 " "
-      R_BRACE@355..356 "}"
-  NEWLINE@356..357 "\n"
-  NEWLINE@357..358 "\n"
-  TYPE_ALIAS@358..375
-    TYPE_KW@358..362 "type"
-    WHITESPACE@362..363 " "
-    IDENT@363..369 "UserId"
+      FIELD@295..301
+        IDENT@295..296 "y"
+        COLON@296..297 ":"
+        WHITESPACE@297..298 " "
+        PATH_TYPE@298..301
+          PATH@298..301
+            IDENT@298..301 "f64"
+      WHITESPACE@301..302 " "
+      R_BRACE@302..303 "}"
+  NEWLINE@303..304 "\n"
+  NEWLINE@304..305 "\n"
+  ENUM_DECL@305..363
+    ENUM_KW@305..309 "enum"
+    WHITESPACE@309..310 " "
+    IDENT@310..315 "Shape"
+    WHITESPACE@315..316 " "
+    CASE_LIST@316..363
+      L_BRACE@316..317 "{"
+      WHITESPACE@317..318 " "
+      CASE@318..332
+        IDENT@318..324 "Circle"
+        FIELD_LIST@324..332
+          L_PAREN@324..325 "("
+          FIELD@325..331
+            IDENT@325..326 "r"
+            COLON@326..327 ":"
+            WHITESPACE@327..328 " "
+            PATH_TYPE@328..331
+              PATH@328..331
+                IDENT@328..331 "f64"
+          R_PAREN@331..332 ")"
+      COMMA@332..333 ","
+      WHITESPACE@333..334 " "
+      CASE@334..354
+        IDENT@334..338 "Rect"
+        FIELD_LIST@338..354
+          L_PAREN@338..339 "("
+          FIELD@339..345
+            IDENT@339..340 "w"
+            COLON@340..341 ":"
+            WHITESPACE@341..342 " "
+            PATH_TYPE@342..345
+              PATH@342..345
+                IDENT@342..345 "f64"
+          COMMA@345..346 ","
+          WHITESPACE@346..347 " "
+          FIELD@347..353
+            IDENT@347..348 "h"
+            COLON@348..349 ":"
+            WHITESPACE@349..350 " "
+            PATH_TYPE@350..353
+              PATH@350..353
+                IDENT@350..353 "f64"
+          R_PAREN@353..354 ")"
+      COMMA@354..355 ","
+      WHITESPACE@355..356 " "
+      CASE@356..361
+        IDENT@356..361 "Empty"
+      WHITESPACE@361..362 " "
+      R_BRACE@362..363 "}"
+  NEWLINE@363..364 "\n"
+  NEWLINE@364..365 "\n"
+  TYPE_ALIAS@365..382
+    TYPE_KW@365..369 "type"
     WHITESPACE@369..370 " "
-    EQ@370..371 "="
-    WHITESPACE@371..372 " "
-    PATH_TYPE@372..375
-      PATH@372..375
-        IDENT@372..375 "u64"
-  NEWLINE@375..376 "\n"
-  TYPE_ALIAS@376..404
-    TYPE_KW@376..380 "type"
-    WHITESPACE@380..381 " "
-    IDENT@381..388 "Percent"
-    WHITESPACE@388..389 " "
-    EQ@389..390 "="
-    WHITESPACE@390..391 " "
-    PATH_TYPE@391..393
-      PATH@391..393
-        IDENT@391..393 "u8"
-    WHITESPACE@393..394 " "
-    IN_KW@394..396 "in"
-    WHITESPACE@396..397 " "
-    RANGE_EXPR@397..404
-      LITERAL@397..398
-        INT@397..398 "1"
-      DOT2EQ@398..401 "..="
-      LITERAL@401..404
-        INT@401..404 "100"
-  NEWLINE@404..405 "\n"
-  NEWLINE@405..406 "\n"
-  CONST_DECL@406..434
-    CONST_KW@406..411 "const"
-    WHITESPACE@411..412 " "
-    IDENT@412..421 "MAX_USERS"
-    COLON@421..422 ":"
-    WHITESPACE@422..423 " "
-    PATH_TYPE@423..426
-      PATH@423..426
-        IDENT@423..426 "i64"
-    WHITESPACE@426..427 " "
-    EQ@427..428 "="
-    WHITESPACE@428..429 " "
-    LITERAL@429..434
-      INT@429..434 "1_000"
-  NEWLINE@434..435 "\n"
-  NEWLINE@435..436 "\n"
-  TRAIT_DECL@436..492
-    TRAIT_KW@436..441 "trait"
-    WHITESPACE@441..442 " "
-    IDENT@442..449 "Display"
-    WHITESPACE@449..450 " "
-    ITEM_LIST@450..492
-      L_BRACE@450..451 "{"
-      WHITESPACE@451..452 " "
-      FN_DECL@452..490
-        FN_KW@452..454 "fn"
-        WHITESPACE@454..455 " "
-        IDENT@455..458 "fmt"
-        PARAM_LIST@458..485
-          L_PAREN@458..459 "("
-          SELF_PARAM@459..463
-            SELF_KW@459..463 "self"
-          COMMA@463..464 ","
-          WHITESPACE@464..465 " "
-          PARAM@465..484
-            IDENT_PAT@465..468
-              IDENT@465..468 "out"
-            COLON@468..469 ":"
-            WHITESPACE@469..470 " "
-            REF_TYPE@470..484
-              AMP_MUT@470..474 "&mut"
-              WHITESPACE@474..475 " "
-              PATH_TYPE@475..484
-                PATH@475..484
-                  IDENT@475..484 "Formatter"
-          R_PAREN@484..485 ")"
-        WHITESPACE@485..486 " "
-        RET_TYPE@486..490
-          PATH_TYPE@486..490
-            PATH@486..490
-              IDENT@486..490 "void"
-      WHITESPACE@490..491 " "
-      R_BRACE@491..492 "}"
-  NEWLINE@492..493 "\n"
-  NEWLINE@493..494 "\n"
-  IMPL_DECL@494..582
-    IMPL_KW@494..498 "impl"
-    WHITESPACE@498..499 " "
-    PATH_TYPE@499..506
-      PATH@499..506
-        IDENT@499..506 "Display"
-    WHITESPACE@506..507 " "
-    FOR_KW@507..510 "for"
-    WHITESPACE@510..511 " "
-    PATH_TYPE@511..515
-      PATH@511..515
-        IDENT@511..515 "User"
-    WHITESPACE@515..516 " "
-    ITEM_LIST@516..582
-      L_BRACE@516..517 "{"
-      NEWLINE@517..518 "\n"
-      WHITESPACE@518..522 "    "
-      FN_DECL@522..580
-        FN_KW@522..524 "fn"
-        WHITESPACE@524..525 " "
-        IDENT@525..528 "fmt"
-        PARAM_LIST@528..555
-          L_PAREN@528..529 "("
-          SELF_PARAM@529..533
-            SELF_KW@529..533 "self"
-          COMMA@533..534 ","
-          WHITESPACE@534..535 " "
-          PARAM@535..554
-            IDENT_PAT@535..538
-              IDENT@535..538 "out"
-            COLON@538..539 ":"
-            WHITESPACE@539..540 " "
-            REF_TYPE@540..554
-              AMP_MUT@540..544 "&mut"
-              WHITESPACE@544..545 " "
-              PATH_TYPE@545..554
-                PATH@545..554
-                  IDENT@545..554 "Formatter"
-          R_PAREN@554..555 ")"
-        WHITESPACE@555..556 " "
-        BLOCK@556..580
-          L_BRACE@556..557 "{"
-          WHITESPACE@557..558 " "
-          EXPR_STMT@558..578
-            CALL_EXPR@558..578
-              FIELD_EXPR@558..567
-                PATH_EXPR@558..561
-                  IDENT@558..561 "out"
-                DOT@561..562 "."
-                IDENT@562..567 "write"
-              ARG_LIST@567..578
-                L_PAREN@567..568 "("
-                ARG@568..577
-                  FIELD_EXPR@568..577
-                    PATH_EXPR@568..572
-                      SELF_KW@568..572 "self"
-                    DOT@572..573 "."
-                    IDENT@573..577 "name"
-                R_PAREN@577..578 ")"
-          WHITESPACE@578..579 " "
-          R_BRACE@579..580 "}"
-      NEWLINE@580..581 "\n"
-      R_BRACE@581..582 "}"
-  NEWLINE@582..583 "\n"
-  NEWLINE@583..584 "\n"
-  IMPL_DECL@584..825
-    IMPL_KW@584..588 "impl"
-    WHITESPACE@588..589 " "
-    PATH_TYPE@589..593
-      PATH@589..593
-        IDENT@589..593 "User"
-    WHITESPACE@593..594 " "
-    ITEM_LIST@594..825
-      L_BRACE@594..595 "{"
-      NEWLINE@595..596 "\n"
-      WHITESPACE@596..600 "    "
-      FN_DECL@600..658
-        VISIBILITY@600..603
-          PUB_KW@600..603 "pub"
-        WHITESPACE@603..604 " "
-        FN_KW@604..606 "fn"
-        WHITESPACE@606..607 " "
-        IDENT@607..610 "new"
-        PARAM_LIST@610..624
-          L_PAREN@610..611 "("
-          PARAM@611..623
-            IDENT_PAT@611..615
-              IDENT@611..615 "name"
-            COLON@615..616 ":"
-            WHITESPACE@616..617 " "
-            PATH_TYPE@617..623
-              PATH@617..623
-                IDENT@617..623 "String"
-          R_PAREN@623..624 ")"
-        WHITESPACE@624..625 " "
-        RET_TYPE@625..629
-          PATH_TYPE@625..629
-            PATH@625..629
-              IDENT@625..629 "User"
-        WHITESPACE@629..630 " "
-        FN_BODY@630..658
-          EQ@630..631 "="
-          WHITESPACE@631..632 " "
-          STRUCT_LIT@632..658
-            PATH_EXPR@632..636
+    IDENT@370..376 "UserId"
+    WHITESPACE@376..377 " "
+    EQ@377..378 "="
+    WHITESPACE@378..379 " "
+    PATH_TYPE@379..382
+      PATH@379..382
+        IDENT@379..382 "u64"
+  NEWLINE@382..383 "\n"
+  TYPE_ALIAS@383..411
+    TYPE_KW@383..387 "type"
+    WHITESPACE@387..388 " "
+    IDENT@388..395 "Percent"
+    WHITESPACE@395..396 " "
+    EQ@396..397 "="
+    WHITESPACE@397..398 " "
+    PATH_TYPE@398..400
+      PATH@398..400
+        IDENT@398..400 "u8"
+    WHITESPACE@400..401 " "
+    IN_KW@401..403 "in"
+    WHITESPACE@403..404 " "
+    RANGE_EXPR@404..411
+      LITERAL@404..405
+        INT@404..405 "1"
+      DOT2EQ@405..408 "..="
+      LITERAL@408..411
+        INT@408..411 "100"
+  NEWLINE@411..412 "\n"
+  NEWLINE@412..413 "\n"
+  CONST_DECL@413..441
+    CONST_KW@413..418 "const"
+    WHITESPACE@418..419 " "
+    IDENT@419..428 "MAX_USERS"
+    COLON@428..429 ":"
+    WHITESPACE@429..430 " "
+    PATH_TYPE@430..433
+      PATH@430..433
+        IDENT@430..433 "i64"
+    WHITESPACE@433..434 " "
+    EQ@434..435 "="
+    WHITESPACE@435..436 " "
+    LITERAL@436..441
+      INT@436..441 "1_000"
+  NEWLINE@441..442 "\n"
+  NEWLINE@442..443 "\n"
+  TRAIT_DECL@443..499
+    TRAIT_KW@443..448 "trait"
+    WHITESPACE@448..449 " "
+    IDENT@449..456 "Display"
+    WHITESPACE@456..457 " "
+    ITEM_LIST@457..499
+      L_BRACE@457..458 "{"
+      WHITESPACE@458..459 " "
+      FN_DECL@459..497
+        FN_KW@459..461 "fn"
+        WHITESPACE@461..462 " "
+        IDENT@462..465 "fmt"
+        PARAM_LIST@465..492
+          L_PAREN@465..466 "("
+          SELF_PARAM@466..470
+            SELF_KW@466..470 "self"
+          COMMA@470..471 ","
+          WHITESPACE@471..472 " "
+          PARAM@472..491
+            IDENT_PAT@472..475
+              IDENT@472..475 "out"
+            COLON@475..476 ":"
+            WHITESPACE@476..477 " "
+            REF_TYPE@477..491
+              AMP_MUT@477..481 "&mut"
+              WHITESPACE@481..482 " "
+              PATH_TYPE@482..491
+                PATH@482..491
+                  IDENT@482..491 "Formatter"
+          R_PAREN@491..492 ")"
+        WHITESPACE@492..493 " "
+        RET_TYPE@493..497
+          PATH_TYPE@493..497
+            PATH@493..497
+              IDENT@493..497 "void"
+      WHITESPACE@497..498 " "
+      R_BRACE@498..499 "}"
+  NEWLINE@499..500 "\n"
+  NEWLINE@500..501 "\n"
+  IMPL_DECL@501..589
+    IMPL_KW@501..505 "impl"
+    WHITESPACE@505..506 " "
+    PATH_TYPE@506..513
+      PATH@506..513
+        IDENT@506..513 "Display"
+    WHITESPACE@513..514 " "
+    FOR_KW@514..517 "for"
+    WHITESPACE@517..518 " "
+    PATH_TYPE@518..522
+      PATH@518..522
+        IDENT@518..522 "User"
+    WHITESPACE@522..523 " "
+    ITEM_LIST@523..589
+      L_BRACE@523..524 "{"
+      NEWLINE@524..525 "\n"
+      WHITESPACE@525..529 "    "
+      FN_DECL@529..587
+        FN_KW@529..531 "fn"
+        WHITESPACE@531..532 " "
+        IDENT@532..535 "fmt"
+        PARAM_LIST@535..562
+          L_PAREN@535..536 "("
+          SELF_PARAM@536..540
+            SELF_KW@536..540 "self"
+          COMMA@540..541 ","
+          WHITESPACE@541..542 " "
+          PARAM@542..561
+            IDENT_PAT@542..545
+              IDENT@542..545 "out"
+            COLON@545..546 ":"
+            WHITESPACE@546..547 " "
+            REF_TYPE@547..561
+              AMP_MUT@547..551 "&mut"
+              WHITESPACE@551..552 " "
+              PATH_TYPE@552..561
+                PATH@552..561
+                  IDENT@552..561 "Formatter"
+          R_PAREN@561..562 ")"
+        WHITESPACE@562..563 " "
+        BLOCK@563..587
+          L_BRACE@563..564 "{"
+          WHITESPACE@564..565 " "
+          EXPR_STMT@565..585
+            CALL_EXPR@565..585
+              FIELD_EXPR@565..574
+                PATH_EXPR@565..568
+                  IDENT@565..568 "out"
+                DOT@568..569 "."
+                IDENT@569..574 "write"
+              ARG_LIST@574..585
+                L_PAREN@574..575 "("
+                ARG@575..584
+                  FIELD_EXPR@575..584
+                    PATH_EXPR@575..579
+                      SELF_KW@575..579 "self"
+                    DOT@579..580 "."
+                    IDENT@580..584 "name"
+                R_PAREN@584..585 ")"
+          WHITESPACE@585..586 " "
+          R_BRACE@586..587 "}"
+      NEWLINE@587..588 "\n"
+      R_BRACE@588..589 "}"
+  NEWLINE@589..590 "\n"
+  NEWLINE@590..591 "\n"
+  IMPL_DECL@591..832
+    IMPL_KW@591..595 "impl"
+    WHITESPACE@595..596 " "
+    PATH_TYPE@596..600
+      PATH@596..600
+        IDENT@596..600 "User"
+    WHITESPACE@600..601 " "
+    ITEM_LIST@601..832
+      L_BRACE@601..602 "{"
+      NEWLINE@602..603 "\n"
+      WHITESPACE@603..607 "    "
+      FN_DECL@607..665
+        VISIBILITY@607..610
+          PUB_KW@607..610 "pub"
+        WHITESPACE@610..611 " "
+        FN_KW@611..613 "fn"
+        WHITESPACE@613..614 " "
+        IDENT@614..617 "new"
+        PARAM_LIST@617..631
+          L_PAREN@617..618 "("
+          PARAM@618..630
+            IDENT_PAT@618..622
+              IDENT@618..622 "name"
+            COLON@622..623 ":"
+            WHITESPACE@623..624 " "
+            PATH_TYPE@624..630
+              PATH@624..630
+                IDENT@624..630 "String"
+          R_PAREN@630..631 ")"
+        WHITESPACE@631..632 " "
+        RET_TYPE@632..636
+          PATH_TYPE@632..636
+            PATH@632..636
               IDENT@632..636 "User"
-            WHITESPACE@636..637 " "
-            L_BRACE@637..638 "{"
-            WHITESPACE@638..639 " "
-            FIELD_INIT@639..643
-              IDENT@639..643 "name"
-            COMMA@643..644 ","
-            WHITESPACE@644..645 " "
-            FIELD_INIT@645..656
-              IDENT@645..650 "email"
-              COLON@650..651 ":"
-              WHITESPACE@651..652 " "
-              LITERAL@652..656
-                NULL_KW@652..656 "null"
-            WHITESPACE@656..657 " "
-            R_BRACE@657..658 "}"
-      NEWLINE@658..659 "\n"
-      WHITESPACE@659..663 "    "
-      FN_DECL@663..708
-        VISIBILITY@663..666
-          PUB_KW@663..666 "pub"
-        WHITESPACE@666..667 " "
-        FN_KW@667..669 "fn"
-        WHITESPACE@669..670 " "
-        IDENT@670..675 "greet"
-        PARAM_LIST@675..681
-          L_PAREN@675..676 "("
-          SELF_PARAM@676..680
-            SELF_KW@676..680 "self"
-          R_PAREN@680..681 ")"
-        WHITESPACE@681..682 " "
-        RET_TYPE@682..688
-          PATH_TYPE@682..688
-            PATH@682..688
-              IDENT@682..688 "String"
+        WHITESPACE@636..637 " "
+        FN_BODY@637..665
+          EQ@637..638 "="
+          WHITESPACE@638..639 " "
+          STRUCT_LIT@639..665
+            PATH_EXPR@639..643
+              IDENT@639..643 "User"
+            WHITESPACE@643..644 " "
+            L_BRACE@644..645 "{"
+            WHITESPACE@645..646 " "
+            FIELD_INIT@646..650
+              IDENT@646..650 "name"
+            COMMA@650..651 ","
+            WHITESPACE@651..652 " "
+            FIELD_INIT@652..663
+              IDENT@652..657 "email"
+              COLON@657..658 ":"
+              WHITESPACE@658..659 " "
+              PATH_EXPR@659..663
+                IDENT@659..663 "None"
+            WHITESPACE@663..664 " "
+            R_BRACE@664..665 "}"
+      NEWLINE@665..666 "\n"
+      WHITESPACE@666..670 "    "
+      FN_DECL@670..715
+        VISIBILITY@670..673
+          PUB_KW@670..673 "pub"
+        WHITESPACE@673..674 " "
+        FN_KW@674..676 "fn"
+        WHITESPACE@676..677 " "
+        IDENT@677..682 "greet"
+        PARAM_LIST@682..688
+          L_PAREN@682..683 "("
+          SELF_PARAM@683..687
+            SELF_KW@683..687 "self"
+          R_PAREN@687..688 ")"
         WHITESPACE@688..689 " "
-        FN_BODY@689..708
-          EQ@689..690 "="
-          WHITESPACE@690..691 " "
-          TEMPLATE@691..708
-            TEMPLATE_START@691..697 "\"Hi ${"
-            INTERPOLATION@697..706
-              FIELD_EXPR@697..706
-                PATH_EXPR@697..701
-                  SELF_KW@697..701 "self"
-                DOT@701..702 "."
-                IDENT@702..706 "name"
-            TEMPLATE_END@706..708 "}\""
-      NEWLINE@708..709 "\n"
-      WHITESPACE@709..713 "    "
-      FN_DECL@713..772
-        VISIBILITY@713..716
-          PUB_KW@713..716 "pub"
-        WHITESPACE@716..717 " "
-        FN_KW@717..719 "fn"
-        WHITESPACE@719..720 " "
-        IDENT@720..726 "rename"
-        PARAM_LIST@726..754
-          L_PAREN@726..727 "("
-          SELF_PARAM@727..742
-            SELF_KW@727..731 "self"
-            COLON@731..732 ":"
-            WHITESPACE@732..733 " "
-            REF_TYPE@733..742
-              AMP_MUT@733..737 "&mut"
-              WHITESPACE@737..738 " "
-              PATH_TYPE@738..742
-                PATH@738..742
-                  SELF_TYPE_KW@738..742 "Self"
-          COMMA@742..743 ","
-          WHITESPACE@743..744 " "
-          PARAM@744..753
-            IDENT_PAT@744..745
-              IDENT@744..745 "n"
-            COLON@745..746 ":"
-            WHITESPACE@746..747 " "
-            PATH_TYPE@747..753
-              PATH@747..753
-                IDENT@747..753 "String"
-          R_PAREN@753..754 ")"
-        WHITESPACE@754..755 " "
-        BLOCK@755..772
-          L_BRACE@755..756 "{"
-          WHITESPACE@756..757 " "
-          ASSIGN_STMT@757..770
-            FIELD_EXPR@757..766
-              PATH_EXPR@757..761
-                SELF_KW@757..761 "self"
-              DOT@761..762 "."
-              IDENT@762..766 "name"
-            WHITESPACE@766..767 " "
-            EQ@767..768 "="
-            WHITESPACE@768..769 " "
-            PATH_EXPR@769..770
-              IDENT@769..770 "n"
-          WHITESPACE@770..771 " "
-          R_BRACE@771..772 "}"
-      NEWLINE@772..773 "\n"
-      WHITESPACE@773..777 "    "
-      FN_DECL@777..823
-        VISIBILITY@777..780
-          PUB_KW@777..780 "pub"
-        WHITESPACE@780..781 " "
-        FN_KW@781..783 "fn"
-        WHITESPACE@783..784 " "
-        IDENT@784..792 "intoName"
-        PARAM_LIST@792..804
-          L_PAREN@792..793 "("
-          SELF_PARAM@793..803
-            SELF_KW@793..797 "self"
-            COLON@797..798 ":"
-            WHITESPACE@798..799 " "
-            PATH_TYPE@799..803
-              PATH@799..803
-                SELF_TYPE_KW@799..803 "Self"
-          R_PAREN@803..804 ")"
-        WHITESPACE@804..805 " "
-        RET_TYPE@805..811
-          PATH_TYPE@805..811
-            PATH@805..811
-              IDENT@805..811 "String"
+        RET_TYPE@689..695
+          PATH_TYPE@689..695
+            PATH@689..695
+              IDENT@689..695 "String"
+        WHITESPACE@695..696 " "
+        FN_BODY@696..715
+          EQ@696..697 "="
+          WHITESPACE@697..698 " "
+          TEMPLATE@698..715
+            TEMPLATE_START@698..704 "\"Hi ${"
+            INTERPOLATION@704..713
+              FIELD_EXPR@704..713
+                PATH_EXPR@704..708
+                  SELF_KW@704..708 "self"
+                DOT@708..709 "."
+                IDENT@709..713 "name"
+            TEMPLATE_END@713..715 "}\""
+      NEWLINE@715..716 "\n"
+      WHITESPACE@716..720 "    "
+      FN_DECL@720..779
+        VISIBILITY@720..723
+          PUB_KW@720..723 "pub"
+        WHITESPACE@723..724 " "
+        FN_KW@724..726 "fn"
+        WHITESPACE@726..727 " "
+        IDENT@727..733 "rename"
+        PARAM_LIST@733..761
+          L_PAREN@733..734 "("
+          SELF_PARAM@734..749
+            SELF_KW@734..738 "self"
+            COLON@738..739 ":"
+            WHITESPACE@739..740 " "
+            REF_TYPE@740..749
+              AMP_MUT@740..744 "&mut"
+              WHITESPACE@744..745 " "
+              PATH_TYPE@745..749
+                PATH@745..749
+                  SELF_TYPE_KW@745..749 "Self"
+          COMMA@749..750 ","
+          WHITESPACE@750..751 " "
+          PARAM@751..760
+            IDENT_PAT@751..752
+              IDENT@751..752 "n"
+            COLON@752..753 ":"
+            WHITESPACE@753..754 " "
+            PATH_TYPE@754..760
+              PATH@754..760
+                IDENT@754..760 "String"
+          R_PAREN@760..761 ")"
+        WHITESPACE@761..762 " "
+        BLOCK@762..779
+          L_BRACE@762..763 "{"
+          WHITESPACE@763..764 " "
+          ASSIGN_STMT@764..777
+            FIELD_EXPR@764..773
+              PATH_EXPR@764..768
+                SELF_KW@764..768 "self"
+              DOT@768..769 "."
+              IDENT@769..773 "name"
+            WHITESPACE@773..774 " "
+            EQ@774..775 "="
+            WHITESPACE@775..776 " "
+            PATH_EXPR@776..777
+              IDENT@776..777 "n"
+          WHITESPACE@777..778 " "
+          R_BRACE@778..779 "}"
+      NEWLINE@779..780 "\n"
+      WHITESPACE@780..784 "    "
+      FN_DECL@784..830
+        VISIBILITY@784..787
+          PUB_KW@784..787 "pub"
+        WHITESPACE@787..788 " "
+        FN_KW@788..790 "fn"
+        WHITESPACE@790..791 " "
+        IDENT@791..799 "intoName"
+        PARAM_LIST@799..811
+          L_PAREN@799..800 "("
+          SELF_PARAM@800..810
+            SELF_KW@800..804 "self"
+            COLON@804..805 ":"
+            WHITESPACE@805..806 " "
+            PATH_TYPE@806..810
+              PATH@806..810
+                SELF_TYPE_KW@806..810 "Self"
+          R_PAREN@810..811 ")"
         WHITESPACE@811..812 " "
-        FN_BODY@812..823
-          EQ@812..813 "="
-          WHITESPACE@813..814 " "
-          FIELD_EXPR@814..823
-            PATH_EXPR@814..818
-              SELF_KW@814..818 "self"
-            DOT@818..819 "."
-            IDENT@819..823 "name"
-      NEWLINE@823..824 "\n"
-      R_BRACE@824..825 "}"
-  NEWLINE@825..826 "\n"
-  NEWLINE@826..827 "\n"
-  IMPL_DECL@827..909
-    IMPL_KW@827..831 "impl"
-    GENERIC_PARAMS@831..845
-      LT@831..832 "<"
-      GENERIC_PARAM@832..844
-        IDENT@832..833 "T"
-        COLON@833..834 ":"
-        WHITESPACE@834..835 " "
-        BOUND@835..844
-          PATH_TYPE@835..837
-            PATH@835..837
-              IDENT@835..837 "Eq"
-          WHITESPACE@837..838 " "
-          PLUS@838..839 "+"
-          WHITESPACE@839..840 " "
-          PATH_TYPE@840..844
-            PATH@840..844
-              IDENT@840..844 "Hash"
-      GT@844..845 ">"
-    WHITESPACE@845..846 " "
-    PATH_TYPE@846..858
-      PATH@846..855
-        IDENT@846..855 "Container"
-      GENERIC_ARGS@855..858
-        LT@855..856 "<"
-        PATH_TYPE@856..857
-          PATH@856..857
-            IDENT@856..857 "T"
-        GT@857..858 ">"
-    WHITESPACE@858..859 " "
-    FOR_KW@859..862 "for"
-    WHITESPACE@862..863 " "
-    PATH_TYPE@863..869
-      PATH@863..866
-        IDENT@863..866 "Bag"
-      GENERIC_ARGS@866..869
-        LT@866..867 "<"
-        PATH_TYPE@867..868
-          PATH@867..868
-            IDENT@867..868 "T"
-        GT@868..869 ">"
+        RET_TYPE@812..818
+          PATH_TYPE@812..818
+            PATH@812..818
+              IDENT@812..818 "String"
+        WHITESPACE@818..819 " "
+        FN_BODY@819..830
+          EQ@819..820 "="
+          WHITESPACE@820..821 " "
+          FIELD_EXPR@821..830
+            PATH_EXPR@821..825
+              SELF_KW@821..825 "self"
+            DOT@825..826 "."
+            IDENT@826..830 "name"
+      NEWLINE@830..831 "\n"
+      R_BRACE@831..832 "}"
+  NEWLINE@832..833 "\n"
+  NEWLINE@833..834 "\n"
+  IMPL_DECL@834..916
+    IMPL_KW@834..838 "impl"
+    GENERIC_PARAMS@838..852
+      LT@838..839 "<"
+      GENERIC_PARAM@839..851
+        IDENT@839..840 "T"
+        COLON@840..841 ":"
+        WHITESPACE@841..842 " "
+        BOUND@842..851
+          PATH_TYPE@842..844
+            PATH@842..844
+              IDENT@842..844 "Eq"
+          WHITESPACE@844..845 " "
+          PLUS@845..846 "+"
+          WHITESPACE@846..847 " "
+          PATH_TYPE@847..851
+            PATH@847..851
+              IDENT@847..851 "Hash"
+      GT@851..852 ">"
+    WHITESPACE@852..853 " "
+    PATH_TYPE@853..865
+      PATH@853..862
+        IDENT@853..862 "Container"
+      GENERIC_ARGS@862..865
+        LT@862..863 "<"
+        PATH_TYPE@863..864
+          PATH@863..864
+            IDENT@863..864 "T"
+        GT@864..865 ">"
+    WHITESPACE@865..866 " "
+    FOR_KW@866..869 "for"
     WHITESPACE@869..870 " "
-    ITEM_LIST@870..909
-      L_BRACE@870..871 "{"
-      NEWLINE@871..872 "\n"
-      WHITESPACE@872..876 "    "
-      FN_DECL@876..907
-        FN_KW@876..878 "fn"
-        WHITESPACE@878..879 " "
-        IDENT@879..882 "has"
-        PARAM_LIST@882..895
-          L_PAREN@882..883 "("
-          SELF_PARAM@883..887
-            SELF_KW@883..887 "self"
-          COMMA@887..888 ","
-          WHITESPACE@888..889 " "
-          PARAM@889..894
-            IDENT_PAT@889..890
-              IDENT@889..890 "x"
-            COLON@890..891 ":"
-            WHITESPACE@891..892 " "
-            REF_TYPE@892..894
-              AMP@892..893 "&"
-              PATH_TYPE@893..894
-                PATH@893..894
-                  IDENT@893..894 "T"
-          R_PAREN@894..895 ")"
-        WHITESPACE@895..896 " "
-        RET_TYPE@896..900
-          PATH_TYPE@896..900
-            PATH@896..900
-              IDENT@896..900 "bool"
-        WHITESPACE@900..901 " "
-        FN_BODY@901..907
-          EQ@901..902 "="
-          WHITESPACE@902..903 " "
-          LITERAL@903..907
-            TRUE_KW@903..907 "true"
-      NEWLINE@907..908 "\n"
-      R_BRACE@908..909 "}"
-  NEWLINE@909..910 "\n"
-  NEWLINE@910..911 "\n"
-  FN_DECL@911..1029
-    ATTRIBUTE@911..929
-      AT@911..912 "@"
-      IDENT@912..918 "derive"
-      ARG_LIST@918..929
-        L_PAREN@918..919 "("
-        ARG@919..924
-          PATH_EXPR@919..924
-            IDENT@919..924 "Debug"
-        COMMA@924..925 ","
-        WHITESPACE@925..926 " "
-        ARG@926..928
-          PATH_EXPR@926..928
-            IDENT@926..928 "Eq"
-        R_PAREN@928..929 ")"
-    NEWLINE@929..930 "\n"
-    VISIBILITY@930..933
-      PUB_KW@930..933 "pub"
-    WHITESPACE@933..934 " "
-    FN_KW@934..936 "fn"
-    WHITESPACE@936..937 " "
-    IDENT@937..941 "load"
-    PARAM_LIST@941..961
-      L_PAREN@941..942 "("
-      PARAM@942..948
-        IDENT_PAT@942..944
-          IDENT@942..944 "fs"
-        COLON@944..945 ":"
-        WHITESPACE@945..946 " "
-        PATH_TYPE@946..948
-          PATH@946..948
-            IDENT@946..948 "Fs"
-      COMMA@948..949 ","
-      WHITESPACE@949..950 " "
-      PARAM@950..960
-        IDENT_PAT@950..954
-          IDENT@950..954 "path"
-        COLON@954..955 ":"
-        WHITESPACE@955..956 " "
-        REF_TYPE@956..960
-          AMP@956..957 "&"
-          PATH_TYPE@957..960
-            PATH@957..960
-              IDENT@957..960 "str"
-      R_PAREN@960..961 ")"
-    WHITESPACE@961..962 " "
-    RET_TYPE@962..976
-      ERROR_UNION_TYPE@962..976
-        PATH_TYPE@962..971
-          PATH@962..971
-            IDENT@962..971 "LoadError"
-        BANG@971..972 "!"
-        PATH_TYPE@972..976
-          PATH@972..976
-            IDENT@972..976 "User"
-    WHITESPACE@976..977 " "
-    BLOCK@977..1029
-      L_BRACE@977..978 "{"
-      NEWLINE@978..979 "\n"
-      WHITESPACE@979..983 "    "
-      EXPR_STMT@983..1027
-        RETURN_EXPR@983..1027
-          RETURN_KW@983..989 "return"
-          WHITESPACE@989..990 " "
-          ERROR_EXPR@990..1027
-            ERROR_KW@990..995 "error"
-            DOT@995..996 "."
-            IDENT@996..1004 "NotFound"
-            ARG_LIST@1004..1027
-              L_PAREN@1004..1005 "("
-              ARG@1005..1026
-                IDENT@1005..1009 "path"
-                COLON@1009..1010 ":"
-                WHITESPACE@1010..1011 " "
-                CALL_EXPR@1011..1026
-                  FIELD_EXPR@1011..1024
-                    PATH_EXPR@1011..1015
-                      IDENT@1011..1015 "path"
-                    DOT@1015..1016 "."
-                    IDENT@1016..1024 "toString"
-                  ARG_LIST@1024..1026
-                    L_PAREN@1024..1025 "("
-                    R_PAREN@1025..1026 ")"
-              R_PAREN@1026..1027 ")"
-      NEWLINE@1027..1028 "\n"
-      R_BRACE@1028..1029 "}"
-  NEWLINE@1029..1030 "\n"
-  NEWLINE@1030..1031 "\n"
-  FN_DECL@1031..1051
-    FN_KW@1031..1033 "fn"
-    WHITESPACE@1033..1034 " "
-    IDENT@1034..1040 "helper"
-    PARAM_LIST@1040..1042
-      L_PAREN@1040..1041 "("
-      R_PAREN@1041..1042 ")"
-    WHITESPACE@1042..1043 " "
-    RET_TYPE@1043..1047
-      ERROR_UNION_TYPE@1043..1047
-        BANG@1043..1044 "!"
-        PATH_TYPE@1044..1047
-          PATH@1044..1047
-            IDENT@1044..1047 "i32"
-    WHITESPACE@1047..1048 " "
-    FN_BODY@1048..1051
-      EQ@1048..1049 "="
-      WHITESPACE@1049..1050 " "
-      LITERAL@1050..1051
-        INT@1050..1051 "1"
-  NEWLINE@1051..1052 "\n"
-  FN_DECL@1052..1099
-    VISIBILITY@1052..1055
-      PUB_KW@1052..1055 "pub"
-    WHITESPACE@1055..1056 " "
-    FN_KW@1056..1058 "fn"
-    WHITESPACE@1058..1059 " "
-    IDENT@1059..1063 "both"
-    PARAM_LIST@1063..1071
-      L_PAREN@1063..1064 "("
-      PARAM@1064..1070
-        IDENT_PAT@1064..1066
-          IDENT@1064..1066 "fs"
-        COLON@1066..1067 ":"
-        WHITESPACE@1067..1068 " "
-        PATH_TYPE@1068..1070
-          PATH@1068..1070
-            IDENT@1068..1070 "Fs"
-      R_PAREN@1070..1071 ")"
-    WHITESPACE@1071..1072 " "
-    RET_TYPE@1072..1096
-      ERROR_UNION_TYPE@1072..1096
-        PATH_TYPE@1072..1081
-          PATH@1072..1081
-            IDENT@1072..1081 "LoadError"
-        WHITESPACE@1081..1082 " "
-        PIPE@1082..1083 "|"
-        WHITESPACE@1083..1084 " "
-        PATH_TYPE@1084..1091
-          PATH@1084..1091
-            IDENT@1084..1091 "FsError"
-        BANG@1091..1092 "!"
-        PATH_TYPE@1092..1096
-          PATH@1092..1096
-            IDENT@1092..1096 "void"
-    WHITESPACE@1096..1097 " "
-    BLOCK@1097..1099
-      L_BRACE@1097..1098 "{"
-      R_BRACE@1098..1099 "}"
-  NEWLINE@1099..1100 "\n"
-  FN_DECL@1100..1149
-    PURE_KW@1100..1104 "pure"
-    WHITESPACE@1104..1105 " "
-    FN_KW@1105..1107 "fn"
-    WHITESPACE@1107..1108 " "
-    IDENT@1108..1112 "mean"
-    PARAM_LIST@1112..1124
-      L_PAREN@1112..1113 "("
-      PARAM@1113..1123
-        IDENT_PAT@1113..1115
-          IDENT@1113..1115 "xs"
-        COLON@1115..1116 ":"
-        WHITESPACE@1116..1117 " "
-        REF_TYPE@1117..1123
-          AMP@1117..1118 "&"
-          SLICE_TYPE@1118..1123
-            L_BRACK@1118..1119 "["
-            R_BRACK@1119..1120 "]"
-            PATH_TYPE@1120..1123
-              PATH@1120..1123
-                IDENT@1120..1123 "f64"
-      R_PAREN@1123..1124 ")"
-    WHITESPACE@1124..1125 " "
-    RET_TYPE@1125..1128
-      PATH_TYPE@1125..1128
-        PATH@1125..1128
-          IDENT@1125..1128 "f64"
-    WHITESPACE@1128..1129 " "
-    EFFECTS@1129..1143
-      EFFECTS_KW@1129..1136 "effects"
-      L_PAREN@1136..1137 "("
-      IDENT@1137..1142 "panic"
-      R_PAREN@1142..1143 ")"
-    WHITESPACE@1143..1144 " "
-    FN_BODY@1144..1149
-      EQ@1144..1145 "="
-      WHITESPACE@1145..1146 " "
-      LITERAL@1146..1149
-        FLOAT@1146..1149 "0.0"
-  NEWLINE@1149..1150 "\n"
-  FN_DECL@1150..1215
-    PURE_KW@1150..1154 "pure"
-    WHITESPACE@1154..1155 " "
-    FN_KW@1155..1157 "fn"
-    WHITESPACE@1157..1158 " "
-    IDENT@1158..1163 "clamp"
-    PARAM_LIST@1163..1171
-      L_PAREN@1163..1164 "("
-      PARAM@1164..1170
-        IDENT_PAT@1164..1165
-          IDENT@1164..1165 "x"
-        COLON@1165..1166 ":"
-        WHITESPACE@1166..1167 " "
-        PATH_TYPE@1167..1170
-          PATH@1167..1170
-            IDENT@1167..1170 "i32"
-      R_PAREN@1170..1171 ")"
-    WHITESPACE@1171..1172 " "
-    RET_TYPE@1172..1175
-      PATH_TYPE@1172..1175
-        PATH@1172..1175
-          IDENT@1172..1175 "i32"
-    WHITESPACE@1175..1176 " "
-    CONTRACT@1176..1190
-      REQUIRES_KW@1176..1184 "requires"
-      WHITESPACE@1184..1185 " "
-      BIN_EXPR@1185..1190
-        PATH_EXPR@1185..1186
-          IDENT@1185..1186 "x"
-        WHITESPACE@1186..1187 " "
-        GT@1187..1188 ">"
-        WHITESPACE@1188..1189 " "
-        LITERAL@1189..1190
-          INT@1189..1190 "0"
-    WHITESPACE@1190..1191 " "
-    CONTRACT@1191..1209
-      ENSURES_KW@1191..1198 "ensures"
-      WHITESPACE@1198..1199 " "
-      BIN_EXPR@1199..1209
-        PATH_EXPR@1199..1205
-          IDENT@1199..1205 "result"
-        WHITESPACE@1205..1206 " "
-        GT@1206..1207 ">"
-        WHITESPACE@1207..1208 " "
-        LITERAL@1208..1209
-          INT@1208..1209 "0"
-    WHITESPACE@1209..1210 " "
-    BLOCK@1210..1215
-      L_BRACE@1210..1211 "{"
-      WHITESPACE@1211..1212 " "
-      EXPR_STMT@1212..1213
-        PATH_EXPR@1212..1213
-          IDENT@1212..1213 "x"
-      WHITESPACE@1213..1214 " "
-      R_BRACE@1214..1215 "}"
-  NEWLINE@1215..1216 "\n"
-  FN_DECL@1216..1294
-    FN_KW@1216..1218 "fn"
-    WHITESPACE@1218..1219 " "
-    IDENT@1219..1224 "greet"
-    PARAM_LIST@1224..1262
-      L_PAREN@1224..1225 "("
-      PARAM@1225..1235
-        IDENT_PAT@1225..1229
-          IDENT@1225..1229 "name"
-        COLON@1229..1230 ":"
-        WHITESPACE@1230..1231 " "
-        REF_TYPE@1231..1235
-          AMP@1231..1232 "&"
-          PATH_TYPE@1232..1235
-            PATH@1232..1235
-              IDENT@1232..1235 "str"
-      COMMA@1235..1236 ","
-      WHITESPACE@1236..1237 " "
-      PARAM@1237..1261
-        IDENT_PAT@1237..1245
-          IDENT@1237..1245 "greeting"
-        COLON@1245..1246 ":"
-        WHITESPACE@1246..1247 " "
-        REF_TYPE@1247..1251
-          AMP@1247..1248 "&"
-          PATH_TYPE@1248..1251
-            PATH@1248..1251
-              IDENT@1248..1251 "str"
-        WHITESPACE@1251..1252 " "
-        EQ@1252..1253 "="
+    PATH_TYPE@870..876
+      PATH@870..873
+        IDENT@870..873 "Bag"
+      GENERIC_ARGS@873..876
+        LT@873..874 "<"
+        PATH_TYPE@874..875
+          PATH@874..875
+            IDENT@874..875 "T"
+        GT@875..876 ">"
+    WHITESPACE@876..877 " "
+    ITEM_LIST@877..916
+      L_BRACE@877..878 "{"
+      NEWLINE@878..879 "\n"
+      WHITESPACE@879..883 "    "
+      FN_DECL@883..914
+        FN_KW@883..885 "fn"
+        WHITESPACE@885..886 " "
+        IDENT@886..889 "has"
+        PARAM_LIST@889..902
+          L_PAREN@889..890 "("
+          SELF_PARAM@890..894
+            SELF_KW@890..894 "self"
+          COMMA@894..895 ","
+          WHITESPACE@895..896 " "
+          PARAM@896..901
+            IDENT_PAT@896..897
+              IDENT@896..897 "x"
+            COLON@897..898 ":"
+            WHITESPACE@898..899 " "
+            REF_TYPE@899..901
+              AMP@899..900 "&"
+              PATH_TYPE@900..901
+                PATH@900..901
+                  IDENT@900..901 "T"
+          R_PAREN@901..902 ")"
+        WHITESPACE@902..903 " "
+        RET_TYPE@903..907
+          PATH_TYPE@903..907
+            PATH@903..907
+              IDENT@903..907 "bool"
+        WHITESPACE@907..908 " "
+        FN_BODY@908..914
+          EQ@908..909 "="
+          WHITESPACE@909..910 " "
+          LITERAL@910..914
+            TRUE_KW@910..914 "true"
+      NEWLINE@914..915 "\n"
+      R_BRACE@915..916 "}"
+  NEWLINE@916..917 "\n"
+  NEWLINE@917..918 "\n"
+  FN_DECL@918..1036
+    ATTRIBUTE@918..936
+      AT@918..919 "@"
+      IDENT@919..925 "derive"
+      ARG_LIST@925..936
+        L_PAREN@925..926 "("
+        ARG@926..931
+          PATH_EXPR@926..931
+            IDENT@926..931 "Debug"
+        COMMA@931..932 ","
+        WHITESPACE@932..933 " "
+        ARG@933..935
+          PATH_EXPR@933..935
+            IDENT@933..935 "Eq"
+        R_PAREN@935..936 ")"
+    NEWLINE@936..937 "\n"
+    VISIBILITY@937..940
+      PUB_KW@937..940 "pub"
+    WHITESPACE@940..941 " "
+    FN_KW@941..943 "fn"
+    WHITESPACE@943..944 " "
+    IDENT@944..948 "load"
+    PARAM_LIST@948..968
+      L_PAREN@948..949 "("
+      PARAM@949..955
+        IDENT_PAT@949..951
+          IDENT@949..951 "fs"
+        COLON@951..952 ":"
+        WHITESPACE@952..953 " "
+        PATH_TYPE@953..955
+          PATH@953..955
+            IDENT@953..955 "Fs"
+      COMMA@955..956 ","
+      WHITESPACE@956..957 " "
+      PARAM@957..967
+        IDENT_PAT@957..961
+          IDENT@957..961 "path"
+        COLON@961..962 ":"
+        WHITESPACE@962..963 " "
+        REF_TYPE@963..967
+          AMP@963..964 "&"
+          PATH_TYPE@964..967
+            PATH@964..967
+              IDENT@964..967 "str"
+      R_PAREN@967..968 ")"
+    WHITESPACE@968..969 " "
+    RET_TYPE@969..983
+      ERROR_UNION_TYPE@969..983
+        PATH_TYPE@969..978
+          PATH@969..978
+            IDENT@969..978 "LoadError"
+        BANG@978..979 "!"
+        PATH_TYPE@979..983
+          PATH@979..983
+            IDENT@979..983 "User"
+    WHITESPACE@983..984 " "
+    BLOCK@984..1036
+      L_BRACE@984..985 "{"
+      NEWLINE@985..986 "\n"
+      WHITESPACE@986..990 "    "
+      EXPR_STMT@990..1034
+        RETURN_EXPR@990..1034
+          RETURN_KW@990..996 "return"
+          WHITESPACE@996..997 " "
+          ERROR_EXPR@997..1034
+            ERROR_KW@997..1002 "error"
+            DOT@1002..1003 "."
+            IDENT@1003..1011 "NotFound"
+            ARG_LIST@1011..1034
+              L_PAREN@1011..1012 "("
+              ARG@1012..1033
+                IDENT@1012..1016 "path"
+                COLON@1016..1017 ":"
+                WHITESPACE@1017..1018 " "
+                CALL_EXPR@1018..1033
+                  FIELD_EXPR@1018..1031
+                    PATH_EXPR@1018..1022
+                      IDENT@1018..1022 "path"
+                    DOT@1022..1023 "."
+                    IDENT@1023..1031 "toString"
+                  ARG_LIST@1031..1033
+                    L_PAREN@1031..1032 "("
+                    R_PAREN@1032..1033 ")"
+              R_PAREN@1033..1034 ")"
+      NEWLINE@1034..1035 "\n"
+      R_BRACE@1035..1036 "}"
+  NEWLINE@1036..1037 "\n"
+  NEWLINE@1037..1038 "\n"
+  FN_DECL@1038..1058
+    FN_KW@1038..1040 "fn"
+    WHITESPACE@1040..1041 " "
+    IDENT@1041..1047 "helper"
+    PARAM_LIST@1047..1049
+      L_PAREN@1047..1048 "("
+      R_PAREN@1048..1049 ")"
+    WHITESPACE@1049..1050 " "
+    RET_TYPE@1050..1054
+      ERROR_UNION_TYPE@1050..1054
+        BANG@1050..1051 "!"
+        PATH_TYPE@1051..1054
+          PATH@1051..1054
+            IDENT@1051..1054 "i32"
+    WHITESPACE@1054..1055 " "
+    FN_BODY@1055..1058
+      EQ@1055..1056 "="
+      WHITESPACE@1056..1057 " "
+      LITERAL@1057..1058
+        INT@1057..1058 "1"
+  NEWLINE@1058..1059 "\n"
+  FN_DECL@1059..1106
+    VISIBILITY@1059..1062
+      PUB_KW@1059..1062 "pub"
+    WHITESPACE@1062..1063 " "
+    FN_KW@1063..1065 "fn"
+    WHITESPACE@1065..1066 " "
+    IDENT@1066..1070 "both"
+    PARAM_LIST@1070..1078
+      L_PAREN@1070..1071 "("
+      PARAM@1071..1077
+        IDENT_PAT@1071..1073
+          IDENT@1071..1073 "fs"
+        COLON@1073..1074 ":"
+        WHITESPACE@1074..1075 " "
+        PATH_TYPE@1075..1077
+          PATH@1075..1077
+            IDENT@1075..1077 "Fs"
+      R_PAREN@1077..1078 ")"
+    WHITESPACE@1078..1079 " "
+    RET_TYPE@1079..1103
+      ERROR_UNION_TYPE@1079..1103
+        PATH_TYPE@1079..1088
+          PATH@1079..1088
+            IDENT@1079..1088 "LoadError"
+        WHITESPACE@1088..1089 " "
+        PIPE@1089..1090 "|"
+        WHITESPACE@1090..1091 " "
+        PATH_TYPE@1091..1098
+          PATH@1091..1098
+            IDENT@1091..1098 "FsError"
+        BANG@1098..1099 "!"
+        PATH_TYPE@1099..1103
+          PATH@1099..1103
+            IDENT@1099..1103 "void"
+    WHITESPACE@1103..1104 " "
+    BLOCK@1104..1106
+      L_BRACE@1104..1105 "{"
+      R_BRACE@1105..1106 "}"
+  NEWLINE@1106..1107 "\n"
+  FN_DECL@1107..1156
+    PURE_KW@1107..1111 "pure"
+    WHITESPACE@1111..1112 " "
+    FN_KW@1112..1114 "fn"
+    WHITESPACE@1114..1115 " "
+    IDENT@1115..1119 "mean"
+    PARAM_LIST@1119..1131
+      L_PAREN@1119..1120 "("
+      PARAM@1120..1130
+        IDENT_PAT@1120..1122
+          IDENT@1120..1122 "xs"
+        COLON@1122..1123 ":"
+        WHITESPACE@1123..1124 " "
+        REF_TYPE@1124..1130
+          AMP@1124..1125 "&"
+          SLICE_TYPE@1125..1130
+            L_BRACK@1125..1126 "["
+            R_BRACK@1126..1127 "]"
+            PATH_TYPE@1127..1130
+              PATH@1127..1130
+                IDENT@1127..1130 "f64"
+      R_PAREN@1130..1131 ")"
+    WHITESPACE@1131..1132 " "
+    RET_TYPE@1132..1135
+      PATH_TYPE@1132..1135
+        PATH@1132..1135
+          IDENT@1132..1135 "f64"
+    WHITESPACE@1135..1136 " "
+    EFFECTS@1136..1150
+      EFFECTS_KW@1136..1143 "effects"
+      L_PAREN@1143..1144 "("
+      IDENT@1144..1149 "panic"
+      R_PAREN@1149..1150 ")"
+    WHITESPACE@1150..1151 " "
+    FN_BODY@1151..1156
+      EQ@1151..1152 "="
+      WHITESPACE@1152..1153 " "
+      LITERAL@1153..1156
+        FLOAT@1153..1156 "0.0"
+  NEWLINE@1156..1157 "\n"
+  FN_DECL@1157..1222
+    PURE_KW@1157..1161 "pure"
+    WHITESPACE@1161..1162 " "
+    FN_KW@1162..1164 "fn"
+    WHITESPACE@1164..1165 " "
+    IDENT@1165..1170 "clamp"
+    PARAM_LIST@1170..1178
+      L_PAREN@1170..1171 "("
+      PARAM@1171..1177
+        IDENT_PAT@1171..1172
+          IDENT@1171..1172 "x"
+        COLON@1172..1173 ":"
+        WHITESPACE@1173..1174 " "
+        PATH_TYPE@1174..1177
+          PATH@1174..1177
+            IDENT@1174..1177 "i32"
+      R_PAREN@1177..1178 ")"
+    WHITESPACE@1178..1179 " "
+    RET_TYPE@1179..1182
+      PATH_TYPE@1179..1182
+        PATH@1179..1182
+          IDENT@1179..1182 "i32"
+    WHITESPACE@1182..1183 " "
+    CONTRACT@1183..1197
+      REQUIRES_KW@1183..1191 "requires"
+      WHITESPACE@1191..1192 " "
+      BIN_EXPR@1192..1197
+        PATH_EXPR@1192..1193
+          IDENT@1192..1193 "x"
+        WHITESPACE@1193..1194 " "
+        GT@1194..1195 ">"
+        WHITESPACE@1195..1196 " "
+        LITERAL@1196..1197
+          INT@1196..1197 "0"
+    WHITESPACE@1197..1198 " "
+    CONTRACT@1198..1216
+      ENSURES_KW@1198..1205 "ensures"
+      WHITESPACE@1205..1206 " "
+      BIN_EXPR@1206..1216
+        PATH_EXPR@1206..1212
+          IDENT@1206..1212 "result"
+        WHITESPACE@1212..1213 " "
+        GT@1213..1214 ">"
+        WHITESPACE@1214..1215 " "
+        LITERAL@1215..1216
+          INT@1215..1216 "0"
+    WHITESPACE@1216..1217 " "
+    BLOCK@1217..1222
+      L_BRACE@1217..1218 "{"
+      WHITESPACE@1218..1219 " "
+      EXPR_STMT@1219..1220
+        PATH_EXPR@1219..1220
+          IDENT@1219..1220 "x"
+      WHITESPACE@1220..1221 " "
+      R_BRACE@1221..1222 "}"
+  NEWLINE@1222..1223 "\n"
+  FN_DECL@1223..1301
+    FN_KW@1223..1225 "fn"
+    WHITESPACE@1225..1226 " "
+    IDENT@1226..1231 "greet"
+    PARAM_LIST@1231..1269
+      L_PAREN@1231..1232 "("
+      PARAM@1232..1242
+        IDENT_PAT@1232..1236
+          IDENT@1232..1236 "name"
+        COLON@1236..1237 ":"
+        WHITESPACE@1237..1238 " "
+        REF_TYPE@1238..1242
+          AMP@1238..1239 "&"
+          PATH_TYPE@1239..1242
+            PATH@1239..1242
+              IDENT@1239..1242 "str"
+      COMMA@1242..1243 ","
+      WHITESPACE@1243..1244 " "
+      PARAM@1244..1268
+        IDENT_PAT@1244..1252
+          IDENT@1244..1252 "greeting"
+        COLON@1252..1253 ":"
         WHITESPACE@1253..1254 " "
-        LITERAL@1254..1261
-          STRING@1254..1261 "\"Hello\""
-      R_PAREN@1261..1262 ")"
-    WHITESPACE@1262..1263 " "
-    RET_TYPE@1263..1269
-      PATH_TYPE@1263..1269
-        PATH@1263..1269
-          IDENT@1263..1269 "String"
+        REF_TYPE@1254..1258
+          AMP@1254..1255 "&"
+          PATH_TYPE@1255..1258
+            PATH@1255..1258
+              IDENT@1255..1258 "str"
+        WHITESPACE@1258..1259 " "
+        EQ@1259..1260 "="
+        WHITESPACE@1260..1261 " "
+        LITERAL@1261..1268
+          STRING@1261..1268 "\"Hello\""
+      R_PAREN@1268..1269 ")"
     WHITESPACE@1269..1270 " "
-    FN_BODY@1270..1294
-      EQ@1270..1271 "="
-      WHITESPACE@1271..1272 " "
-      TEMPLATE@1272..1294
-        TEMPLATE_START@1272..1275 "\"${"
-        INTERPOLATION@1275..1283
-          PATH_EXPR@1275..1283
-            IDENT@1275..1283 "greeting"
-        TEMPLATE_MID@1283..1288 "}, ${"
-        INTERPOLATION@1288..1292
-          PATH_EXPR@1288..1292
-            IDENT@1288..1292 "name"
-        TEMPLATE_END@1292..1294 "}\""
-  NEWLINE@1294..1295 "\n"
-  FN_DECL@1295..1348
-    FN_KW@1295..1297 "fn"
-    WHITESPACE@1297..1298 " "
-    IDENT@1298..1301 "sum"
-    GENERIC_PARAMS@1301..1328
-      LT@1301..1302 "<"
-      GENERIC_PARAM@1302..1308
-        IDENT@1302..1303 "T"
-        COLON@1303..1304 ":"
-        WHITESPACE@1304..1305 " "
-        BOUND@1305..1308
-          PATH_TYPE@1305..1308
-            PATH@1305..1308
-              IDENT@1305..1308 "Add"
-      COMMA@1308..1309 ","
-      WHITESPACE@1309..1310 " "
-      GENERIC_PARAM@1310..1327
-        COMPTIME_KW@1310..1318 "comptime"
-        WHITESPACE@1318..1319 " "
-        IDENT@1319..1320 "N"
-        COLON@1320..1321 ":"
-        WHITESPACE@1321..1322 " "
-        PATH_TYPE@1322..1327
-          PATH@1322..1327
-            IDENT@1322..1327 "usize"
-      GT@1327..1328 ">"
-    PARAM_LIST@1328..1338
-      L_PAREN@1328..1329 "("
-      PARAM@1329..1337
-        IDENT_PAT@1329..1331
-          IDENT@1329..1331 "xs"
-        COLON@1331..1332 ":"
-        WHITESPACE@1332..1333 " "
-        ARRAY_TYPE@1333..1337
-          L_BRACK@1333..1334 "["
-          PATH_EXPR@1334..1335
-            IDENT@1334..1335 "N"
-          R_BRACK@1335..1336 "]"
-          PATH_TYPE@1336..1337
-            PATH@1336..1337
-              IDENT@1336..1337 "T"
-      R_PAREN@1337..1338 ")"
-    WHITESPACE@1338..1339 " "
-    RET_TYPE@1339..1340
-      PATH_TYPE@1339..1340
-        PATH@1339..1340
-          IDENT@1339..1340 "T"
-    WHITESPACE@1340..1341 " "
-    FN_BODY@1341..1348
-      EQ@1341..1342 "="
-      WHITESPACE@1342..1343 " "
-      INDEX_EXPR@1343..1348
-        PATH_EXPR@1343..1345
-          IDENT@1343..1345 "xs"
-        L_BRACK@1345..1346 "["
-        LITERAL@1346..1347
-          INT@1346..1347 "0"
-        R_BRACK@1347..1348 "]"
-  NEWLINE@1348..1349 "\n"
-  FN_DECL@1349..1391
-    VISIBILITY@1349..1352
-      PUB_KW@1349..1352 "pub"
-    WHITESPACE@1352..1353 " "
-    FN_KW@1353..1355 "fn"
-    WHITESPACE@1355..1356 " "
-    IDENT@1356..1360 "open"
-    PARAM_LIST@1360..1380
-      L_PAREN@1360..1361 "("
-      PARAM@1361..1367
-        IDENT_PAT@1361..1363
-          IDENT@1361..1363 "fs"
-        COLON@1363..1364 ":"
-        WHITESPACE@1364..1365 " "
-        PATH_TYPE@1365..1367
-          PATH@1365..1367
-            IDENT@1365..1367 "Fs"
-      COMMA@1367..1368 ","
-      WHITESPACE@1368..1369 " "
-      PARAM@1369..1379
-        IDENT_PAT@1369..1373
-          IDENT@1369..1373 "path"
-        COLON@1373..1374 ":"
-        WHITESPACE@1374..1375 " "
-        REF_TYPE@1375..1379
-          AMP@1375..1376 "&"
-          PATH_TYPE@1376..1379
-            PATH@1376..1379
-              IDENT@1376..1379 "str"
-      R_PAREN@1379..1380 ")"
-    WHITESPACE@1380..1381 " "
-    RET_TYPE@1381..1391
-      ERROR_UNION_TYPE@1381..1391
-        PATH_TYPE@1381..1388
-          PATH@1381..1388
-            IDENT@1381..1388 "DbError"
-        BANG@1388..1389 "!"
-        PATH_TYPE@1389..1391
-          PATH@1389..1391
-            IDENT@1389..1391 "Db"
-  NEWLINE@1391..1392 "\n"
-  NEWLINE@1392..1393 "\n"
-  TEST_DECL@1393..1461
-    TEST_KW@1393..1397 "test"
-    WHITESPACE@1397..1398 " "
-    STRING@1398..1419 "\"area of unit circle\""
-    WHITESPACE@1419..1420 " "
-    BLOCK@1420..1461
-      L_BRACE@1420..1421 "{"
-      NEWLINE@1421..1422 "\n"
-      WHITESPACE@1422..1426 "    "
-      EXPR_STMT@1426..1459
-        CALL_EXPR@1426..1459
-          PATH_EXPR@1426..1432
-            IDENT@1426..1432 "assert"
-          ARG_LIST@1432..1459
-            L_PAREN@1432..1433 "("
-            ARG@1433..1458
-              BIN_EXPR@1433..1458
-                CALL_EXPR@1433..1451
-                  PATH_EXPR@1433..1437
-                    IDENT@1433..1437 "area"
-                  ARG_LIST@1437..1451
-                    L_PAREN@1437..1438 "("
-                    ARG@1438..1450
-                      PREFIX_EXPR@1438..1450
-                        AMP@1438..1439 "&"
-                        CALL_EXPR@1439..1450
-                          PATH_EXPR@1439..1445
-                            IDENT@1439..1445 "Circle"
-                          ARG_LIST@1445..1450
-                            L_PAREN@1445..1446 "("
-                            ARG@1446..1449
-                              LITERAL@1446..1449
-                                FLOAT@1446..1449 "1.0"
-                            R_PAREN@1449..1450 ")"
-                    R_PAREN@1450..1451 ")"
-                WHITESPACE@1451..1452 " "
-                GT@1452..1453 ">"
-                WHITESPACE@1453..1454 " "
-                LITERAL@1454..1458
-                  FLOAT@1454..1458 "3.14"
-            R_PAREN@1458..1459 ")"
-      NEWLINE@1459..1460 "\n"
-      R_BRACE@1460..1461 "}"
-  NEWLINE@1461..1462 "\n"
-  TEST_DECL@1462..1544
-    TEST_KW@1462..1466 "test"
-    WHITESPACE@1466..1467 " "
-    STRING@1467..1487 "\"sort is idempotent\""
-    WHITESPACE@1487..1488 " "
-    FOR_KW@1488..1491 "for"
-    WHITESPACE@1491..1492 " "
-    PARAM_LIST@1492..1519
-      L_PAREN@1492..1493 "("
-      PARAM@1493..1506
-        IDENT_PAT@1493..1495
-          IDENT@1493..1495 "xs"
-        COLON@1495..1496 ":"
-        WHITESPACE@1496..1497 " "
-        PATH_TYPE@1497..1506
-          PATH@1497..1501
-            IDENT@1497..1501 "List"
-          GENERIC_ARGS@1501..1506
-            LT@1501..1502 "<"
-            PATH_TYPE@1502..1505
-              PATH@1502..1505
-                IDENT@1502..1505 "i32"
-            GT@1505..1506 ">"
-      COMMA@1506..1507 ","
-      WHITESPACE@1507..1508 " "
-      PARAM@1508..1518
-        IDENT_PAT@1508..1509
-          IDENT@1508..1509 "n"
-        COLON@1509..1510 ":"
-        WHITESPACE@1510..1511 " "
-        PATH_TYPE@1511..1518
-          PATH@1511..1518
-            IDENT@1511..1518 "Percent"
-      R_PAREN@1518..1519 ")"
-    WHITESPACE@1519..1520 " "
-    BLOCK@1520..1544
-      L_BRACE@1520..1521 "{"
-      NEWLINE@1521..1522 "\n"
-      WHITESPACE@1522..1526 "    "
-      EXPR_STMT@1526..1542
-        CALL_EXPR@1526..1542
-          PATH_EXPR@1526..1534
-            IDENT@1526..1534 "assertEq"
-          ARG_LIST@1534..1542
-            L_PAREN@1534..1535 "("
-            ARG@1535..1537
-              PATH_EXPR@1535..1537
-                IDENT@1535..1537 "xs"
-            COMMA@1537..1538 ","
-            WHITESPACE@1538..1539 " "
-            ARG@1539..1541
-              PATH_EXPR@1539..1541
-                IDENT@1539..1541 "xs"
-            R_PAREN@1541..1542 ")"
-      NEWLINE@1542..1543 "\n"
-      R_BRACE@1543..1544 "}"
-  NEWLINE@1544..1545 "\n"
-  TEST_DECL@1545..1588
-    TEST_KW@1545..1549 "test"
-    WHITESPACE@1549..1550 " "
-    STRING@1550..1560 "\"election\""
-    WHITESPACE@1560..1561 " "
-    IDENT@1561..1574 "deterministic"
-    WHITESPACE@1574..1575 " "
-    BLOCK@1575..1588
-      L_BRACE@1575..1576 "{"
-      NEWLINE@1576..1577 "\n"
-      WHITESPACE@1577..1581 "    "
-      EXPR_STMT@1581..1586
-        CALL_EXPR@1581..1586
-          PATH_EXPR@1581..1584
-            IDENT@1581..1584 "run"
-          ARG_LIST@1584..1586
-            L_PAREN@1584..1585 "("
-            R_PAREN@1585..1586 ")"
-      NEWLINE@1586..1587 "\n"
-      R_BRACE@1587..1588 "}"
-  NEWLINE@1588..1589 "\n"
+    RET_TYPE@1270..1276
+      PATH_TYPE@1270..1276
+        PATH@1270..1276
+          IDENT@1270..1276 "String"
+    WHITESPACE@1276..1277 " "
+    FN_BODY@1277..1301
+      EQ@1277..1278 "="
+      WHITESPACE@1278..1279 " "
+      TEMPLATE@1279..1301
+        TEMPLATE_START@1279..1282 "\"${"
+        INTERPOLATION@1282..1290
+          PATH_EXPR@1282..1290
+            IDENT@1282..1290 "greeting"
+        TEMPLATE_MID@1290..1295 "}, ${"
+        INTERPOLATION@1295..1299
+          PATH_EXPR@1295..1299
+            IDENT@1295..1299 "name"
+        TEMPLATE_END@1299..1301 "}\""
+  NEWLINE@1301..1302 "\n"
+  FN_DECL@1302..1355
+    FN_KW@1302..1304 "fn"
+    WHITESPACE@1304..1305 " "
+    IDENT@1305..1308 "sum"
+    GENERIC_PARAMS@1308..1335
+      LT@1308..1309 "<"
+      GENERIC_PARAM@1309..1315
+        IDENT@1309..1310 "T"
+        COLON@1310..1311 ":"
+        WHITESPACE@1311..1312 " "
+        BOUND@1312..1315
+          PATH_TYPE@1312..1315
+            PATH@1312..1315
+              IDENT@1312..1315 "Add"
+      COMMA@1315..1316 ","
+      WHITESPACE@1316..1317 " "
+      GENERIC_PARAM@1317..1334
+        COMPTIME_KW@1317..1325 "comptime"
+        WHITESPACE@1325..1326 " "
+        IDENT@1326..1327 "N"
+        COLON@1327..1328 ":"
+        WHITESPACE@1328..1329 " "
+        PATH_TYPE@1329..1334
+          PATH@1329..1334
+            IDENT@1329..1334 "usize"
+      GT@1334..1335 ">"
+    PARAM_LIST@1335..1345
+      L_PAREN@1335..1336 "("
+      PARAM@1336..1344
+        IDENT_PAT@1336..1338
+          IDENT@1336..1338 "xs"
+        COLON@1338..1339 ":"
+        WHITESPACE@1339..1340 " "
+        ARRAY_TYPE@1340..1344
+          L_BRACK@1340..1341 "["
+          PATH_EXPR@1341..1342
+            IDENT@1341..1342 "N"
+          R_BRACK@1342..1343 "]"
+          PATH_TYPE@1343..1344
+            PATH@1343..1344
+              IDENT@1343..1344 "T"
+      R_PAREN@1344..1345 ")"
+    WHITESPACE@1345..1346 " "
+    RET_TYPE@1346..1347
+      PATH_TYPE@1346..1347
+        PATH@1346..1347
+          IDENT@1346..1347 "T"
+    WHITESPACE@1347..1348 " "
+    FN_BODY@1348..1355
+      EQ@1348..1349 "="
+      WHITESPACE@1349..1350 " "
+      INDEX_EXPR@1350..1355
+        PATH_EXPR@1350..1352
+          IDENT@1350..1352 "xs"
+        L_BRACK@1352..1353 "["
+        LITERAL@1353..1354
+          INT@1353..1354 "0"
+        R_BRACK@1354..1355 "]"
+  NEWLINE@1355..1356 "\n"
+  FN_DECL@1356..1398
+    VISIBILITY@1356..1359
+      PUB_KW@1356..1359 "pub"
+    WHITESPACE@1359..1360 " "
+    FN_KW@1360..1362 "fn"
+    WHITESPACE@1362..1363 " "
+    IDENT@1363..1367 "open"
+    PARAM_LIST@1367..1387
+      L_PAREN@1367..1368 "("
+      PARAM@1368..1374
+        IDENT_PAT@1368..1370
+          IDENT@1368..1370 "fs"
+        COLON@1370..1371 ":"
+        WHITESPACE@1371..1372 " "
+        PATH_TYPE@1372..1374
+          PATH@1372..1374
+            IDENT@1372..1374 "Fs"
+      COMMA@1374..1375 ","
+      WHITESPACE@1375..1376 " "
+      PARAM@1376..1386
+        IDENT_PAT@1376..1380
+          IDENT@1376..1380 "path"
+        COLON@1380..1381 ":"
+        WHITESPACE@1381..1382 " "
+        REF_TYPE@1382..1386
+          AMP@1382..1383 "&"
+          PATH_TYPE@1383..1386
+            PATH@1383..1386
+              IDENT@1383..1386 "str"
+      R_PAREN@1386..1387 ")"
+    WHITESPACE@1387..1388 " "
+    RET_TYPE@1388..1398
+      ERROR_UNION_TYPE@1388..1398
+        PATH_TYPE@1388..1395
+          PATH@1388..1395
+            IDENT@1388..1395 "DbError"
+        BANG@1395..1396 "!"
+        PATH_TYPE@1396..1398
+          PATH@1396..1398
+            IDENT@1396..1398 "Db"
+  NEWLINE@1398..1399 "\n"
+  NEWLINE@1399..1400 "\n"
+  TEST_DECL@1400..1468
+    TEST_KW@1400..1404 "test"
+    WHITESPACE@1404..1405 " "
+    STRING@1405..1426 "\"area of unit circle\""
+    WHITESPACE@1426..1427 " "
+    BLOCK@1427..1468
+      L_BRACE@1427..1428 "{"
+      NEWLINE@1428..1429 "\n"
+      WHITESPACE@1429..1433 "    "
+      EXPR_STMT@1433..1466
+        CALL_EXPR@1433..1466
+          PATH_EXPR@1433..1439
+            IDENT@1433..1439 "assert"
+          ARG_LIST@1439..1466
+            L_PAREN@1439..1440 "("
+            ARG@1440..1465
+              BIN_EXPR@1440..1465
+                CALL_EXPR@1440..1458
+                  PATH_EXPR@1440..1444
+                    IDENT@1440..1444 "area"
+                  ARG_LIST@1444..1458
+                    L_PAREN@1444..1445 "("
+                    ARG@1445..1457
+                      PREFIX_EXPR@1445..1457
+                        AMP@1445..1446 "&"
+                        CALL_EXPR@1446..1457
+                          PATH_EXPR@1446..1452
+                            IDENT@1446..1452 "Circle"
+                          ARG_LIST@1452..1457
+                            L_PAREN@1452..1453 "("
+                            ARG@1453..1456
+                              LITERAL@1453..1456
+                                FLOAT@1453..1456 "1.0"
+                            R_PAREN@1456..1457 ")"
+                    R_PAREN@1457..1458 ")"
+                WHITESPACE@1458..1459 " "
+                GT@1459..1460 ">"
+                WHITESPACE@1460..1461 " "
+                LITERAL@1461..1465
+                  FLOAT@1461..1465 "3.14"
+            R_PAREN@1465..1466 ")"
+      NEWLINE@1466..1467 "\n"
+      R_BRACE@1467..1468 "}"
+  NEWLINE@1468..1469 "\n"
+  TEST_DECL@1469..1551
+    TEST_KW@1469..1473 "test"
+    WHITESPACE@1473..1474 " "
+    STRING@1474..1494 "\"sort is idempotent\""
+    WHITESPACE@1494..1495 " "
+    FOR_KW@1495..1498 "for"
+    WHITESPACE@1498..1499 " "
+    PARAM_LIST@1499..1526
+      L_PAREN@1499..1500 "("
+      PARAM@1500..1513
+        IDENT_PAT@1500..1502
+          IDENT@1500..1502 "xs"
+        COLON@1502..1503 ":"
+        WHITESPACE@1503..1504 " "
+        PATH_TYPE@1504..1513
+          PATH@1504..1508
+            IDENT@1504..1508 "List"
+          GENERIC_ARGS@1508..1513
+            LT@1508..1509 "<"
+            PATH_TYPE@1509..1512
+              PATH@1509..1512
+                IDENT@1509..1512 "i32"
+            GT@1512..1513 ">"
+      COMMA@1513..1514 ","
+      WHITESPACE@1514..1515 " "
+      PARAM@1515..1525
+        IDENT_PAT@1515..1516
+          IDENT@1515..1516 "n"
+        COLON@1516..1517 ":"
+        WHITESPACE@1517..1518 " "
+        PATH_TYPE@1518..1525
+          PATH@1518..1525
+            IDENT@1518..1525 "Percent"
+      R_PAREN@1525..1526 ")"
+    WHITESPACE@1526..1527 " "
+    BLOCK@1527..1551
+      L_BRACE@1527..1528 "{"
+      NEWLINE@1528..1529 "\n"
+      WHITESPACE@1529..1533 "    "
+      EXPR_STMT@1533..1549
+        CALL_EXPR@1533..1549
+          PATH_EXPR@1533..1541
+            IDENT@1533..1541 "assertEq"
+          ARG_LIST@1541..1549
+            L_PAREN@1541..1542 "("
+            ARG@1542..1544
+              PATH_EXPR@1542..1544
+                IDENT@1542..1544 "xs"
+            COMMA@1544..1545 ","
+            WHITESPACE@1545..1546 " "
+            ARG@1546..1548
+              PATH_EXPR@1546..1548
+                IDENT@1546..1548 "xs"
+            R_PAREN@1548..1549 ")"
+      NEWLINE@1549..1550 "\n"
+      R_BRACE@1550..1551 "}"
+  NEWLINE@1551..1552 "\n"
+  TEST_DECL@1552..1595
+    TEST_KW@1552..1556 "test"
+    WHITESPACE@1556..1557 " "
+    STRING@1557..1567 "\"election\""
+    WHITESPACE@1567..1568 " "
+    IDENT@1568..1581 "deterministic"
+    WHITESPACE@1581..1582 " "
+    BLOCK@1582..1595
+      L_BRACE@1582..1583 "{"
+      NEWLINE@1583..1584 "\n"
+      WHITESPACE@1584..1588 "    "
+      EXPR_STMT@1588..1593
+        CALL_EXPR@1588..1593
+          PATH_EXPR@1588..1591
+            IDENT@1588..1591 "run"
+          ARG_LIST@1591..1593
+            L_PAREN@1591..1592 "("
+            R_PAREN@1592..1593 ")"
+      NEWLINE@1593..1594 "\n"
+      R_BRACE@1594..1595 "}"
+  NEWLINE@1595..1596 "\n"

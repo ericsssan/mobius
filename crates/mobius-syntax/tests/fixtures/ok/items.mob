@@ -10,7 +10,7 @@ pub error LoadError {
 
 struct User {
     name: String
-    email: String?
+    email: Option<String>
     pub age: i32 = 0
 }
 
@@ -30,7 +30,7 @@ impl Display for User {
 }
 
 impl User {
-    pub fn new(name: String) User = User { name, email: null }
+    pub fn new(name: String) User = User { name, email: None }
     pub fn greet(self) String = "Hi ${self.name}"
     pub fn rename(self: &mut Self, n: String) { self.name = n }
     pub fn intoName(self: Self) String = self.name
