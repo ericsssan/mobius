@@ -1050,3 +1050,213 @@ fn match_qualified_case_wrong_enum() {
     );
     assert_eq!(codes(&src), ["E0501"]);
 }
+
+// Optionals (§9).
+
+const COLOR: &str = "enum Color { Red, Green, Blue }\n";
+
+fn messages(src: &str) -> Vec<String> {
+    check_source(src)
+        .diagnostics
+        .iter()
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+#[test]
+fn optional_accepts_value_and_null() {
+    let src = "fn f() {\n    let a: i32? = 1\n    let b: i32? = null\n    let c: String? = null\n    var d: i64? = null\n    d = 5\n    d = null\n}\nfn g(x: i32?) i32? = x\nfn h() i32? = 3\nfn k() i32? = null\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn optional_does_not_fit_plain_type() {
+    let src = "fn f(x: i32?) {\n    let y: i32 = x\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(
+        messages(src),
+        ["mismatched types: expected i32, found i32?"]
+    );
+    assert_eq!(codes("fn f(x: i32?) i32 = x\n"), ["E0401"]);
+    assert_eq!(codes("fn f() i32 = null\n"), ["E0401"]);
+    assert_eq!(
+        codes("fn f(x: i32?) {\n    let y: i64? = x\n}\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn optional_wrong_inner_type() {
+    assert_eq!(codes("fn f() {\n    let a: i32? = true\n}\n"), ["E0401"]);
+}
+
+#[test]
+fn coalesce_unwraps_to_inner_type() {
+    let src = "fn f(x: i32?) i32 = x ?? 0\nfn g(x: String?, d: String) String = x ?? d\nfn h(x: i32?) i32 {\n    let v = x ?? return 0\n    v\n}\nfn k(a: i32?, b: i32?) i32? = a ?? b\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    // The result is `T`, not `T?`.
+    assert_eq!(codes("fn f(x: i32?) bool = x ?? 0\n"), ["E0401"]);
+}
+
+#[test]
+fn coalesce_default_must_match() {
+    let src = "fn f(x: i32?) i32 = x ?? true\n";
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(
+        messages(src),
+        ["mismatched types: expected i32, found bool"]
+    );
+}
+
+#[test]
+fn coalesce_needs_optional_left() {
+    let src = "fn f(x: i32) i32 = x ?? 0\n";
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(
+        messages(src),
+        ["mismatched types: `??` needs an optional on the left, found i32"]
+    );
+}
+
+#[test]
+fn optional_field_access_is_optional() {
+    let src = "struct User { name: String, email: String? }\nfn f(u: User?) String? = u?.name\nfn g(u: User?) String? = u?.email\nfn h(u: User?) String = u?.name ?? \"anon\".toString()\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src = "struct User { name: String }\nfn f(u: User?) String = u?.name\n";
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(
+        messages(src),
+        ["mismatched types: expected String, found String?"]
+    );
+    let src = "struct User { name: String }\nfn f(u: User?) String? = u?.nmae\n";
+    assert_eq!(codes(src), ["E0308"]);
+}
+
+#[test]
+fn unwrap_gives_inner_type() {
+    assert_eq!(codes("fn f(x: i32?) i32 = x!\n"), Vec::<&str>::new());
+    assert_eq!(codes("fn f(x: i32?) bool = x!\n"), ["E0401"]);
+}
+
+#[test]
+fn null_comparison() {
+    let src = "fn f(x: i32?) bool = x == null || x != 3\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_optional_exhaustive() {
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        null => 0\n        v => 1\n    }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src = format!(
+        "{COLOR}fn f(c: Color?) i32 {{\n    match c {{\n        Red => 0\n        Green | Blue => 1\n        null => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        _ => 0\n    }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_optional_missing_null() {
+    let src = format!(
+        "{COLOR}fn f(c: Color?) i32 {{\n    match c {{\n        Red => 0\n        Green => 1\n        Blue => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+    assert_eq!(
+        messages(&src),
+        ["match on `Color?` is not exhaustive: missing `null`"]
+    );
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{COLOR}fn f(c: Color?) i32 {{\n    match c {{\n        Red => 0\n        Green => 1\n        Blue => 2\n        null => todo()\n    }}\n}}\n"
+        )
+    );
+    assert!(codes(&fixed(&src)).is_empty());
+}
+
+#[test]
+fn match_optional_missing_present() {
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        null => 0\n        1 => 1\n    }\n}\n";
+    assert_eq!(codes(src), ["E0501"]);
+    assert_eq!(
+        messages(src),
+        ["match on `i32?` is not exhaustive: missing a present value"]
+    );
+    assert!(codes(&fixed(src)).is_empty());
+    let src = format!(
+        "{COLOR}fn f(c: Color?) i32 {{\n    match c {{\n        null => 0\n        Red => 1\n    }}\n}}\n"
+    );
+    assert_eq!(
+        messages(&src),
+        ["match on `Color?` is not exhaustive: missing `Green`, `Blue`"]
+    );
+    assert!(codes(&fixed(&src)).is_empty());
+}
+
+#[test]
+fn match_optional_unreachable() {
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        _ => 0\n        null => 1\n    }\n}\n";
+    assert_eq!(codes(src), ["W0502"]);
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        v => 0\n        3 => 1\n        null => 2\n    }\n}\n";
+    assert_eq!(codes(src), ["W0502"]);
+    let src = format!(
+        "{COLOR}fn f(c: Color?) i32 {{\n    match c {{\n        null => 0\n        Red | Green | Blue => 1\n        _ => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["W0502"]);
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        null => 0\n        null => 1\n        _ => 2\n    }\n}\n";
+    assert_eq!(codes(src), ["W0502"]);
+}
+
+#[test]
+fn match_optional_payload_in_enum() {
+    let src = format!(
+        "{COLOR}enum Slot {{ Has(c: Color?), Empty }}\nfn f(s: Slot) i32 {{\n    match s {{\n        Has(null) => 0\n        Has(Red) => 1\n        Empty => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+    assert_eq!(
+        messages(&src),
+        ["match on enum `Slot` is not exhaustive: missing `Has`"]
+    );
+    let src = format!(
+        "{COLOR}enum Slot {{ Has(c: Color?), Empty }}\nfn f(s: Slot) i32 {{\n    match s {{\n        Has(null) => 0\n        Has(c) => 1\n        Empty => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_optional_binding_is_present_value() {
+    // A plain binding binds the present value, so it does not cover `null`.
+    let src =
+        "fn f(x: i32?) bool {\n    match x {\n        null => false\n        v => v\n    }\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        v => v\n    }\n}\n";
+    assert_eq!(
+        messages(src),
+        ["match on `i32?` is not exhaustive: missing `null`"]
+    );
+    let src = "enum Boxed { Val(n: i32), Nothing }\nfn f(b: Boxed?) i32 {\n    match b {\n        Val(n) => n\n        Nothing => 0\n        null => 1\n    }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn null_pattern_on_enum_rejected() {
+    let src = format!(
+        "{COLOR}fn f(c: Color) i32 {{\n    match c {{\n        null => 0\n        _ => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_optional_missing_both() {
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        1 => 0\n    }\n}\n";
+    assert_eq!(
+        messages(src),
+        ["match on `i32?` is not exhaustive: missing `null`, a present value"]
+    );
+    assert_eq!(
+        fixed(src),
+        "fn f(x: i32?) i32 {\n    match x {\n        1 => 0\n        null => todo()\n        _ => todo()\n    }\n}\n"
+    );
+    assert!(codes(&fixed(src)).is_empty());
+}
