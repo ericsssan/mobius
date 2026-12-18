@@ -127,7 +127,7 @@ const_decl  = "const" ident [ ":" type ] "=" expr                // evaluated at
 type_alias  = "type" ident [ generics ] "=" type [ "in" expr ]      // `in range`: refined type (§4.10) [M3]
 test_decl   = "test" string_lit [ "for" "(" params ")" ] [ "deterministic" ] block   // §17; `deterministic` is contextual
 
-generics    = "<" gparam { "," gparam } ">"                     // [M2]
+generics    = "<" gparam { "," gparam } ">"                     // [M1 on enums; M2 elsewhere]
 gparam      = ident [ ":" bound ] | "comptime" ident ":" type
 bound       = path [ generic_args ] { "+" path [ generic_args ] }
 
@@ -354,7 +354,7 @@ let s = Shape.Circle(r: 1.0)     // or Circle(1.0) when the expected type is Sha
 ```
 Cases are referenced as `Shape.Circle` or, when the expected type is known (patterns, arguments, `let s: Shape = ...`), unqualified `Circle`. Enums are tagged unions; payload fields are named and may be passed positionally.
 
-Enums may take type parameters [M1; generic structs and functions are M2]: `enum Pair<A, B> { Both(a: A, b: B), Neither }`. Each use names its arguments (`Pair<i64, bool>`); payload fields of a case take the substituted types, and `match` checks exhaustiveness over them like any enum. A constructed case gets its arguments from the expected type (a `let` type, a parameter, a return type) or, failing that, from its payload (`Some(1)` is an `Option<i64>`). A case with no payload and no expected type, as in `let x = None`, is E0401: write the type on the binding.
+Enums may take type parameters [M1; generic structs and functions are M2]: `enum Pair<A, B> { Both(a: A, b: B), Neither }`. Each use names its arguments (`Pair<i64, bool>`); payload fields of a case take the substituted types, and `match` checks exhaustiveness over them like any enum. A constructed case gets its arguments from the expected type (a `let` type, a parameter, a return type) or, failing that, from its payload (`Some(1)` is an `Option<i64>`). A case whose type arguments neither fixes is E0401: `let x = None` with no expected type, `1 + None`, `[None, None]`, or `One(1)` for `enum P<A, B> { Both(a: A, b: B), One(a: A) }`. A use with the wrong number of type arguments (`Option<i64, bool>`) is E0309, and a type that needs too many instances (a case that grows its own type arguments) is E0311. A case pattern matched against a value that is not that enum, such as `Some(None)` on an `Option<i64>`, is E0501.
 
 ### 4.7 Type aliases
 `type UserId = u64` is a transparent alias. For a distinct type use a one-field struct or a refined type (§4.10).
@@ -640,7 +640,7 @@ pub enum Option<T> { Some(value: T), None }
 Every other type always holds a value. There is no special syntax for absence: `T?`, `??` and `?.` do not exist (E0014, whose fix rewrites `T?` to `Option<T>`), and `null` is an unknown name (E0308).
 - Handle an `Option` with `match`, `if let` or `while let`, like any enum. A `match` must cover both `Some(..)` and `None` (or use `_`); a missing case is E0501 and the fix inserts its arm. Patterns nest: `Some(None)` matches an `Option<Option<T>>` that holds an empty inner option.
 - `Option<T>` is a generic enum (§4.6): `Some(1)` is an `Option<i64>`; `None` takes its type from where it goes (`let x: Option<i64> = None`, a parameter, a return type), and `let x = None` alone is E0401.
-- Matching a borrow (`match &opt`, or an `&Option<T>` scrutinee) binds borrows (`&T`), never moving out (§5.2). The checker enforces this with borrow checking (slice 10).
+- Matching a borrow (`match &opt`, or an `&Option<T>` scrutinee) binds borrows (`&T`), never moving out (§5.2). The checker enforces this with borrow checking.
 ```
 fn label(u: &User) String = match &u.email {
     Some(e) => "user ${e}",            // e: &String
@@ -971,6 +971,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0308 | unknown name or type name (§3) | the closest name in scope |
 | E0309 | wrong number of arguments (§3) | |
 | E0310 | argument or struct field given more than once (§3, §4.5) | |
+| E0311 | generic enum type nests too deep or needs too many instances (§4.6) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0404 | struct literal missing a field without a default (§4.5) | add the field or a `...old` spread |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
