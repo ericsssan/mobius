@@ -90,7 +90,7 @@ fn names_resolve_in_other_constructs() {
     let src = r#"import std.io
 struct User { name: String }
 fn f(xs: i32) {
-    let g = x => x
+    let g = (x: i32) => x
     for i in xs { log(i) }
     match xs { n => n }
     io.print("a")
@@ -1769,12 +1769,14 @@ fn defer_rules_stop_at_lambdas() {
     // the outer defer (E0810), and its `errdefer` is not checked against
     // the outer function's return type (E0808).
     assert!(
-        with_load("fn f() {\n    defer {\n        let g = x => {\n            defer eprint(\"x\")\n        }\n    }\n}\n")
+        with_load("fn f() {\n    defer {\n        let g = (x: i32) => {\n            defer eprint(\"x\")\n        }\n    }\n}\n")
             .is_empty()
     );
     assert!(
-        with_load("fn f() {\n    let g = x => {\n        errdefer eprint(\"x\")\n    }\n}\n")
-            .is_empty()
+        with_load(
+            "fn f() {\n    let g = (x: i32) => {\n        errdefer eprint(\"x\")\n    }\n}\n"
+        )
+        .is_empty()
     );
 }
 
@@ -2026,4 +2028,64 @@ fn errdefer_in_a_lambda_follows_the_lambda() {
         ),
         ["E0401"]
     );
+}
+
+#[test]
+fn untyped_lambda_needs_a_type() {
+    let f = |body: &str| {
+        with_load(&format!(
+            "struct S {{ f: fn(i32) bool }}\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    assert_eq!(f("let f = x => x + 1\n    let y: i32 = f(true)"), ["E0401"]);
+    assert_eq!(f("let f = x => x + 1\n    let a: String = f(1)"), ["E0401"]);
+    assert_eq!(f("let f = x => x\n    let s = S { f: f }"), ["E0401"]);
+    assert_eq!(f("let f = () => try load(1)"), ["E0401"]);
+    assert_eq!(
+        with_load("fn g() fn(i32) bool {\n    let f = x => x\n    f\n}\n"),
+        ["E0401"]
+    );
+    // Typed parameters: the result comes from the body.
+    assert_eq!(
+        f("let f = (x: i32) => x + 1\n    let a: String = f(1)"),
+        ["E0401"]
+    );
+    // A lambda passed straight to a method stays untyped for now, and its
+    // type does not flow anywhere.
+    assert!(f("let xs = 1\n    let v = xs.filter(x => x > 0)").is_empty());
+    // The fix annotates each untyped parameter.
+    let src = "fn main() {\n    let f = (a, b: i32) => b\n    let g = x => x\n}\n";
+    let r = check_source(src);
+    assert_eq!(r.diagnostics.len(), 2);
+    assert_eq!(
+        apply_fix(src, &r.diagnostics[0].fixes[0]),
+        "fn main() {\n    let f = (a: Type, b: i32) => b\n    let g = x => x\n}\n"
+    );
+    assert_eq!(
+        apply_fix(src, &r.diagnostics[1].fixes[0]),
+        "fn main() {\n    let f = (a, b: i32) => b\n    let g = (x: Type) => x\n}\n"
+    );
+}
+
+#[test]
+fn default_cannot_return_or_try() {
+    assert_eq!(
+        with_load("fn f(n: i32 = return 1) LoadError!i32 = n\n"),
+        ["E0809"]
+    );
+    assert_eq!(
+        with_load("fn f(n: i32 = try load(1)) LoadError!i32 = n\n"),
+        ["E0809"]
+    );
+}
+
+#[test]
+fn function_value_call_notes_dropped_defaults() {
+    let r = check_source(
+        "fn greet(n: i64, g: i64 = 1) i64 = n\nfn main() {\n    let h = greet\n    let x = h(1)\n}\n",
+    );
+    assert_eq!(r.diagnostics.len(), 1);
+    assert_eq!(r.diagnostics[0].code, "E0309");
+    assert!(r.diagnostics[0].message.starts_with("`h` takes"));
+    assert!(r.diagnostics[0].notes[0].contains("defaults"));
 }

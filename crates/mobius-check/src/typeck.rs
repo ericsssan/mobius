@@ -569,6 +569,9 @@ struct Checker {
     /// Nesting of lambda bodies being checked, so messages about `try`,
     /// `return` and `errdefer` can say "lambda" instead of "function".
     lambdas: usize,
+    /// The lambda being checked has no expected type, so its return type
+    /// is inferred from the body and `try` cannot know its error set.
+    infer_ret: bool,
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
@@ -599,6 +602,7 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         fn_tys: Vec::new(),
         fn_ty_ids: HashMap::new(),
         lambdas: 0,
+        infer_ret: false,
     };
     c.collect(root);
     c.type_names(root);
@@ -1666,6 +1670,7 @@ impl Checker {
         if let Some(list) = child(f, K::PARAM_LIST) {
             for (p, &ty) in list.children().zip(sig.params.iter()) {
                 if let Some(d) = p.children().find(|c| is_expr(c.kind())) {
+                    self.leaves_default(&d);
                     self.scopes.push(HashMap::new());
                     let t = self.expr_as(&d, ty);
                     self.expect(ty, t, &d);
@@ -1875,6 +1880,32 @@ impl Checker {
         self.scopes.pop();
     }
 
+    /// E0809 for `return` or `try` in a default argument: it runs at the
+    /// call site, where neither can leave anything (§3). Lambdas are skipped.
+    fn leaves_default(&mut self, n: &SyntaxNode) {
+        for c in std::iter::once(n.clone()).chain(n.descendants().skip(1)) {
+            if c.ancestors()
+                .take_while(|a| a != n)
+                .any(|a| a.kind() == K::LAMBDA)
+                || c.kind() == K::LAMBDA
+            {
+                continue;
+            }
+            let what = match c.kind() {
+                K::LAMBDA => continue,
+                K::RETURN_EXPR => Some(("return", span(&c))),
+                K::PREFIX_EXPR => first_token(&c, K::TRY_KW).map(|t| ("try", tspan(&t))),
+                _ => None,
+            };
+            if let Some((what, at)) = what {
+                self.diags.push(
+                    Diagnostic::error("E0809", format!("`{what}` in a default argument"), at)
+                        .with_note("a default is evaluated at the call site, so it must not return or propagate an error (spec §3)"),
+                );
+            }
+        }
+    }
+
     /// "a lambda" or "function `name`": the function whose return type
     /// `self.ret` is, for messages about `try`, `return` and `errdefer`.
     fn fn_label(&self, n: &SyntaxNode) -> String {
@@ -1982,8 +2013,49 @@ impl Checker {
             }
             params.push(as_param.unwrap_or(ty));
         }
+        // A lambda passed straight to a method is left untyped until methods
+        // are typed (§3); elsewhere every parameter needs a type.
+        let method_arg = expected.is_none()
+            && e.parent().is_some_and(|a| a.kind() == K::ARG)
+            && e.ancestors()
+                .nth(3)
+                .filter(|c| c.kind() == K::CALL_EXPR)
+                .and_then(|c| c.children().find(|x| is_expr(x.kind())))
+                .is_some_and(|callee| callee.kind() == K::FIELD_EXPR);
+        let bare: Vec<&SyntaxNode> = lparams
+            .iter()
+            .filter(|lp| !lp.children().any(|c| is_type(c.kind())))
+            .collect();
+        if expected.is_none() && !method_arg && !bare.is_empty() {
+            let edits = if child(e, K::PARAM_LIST).is_none() {
+                let lp = bare[0];
+                vec![Edit {
+                    span: span(lp),
+                    replacement: format!("({}: Type)", lp.text().to_string().trim()),
+                }]
+            } else {
+                bare.iter()
+                    .map(|lp| {
+                        let end = span(lp).end;
+                        Edit {
+                            span: end..end,
+                            replacement: ": Type".into(),
+                        }
+                    })
+                    .collect()
+            };
+            self.diags.push(
+                Diagnostic::error(
+                    "E0401",
+                    "cannot infer the lambda parameter type; annotate it or give the binding a fn type",
+                    span(bare[0]),
+                )
+                .with_fix("annotate the parameters", Applicability::HasPlaceholders, edits),
+            );
+        }
         let ret_want = expected.as_ref().map_or(Ty::Unknown, |x| x.ret);
         let saved = std::mem::replace(&mut self.ret, ret_want);
+        let saved_infer = std::mem::replace(&mut self.infer_ret, expected.is_none() && !method_arg);
         self.lambdas += 1;
         let body = e.children().filter(|c| is_expr(c.kind())).last();
         let found = match &body {
@@ -2002,12 +2074,16 @@ impl Checker {
         };
         self.lambdas -= 1;
         self.ret = saved;
+        self.infer_ret = saved_infer;
         self.scopes.pop();
         let ret = match ret_want {
             Ty::Unknown => found.defaulted(),
             r => r,
         };
         let params = params.into_iter().map(Ty::defaulted).collect();
+        if method_arg {
+            return Ty::Unknown;
+        }
         if reported {
             return want;
         }
@@ -2592,6 +2668,16 @@ impl Checker {
     fn try_expr(&mut self, e: &SyntaxNode, t: Ty) -> Ty {
         let kw = first_token(e, K::TRY_KW).map_or_else(|| span(e), |t| tspan(&t));
         let ret = self.ret;
+        if self.lambdas > 0 && self.infer_ret && ret == Ty::Unknown {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0401",
+                    "cannot infer the lambda's error type for `try`; give the binding a fn type",
+                    kw.clone(),
+                )
+                .with_note("`try` returns from the lambda, so its return type `E!T` must be known (spec §3)"),
+            );
+        }
         match ret {
             Ty::Union(_) | Ty::Unknown => {}
             other => {
@@ -4447,6 +4533,7 @@ impl Checker {
             });
         // A function value (§3): its type has no parameter names or
         // defaults, so every argument is positional and required.
+        let is_value = sig.is_none() && matches!(callee_ty, Ty::Func(_));
         if sig.is_none() {
             match callee_ty {
                 Ty::Func(f) => {
@@ -4521,7 +4608,17 @@ impl Checker {
         let fname = name.unwrap_or_else(|| {
             callee
                 .as_ref()
-                .map_or_else(String::new, |c| c.text().to_string().trim().to_string())
+                .filter(|c| matches!(c.kind(), K::PATH_EXPR | K::FIELD_EXPR))
+                .and_then(|c| {
+                    c.descendants_with_tokens()
+                        .filter_map(|x| x.into_token())
+                        .filter(|t| t.kind() == K::IDENT)
+                        .last()
+                })
+                .map_or_else(
+                    || "the function value".to_string(),
+                    |t| t.text().to_string(),
+                )
         });
         // Match arguments to parameters (§3): positional ones in order, then
         // named ones by parameter name.
@@ -4594,12 +4691,17 @@ impl Checker {
         } else {
             format!("{required} to {}", plural(params.len()))
         };
+        let value_note = "a function used as a value drops its parameter names and defaults: pass every argument, in order (spec §3)";
         if positional > params.len() {
-            self.diags.push(Diagnostic::error(
+            let mut d = Diagnostic::error(
                 "E0309",
                 format!("`{fname}` takes {n}, found {}", args.len()),
                 list_span,
-            ));
+            );
+            if is_value {
+                d = d.with_note(value_note);
+            }
+            self.diags.push(d);
         } else if !bad_name {
             let missing: Vec<String> = (0..params.len())
                 .filter(|&i| filled[i].is_none() && !defaults[i])
@@ -4619,7 +4721,11 @@ impl Checker {
                         missing.join(", ")
                     )
                 };
-                self.diags.push(Diagnostic::error("E0309", msg, list_span));
+                let mut d = Diagnostic::error("E0309", msg, list_span);
+                if is_value {
+                    d = d.with_note(value_note);
+                }
+                self.diags.push(d);
             }
         }
         ret

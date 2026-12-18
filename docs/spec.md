@@ -243,9 +243,9 @@ let first = loop {
 - Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones (E0303); parameters with defaults may be omitted. Defaults are evaluated at each call. Passing more arguments than parameters, or leaving a parameter without a default unfilled, is E0309. A name that is not a parameter is E0308; a parameter passed twice (positionally and by name, or by name twice) is E0310.
 - No function overloading: one name per scope (E0302).
 - Every name must resolve to a local binding, a parameter, an item, an import, a generic parameter or a built-in; an unknown name or type name is E0308 (the fix suggests a close name in scope).
-- A default value must have its parameter's type (E0401). It is evaluated at the call, before the callee runs, so it may use items but not the other parameters (E0308).
+- A default value must have its parameter's type (E0401). It is evaluated at the call site, before the callee runs, so it may use items but not the other parameters (E0308). It must be constant or pure: `return` and `try` in a default are E0809, and it may not use capabilities or other effects (enforced once E0307 is checked).
 - Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`, `() => expr`. There is no implicit `it` parameter, no trailing-lambda call syntax, and no `|x| expr` form (E0001).
-- A lambda is its own function. Where a function type `fn(A) R` is expected (an argument, an annotated `let`, a return value), a parameter without a type takes its type from `A` and the body must produce `R`; a parameter with a type must match `A` exactly, and the number of parameters must match (E0401 for each). Without an expected type, parameters take their annotations and the result is the body's type. Inside the body, `return`, `try` (E0803, E0804) and `errdefer` (E0808, and the type of `errdefer |e|`) refer to the lambda's return type, not the enclosing function's, and a discarded error union is E0807 as anywhere else.
+- A lambda is its own function. Where a function type `fn(A) R` is expected (an argument, an annotated `let`, a return value), a parameter without a type takes its type from `A` and the body must produce `R`; a parameter with a type must match `A` exactly, and the number of parameters must match. A wrong parameter count is a type mismatch (E0401), not a call arity error (E0309). Without an expected type, every parameter must be annotated (E0401, with a fix that adds placeholder annotations), the result is the body's type, and `try` in the body is E0401 because the lambda's error set is not known; give the binding a `fn` type. Until methods are typed, a lambda passed directly to a method (`xs.filter(x => ...)`) is the one exception: it stays untyped, and its type does not flow anywhere else. The exception closes when methods are typed. Inside the body, `return`, `try` (E0803, E0804) and `errdefer` (E0808, and the type of `errdefer |e|`) refer to the lambda's return type, not the enclosing function's, and a discarded error union is E0807 as anywhere else.
 - Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6. A named function used as a value has every parameter in its type, defaulted ones included. Function types match when their parameter types are identical and the result coerces (`never` into any type); anything else is E0401. A function value is called positionally: its type has no parameter names or defaults, so a named argument is E0308 and every argument is required (E0309). Calling a value that is not a function is E0401.
 - A block-bodied function without a return type returns `void` (`fn log(s: &str) { ... }`).
 
@@ -629,7 +629,7 @@ A fallback without a binding on an `E!void` operand cannot use the error, so it 
 Known gaps in the M1 checker:
 - Inferred `!T` sets are not computed from the body. Their membership is not checked, so `try` on a `!T` value in a function with a named set is rejected (E0803, with a note saying the set is not known), and a `match` on a `!T` value needs `error e` or `_`.
 - `try` through a method in a postfix chain (`try load(p).filter(f)`) is not checked while methods are untyped.
-- A lambda with no expected function type and no annotations has parameters of unknown type, so its body is checked only where types are known. A lambda passed to an untyped method (`xs.iter().filter(x => ...)`) is in this position until methods are typed.
+- A lambda passed directly to an untyped method (`xs.iter().filter(x => ...)`) has parameters and a result of unknown type, so `try` in its body is not checked against its return type. The exception closes when methods are typed (§3).
 
 ### 8.5 `defer` and `errdefer`
 `defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena could leak; the runtime closes std `File`s, sockets and native-package handles (via their Rust `Drop`) of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
@@ -960,7 +960,7 @@ Security-relevant codes (this table lists security codes only):
 | E0806 | `catch` that swallows the error (§8.4) |
 | E0807 | error union discarded unhandled (§8.4) |
 | E0808 | `errdefer` in a function that does not return an error union (§8.5) |
-| E0809 | `return`, `try`, `break` or `continue` that leaves a `defer`/`errdefer` body (§8.5) |
+| E0809 | `return`, `try`, `break` or `continue` that leaves a `defer`/`errdefer` body (§8.5), or `return`/`try` in a default argument (§3) |
 | E0810 | `defer` or `errdefer` inside a defer body (§8.5) |
 | E1001 | capability constructed by user code |
 | E1301 | generic body uses an operation not provided by its bounds (incl. sending `T` without `T: Sendable`) |
@@ -992,7 +992,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, or effectful impl of a `pure` trait method (§3.1) | remove the effect |
-| E0308 | unknown name or type name (§3) | the closest name in scope |
+| E0308 | unknown name or type name (§3), incl. another parameter in a default | the closest name in scope |
 | E0309 | wrong number of arguments (§3) | |
 | E0310 | argument or struct field given more than once (§3, §4.5) | |
 | E0311 | generic enum type nests too deep or needs too many instances (§4.6) | |
