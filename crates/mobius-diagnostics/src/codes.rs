@@ -204,7 +204,7 @@ tuple or slice pattern.",
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \
-arm will never be reached; remove it (spec §5).",
+arm will never be reached; remove it (spec §5.2).",
     },
 ];
 

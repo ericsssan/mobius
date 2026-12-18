@@ -390,7 +390,7 @@ for { name, .. } in users { }      // destructuring pattern
 `for` consumes the iterable (`for x in list` moves each element out and consumes `list`); iterate by borrow with `for x in list.iter()` (yields `&T`) or `list.iterMut()` (yields `&mut T`).
 
 ### 5.2 match
-- Exhaustive (E0501 lists missing patterns and offers a fix inserting arms).
+- Exhaustive (E0501 lists missing patterns and offers a fix inserting arms). E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
 - Arms are tried top to bottom; guards `if cond`. Unreachable arm is warning W0502.
 - Matching on a value moves out the bound parts unless matching a borrow (`match &x`, or a `&T` scrutinee), in which case bindings are borrows.
 - Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. Arithmetic and compound-assignment operators likewise auto-deref a `&T` or `&mut T` operand when `T` is a copy type (`x % 2 == 0` with `x: &i64`; `x += 1` with `x: &mut i64` updates the referent). These are the only auto-derefs besides method receivers and field access.
