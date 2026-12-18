@@ -4,7 +4,7 @@
 //!
 //! Only this subset is typed. Every other expression has the unknown type,
 //! which unifies with anything, so constructs that later slices type (generic structs,
-//! enums, optionals, error unions, methods, std) never produce false errors
+//! error unions, methods, std) never produce false errors
 //! here. Names, though, are resolved everywhere.
 
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
     I8,
     I16,
@@ -70,7 +70,7 @@ impl Int {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Int(Int),
     /// An integer literal whose type is not fixed yet (defaults to `int`).
@@ -87,7 +87,8 @@ pub enum Ty {
     /// A non-generic struct declared in this file, by index into the
     /// checker's struct table.
     Struct(u32),
-    /// An enum declared in this file, by index into the checker's enum table.
+    /// An enum by index into the checker's enum table: a non-generic enum
+    /// of this file, or one instance of a generic enum (`Option<i64>`).
     Enum(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
@@ -419,31 +420,16 @@ fn is_expr(k: K) -> bool {
     )
 }
 
-/// Resolve a type written in the source. Only the M1 core types and the
-/// file's own non-generic structs and enums are known.
-fn lower_type(n: &SyntaxNode, structs: &HashMap<String, u32>, enums: &HashMap<String, u32>) -> Ty {
-    match n.kind() {
-        K::PATH_TYPE => {
-            let text = n.text().to_string();
-            let text = text.trim();
-            prim(text)
-                .or_else(|| structs.get(text).map(|&i| Ty::Struct(i)))
-                .or_else(|| enums.get(text).map(|&i| Ty::Enum(i)))
-                .unwrap_or(Ty::Unknown)
-        }
-        K::REF_TYPE => {
-            let inner = n.children().find(|c| is_type(c.kind()));
-            let mutable = n
-                .children_with_tokens()
-                .any(|e| matches!(e.kind(), K::AMP_MUT));
-            match inner {
-                Some(i) if !mutable && i.text().to_string().trim() == "str" => Ty::Str,
-                _ => Ty::Unknown,
-            }
-        }
-        _ => Ty::Unknown,
-    }
-}
+/// The prelude's generic enums, usable without an import (spec §9).
+const PRELUDE: &str = "pub enum Option<T> { Some(value: T), None }\n";
+
+/// How deep generic enum instances may nest (`Option<Option<...>>`); deeper
+/// types, such as a recursive enum that grows its argument, stay unknown.
+const MAX_INSTANCE_DEPTH: usize = 32;
+
+/// How many generic enum instances one file may create in all; past it a
+/// type is E0311 instead of growing without bound.
+const MAX_INSTANCES: usize = 10_000;
 
 struct FnSig {
     params: Vec<Ty>,
@@ -470,8 +456,9 @@ struct StructDef {
 /// A single case (variant) of an enum.
 struct EnumCase {
     name: String,
-    /// Span of the case name token (for error reporting).
-    name_span: Span,
+    /// Span of the case name token (for error reporting); None for the
+    /// prelude's enums, which are not in the file.
+    name_span: Option<Span>,
     /// Payload field types (empty for unit cases like `Empty`).
     payload: Vec<Ty>,
 }
@@ -479,8 +466,30 @@ struct EnumCase {
 /// An enum declaration, stored by index (parallel to structs).
 struct EnumDef {
     name: String,
-    name_span: Span,
+    /// The name with its type arguments (`Option<i64>`), for messages.
+    display: String,
+    name_span: Option<Span>,
     cases: Vec<EnumCase>,
+    /// For an instance of a generic enum: the generic and its arguments.
+    generic: Option<(u32, Vec<Ty>)>,
+}
+
+/// A payload field of a generic enum's case: its name, and the type
+/// parameter it is when its type is a bare parameter.
+type CaseField = (String, Option<usize>);
+
+/// A generic enum declaration (`enum Option<T> { ... }`). Each use with
+/// concrete arguments becomes its own `EnumDef` (an instance), so matching
+/// and exhaustiveness see an ordinary enum with substituted payload types.
+struct GenericEnum {
+    name: String,
+    name_span: Option<Span>,
+    params: Vec<String>,
+    decl: SyntaxNode,
+    /// Case names with, per payload field, its name and the type parameter
+    /// it is when its type is a bare parameter (`Some(value: T)`), for
+    /// inferring the arguments from a construction.
+    cases: Vec<(String, Vec<CaseField>)>,
 }
 
 struct Local {
@@ -499,6 +508,21 @@ struct Checker {
     struct_ids: HashMap<String, u32>,
     enums: Vec<EnumDef>,
     enum_ids: HashMap<String, u32>,
+    generics: Vec<GenericEnum>,
+    generic_ids: HashMap<String, u32>,
+    instances: HashMap<(u32, Vec<Ty>), u32>,
+    /// Type parameters bound while lowering a generic enum's payload types.
+    env: Vec<(String, Ty)>,
+    depth: usize,
+    /// Instances created so far, against `MAX_INSTANCES`.
+    instance_count: usize,
+    /// Inside a construct the checker does not type (lambdas, `for`,
+    /// `if let`): an uninferred generic case there is not reported.
+    loose: usize,
+    /// (code, span) of diagnostics reported from code that runs more than
+    /// once over the same node, such as type lowering.
+    reported: std::collections::HashSet<(&'static str, Span)>,
+    prelude_root: SyntaxNode,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
 }
@@ -513,6 +537,15 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         struct_ids: HashMap::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
+        generics: Vec::new(),
+        generic_ids: HashMap::new(),
+        instances: HashMap::new(),
+        env: Vec::new(),
+        depth: 0,
+        instance_count: 0,
+        loose: 0,
+        reported: std::collections::HashSet::new(),
+        prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
     };
@@ -566,15 +599,29 @@ impl Checker {
                     fields: Vec::new(),
                 });
             }
-            if matches!(item.kind(), K::ENUM_DECL | K::ERROR_DECL)
-                && child(&item, K::GENERIC_PARAMS).is_none()
-            {
-                self.enum_ids.insert(text.clone(), self.enums.len() as u32);
-                self.enums.push(EnumDef {
-                    name: text,
-                    name_span: tspan(&name),
-                    cases: Vec::new(),
-                });
+            if matches!(item.kind(), K::ENUM_DECL | K::ERROR_DECL) {
+                if item.kind() == K::ENUM_DECL && child(&item, K::GENERIC_PARAMS).is_some() {
+                    self.add_generic(text, Some(tspan(&name)), &item);
+                } else if child(&item, K::GENERIC_PARAMS).is_none() {
+                    self.enum_ids.insert(text.clone(), self.enums.len() as u32);
+                    self.enums.push(EnumDef {
+                        display: text.clone(),
+                        name: text,
+                        name_span: Some(tspan(&name)),
+                        cases: Vec::new(),
+                        generic: None,
+                    });
+                }
+            }
+        }
+        // The prelude, unless the file declares a name of its own.
+        let prelude = self.prelude_root.clone();
+        for item in prelude.children().filter(|c| c.kind() == K::ENUM_DECL) {
+            let Some(name) = first_token(&item, K::IDENT) else {
+                continue;
+            };
+            if !self.items.contains_key(name.text()) {
+                self.add_generic(name.text().to_string(), None, &item);
             }
         }
         // Signatures and field types may name any struct of the file.
@@ -595,10 +642,20 @@ impl Checker {
                     }
                 }
                 K::ENUM_DECL | K::ERROR_DECL => {
+                    if self.items.get(name.text()) != Some(&tspan(&name)) {
+                        continue;
+                    }
                     if let Some(&id) = self.enum_ids.get(name.text()) {
-                        if self.items.get(name.text()) == Some(&tspan(&name)) {
-                            self.enum_cases(&item, id);
-                        }
+                        self.enums[id as usize].cases = self.enum_cases(&item, true);
+                    } else if let Some(&g) = self.generic_ids.get(name.text()) {
+                        // Report repeated cases once, on the declaration.
+                        let params = self.generics[g as usize].params.clone();
+                        let saved = std::mem::replace(
+                            &mut self.env,
+                            params.into_iter().map(|p| (p, Ty::Unknown)).collect(),
+                        );
+                        self.enum_cases(&item, true);
+                        self.env = saved;
                     }
                 }
                 _ => {}
@@ -650,9 +707,7 @@ impl Checker {
                     );
                 }
             }
-            let ty = tnode.map_or(Ty::Unknown, |t| {
-                lower_type(&t, &self.struct_ids, &self.enum_ids)
-            });
+            let ty = tnode.map_or(Ty::Unknown, |t| self.lower(&t));
             fields.push(Field {
                 name: text,
                 ty,
@@ -662,20 +717,201 @@ impl Checker {
         self.structs[id as usize].fields = fields;
     }
 
-    /// Record an enum's cases: E0302 for a repeated case name.
-    fn enum_cases(&mut self, decl: &SyntaxNode, id: u32) {
+    /// Register a generic enum declaration.
+    fn add_generic(&mut self, name: String, name_span: Option<Span>, decl: &SyntaxNode) {
+        let params: Vec<String> = child(decl, K::GENERIC_PARAMS)
+            .into_iter()
+            .flat_map(|g| g.children().filter(|c| c.kind() == K::GENERIC_PARAM))
+            .filter_map(|p| first_token(&p, K::IDENT).map(|t| t.text().to_string()))
+            .collect();
+        let cases = child(decl, K::CASE_LIST)
+            .into_iter()
+            .flat_map(|l| l.children().filter(|c| c.kind() == K::CASE))
+            .filter_map(|c| {
+                let name = first_token(&c, K::IDENT)?.text().to_string();
+                let fields = child(&c, K::FIELD_LIST)
+                    .into_iter()
+                    .flat_map(|fl| fl.children().filter(|f| f.kind() == K::FIELD))
+                    .map(|f| {
+                        let name = first_token(&f, K::IDENT)
+                            .map_or_else(String::new, |t| t.text().to_string());
+                        let param = f.children().find(|c| is_type(c.kind())).and_then(|t| {
+                            let text = t.text().to_string();
+                            (t.kind() == K::PATH_TYPE)
+                                .then(|| params.iter().position(|p| p == text.trim()))
+                                .flatten()
+                        });
+                        (name, param)
+                    })
+                    .collect();
+                Some((name, fields))
+            })
+            .collect();
+        self.generic_ids
+            .insert(name.clone(), self.generics.len() as u32);
+        self.generics.push(GenericEnum {
+            name,
+            name_span,
+            params,
+            decl: decl.clone(),
+            cases,
+        });
+    }
+
+    /// The instance of generic enum `g` with type arguments `args`, created
+    /// on first use. None when instances nest too deep.
+    fn instantiate(&mut self, g: u32, args: Vec<Ty>) -> Option<u32> {
+        if let Some(&id) = self.instances.get(&(g, args.clone())) {
+            return Some(id);
+        }
+        if self.depth >= MAX_INSTANCE_DEPTH || self.instance_count >= MAX_INSTANCES {
+            return None;
+        }
+        self.instance_count += 1;
+        let id = self.enums.len() as u32;
+        let def = &self.generics[g as usize];
+        let (name, name_span, decl) = (def.name.clone(), def.name_span.clone(), def.decl.clone());
+        let env: Vec<(String, Ty)> = def
+            .params
+            .iter()
+            .cloned()
+            .zip(args.iter().copied())
+            .collect();
+        let shown = args
+            .iter()
+            .map(|&a| self.tn(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.enums.push(EnumDef {
+            display: format!("{name}<{shown}>"),
+            name,
+            name_span,
+            cases: Vec::new(),
+            generic: Some((g, args.clone())),
+        });
+        self.instances.insert((g, args), id);
+        let saved = std::mem::replace(&mut self.env, env);
+        self.depth += 1;
+        let cases = self.enum_cases(&decl, false);
+        self.depth -= 1;
+        self.env = saved;
+        self.enums[id as usize].cases = cases;
+        Some(id)
+    }
+
+    /// Resolve a type written in the source: the M1 core types, the file's
+    /// non-generic structs and enums, and instances of generic enums whose
+    /// arguments are all known.
+    fn lower(&mut self, n: &SyntaxNode) -> Ty {
+        match n.kind() {
+            K::PATH_TYPE => {
+                let text = child(n, K::PATH).map_or_else(String::new, |p| p.text().to_string());
+                let text = text.trim();
+                if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
+                    return t;
+                }
+                if let Some(ga) = child(n, K::GENERIC_ARGS) {
+                    let Some(&g) = self.generic_ids.get(text) else {
+                        return Ty::Unknown;
+                    };
+                    let args: Vec<Ty> = ga
+                        .children()
+                        .filter(|c| is_type(c.kind()))
+                        .map(|a| self.lower(&a))
+                        .collect();
+                    let want = self.generics[g as usize].params.len();
+                    if args.len() != want {
+                        let s = if want == 1 { "" } else { "s" };
+                        let d = Diagnostic::error(
+                            "E0309",
+                            format!(
+                                "`{text}` takes {want} type argument{s}, found {}",
+                                args.len()
+                            ),
+                            span(&ga),
+                        );
+                        self.report_once(n, d);
+                        return Ty::Unknown;
+                    }
+                    if args.contains(&Ty::Unknown) {
+                        return Ty::Unknown;
+                    }
+                    return match self.instantiate(g, args) {
+                        Some(id) => Ty::Enum(id),
+                        None => {
+                            let limit = if self.instance_count >= MAX_INSTANCES {
+                                format!(
+                                    "the file needs more than {MAX_INSTANCES} generic enum types"
+                                )
+                            } else {
+                                format!(
+                                    "generic enum types nest more than {MAX_INSTANCE_DEPTH} deep"
+                                )
+                            };
+                            let d = Diagnostic::error(
+                                "E0311",
+                                format!(
+                                    "type `{}` is too large: {limit}",
+                                    n.text().to_string().trim()
+                                ),
+                                span(n),
+                            )
+                            .with_note("a generic enum whose cases grow its own type arguments, such as `enum E<T> { A(E<Option<T>>) }`, has no finite set of types");
+                            self.report_once(n, d);
+                            Ty::Unknown
+                        }
+                    };
+                }
+                prim(text)
+                    .or_else(|| self.struct_ids.get(text).map(|&i| Ty::Struct(i)))
+                    .or_else(|| self.enum_ids.get(text).map(|&i| Ty::Enum(i)))
+                    .unwrap_or(Ty::Unknown)
+            }
+            K::REF_TYPE => {
+                let inner = n.children().find(|c| is_type(c.kind()));
+                let mutable = n
+                    .children_with_tokens()
+                    .any(|e| matches!(e.kind(), K::AMP_MUT));
+                match inner {
+                    Some(i) if !mutable && i.text().to_string().trim() == "str" => Ty::Str,
+                    _ => Ty::Unknown,
+                }
+            }
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// Push `d` unless the same code was already reported at its span, and
+    /// never for a node of the prelude, whose spans are not in the file.
+    fn report_once(&mut self, at: &SyntaxNode, d: Diagnostic) {
+        if at.ancestors().last().as_ref() == Some(&self.prelude_root) {
+            return;
+        }
+        if self.reported.insert((d.code, d.span.clone())) {
+            self.diags.push(d);
+        }
+    }
+
+    /// An enum's cases, with payload types lowered under `self.env`.
+    /// `report`: E0302 for a repeated case name.
+    fn enum_cases(&mut self, decl: &SyntaxNode, report: bool) -> Vec<EnumCase> {
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut cases = Vec::new();
         // Both enum and error declarations use CASE_LIST + CASE.
         let Some(list) = child(decl, K::CASE_LIST) else {
-            return;
+            return cases;
         };
+        // The prelude is not part of the file: its spans mean nothing there.
+        let has_spans = decl.ancestors().last() != Some(self.prelude_root.clone());
         for case_node in list.children().filter(|c| c.kind() == K::CASE) {
             let Some(name_tok) = first_token(&case_node, K::IDENT) else {
                 continue;
             };
             let text = name_tok.text().to_string();
             if let Some(prev) = seen.get(&text) {
+                if !report {
+                    continue;
+                }
                 self.diags.push(
                     Diagnostic::error(
                         "E0302",
@@ -698,27 +934,25 @@ impl Checker {
                         .map(|f| {
                             f.children()
                                 .find(|c| is_type(c.kind()))
-                                .map_or(Ty::Unknown, |t| {
-                                    lower_type(&t, &self.struct_ids, &self.enum_ids)
-                                })
+                                .map_or(Ty::Unknown, |t| self.lower(&t))
                         })
                         .collect()
                 });
 
             cases.push(EnumCase {
                 name: text,
-                name_span: tspan(&name_tok),
+                name_span: has_spans.then(|| tspan(&name_tok)),
                 payload,
             });
         }
-        self.enums[id as usize].cases = cases;
+        cases
     }
 
     /// A type's name for messages.
     fn tn(&self, t: Ty) -> String {
         match t {
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
-            Ty::Enum(i) => self.enums[i as usize].name.clone(),
+            Ty::Enum(i) => self.enums[i as usize].display.clone(),
             t => t.name().to_string(),
         }
     }
@@ -729,7 +963,21 @@ impl Checker {
     /// arguments, are left to the generics and modules slices.
     fn type_names(&mut self, root: &SyntaxNode) {
         for t in root.descendants().filter(|n| n.kind() == K::PATH_TYPE) {
-            let owner = t.ancestors().skip(1).find(|a| !is_type(a.kind()));
+            // Look through the arguments of generic enums (`Option<Fooo>`);
+            // the arguments of std generics are left to their slices.
+            let mut owner = None;
+            for a in t.ancestors().skip(1) {
+                if a.kind() == K::GENERIC_ARGS {
+                    let base = a.parent().and_then(|p| child(&p, K::PATH));
+                    let name = base.map(|b| b.text().to_string());
+                    if !name.is_some_and(|n| self.generic_ids.contains_key(n.trim())) {
+                        break;
+                    }
+                } else if !is_type(a.kind()) {
+                    owner = Some(a);
+                    break;
+                }
+            }
             if !owner.is_some_and(|o| {
                 matches!(
                     o.kind(),
@@ -741,7 +989,7 @@ impl Checker {
             let Some(path) = child(&t, K::PATH) else {
                 continue;
             };
-            if child(&t, K::GENERIC_ARGS).is_some() || child(&path, K::GENERIC_ARGS).is_some() {
+            if child(&path, K::GENERIC_ARGS).is_some() {
                 continue;
             }
             let Some(tok) = single_ident(&path) else {
@@ -751,6 +999,7 @@ impl Checker {
             if prim(name).is_some()
                 || self.items.contains_key(name)
                 || STD_TYPES.contains(&name)
+                || self.generic_ids.contains_key(name)
                 || generic_in_scope(&t, name)
             {
                 continue;
@@ -785,7 +1034,7 @@ impl Checker {
         }
     }
 
-    fn signature(&self, f: &SyntaxNode) -> FnSig {
+    fn signature(&mut self, f: &SyntaxNode) -> FnSig {
         let mut params = Vec::new();
         let mut names = Vec::new();
         let mut defaults = Vec::new();
@@ -814,9 +1063,7 @@ impl Checker {
                     K::PARAM => params.push(
                         p.children()
                             .find(|c| is_type(c.kind()))
-                            .map_or(Ty::Unknown, |t| {
-                                lower_type(&t, &self.struct_ids, &self.enum_ids)
-                            }),
+                            .map_or(Ty::Unknown, |t| self.lower(&t)),
                     ),
                     _ => params.push(Ty::Unknown),
                 }
@@ -826,9 +1073,7 @@ impl Checker {
             Some(r) => r
                 .children()
                 .find(|c| is_type(c.kind()))
-                .map_or(Ty::Unknown, |t| {
-                    lower_type(&t, &self.struct_ids, &self.enum_ids)
-                }),
+                .map_or(Ty::Unknown, |t| self.lower(&t)),
             // A block body without a return type returns void (§3); an
             // `= expr` body may omit it and infer it (§4.8).
             None if child(f, K::BLOCK).is_some() => Ty::Void,
@@ -865,7 +1110,6 @@ impl Checker {
                     let Some(v) = f.children().find(|c| is_expr(c.kind())) else {
                         continue;
                     };
-                    let found = self.expr(&v);
                     let name = first_token(&f, K::IDENT).map(|t| t.text().to_string());
                     let want = id.and_then(|i| {
                         self.structs[i as usize]
@@ -874,6 +1118,7 @@ impl Checker {
                             .find(|x| Some(&x.name) == name.as_ref())
                             .map(|x| x.ty)
                     });
+                    let found = self.expr_as(&v, want.unwrap_or(Ty::Unknown));
                     self.expect(want.unwrap_or(Ty::Unknown), found, &v);
                 }
                 self.scopes.pop();
@@ -911,7 +1156,7 @@ impl Checker {
         }
         self.scopes.push(scope);
         if let Some(body) = child(f, K::BLOCK) {
-            let (ty, tail) = self.block(&body);
+            let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
                 Some(tail) => self.expect(sig.ret, ty, &tail),
                 None if ty != Ty::Never && !fits(sig.ret, Ty::Void) => {
@@ -937,7 +1182,7 @@ impl Checker {
             }
         } else if let Some(body) = child(f, K::FN_BODY) {
             if let Some(e) = body.children().find(|c| is_expr(c.kind())) {
-                let ty = self.expr(&e);
+                let ty = self.expr_as(&e, sig.ret);
                 self.expect(sig.ret, ty, &e);
             }
         }
@@ -946,6 +1191,11 @@ impl Checker {
 
     /// Returns the block's type and its tail expression, if any.
     fn block(&mut self, b: &SyntaxNode) -> (Ty, Option<SyntaxNode>) {
+        self.block_as(b, Ty::Unknown)
+    }
+
+    /// `block`, with `want` the type the block's value is expected to have.
+    fn block_as(&mut self, b: &SyntaxNode, want: Ty) -> (Ty, Option<SyntaxNode>) {
         self.scopes.push(HashMap::new());
         let stmts: Vec<_> = b.children().collect();
         let mut ty = Ty::Void;
@@ -963,7 +1213,11 @@ impl Checker {
                 }
                 K::EXPR_STMT => {
                     let e = s.children().find(|c| is_expr(c.kind()));
-                    let t = e.as_ref().map_or(Ty::Void, |e| self.expr(e));
+                    let t = match &e {
+                        Some(e) if last => self.expr_as(e, want),
+                        Some(e) => self.expr(e),
+                        None => Ty::Void,
+                    };
                     ty = if last { t } else { Ty::Void };
                     if t == Ty::Never {
                         ty = Ty::Never;
@@ -978,7 +1232,11 @@ impl Checker {
                 }
                 _ => {
                     if is_expr(s.kind()) {
-                        let t = self.expr(s);
+                        let t = if last {
+                            self.expr_as(s, want)
+                        } else {
+                            self.expr(s)
+                        };
                         ty = if last { t } else { Ty::Void };
                         if last {
                             tail = Some(s.clone());
@@ -997,9 +1255,11 @@ impl Checker {
         let declared = s
             .children()
             .find(|c| is_type(c.kind()))
-            .map(|t| lower_type(&t, &self.struct_ids, &self.enum_ids));
+            .map(|t| self.lower(&t));
         let init = s.children().find(|c| is_expr(c.kind()));
-        let found = init.as_ref().map_or(Ty::Unknown, |e| self.expr(e));
+        let found = init.as_ref().map_or(Ty::Unknown, |e| {
+            self.expr_as(e, declared.unwrap_or(Ty::Unknown))
+        });
         let ty = match (declared, &init) {
             (Some(d), Some(e)) => {
                 self.expect(d, found, e);
@@ -1050,7 +1310,9 @@ impl Checker {
                 )
             });
         let target_ty = self.expr(&target);
-        let value_ty = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
+        let value_ty = value
+            .as_ref()
+            .map_or(Ty::Unknown, |v| self.expr_as(v, target_ty));
         // `u.a.b = v` writes into the binding `u`, which must be `var` when
         // it owns the struct (§3, §4.5). Through a borrow the binding's type
         // is not a struct here, and borrows are a later slice.
@@ -1222,7 +1484,29 @@ impl Checker {
         }
     }
 
+    /// The type of `e`, where a value of type `want` is expected (or
+    /// `Ty::Unknown`): the expected type fixes the arguments of a generic
+    /// enum case such as `None`.
+    fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        match e.kind() {
+            K::PAREN_EXPR => match e.children().find(|c| is_expr(c.kind())) {
+                Some(i) => self.expr_as(&i, want),
+                None => Ty::Unknown,
+            },
+            K::BLOCK => self.block_as(e, want).0,
+            K::IF_EXPR => self.if_expr(e, want),
+            K::MATCH_EXPR => self.match_expr(e, want),
+            _ => match self.generic_ctor(e, want) {
+                Some(t) => t,
+                None => self.expr(e),
+            },
+        }
+    }
+
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
+        if let Some(t) = self.generic_ctor(e, Ty::Unknown) {
+            return t;
+        }
         match e.kind() {
             K::LITERAL => {
                 let Some(t) = e.first_token() else {
@@ -1251,9 +1535,7 @@ impl Checker {
                 self.walk(e);
                 e.children()
                     .find(|c| is_type(c.kind()))
-                    .map_or(Ty::Unknown, |t| {
-                        lower_type(&t, &self.struct_ids, &self.enum_ids)
-                    })
+                    .map_or(Ty::Unknown, |t| self.lower(&t))
             }
             K::CALL_EXPR => self.call(e),
             K::STRUCT_LIT => self.struct_lit(e),
@@ -1280,7 +1562,7 @@ impl Checker {
             K::RETURN_EXPR => {
                 match e.children().find(|c| is_expr(c.kind())) {
                     Some(v) => {
-                        let t = self.expr(&v);
+                        let t = self.expr_as(&v, self.ret);
                         self.expect(self.ret, t, &v);
                     }
                     None => {
@@ -1302,7 +1584,7 @@ impl Checker {
                 self.walk(e);
                 Ty::Never
             }
-            K::IF_EXPR => self.if_expr(e),
+            K::IF_EXPR => self.if_expr(e, Ty::Unknown),
             K::WHILE_EXPR => {
                 self.scoped_with_patterns(e);
                 Ty::Void
@@ -1311,7 +1593,30 @@ impl Checker {
                 self.scoped_with_patterns(e);
                 Ty::Unknown
             }
-            K::MATCH_EXPR => self.match_expr(e),
+            K::MATCH_EXPR => self.match_expr(e, Ty::Unknown),
+            K::LIST_EXPR => {
+                // `List<T>` is typed by a later slice. A bare `None` element
+                // expects the first known element type, or stays untyped.
+                let mut first = Ty::Unknown;
+                let mut late = Vec::new();
+                for c in e.children() {
+                    if is_expr(c.kind()) && self.defers(&c) {
+                        late.push(c);
+                    } else if is_expr(c.kind()) {
+                        let t = self.expr(&c);
+                        if first == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
+                            first = t;
+                        }
+                    } else {
+                        self.walk(&c);
+                    }
+                }
+                for c in late {
+                    let t = self.deferred(&c, first);
+                    self.expect(first.defaulted(), t, &c);
+                }
+                Ty::Unknown
+            }
             _ => {
                 self.walk(e);
                 Ty::Unknown
@@ -1351,7 +1656,9 @@ impl Checker {
                 }
             }
         }
+        self.loose += 1;
         self.walk(e);
+        self.loose -= 1;
         self.scopes.pop();
     }
 
@@ -1378,6 +1685,7 @@ impl Checker {
             return if simple { t } else { Ty::Unknown };
         }
         if self.items.contains_key(name)
+            || self.generic_ids.contains_key(name)
             || BUILTIN_FNS.contains(&name)
             || AMBIENT_FNS.contains(&name)
             || prim(name).is_some()
@@ -1441,8 +1749,17 @@ impl Checker {
                         continue;
                     };
                     let value = c.children().find(|x| is_expr(x.kind()));
+                    let field_ty = id
+                        .and_then(|i| {
+                            self.structs[i as usize]
+                                .fields
+                                .iter()
+                                .find(|f| f.name == tok.text())
+                                .map(|f| f.ty)
+                        })
+                        .unwrap_or(Ty::Unknown);
                     let found = match &value {
-                        Some(v) => self.expr(v),
+                        Some(v) => self.expr_as(v, field_ty),
                         None => self.shorthand(&tok),
                     };
                     let Some(id) = id else { continue };
@@ -1614,8 +1931,17 @@ impl Checker {
             }
             return Ty::Unknown;
         }
-        let lt = self.expr(l);
-        let rt = self.expr(r);
+        // `o == None`: a bare generic case takes the other operand's type.
+        let (lt, rt) = if self.defers(l) && !self.defers(r) {
+            let rt = self.expr(r);
+            (self.deferred(l, rt), rt)
+        } else if self.defers(r) {
+            let lt = self.expr(l);
+            let w = if self.defers(l) { Ty::Unknown } else { lt };
+            (lt, self.deferred(r, w))
+        } else {
+            (self.expr(l), self.expr(r))
+        };
         let optext = op.text().to_string();
         match optext.as_str() {
             "&&" | "||" => {
@@ -1665,7 +1991,7 @@ impl Checker {
         self.expect(lt, rt, r);
     }
 
-    fn if_expr(&mut self, e: &SyntaxNode) -> Ty {
+    fn if_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         if e.children().any(|c| c.kind() == K::LET_COND) {
             self.scoped_with_patterns(e);
             return Ty::Unknown;
@@ -1676,8 +2002,22 @@ impl Checker {
         };
         let ct = self.expr(cond);
         self.expect(Ty::Bool, ct, cond);
-        let then = parts.get(1).map(|b| self.expr(b));
-        let els = parts.get(2).map(|b| (self.expr(b), b.clone()));
+        // With no expected type, a bare `None` branch takes the other's type.
+        let (then, els) = match (parts.get(1), parts.get(2)) {
+            (Some(t), Some(b)) if want == Ty::Unknown && self.defers(t) && !self.defers(b) => {
+                let et = self.expr(b);
+                (Some(self.deferred(t, et)), Some((et, b.clone())))
+            }
+            (Some(t), Some(b)) if want == Ty::Unknown && self.defers(b) => {
+                let tt = self.expr_as(t, want);
+                let w = if self.defers(t) { Ty::Unknown } else { tt };
+                (Some(tt), Some((self.deferred(b, w), b.clone())))
+            }
+            (t, b) => (
+                t.map(|t| self.expr_as(t, want)),
+                b.map(|b| (self.expr_as(b, want), b.clone())),
+            ),
+        };
         match (then, els) {
             (Some(t), Some((et, eb))) => match join(t, et) {
                 Some(j) => j,
@@ -1694,7 +2034,7 @@ impl Checker {
     /// and body. On an enum scrutinee, also validate the patterns against the
     /// enum's cases (E0501), check exhaustiveness (E0501 with a fix inserting
     /// the missing arms) and flag arms that can never be reached (W0502).
-    fn match_expr(&mut self, e: &SyntaxNode) -> Ty {
+    fn match_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let scrut_ty = e
             .children()
             .find(|c| is_expr(c.kind()))
@@ -1705,24 +2045,70 @@ impl Checker {
         };
         let arms: Vec<SyntaxNode> = e.children().filter(|c| c.kind() == K::MATCH_ARM).collect();
 
-        let mut bodies = Vec::new();
-        for arm in &arms {
-            self.scopes.push(HashMap::new());
-            if let Some(pat) = arm_pattern(arm) {
-                self.declare_pattern(&pat, scrut_ty);
-            }
-            for c in arm.children() {
-                if c.kind() == K::MATCH_GUARD {
-                    self.walk(&c);
-                } else if is_expr(c.kind()) {
-                    bodies.push((self.expr(&c), c));
+        // With no expected type, arms that are a bare `None` are typed last,
+        // expecting the first known type of the other arms.
+        let late: Vec<bool> = arms
+            .iter()
+            .map(|a| {
+                want == Ty::Unknown
+                    && a.children()
+                        .filter(|c| is_expr(c.kind()))
+                        .last()
+                        .is_some_and(|b| self.defers(&b))
+            })
+            .collect();
+        let mut bodies: Vec<Option<(Ty, SyntaxNode)>> = vec![None; arms.len()];
+        let mut first_known = Ty::Unknown;
+        for pass in [false, true] {
+            for (i, arm) in arms.iter().enumerate() {
+                if late[i] != pass {
+                    continue;
                 }
+                self.scopes.push(HashMap::new());
+                if let Some(pat) = arm_pattern(arm) {
+                    self.declare_pattern(&pat, scrut_ty);
+                }
+                for c in arm.children() {
+                    if c.kind() == K::MATCH_GUARD {
+                        self.walk(&c);
+                    } else if is_expr(c.kind()) {
+                        let t = if pass {
+                            self.deferred(&c, first_known)
+                        } else {
+                            self.expr_as(&c, want)
+                        };
+                        if first_known == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
+                            first_known = t;
+                        }
+                        bodies[i] = Some((t, c));
+                    }
+                }
+                self.scopes.pop();
             }
-            self.scopes.pop();
         }
+        let bodies: Vec<(Ty, SyntaxNode)> = bodies.into_iter().flatten().collect();
 
         let Some(id) = enum_id else {
-            return Ty::Unknown;
+            // Patterns must still fit a known scrutinee type: a case
+            // pattern cannot match an integer.
+            if scrut_ty != Ty::Unknown {
+                for arm in &arms {
+                    if let Some(p) = arm_pattern(arm) {
+                        self.lower_pattern(&p, scrut_ty);
+                    }
+                }
+            }
+            // Exhaustiveness is only checked on enums, so arm types are not
+            // reported here. When the arms agree on an enum (`Some(1)` and
+            // `None`), the match has that type; anything else stays unknown,
+            // as before matches on non-enums are typed.
+            return match bodies
+                .iter()
+                .try_fold(Ty::Never, |acc, (t, _)| join(acc, *t))
+            {
+                Some(t @ Ty::Enum(_)) => t,
+                _ => Ty::Unknown,
+            };
         };
         if !self.match_cases(e, &arms, id) {
             // Don't report the arms' types on top of a broken pattern.
@@ -1833,12 +2219,299 @@ impl Checker {
             .enums
             .iter()
             .enumerate()
+            .filter(|(_, d)| d.generic.is_none())
             .filter_map(|(i, d)| Some((i, d.cases.iter().find(|c| c.name == name)?)));
         let (i, case) = owners.next()?;
         if owners.next().is_some() || !case.payload.is_empty() {
             return Some(Ty::Unknown);
         }
         Some(Ty::Enum(i as u32))
+    }
+
+    /// The generic enum and case a bare case name refers to, when no local,
+    /// function or non-generic enum case of that name is in scope.
+    fn generic_case(&self, name: &str) -> Option<(u32, usize)> {
+        if self.lookup(name).is_some()
+            || self.fns.contains_key(name)
+            || self
+                .enums
+                .iter()
+                .any(|d| d.generic.is_none() && d.cases.iter().any(|c| c.name == name))
+        {
+            return None;
+        }
+        self.generics.iter().enumerate().find_map(|(g, d)| {
+            let c = d.cases.iter().position(|(n, _)| n == name)?;
+            Some((g as u32, c))
+        })
+    }
+
+    /// The type of `e` when it constructs a case of a generic enum (`None`,
+    /// `Some(1)`), or None when it does not. The type arguments come from
+    /// `want` when it is an instance of that enum, otherwise from the
+    /// payload; when neither fixes them the type is unknown.
+    fn generic_ctor(&mut self, e: &SyntaxNode, want: Ty) -> Option<Ty> {
+        let (callee, args) = match e.kind() {
+            K::PATH_EXPR | K::FIELD_EXPR => (e.clone(), None),
+            K::CALL_EXPR => {
+                let list = child(e, K::ARG_LIST)?;
+                let args: Vec<SyntaxNode> =
+                    list.children().filter(|c| c.kind() == K::ARG).collect();
+                if list.children().any(|c| c.kind() == K::SPREAD) {
+                    return None;
+                }
+                (e.children().find(|c| is_expr(c.kind()))?, Some(args))
+            }
+            _ => return None,
+        };
+        // `None`, or `Option.None` (a path or a field access on the name).
+        if !matches!(callee.kind(), K::PATH_EXPR | K::FIELD_EXPR) {
+            return None;
+        }
+        let toks: Vec<SyntaxToken> = callee
+            .descendants_with_tokens()
+            .filter_map(|x| x.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .collect();
+        let (tok, (g, c)) = match toks.as_slice() {
+            [t] if t.kind() == K::IDENT => (t.clone(), self.generic_case(t.text())?),
+            // `Option.Some`: the enum named, as long as no local or item
+            // takes the name.
+            [q, dot, t] if q.kind() == K::IDENT && dot.kind() == K::DOT && t.kind() == K::IDENT => {
+                if self.lookup(q.text()).is_some() {
+                    return None;
+                }
+                let &g = self.generic_ids.get(q.text())?;
+                let c = self.generics[g as usize]
+                    .cases
+                    .iter()
+                    .position(|(n, _)| n == t.text())?;
+                (t.clone(), (g, c))
+            }
+            _ => return None,
+        };
+        let fields = self.generics[g as usize].cases[c].1.clone();
+        let want = match want {
+            Ty::Enum(id)
+                if self.enums[id as usize]
+                    .generic
+                    .as_ref()
+                    .is_some_and(|x| x.0 == g) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        let Some(args) = args else {
+            if !fields.is_empty() {
+                // A payload case named without a call: not typed here.
+                return Some(Ty::Unknown);
+            }
+            if want.is_none() && !self.generics[g as usize].params.is_empty() {
+                self.cannot_infer(e, &tok, g);
+            }
+            return Some(match want {
+                Some(id) => Ty::Enum(id),
+                None if self.generics[g as usize].params.is_empty() => self
+                    .instantiate(g, Vec::new())
+                    .map_or(Ty::Unknown, Ty::Enum),
+                None => Ty::Unknown,
+            });
+        };
+        // Each argument's payload field: positional, or named (§4.6).
+        let mut slots = Vec::new();
+        let mut positional = 0;
+        for a in &args {
+            let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
+            let slot = match label {
+                Some(l) => fields.iter().position(|(n, _)| n == l.text()),
+                None => {
+                    positional += 1;
+                    Some(positional - 1).filter(|&k| k < fields.len())
+                }
+            };
+            slots.push(slot);
+        }
+        if args.len() != fields.len() || slots.contains(&None) {
+            for a in &args {
+                self.walk(a);
+            }
+            let n = plural(fields.len());
+            let name = tok.text();
+            self.diags.push(Diagnostic::error(
+                "E0309",
+                format!("case `{name}` takes {n}, found {}", args.len()),
+                child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l)),
+            ));
+            return Some(Ty::Unknown);
+        }
+        let values: Vec<Option<SyntaxNode>> = args
+            .iter()
+            .map(|a| a.children().find(|c| is_expr(c.kind())))
+            .collect();
+        if let Some(id) = want {
+            let payload = self.enums[id as usize].cases[c].payload.clone();
+            for (v, k) in values.iter().zip(&slots) {
+                let (Some(v), Some(k)) = (v, k) else { continue };
+                let t = self.expr_as(v, payload[*k]);
+                self.expect(payload[*k], t, v);
+            }
+            return Some(Ty::Enum(id));
+        }
+        // Infer the arguments from the payload values.
+        let nparams = self.generics[g as usize].params.len();
+        let mut inferred: Vec<Option<Ty>> = vec![None; nparams];
+        // A parameter whose value is untyped: not inferable, but no error.
+        let mut blocked = false;
+        let mut typed = Vec::new();
+        for (v, k) in values.iter().zip(&slots) {
+            let (Some(v), Some(k)) = (v, k) else { continue };
+            let t = self.expr(v);
+            if let Some(p) = fields[*k].1 {
+                if t == Ty::IntLit && inferred[p].is_none() {
+                    self.literal_range(Int::I64, v);
+                }
+                match inferred[p] {
+                    None if !matches!(t, Ty::Unknown | Ty::Never) => {
+                        inferred[p] = Some(t.defaulted());
+                    }
+                    Some(prev) => self.expect(prev, t, v),
+                    None => blocked = true,
+                }
+            } else {
+                typed.push((*k, t, v.clone()));
+            }
+        }
+        let Some(args) = inferred.into_iter().collect::<Option<Vec<Ty>>>() else {
+            if !blocked {
+                self.cannot_infer(e, &tok, g);
+            }
+            return Some(Ty::Unknown);
+        };
+        let Some(id) = self.instantiate(g, args) else {
+            return Some(Ty::Unknown);
+        };
+        for (k, t, v) in typed {
+            let p = self.enums[id as usize].cases[c].payload[k];
+            self.expect(p, t, &v);
+        }
+        Some(Ty::Enum(id))
+    }
+
+    /// E0401 for a generic enum case whose type arguments nothing fixes:
+    /// no expected type and no payload value that names them.
+    fn cannot_infer(&mut self, e: &SyntaxNode, tok: &SyntaxToken, g: u32) {
+        if self.loose > 0 {
+            return;
+        }
+        let def = &self.generics[g as usize];
+        let example = format!(
+            "{}<{}>",
+            def.name,
+            def.params
+                .iter()
+                .map(|_| "i64")
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let name = tok.text();
+        let d = Diagnostic::error(
+            "E0401",
+            format!(
+                "cannot infer the type of `{name}`: nothing says what `{}` it is",
+                def.name
+            ),
+            span(e),
+        )
+        .with_note(format!(
+            "give it an expected type, as in `let x: {example} = ...` (spec §4.6, §9)"
+        ));
+        self.diags.push(d);
+    }
+
+    /// Whether `e` is a payload-less generic case (`None`, `(None)`,
+    /// `{ None }`, `Option.None`) that needs an expected type: typed after
+    /// its siblings so that they can supply one.
+    fn defers(&self, e: &SyntaxNode) -> bool {
+        let mut e = e.clone();
+        loop {
+            let inner = match e.kind() {
+                K::PAREN_EXPR => e.children().find(|c| is_expr(c.kind())),
+                K::BLOCK => {
+                    let stmts: Vec<_> = e.children().collect();
+                    match stmts.as_slice() {
+                        [s] if s.kind() == K::EXPR_STMT => s.children().find(|c| is_expr(c.kind())),
+                        [s] if is_expr(s.kind()) => Some(s.clone()),
+                        _ => None,
+                    }
+                }
+                _ => break,
+            };
+            match inner {
+                Some(i) => e = i,
+                None => return false,
+            }
+        }
+        if !matches!(e.kind(), K::PATH_EXPR | K::FIELD_EXPR) {
+            return false;
+        }
+        let toks: Vec<SyntaxToken> = e
+            .descendants_with_tokens()
+            .filter_map(|x| x.into_token())
+            .filter(|t| !t.kind().is_trivia())
+            .collect();
+        let found = match toks.as_slice() {
+            [t] if t.kind() == K::IDENT => self.generic_case(t.text()),
+            [q, d, t] if d.kind() == K::DOT && self.lookup(q.text()).is_none() => {
+                self.generic_ids.get(q.text()).and_then(|&g| {
+                    let c = self.generics[g as usize]
+                        .cases
+                        .iter()
+                        .position(|(n, _)| n == t.text())?;
+                    Some((g, c))
+                })
+            }
+            _ => None,
+        };
+        found.is_some_and(|(g, c)| {
+            self.generics[g as usize].cases[c].1.is_empty()
+                && !self.generics[g as usize].params.is_empty()
+        })
+    }
+
+    /// Type `e` where its siblings' first known type `want` is expected;
+    /// with none known, it stays untyped without an error.
+    fn deferred(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        if matches!(want, Ty::Unknown | Ty::Never) {
+            self.loose += 1;
+            let t = self.expr(e);
+            self.loose -= 1;
+            return t;
+        }
+        self.expr_as(e, want)
+    }
+
+    /// Whether `name` is a case of any enum, generic or not.
+    fn is_case_name(&self, name: &str) -> bool {
+        self.enums
+            .iter()
+            .any(|d| d.generic.is_none() && d.cases.iter().any(|c| c.name == name))
+            || self
+                .generics
+                .iter()
+                .any(|d| d.cases.iter().any(|(n, _)| n == name))
+    }
+
+    /// E0501 for a case pattern matched against a value that is not an enum.
+    fn case_on_non_enum(&mut self, pat: &SyntaxNode, name: &str, ty: Ty) {
+        self.diags.push(Diagnostic::error(
+            "E0501",
+            format!(
+                "case pattern `{name}` cannot match a value of type {}",
+                self.tn(ty)
+            ),
+            span(pat),
+        ));
     }
 
     fn case_index(&self, id: u32, name: &str) -> Option<usize> {
@@ -1876,6 +2549,10 @@ impl Checker {
                     return None;
                 }
                 let Some(id) = on_enum else {
+                    if ty != Ty::Unknown && self.is_case_name(tok.text()) {
+                        self.case_on_non_enum(pat, tok.text(), ty);
+                        return None;
+                    }
                     return Some(Pat::Wild);
                 };
                 match self.case_index(id, tok.text()) {
@@ -1895,6 +2572,12 @@ impl Checker {
             K::CASE_PAT => {
                 let fields = case_fields(pat);
                 let Some(id) = on_enum else {
+                    if ty != Ty::Unknown {
+                        let name =
+                            case_name(pat).map_or_else(String::new, |t| t.text().to_string());
+                        self.case_on_non_enum(pat, &name, ty);
+                        return None;
+                    }
                     // Outside the typed subset: refutable, contents unknown.
                     for f in &fields {
                         self.lower_pattern(f, Ty::Unknown)?;
@@ -2041,10 +2724,11 @@ impl Checker {
             def.name,
             tok.text()
         );
-        self.diags.push(
-            Diagnostic::error("E0501", msg, tspan(tok))
-                .with_label(def.name_span.clone(), "enum declared here"),
-        );
+        let mut d = Diagnostic::error("E0501", msg, tspan(tok));
+        if let Some(at) = def.name_span.clone() {
+            d = d.with_label(at, "enum declared here");
+        }
+        self.diags.push(d);
     }
 
     /// Whether pattern row `q` (columns typed `tys`) matches a value that no
@@ -2153,12 +2837,14 @@ impl Checker {
             "E0501",
             format!(
                 "match on enum `{}` is not exhaustive: missing {names}",
-                def.name
+                def.display
             ),
             at,
         );
         for (c, _) in &missing {
-            d = d.with_label(c.name_span.clone(), format!("`{}` declared here", c.name));
+            if let Some(at) = c.name_span.clone() {
+                d = d.with_label(at, format!("`{}` declared here", c.name));
+            }
         }
         if let Some(last) = arms.last() {
             let arms_text: Vec<String> = missing
@@ -2331,9 +3017,23 @@ impl Checker {
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
         let mut arg_tys = Vec::new();
+        let mut nth = 0;
         for a in &args {
             let v = a.children().find(|c| is_expr(c.kind()));
-            arg_tys.push(v.as_ref().map(|v| (self.expr(v), v.clone())));
+            // The parameter this argument fills, for its expected type.
+            let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
+            let want = sig.as_ref().map_or(Ty::Unknown, |(params, names, ..)| {
+                let slot = match &label {
+                    Some(l) => names.iter().position(|n| n.as_deref() == Some(l.text())),
+                    None => {
+                        nth += 1;
+                        Some(nth - 1)
+                    }
+                };
+                slot.and_then(|i| params.get(i).copied())
+                    .unwrap_or(Ty::Unknown)
+            });
+            arg_tys.push(v.as_ref().map(|v| (self.expr_as(v, want), v.clone())));
         }
         if spread {
             for s in child(e, K::ARG_LIST).iter().flat_map(|l| l.children()) {

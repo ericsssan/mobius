@@ -161,7 +161,9 @@ before its use, or import it (spec §3, §15).",
         code: "E0309",
         title: "wrong number of arguments",
         explain: "A call passes more arguments than the function has parameters, or fewer than \
-its parameters without a default value (spec §3). The message gives the expected count.",
+its parameters without a default value (spec §3). The message gives the expected count. The \
+same code covers a generic enum type or case with the wrong number of type arguments or payload \
+values: `Option<i64, bool>` (`Option` takes 1 type argument), `Some(1, 2)` (spec §4.6).",
     },
     CodeInfo {
         code: "E0310",
@@ -170,13 +172,24 @@ its parameters without a default value (spec §3). The message gives the expecte
 or a struct literal names the same field twice (spec §3, §4.5). Remove one of them.",
     },
     CodeInfo {
+        code: "E0311",
+        title: "generic enum type too large",
+        explain: "Each use of a generic enum with new type arguments makes a new type. A type that \
+nests more than 32 deep, or a file that needs more than 10,000 such types, is rejected: usually an \
+enum whose cases grow their own type arguments, such as `enum E<T> { A(a: E<Option<T>>) }`, which \
+has no finite set of types (spec §4.6).",
+    },
+    CodeInfo {
         code: "E0401",
         title: "mismatched types",
         explain: "A value's type differs from the type required here. There are no implicit \
 conversions, not even widening: convert integers with `x as T` (spec §4.2). Operands of arithmetic \
 and comparisons must have identical types; `!`, `&&`, `||` and `if` conditions need `bool`; `+` is \
 not defined on strings (use a template, spec §4.3). String literals are `&str`; templates are \
-`String`.",
+`String`. A generic enum case must have its type arguments fixed, by an expected type (a `let` \
+type, a parameter, a return type, a struct field) or by its payload values: `let x = None`, \
+`1 + None`, `None == None` and `One(1)` for `enum P<A, B> { Both(a: A, b: B), One(a: A) }` are \
+errors; `let x: Option<i64> = None`, `Some(1)`, `if b { Some(1) } else { None }` and `o == None` are not (spec §4.6, §9).",
     },
     CodeInfo {
         code: "E0404",
