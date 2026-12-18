@@ -1093,6 +1093,30 @@ impl Checker {
             .children()
             .find(|c| is_type(c.kind()))
             .map(|c| c.text().to_string().trim().to_string());
+        // Offer the inlining only when the alias ends, through any number
+        // of aliases, at an error set.
+        let mut cur = target.clone();
+        let mut ok = false;
+        for _ in 0..32 {
+            let Some(n) = cur.take() else { break };
+            if self
+                .enum_ids
+                .get(&n)
+                .is_some_and(|&i| self.enums[i as usize].error_set)
+            {
+                ok = true;
+                break;
+            }
+            cur = root
+                .children()
+                .find(|i| {
+                    i.kind() == K::TYPE_ALIAS
+                        && first_token(i, K::IDENT).is_some_and(|x| x.text() == n)
+                })
+                .and_then(|a| a.children().find(|c| is_type(c.kind())))
+                .map(|c| c.text().to_string().trim().to_string());
+        }
+        let target = target.filter(|_| ok);
         let mut d = Diagnostic::error(
             "E0401",
             format!(
@@ -1113,6 +1137,18 @@ impl Checker {
             );
         }
         self.report_once(t, d);
+    }
+
+    /// Why a `!T` value cannot become a union with the named sets `want`.
+    fn unknown_set_note(&self, want: &[u32]) -> String {
+        let shown = want
+            .iter()
+            .map(|&s| self.enums[s as usize].name.clone())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        format!(
+            "the error set is not known: the inferred set of `!T` is not computed yet, so its errors may lie outside `{shown}`; give the callee a named set, or handle the error with `catch` or `match` (spec §8.2, §8.3)"
+        )
     }
 
     /// The union with error set `set` and success type `ok`.
@@ -1202,6 +1238,8 @@ impl Checker {
                 fits(def.ok, other.ok)
                     && match (&def.set, &other.set) {
                         (Some(a), Some(b)) => b.iter().all(|s| a.contains(s)),
+                        // An inferred set may hold errors outside a named one.
+                        (Some(_), None) => false,
                         _ => true,
                     }
             }
@@ -1887,7 +1925,12 @@ impl Checker {
                 );
             }
             (Ty::Union(a), Ty::Union(b)) => {
-                if let (Some(want), Some(have)) = (
+                if let (Some(want), None) = (
+                    self.unions[a as usize].set.clone(),
+                    &self.unions[b as usize].set,
+                ) {
+                    d = d.with_note(self.unknown_set_note(&want));
+                } else if let (Some(want), Some(have)) = (
                     self.unions[a as usize].set.clone(),
                     self.unions[b as usize].set.clone(),
                 ) {
@@ -1897,9 +1940,13 @@ impl Checker {
                         .map(|&s| format!("`{}`", self.enums[s as usize].name))
                         .collect();
                     if !extra.is_empty() {
+                        let (s, are) = if extra.len() == 1 {
+                            ("", "is")
+                        } else {
+                            ("s", "are")
+                        };
                         d = d.with_note(format!(
-                            "error set{} {} not in {}; a union converts only to one that lists all of its sets (spec §8.2)",
-                            if extra.len() == 1 { " is" } else { "s are" },
+                            "error set{s} {} {are} not in {}; a union converts only to one that lists all of its sets (spec §8.2)",
                             extra.join(", "),
                             self.tn(expected)
                         ));
@@ -2210,11 +2257,7 @@ impl Checker {
                     _ => None,
                 };
                 if let (Some(want), None) = (&named_ret, &self.unions[u as usize].set) {
-                    let shown = want
-                        .iter()
-                        .map(|&s| self.enums[s as usize].name.clone())
-                        .collect::<Vec<_>>()
-                        .join(" | ");
+                    let note = self.unknown_set_note(want);
                     self.diags.push(
                         Diagnostic::error(
                             "E0803",
@@ -2225,9 +2268,8 @@ impl Checker {
                             ),
                             span(e),
                         )
-                        .with_note(format!(
-                            "the inferred set of `!T` is not computed yet, so its errors may lie outside `{shown}`; give the callee a named set, or handle the error with `catch` or `match` (spec §8.3)"
-                        )),
+                        .with_label(span(e), "error set not known")
+                        .with_note(note),
                     );
                 }
                 if let (Ty::Union(r), Some(have)) = (ret, self.unions[u as usize].set.clone()) {
