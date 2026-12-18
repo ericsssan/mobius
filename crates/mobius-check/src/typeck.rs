@@ -1,10 +1,12 @@
 //! Name resolution and type checking for the M1 core: functions (with named
 //! and default arguments), `let`/`var`, ints, bools and strings, and
-//! non-generic structs (spec §3, §4.1–§4.5, §4.8).
+//! non-generic structs (spec §3, §4.1–§4.5, §4.8), enums and generic enums
+//! (§4.6, §5.2, §9), and error sets and error unions with `try`, `catch`
+//! and `x!` (§8.1–§8.4).
 //!
 //! Only this subset is typed. Every other expression has the unknown type,
 //! which unifies with anything, so constructs that later slices type (generic structs,
-//! error unions, methods, std) never produce false errors
+//! methods, std) never produce false errors
 //! here. Names, though, are resolved everywhere.
 
 use std::collections::HashMap;
@@ -1857,7 +1859,14 @@ impl Checker {
             K::CATCH_EXPR => self.catch_expr(e, want),
             K::ERROR_EXPR => self.error_expr(e, want),
             K::OK_EXPR => self.ok_expr(e, want),
-            _ => match self.generic_ctor(e, want) {
+            // A generic case where a union is expected is its success value.
+            _ => match self.generic_ctor(
+                e,
+                match want {
+                    Ty::Union(u) => self.unions[u as usize].ok,
+                    t => t,
+                },
+            ) {
                 Some(t) => t,
                 None => self.expr(e),
             },
