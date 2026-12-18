@@ -9,7 +9,7 @@ Mobius is an experimental programming language designed primarily for AI agents 
 - **Learnable from one file.** The whole language spec and stdlib summary stay within roughly 30–50k tokens. [`docs/spec.md`](docs/spec.md) is the source of truth.
 - **One way to write each thing.** One formatter with no options, no overloading, no macros, and no extension functions.
 - **Ownership without lifetimes.** Each value has one owner, borrows only live in parameters and locals, and there is one elision rule. Cyclic data uses arenas with generational `Id<T>` handles.
-- **Explicit errors and effects.** Error unions (`E!T`, `try`, `errdefer`), `T?` instead of null, capabilities (`Fs`, `Net`, `Clock`, …) passed down from `main`, and compiler-checked `pure` functions whose signatures declare `panic` and `diverge`.
+- **Explicit errors and effects.** Error unions (`E!T`, `try`, `errdefer`), `Option<T>` instead of null, capabilities (`Fs`, `Net`, `Clock`, …) passed down from `main`, and compiler-checked `pure` functions whose signatures declare `panic` and `diverge`.
 - **No unsafe, Rust-only native code.** Mobius has no `unsafe`, raw pointers or foreign-code interop of any kind. Low-level code lives in the Rust std and runtime or in native packages: Rust crates with `#![forbid(unsafe_code)]`, approved in a trust file outside the project. Native packages are Rust-only; the runtime has one C-backed TLS crate. Nothing silences a check. See the [threat model](docs/spec.md#22-threat-model) and [SECURITY.md](SECURITY.md).
 - **Erlang-style processes.** Typed mailboxes, links, monitors, and supervisors. Panics kill only the current process.
 - **Machine-readable tooling.** `mobius check --json` reports stable error codes, exact spans, and ready-to-apply fixes.
@@ -20,8 +20,10 @@ Mobius is an experimental programming language designed primarily for AI agents 
 pub fn main(caps: Caps) !void {
     let users = try loadUsers(caps.fs, "users.json")      // List<User>, defined elsewhere
     for { name, email, .. } in users.iter().filter(u => u.age >= 18) {
-        let shown: &str = email ?? "none"                 // email: &String? (borrowed)
-        print("Hello ${name} <${shown}>")
+        match email {                                     // email: &Option<String> (borrowed)
+            Some(e) => print("Hello ${name} <${e}>"),
+            None => print("Hello ${name}"),
+        }
     }
 }
 
@@ -37,7 +39,7 @@ fn area(s: Shape) f64 = match s {
 
 ## Roadmap
 
-- **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `T?`, error unions, `defer`, ints/bools/strings, move and borrow checks, capabilities and std I/O. Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, the pipe operator `|>`, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
+- **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `Option<T>`, error unions, `defer`, ints/bools/strings, move and borrow checks, capabilities and std I/O. Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, the pipe operator `|>`, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
 - **M2:** processes, typed mailboxes, links, supervisors (on OS threads), generics, native packages, the OS sandbox, the `Random` capability and `std.crypto` (TLS, `rustls` with the `aws-lc-rs` provider, lands with `Net`), effect tracking and `pure` functions, deterministic simulation tests with replay seeds, and dev hot reload (`mobius run --watch` via the Cranelift JIT).
 - **M3:** comptime, derive, the formatter (`mobius fmt`, no options, enforced by `mobius check`), contracts, refined number types, property-based and snapshot tests, an MCP server, and layout sharing.
 - **Later:** `mobius publish` with breaking-change detection, and supervisor-driven live upgrades with typed state migration.

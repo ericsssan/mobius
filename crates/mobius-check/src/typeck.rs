@@ -89,11 +89,6 @@ pub enum Ty {
     Struct(u32),
     /// An enum declared in this file, by index into the checker's enum table.
     Enum(u32),
-    /// The type of the `null` literal: fits every optional.
-    Null,
-    /// `T?`, by index into the checker's table of optional inner types. The
-    /// inner type is never itself optional (`T??` does not exist, §9).
-    Optional(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
 }
@@ -111,8 +106,6 @@ impl Ty {
             Ty::Fn => "a function",
             Ty::Struct(_) => "a struct",
             Ty::Enum(_) => "an enum",
-            Ty::Null => "null",
-            Ty::Optional(_) => "an optional",
             Ty::Unknown => "_",
         }
     }
@@ -132,46 +125,21 @@ impl Ty {
 }
 
 /// Whether a value of type `found` may be used where `expected` is required.
-/// A `T` or `null` fits `T?` (§4.5); a `T?` never fits `T`.
-fn fits(opts: &[Ty], expected: Ty, found: Ty) -> bool {
+fn fits(expected: Ty, found: Ty) -> bool {
     match (expected, found) {
         (Ty::Unknown, _) | (_, Ty::Unknown) | (_, Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
-        (Ty::Optional(_), Ty::Null) => true,
-        (Ty::Optional(a), Ty::Optional(b)) => {
-            a == b || fits(opts, opts[a as usize], opts[b as usize])
-        }
-        (Ty::Optional(i), f) => fits(opts, opts[i as usize], f),
         (a, b) => a == b,
     }
 }
 
-/// `T?` for `t`, interned in `opts`. Optionals do not nest.
-fn intern_optional(opts: &mut Vec<Ty>, t: Ty) -> Ty {
-    match t {
-        Ty::Optional(_) | Ty::Null | Ty::Unknown | Ty::Never => t,
-        t => {
-            let i = opts.iter().position(|&o| o == t).unwrap_or_else(|| {
-                opts.push(t);
-                opts.len() - 1
-            });
-            Ty::Optional(i as u32)
-        }
-    }
-}
-
-/// The common type of two operands that must be identical (§4.2). `null`
-/// and a `T` join to `T?`, as do `T?` and `T`.
-fn join(opts: &mut Vec<Ty>, a: Ty, b: Ty) -> Option<Ty> {
+/// The common type of two operands that must be identical (§4.2).
+fn join(a: Ty, b: Ty) -> Option<Ty> {
     match (a, b) {
         (Ty::Unknown, _) | (_, Ty::Unknown) => Some(Ty::Unknown),
         (Ty::Never, t) | (t, Ty::Never) => Some(t),
         (Ty::IntLit, t) | (t, Ty::IntLit) if t.is_int() => Some(t),
         (a, b) if a == b => Some(a),
-        (Ty::Null, t) | (t, Ty::Null) => Some(intern_optional(opts, t)),
-        (Ty::Optional(i), t) | (t, Ty::Optional(i)) => {
-            join(opts, opts[i as usize], t).map(|j| intern_optional(opts, j))
-        }
         _ => None,
     }
 }
@@ -347,16 +315,6 @@ fn insert_arms(last: &SyntaxNode, arms: &[String]) -> (usize, String) {
     }
 }
 
-/// A case a match does not cover, for E0501.
-struct Missing {
-    /// How the message names it.
-    name: String,
-    /// The pattern of the arm the fix inserts.
-    arm: String,
-    /// Where an enum case is declared, and its name.
-    declared: Option<(Span, String)>,
-}
-
 /// A match pattern lowered for the exhaustiveness check.
 #[derive(Clone)]
 enum Pat {
@@ -364,10 +322,8 @@ enum Pat {
     Wild,
     /// Matches some values of a type with no finite set of cases.
     Lit,
-    /// Case `.0` of the column's type, with one pattern per payload field.
-    /// An enum's cases are its declared ones; `T?` has `null` (case 0) and
-    /// a present value (case 1, one field of type `T`).
-    Ctor(usize, Vec<Pat>),
+    /// Case `.1` of enum `.0`, with one pattern per payload field.
+    Ctor(u32, usize, Vec<Pat>),
     Or(Vec<Pat>),
 }
 
@@ -393,7 +349,7 @@ fn specialize(rows: &[Vec<Pat>], c: usize, n: usize) -> Vec<Vec<Pat>> {
     rows.iter()
         .filter_map(|r| {
             let head: Vec<Pat> = match &r[0] {
-                Pat::Ctor(c2, fs) if *c2 == c => fs.clone(),
+                Pat::Ctor(_, c2, fs) if *c2 == c => fs.clone(),
                 Pat::Wild => vec![Pat::Wild; n],
                 _ => return None,
             };
@@ -464,20 +420,8 @@ fn is_expr(k: K) -> bool {
 
 /// Resolve a type written in the source. Only the M1 core types and the
 /// file's own non-generic structs and enums are known.
-fn lower_type(
-    n: &SyntaxNode,
-    structs: &HashMap<String, u32>,
-    enums: &HashMap<String, u32>,
-    opts: &mut Vec<Ty>,
-) -> Ty {
+fn lower_type(n: &SyntaxNode, structs: &HashMap<String, u32>, enums: &HashMap<String, u32>) -> Ty {
     match n.kind() {
-        K::OPTIONAL_TYPE => match n.children().find(|c| is_type(c.kind())) {
-            Some(i) => {
-                let t = lower_type(&i, structs, enums, opts);
-                intern_optional(opts, t)
-            }
-            None => Ty::Unknown,
-        },
         K::PATH_TYPE => {
             let text = n.text().to_string();
             let text = text.trim();
@@ -545,16 +489,6 @@ struct Local {
     let_kw: Option<Span>,
 }
 
-impl Local {
-    fn clone_with(&self, ty: Ty) -> Local {
-        Local {
-            mutable: self.mutable,
-            ty,
-            let_kw: self.let_kw.clone(),
-        }
-    }
-}
-
 struct Checker {
     diags: Vec<Diagnostic>,
     /// Top-level names of every kind.
@@ -564,8 +498,6 @@ struct Checker {
     struct_ids: HashMap<String, u32>,
     enums: Vec<EnumDef>,
     enum_ids: HashMap<String, u32>,
-    /// Inner types of the optionals in use, indexed by `Ty::Optional`.
-    opts: Vec<Ty>,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
 }
@@ -580,7 +512,6 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         struct_ids: HashMap::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
-        opts: Vec::new(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
     };
@@ -719,7 +650,7 @@ impl Checker {
                 }
             }
             let ty = tnode.map_or(Ty::Unknown, |t| {
-                lower_type(&t, &self.struct_ids, &self.enum_ids, &mut self.opts)
+                lower_type(&t, &self.struct_ids, &self.enum_ids)
             });
             fields.push(Field {
                 name: text,
@@ -767,7 +698,7 @@ impl Checker {
                             f.children()
                                 .find(|c| is_type(c.kind()))
                                 .map_or(Ty::Unknown, |t| {
-                                    lower_type(&t, &self.struct_ids, &self.enum_ids, &mut self.opts)
+                                    lower_type(&t, &self.struct_ids, &self.enum_ids)
                                 })
                         })
                         .collect()
@@ -787,7 +718,6 @@ impl Checker {
         match t {
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
             Ty::Enum(i) => self.enums[i as usize].name.clone(),
-            Ty::Optional(i) => format!("{}?", self.tn(self.opts[i as usize])),
             t => t.name().to_string(),
         }
     }
@@ -854,7 +784,7 @@ impl Checker {
         }
     }
 
-    fn signature(&mut self, f: &SyntaxNode) -> FnSig {
+    fn signature(&self, f: &SyntaxNode) -> FnSig {
         let mut params = Vec::new();
         let mut names = Vec::new();
         let mut defaults = Vec::new();
@@ -884,7 +814,7 @@ impl Checker {
                         p.children()
                             .find(|c| is_type(c.kind()))
                             .map_or(Ty::Unknown, |t| {
-                                lower_type(&t, &self.struct_ids, &self.enum_ids, &mut self.opts)
+                                lower_type(&t, &self.struct_ids, &self.enum_ids)
                             }),
                     ),
                     _ => params.push(Ty::Unknown),
@@ -896,7 +826,7 @@ impl Checker {
                 .children()
                 .find(|c| is_type(c.kind()))
                 .map_or(Ty::Unknown, |t| {
-                    lower_type(&t, &self.struct_ids, &self.enum_ids, &mut self.opts)
+                    lower_type(&t, &self.struct_ids, &self.enum_ids)
                 }),
             // A block body without a return type returns void (§3); an
             // `= expr` body may omit it and infer it (§4.8).
@@ -983,7 +913,7 @@ impl Checker {
             let (ty, tail) = self.block(&body);
             match tail {
                 Some(tail) => self.expect(sig.ret, ty, &tail),
-                None if ty != Ty::Never && !fits(&self.opts, sig.ret, Ty::Void) => {
+                None if ty != Ty::Never && !fits(sig.ret, Ty::Void) => {
                     let at = body
                         .last_token()
                         .filter(|t| t.kind() == K::R_BRACE)
@@ -1066,7 +996,7 @@ impl Checker {
         let declared = s
             .children()
             .find(|c| is_type(c.kind()))
-            .map(|t| lower_type(&t, &self.struct_ids, &self.enum_ids, &mut self.opts));
+            .map(|t| lower_type(&t, &self.struct_ids, &self.enum_ids));
         let init = s.children().find(|c| is_expr(c.kind()));
         let found = init.as_ref().map_or(Ty::Unknown, |e| self.expr(e));
         let ty = match (declared, &init) {
@@ -1082,13 +1012,6 @@ impl Checker {
                 found.defaulted()
             }
             (None, None) => found.defaulted(),
-        };
-        // `integer?` from `if c { 1 } else { null }` defaults to `int?`.
-        let ty = match ty {
-            Ty::Optional(i) if self.opts[i as usize] == Ty::IntLit => {
-                intern_optional(&mut self.opts, Ty::Int(Int::I64))
-            }
-            t => t,
         };
         let mutable = s.kind() == K::VAR_STMT;
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
@@ -1204,7 +1127,7 @@ impl Checker {
 
     /// Report E0401 if `found` cannot be used as `expected`.
     fn expect(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
-        if fits(&self.opts, expected, found) {
+        if fits(expected, found) {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
             }
@@ -1308,7 +1231,6 @@ impl Checker {
                     K::INT => Ty::IntLit,
                     K::STRING | K::RAW_STRING => Ty::Str,
                     K::TRUE_KW | K::FALSE_KW => Ty::Bool,
-                    K::NULL_KW => Ty::Null,
                     _ => Ty::Unknown,
                 }
             }
@@ -1329,34 +1251,12 @@ impl Checker {
                 e.children()
                     .find(|c| is_type(c.kind()))
                     .map_or(Ty::Unknown, |t| {
-                        lower_type(&t, &self.struct_ids, &self.enum_ids, &mut self.opts)
+                        lower_type(&t, &self.struct_ids, &self.enum_ids)
                     })
             }
             K::CALL_EXPR => self.call(e),
             K::STRUCT_LIT => self.struct_lit(e),
-            K::FIELD_EXPR | K::OPT_FIELD_EXPR => self.field(e),
-            K::UNWRAP_EXPR => {
-                let t = match e.children().find(|c| is_expr(c.kind())) {
-                    Some(v) => self.expr(&v),
-                    None => Ty::Unknown,
-                };
-                match t {
-                    Ty::Optional(i) => self.opts[i as usize],
-                    // Error unions are typed by a later slice.
-                    Ty::Unknown | Ty::Never => t,
-                    t => {
-                        self.diags.push(Diagnostic::error(
-                            "E0401",
-                            format!(
-                                "mismatched types: `!` needs an optional, found {}",
-                                self.tn(t)
-                            ),
-                            span(e),
-                        ));
-                        Ty::Unknown
-                    }
-                }
-            }
+            K::FIELD_EXPR => self.field(e),
             K::RETURN_EXPR => {
                 match e.children().find(|c| is_expr(c.kind())) {
                     Some(v) => {
@@ -1364,7 +1264,7 @@ impl Checker {
                         self.expect(self.ret, t, &v);
                     }
                     None => {
-                        if !fits(&self.opts, self.ret, Ty::Void) {
+                        if !fits(self.ret, Ty::Void) {
                             self.diags.push(Diagnostic::error(
                                 "E0401",
                                 format!(
@@ -1594,22 +1494,11 @@ impl Checker {
         Ty::Struct(id)
     }
 
-    /// `x.f`: a field of a struct value, and `x?.f` on an optional `x`, whose
-    /// type is the field's made optional (§9). Method calls (`x.f()`) are
-    /// left to method resolution, a later slice.
+    /// `x.f`: a field of a struct value. Method calls (`x.f()`) are left to
+    /// method resolution, a later slice.
     fn field(&mut self, e: &SyntaxNode) -> Ty {
         let recv = e.children().find(|c| is_expr(c.kind()));
         let rt = recv.as_ref().map_or(Ty::Unknown, |r| self.expr(r));
-        match (e.kind(), rt) {
-            (K::OPT_FIELD_EXPR, Ty::Optional(i)) => {
-                let t = self.struct_field(e, self.opts[i as usize]);
-                intern_optional(&mut self.opts, t)
-            }
-            _ => self.struct_field(e, rt),
-        }
-    }
-
-    fn struct_field(&mut self, e: &SyntaxNode, rt: Ty) -> Ty {
         let callee = e.parent().is_some_and(|p| {
             p.kind() == K::CALL_EXPR && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
         });
@@ -1706,14 +1595,13 @@ impl Checker {
         let rt = self.expr(r);
         let optext = op.text().to_string();
         match optext.as_str() {
-            "??" => self.coalesce(lt, rt, l, r),
             "&&" | "||" => {
                 self.expect(Ty::Bool, lt, l);
                 self.expect(Ty::Bool, rt, r);
                 Ty::Bool
             }
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                if join(&mut self.opts, lt, rt).is_none() {
+                if join(lt, rt).is_none() {
                     self.mismatch_operands(lt, rt, r);
                 }
                 Ty::Bool
@@ -1738,7 +1626,7 @@ impl Checker {
                         return Ty::Unknown;
                     }
                 }
-                match join(&mut self.opts, lt, rt) {
+                match join(lt, rt) {
                     Some(t) => t,
                     None => {
                         self.mismatch_operands(lt, rt, r);
@@ -1748,95 +1636,6 @@ impl Checker {
             }
             _ => Ty::Unknown,
         }
-    }
-
-    /// `x ?? d`: `x` is `T?` and `d` is a `T` (or diverges); the result is
-    /// `T`. A `T?` default keeps the result optional (`a ?? b ?? c`).
-    fn coalesce(&mut self, lt: Ty, rt: Ty, l: &SyntaxNode, r: &SyntaxNode) -> Ty {
-        let inner = match lt {
-            Ty::Optional(i) => self.opts[i as usize],
-            Ty::Null => return rt,
-            Ty::Unknown => return Ty::Unknown,
-            Ty::Never => return Ty::Never,
-            t => {
-                self.diags.push(Diagnostic::error(
-                    "E0401",
-                    format!(
-                        "mismatched types: `??` needs an optional on the left, found {}",
-                        self.tn(t)
-                    ),
-                    span(l),
-                ));
-                return Ty::Unknown;
-            }
-        };
-        if rt == lt || rt == Ty::Null {
-            return lt;
-        }
-        self.expect(inner, rt, r);
-        inner
-    }
-
-    /// `x == null` or `x != null` (either order) on a local `x: T?`: the
-    /// name, whether it is `==`, and the local as it is inside the region
-    /// where `x` is known present. Smart casts (§9) are limited to `let`
-    /// bindings and parameters here; a `var` becomes untyped instead, since
-    /// reassignments are not tracked yet.
-    fn null_test(&self, cond: &SyntaxNode) -> Option<(String, bool, Local)> {
-        if cond.kind() != K::BIN_EXPR {
-            return None;
-        }
-        let eq = match cond
-            .children_with_tokens()
-            .filter_map(|x| x.into_token())
-            .find(|t| !t.kind().is_trivia())?
-            .kind()
-        {
-            K::EQ2 => true,
-            K::NEQ => false,
-            _ => return None,
-        };
-        let ops: Vec<_> = cond.children().filter(|c| is_expr(c.kind())).collect();
-        let [l, r] = ops.as_slice() else {
-            return None;
-        };
-        let is_null = |n: &SyntaxNode| {
-            n.kind() == K::LITERAL && n.first_token().is_some_and(|t| t.kind() == K::NULL_KW)
-        };
-        let x = if is_null(r) {
-            l
-        } else if is_null(l) {
-            r
-        } else {
-            return None;
-        };
-        let tok = single_ident(x)?;
-        let local = self.lookup(tok.text())?;
-        let Ty::Optional(i) = local.ty else {
-            return None;
-        };
-        let ty = if local.mutable {
-            Ty::Unknown
-        } else {
-            self.opts[i as usize]
-        };
-        Some((tok.text().to_string(), eq, local.clone_with(ty)))
-    }
-
-    /// Run `f` with the narrowed local, if any, in scope.
-    fn narrowed<T>(
-        &mut self,
-        test: Option<&(String, bool, Local)>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let Some((name, _, local)) = test else {
-            return f(self);
-        };
-        self.scopes.push(HashMap::new());
-        self.declare(name, local.clone_with(local.ty));
-        let out = f(self);
-        self.scopes.pop();
-        out
     }
 
     fn mismatch_operands(&mut self, lt: Ty, rt: Ty, r: &SyntaxNode) {
@@ -1854,23 +1653,10 @@ impl Checker {
         };
         let ct = self.expr(cond);
         self.expect(Ty::Bool, ct, cond);
-        let test = self.null_test(cond);
-        let narrowed = |eq: bool, now: bool| test.as_ref().filter(|t| t.1 == eq && now);
-        let then = parts
-            .get(1)
-            .map(|b| self.narrowed(narrowed(false, true), |c| c.expr(b)));
-        let els = parts.get(2).map(|b| {
-            (
-                self.narrowed(narrowed(true, true), |c| c.expr(b)),
-                b.clone(),
-            )
-        });
-        // `if x == null { return }`: `x` is present after the `if`.
-        if let (Some((name, true, local)), Some(Ty::Never), None) = (&test, then, &els) {
-            self.declare(name, local.clone_with(local.ty));
-        }
+        let then = parts.get(1).map(|b| self.expr(b));
+        let els = parts.get(2).map(|b| (self.expr(b), b.clone()));
         match (then, els) {
-            (Some(t), Some((et, eb))) => match join(&mut self.opts, t, et) {
+            (Some(t), Some((et, eb))) => match join(t, et) {
                 Some(j) => j,
                 None => {
                     self.expect(t, et, &eb);
@@ -1882,14 +1668,18 @@ impl Checker {
     }
 
     /// `match`: bind each arm's pattern in its own scope and type its guard
-    /// and body. On an enum or optional scrutinee, also validate the patterns
-    /// against its cases (E0501), check exhaustiveness (E0501 with a fix inserting
+    /// and body. On an enum scrutinee, also validate the patterns against the
+    /// enum's cases (E0501), check exhaustiveness (E0501 with a fix inserting
     /// the missing arms) and flag arms that can never be reached (W0502).
     fn match_expr(&mut self, e: &SyntaxNode) -> Ty {
         let scrut_ty = e
             .children()
             .find(|c| is_expr(c.kind()))
             .map_or(Ty::Unknown, |s| self.expr(&s));
+        let enum_id = match scrut_ty {
+            Ty::Enum(id) => Some(id),
+            _ => None,
+        };
         let arms: Vec<SyntaxNode> = e.children().filter(|c| c.kind() == K::MATCH_ARM).collect();
 
         let mut bodies = Vec::new();
@@ -1908,17 +1698,17 @@ impl Checker {
             self.scopes.pop();
         }
 
-        if !matches!(scrut_ty, Ty::Enum(_) | Ty::Optional(_)) {
+        let Some(id) = enum_id else {
             return Ty::Unknown;
-        }
-        if !self.match_cases(e, &arms, scrut_ty) {
+        };
+        if !self.match_cases(e, &arms, id) {
             // Don't report the arms' types on top of a broken pattern.
             return Ty::Unknown;
         }
         // Every arm must have the type of the first one that is not `never`.
         let mut ty = Ty::Never;
         for (t, body) in bodies {
-            match join(&mut self.opts, ty, t) {
+            match join(ty, t) {
                 Some(j) => ty = j,
                 None => {
                     self.expect(ty, t, &body);
@@ -1933,11 +1723,6 @@ impl Checker {
     /// `ty`. A bare identifier naming a case of `ty`'s enum is that case, not
     /// a binding; a case's payload bindings get the payload field types.
     fn declare_pattern(&mut self, pat: &SyntaxNode, ty: Ty) {
-        // On `T?`, every pattern but `null` matches a present value of
-        // type `T`; a plain binding binds that value (§5.4).
-        if let Ty::Optional(i) = ty {
-            return self.declare_pattern(pat, self.opts[i as usize]);
-        }
         match pat.kind() {
             K::IDENT_PAT => {
                 let Some(tok) = first_token(pat, K::IDENT) else {
@@ -2047,28 +1832,6 @@ impl Checker {
     /// exhaustiveness check, reporting (E0501) a pattern that cannot match
     /// a value of an enum. `None` after an error.
     fn lower_pattern(&mut self, pat: &SyntaxNode, ty: Ty) -> Option<Pat> {
-        if let Ty::Optional(i) = ty {
-            // `null` is the absent case; `_` matches both; any other pattern,
-            // a plain binding included, matches a present value against `T`
-            // (§5.4).
-            let inner = self.opts[i as usize];
-            return match pat.kind() {
-                K::NULL_PAT => Some(Pat::Ctor(0, Vec::new())),
-                K::WILDCARD_PAT | K::REST_PAT => Some(Pat::Wild),
-                K::OR_PAT => {
-                    let mut alts = Vec::new();
-                    let mut ok = true;
-                    for alt in pat.children() {
-                        match self.lower_pattern(&alt, ty) {
-                            Some(p) => alts.push(p),
-                            None => ok = false,
-                        }
-                    }
-                    ok.then_some(Pat::Or(alts))
-                }
-                _ => Some(Pat::Ctor(1, vec![self.lower_pattern(pat, inner)?])),
-            };
-        }
         let on_enum = match ty {
             Ty::Enum(id) => Some(id),
             _ => None,
@@ -2083,7 +1846,7 @@ impl Checker {
                 match self.case_index(id, tok.text()) {
                     Some(c) => {
                         self.check_arity(&tok, id, c, 0, false, false)?;
-                        Some(Pat::Ctor(c, Vec::new()))
+                        Some(Pat::Ctor(id, c, Vec::new()))
                     }
                     // Case names are capitalised; a capitalised name that is
                     // not a case of this enum is a typo, not a binding.
@@ -2135,7 +1898,7 @@ impl Checker {
                         None => ok = false,
                     }
                 }
-                ok.then_some(Pat::Ctor(c, sub))
+                ok.then_some(Pat::Ctor(id, c, sub))
             }
             K::OR_PAT => {
                 let mut alts = Vec::new();
@@ -2148,11 +1911,6 @@ impl Checker {
                 }
                 ok.then_some(Pat::Or(alts))
             }
-            K::LITERAL_PAT if ty == Ty::Bool => match pat.first_token().map(|t| t.kind()) {
-                Some(K::FALSE_KW) => Some(Pat::Ctor(0, Vec::new())),
-                Some(K::TRUE_KW) => Some(Pat::Ctor(1, Vec::new())),
-                _ => Some(Pat::Lit),
-            },
             K::LITERAL_PAT | K::RANGE_PAT | K::NULL_PAT => {
                 if let Some(id) = on_enum {
                     let what = match pat.kind() {
@@ -2255,27 +2013,9 @@ impl Checker {
         );
     }
 
-    /// The payload types of each case of `t`, for the types whose values
-    /// fall into a known, finite set of cases: enums and optionals.
-    fn ctors(&self, t: Ty) -> Option<Vec<Vec<Ty>>> {
-        match t {
-            Ty::Enum(e) => Some(
-                self.enums[e as usize]
-                    .cases
-                    .iter()
-                    .map(|c| c.payload.clone())
-                    .collect(),
-            ),
-            Ty::Optional(i) => Some(vec![Vec::new(), vec![self.opts[i as usize]]]),
-            // `false` and `true`.
-            Ty::Bool => Some(vec![Vec::new(), Vec::new()]),
-            _ => None,
-        }
-    }
-
     /// Whether pattern row `q` (columns typed `tys`) matches a value that no
     /// row of `rows` matches: the usefulness check behind exhaustiveness and
-    /// reachability. Only enum and optional columns have a known, finite set of values.
+    /// reachability. Only enum columns have a known, finite set of values.
     fn useful(&self, rows: &[Vec<Pat>], q: &[Pat], tys: &[Ty]) -> bool {
         let Some((head, rest)) = q.split_first() else {
             return rows.is_empty();
@@ -2290,32 +2030,31 @@ impl Checker {
             Pat::Or(alts) => alts
                 .iter()
                 .any(|a| self.useful(&flat, &concat(std::slice::from_ref(a), rest), tys)),
-            Pat::Ctor(c, fs) => {
-                let payload = self
-                    .ctors(tys[0])
-                    .map_or_else(Vec::new, |mut cs| cs.swap_remove(*c));
+            Pat::Ctor(e, c, fs) => {
+                let payload = &self.enums[*e as usize].cases[*c].payload;
                 self.useful(
                     &specialize(&flat, *c, fs.len()),
                     &concat(fs, rest),
-                    &concat_ty(&payload, &tys[1..]),
+                    &concat_ty(payload, &tys[1..]),
                 )
             }
             Pat::Lit => self.useful(&default_rows(&flat), rest, &tys[1..]),
             Pat::Wild => {
-                if let Some(cases) = self.ctors(tys[0]) {
+                if let Ty::Enum(e) = tys[0] {
+                    let cases = &self.enums[e as usize].cases;
                     let mut seen = vec![false; cases.len()];
                     for r in &flat {
-                        if let Pat::Ctor(c, _) = &r[0] {
+                        if let Pat::Ctor(_, c, _) = &r[0] {
                             seen[*c] = true;
                         }
                     }
                     if !cases.is_empty() && seen.iter().all(|&s| s) {
-                        return cases.iter().enumerate().any(|(c, payload)| {
-                            let n = payload.len();
+                        return cases.iter().enumerate().any(|(c, case)| {
+                            let n = case.payload.len();
                             self.useful(
                                 &specialize(&flat, c, n),
                                 &concat(&vec![Pat::Wild; n], rest),
-                                &concat_ty(payload, &tys[1..]),
+                                &concat_ty(&case.payload, &tys[1..]),
                             )
                         });
                     }
@@ -2325,10 +2064,10 @@ impl Checker {
         }
     }
 
-    /// Exhaustiveness (E0501) and reachability (W0502) of a match on an enum
-    /// or optional `ty`. Skipped, returning false, when an arm's pattern is
-    /// invalid.
-    fn match_cases(&mut self, e: &SyntaxNode, arms: &[SyntaxNode], ty: Ty) -> bool {
+    /// Exhaustiveness (E0501) and reachability (W0502) of a match on enum
+    /// `id`. Skipped, returning false, when an arm's pattern is invalid.
+    fn match_cases(&mut self, e: &SyntaxNode, arms: &[SyntaxNode], id: u32) -> bool {
+        let ty = Ty::Enum(id);
         let mut pats = Vec::new();
         let mut valid = true;
         for arm in arms {
@@ -2353,34 +2092,47 @@ impl Checker {
                 rows.push(vec![p]);
             }
         }
-        let missing = self.missing(&rows, ty);
+        let def = &self.enums[id as usize];
+        let missing: Vec<&EnumCase> = def
+            .cases
+            .iter()
+            .enumerate()
+            .filter(|(c, case)| {
+                self.useful(
+                    &rows,
+                    &[Pat::Ctor(id, *c, vec![Pat::Wild; case.payload.len()])],
+                    &[ty],
+                )
+            })
+            .map(|(_, case)| case)
+            .collect();
         if missing.is_empty() {
             return true;
         }
         let names = missing
             .iter()
-            .map(|m| m.name.clone())
+            .map(|c| format!("`{}`", c.name))
             .collect::<Vec<_>>()
             .join(", ");
         let at = first_token(e, K::MATCH_KW).map_or_else(|| span(e), |t| tspan(&t));
-        let subject = match ty {
-            Ty::Enum(_) => format!("enum `{}`", self.tn(ty)),
-            _ => format!("`{}`", self.tn(ty)),
-        };
         let mut d = Diagnostic::error(
             "E0501",
-            format!("match on {subject} is not exhaustive: missing {names}"),
+            format!(
+                "match on enum `{}` is not exhaustive: missing {names}",
+                def.name
+            ),
             at,
         );
-        for m in &missing {
-            if let Some((s, case)) = &m.declared {
-                d = d.with_label(s.clone(), format!("`{case}` declared here"));
-            }
+        for c in &missing {
+            d = d.with_label(c.name_span.clone(), format!("`{}` declared here", c.name));
         }
         if let Some(last) = arms.last() {
             let arms_text: Vec<String> = missing
                 .iter()
-                .map(|m| format!("{} => todo()", m.arm))
+                .map(|c| {
+                    let payload = if c.payload.is_empty() { "" } else { "(..)" };
+                    format!("{}{payload} => todo()", c.name)
+                })
                 .collect();
             let (at, text) = insert_arms(last, &arms_text);
             d = d.with_fix(
@@ -2394,148 +2146,6 @@ impl Checker {
         }
         self.diags.push(d);
         true
-    }
-
-    /// A value no row of `rows` matches, as one pattern per column of
-    /// types `tys` (`_` where any value will do), or None if every value is
-    /// matched.
-    fn witness(&self, rows: &[Vec<Pat>], tys: &[Ty]) -> Option<Vec<String>> {
-        let Some((&t, rest)) = tys.split_first() else {
-            return rows.is_empty().then(Vec::new);
-        };
-        let mut flat = Vec::new();
-        for r in rows {
-            expand_or(r, &mut flat);
-        }
-        let default = |this: &Self| -> Option<Vec<String>> {
-            let w = this.witness(&default_rows(&flat), rest)?;
-            Some(std::iter::once("_".to_string()).chain(w).collect())
-        };
-        let Some(cases) = self.ctors(t) else {
-            return default(self);
-        };
-        let mut seen = vec![false; cases.len()];
-        for r in &flat {
-            if let Pat::Ctor(c, _) = &r[0] {
-                seen[*c] = true;
-            }
-        }
-        if cases.is_empty() || !seen.iter().all(|&s| s) {
-            let mut w = default(self)?;
-            if let Some(c) = seen
-                .iter()
-                .position(|&s| !s)
-                .filter(|_| seen.contains(&true))
-            {
-                let n = cases[c].len();
-                w[0] = self.render(t, c, &vec!["_".to_string(); n]);
-            }
-            return Some(w);
-        }
-        cases.iter().enumerate().find_map(|(c, payload)| {
-            let n = payload.len();
-            let tys: Vec<Ty> = payload.iter().chain(rest).copied().collect();
-            let w = self.witness(&specialize(&flat, c, n), &tys)?;
-            let head = self.render(t, c, &w[..n]);
-            Some(
-                std::iter::once(head)
-                    .chain(w[n..].iter().cloned())
-                    .collect(),
-            )
-        })
-    }
-
-    /// Case `c` of `t` as a pattern with payload patterns `fields`.
-    fn render(&self, t: Ty, c: usize, fields: &[String]) -> String {
-        match t {
-            Ty::Enum(e) => {
-                let name = &self.enums[e as usize].cases[c].name;
-                if fields.is_empty() {
-                    name.clone()
-                } else if fields.iter().all(|f| f == "_") {
-                    format!("{name}(..)")
-                } else {
-                    format!("{name}({})", fields.join(", "))
-                }
-            }
-            Ty::Optional(_) if c == 0 => "null".to_string(),
-            Ty::Optional(_) => fields.first().cloned().unwrap_or_else(|| "_".to_string()),
-            Ty::Bool => (if c == 0 { "false" } else { "true" }).to_string(),
-            _ => "_".to_string(),
-        }
-    }
-
-    /// The cases of `ty` that no row of `rows` covers. For `T?` these are
-    /// `null` and, when the present value is not fully covered, the missing
-    /// cases of an enum `T` or else any present value (`_`).
-    fn missing(&self, rows: &[Vec<Pat>], ty: Ty) -> Vec<Missing> {
-        let enum_cases = |id: u32, wrap: bool| -> Vec<Missing> {
-            let def = &self.enums[id as usize];
-            def.cases
-                .iter()
-                .enumerate()
-                .filter(|(c, case)| {
-                    let p = Pat::Ctor(*c, vec![Pat::Wild; case.payload.len()]);
-                    let p = if wrap { Pat::Ctor(1, vec![p]) } else { p };
-                    self.useful(rows, &[p], &[ty])
-                })
-                .map(|(c, case)| {
-                    // Name the uncovered payload, e.g. `A(null)` when only
-                    // `A(v)` is written, so the fix does not repeat `A(..)`.
-                    let mut flat = Vec::new();
-                    for r in rows {
-                        expand_or(r, &mut flat);
-                    }
-                    if wrap {
-                        let inner = specialize(&flat, 1, 1);
-                        flat.clear();
-                        for r in &inner {
-                            expand_or(r, &mut flat);
-                        }
-                    }
-                    let n = case.payload.len();
-                    let fields = self
-                        .witness(&specialize(&flat, c, n), &case.payload)
-                        .unwrap_or_else(|| vec!["_".to_string(); n]);
-                    let arm = self.render(Ty::Enum(id), c, &fields);
-                    let name = if fields.iter().all(|f| f == "_") {
-                        case.name.clone()
-                    } else {
-                        arm.clone()
-                    };
-                    Missing {
-                        name: format!("`{name}`"),
-                        arm,
-                        declared: Some((case.name_span.clone(), case.name.clone())),
-                    }
-                })
-                .collect()
-        };
-        match ty {
-            Ty::Enum(id) => enum_cases(id, false),
-            Ty::Optional(i) => {
-                let mut out = Vec::new();
-                if self.useful(rows, &[Pat::Ctor(0, Vec::new())], &[ty]) {
-                    out.push(Missing {
-                        name: "`null`".to_string(),
-                        arm: "null".to_string(),
-                        declared: None,
-                    });
-                }
-                if self.useful(rows, &[Pat::Ctor(1, vec![Pat::Wild])], &[ty]) {
-                    match self.opts[i as usize] {
-                        Ty::Enum(id) => out.extend(enum_cases(id, true)),
-                        _ => out.push(Missing {
-                            name: "a present value".to_string(),
-                            arm: "_".to_string(),
-                            declared: None,
-                        }),
-                    }
-                }
-                out
-            }
-            _ => Vec::new(),
-        }
     }
 
     fn unreachable_arm(&mut self, arm: &SyntaxNode) {
