@@ -936,17 +936,60 @@ impl Checker {
                 sets.push(c);
             }
         }
-        let ok = ok.map_or(Ty::Unknown, |t| self.lower(&t));
+        // `(FsError!i32)`: a parenthesized type is the type inside.
+        let ok = ok.map(|t| {
+            let inner: Vec<SyntaxNode> = t.children().filter(|c| is_type(c.kind())).collect();
+            match inner.as_slice() {
+                [i] if t.kind() == K::TUPLE_TYPE && first_token(&t, K::COMMA).is_none() => {
+                    i.clone()
+                }
+                _ => t,
+            }
+        });
+        let ok = match ok {
+            Some(t) => {
+                let ty = self.lower(&t);
+                let bad = match ty {
+                    Ty::Union(_) => Some("an error union"),
+                    Ty::Enum(id) if self.enums[id as usize].error_set => Some("an error set"),
+                    _ => None,
+                };
+                match bad {
+                    Some(what) => {
+                        let d = Diagnostic::error(
+                            "E0401",
+                            format!(
+                                "mismatched types: the success type after `!` is {what} ({})",
+                                self.tn(ty)
+                            ),
+                            span(&t),
+                        )
+                        .with_note(
+                            "an error union's success type must not be an error set or another error union; list every set before `!`: `A | B!T` (spec §8.2)",
+                        );
+                        self.report_once(&t, d);
+                        Ty::Unknown
+                    }
+                    None => ty,
+                }
+            }
+            None => Ty::Unknown,
+        };
         let mut ids: Vec<u32> = Vec::new();
         let mut known = true;
         for t in &sets {
             match self.lower(t) {
                 Ty::Enum(id) if self.enums[id as usize].error_set => {
-                    if !ids.contains(&id) {
+                    if ids.contains(&id) {
+                        self.duplicate_set(t, id);
+                    } else {
                         ids.push(id);
                     }
                 }
-                Ty::Unknown => known = false,
+                Ty::Unknown => {
+                    known = false;
+                    self.alias_before_bang(t);
+                }
                 other => {
                     let d = Diagnostic::error(
                         "E0401",
@@ -995,6 +1038,81 @@ impl Checker {
         ids.sort_unstable();
         let set = (known && bang.is_some() && !sets.is_empty()).then_some(ids);
         Ty::Union(self.union(set, ok))
+    }
+
+    /// W0801: a set listed twice in one union, with a fix removing the
+    /// repeat and the `|` before it.
+    fn duplicate_set(&mut self, t: &SyntaxNode, id: u32) {
+        let mut start = span(t).start;
+        let mut prev = t.prev_sibling_or_token();
+        while let Some(x) = prev {
+            start = u32::from(x.text_range().start()) as usize;
+            if x.kind() == K::PIPE {
+                // Take the space before `|` too.
+                let mut before = x.prev_sibling_or_token();
+                while let Some(w) = before.filter(|w| w.kind().is_trivia()) {
+                    start = u32::from(w.text_range().start()) as usize;
+                    before = w.prev_sibling_or_token();
+                }
+                break;
+            }
+            prev = x.prev_sibling_or_token();
+        }
+        let name = self.enums[id as usize].name.clone();
+        let d = Diagnostic::warning(
+            "W0801",
+            format!("error set `{name}` is listed more than once"),
+            span(t),
+        )
+        .with_fix(
+            "remove the repeated set",
+            Applicability::MachineApplicable,
+            vec![Edit {
+                span: start..span(t).end,
+                replacement: String::new(),
+            }],
+        );
+        self.report_once(t, d);
+    }
+
+    /// E0401 for a type alias before `!`: the sets must be named directly.
+    fn alias_before_bang(&mut self, t: &SyntaxNode) {
+        let Some(name) = child(t, K::PATH).and_then(|p| single_ident(&p)) else {
+            return;
+        };
+        let Some(root) = t.ancestors().last() else {
+            return;
+        };
+        let Some(alias) = root.children().find(|i| {
+            i.kind() == K::TYPE_ALIAS
+                && first_token(i, K::IDENT).is_some_and(|n| n.text() == name.text())
+        }) else {
+            return;
+        };
+        let target = alias
+            .children()
+            .find(|c| is_type(c.kind()))
+            .map(|c| c.text().to_string().trim().to_string());
+        let mut d = Diagnostic::error(
+            "E0401",
+            format!(
+                "mismatched types: expected an error set before `!`, found type alias `{}`",
+                name.text()
+            ),
+            span(t),
+        )
+        .with_note("list the error sets themselves before `!` (spec §8.1)");
+        if let Some(target) = target {
+            d = d.with_fix(
+                format!("inline the alias: `{target}`"),
+                Applicability::MaybeIncorrect,
+                vec![Edit {
+                    span: span(t),
+                    replacement: target,
+                }],
+            );
+        }
+        self.report_once(t, d);
     }
 
     /// The union with error set `set` and success type `ok`.
@@ -1768,6 +1886,26 @@ impl Checker {
                     }],
                 );
             }
+            (Ty::Union(a), Ty::Union(b)) => {
+                if let (Some(want), Some(have)) = (
+                    self.unions[a as usize].set.clone(),
+                    self.unions[b as usize].set.clone(),
+                ) {
+                    let extra: Vec<String> = have
+                        .iter()
+                        .filter(|s| !want.contains(s))
+                        .map(|&s| format!("`{}`", self.enums[s as usize].name))
+                        .collect();
+                    if !extra.is_empty() {
+                        d = d.with_note(format!(
+                            "error set{} {} not in {}; a union converts only to one that lists all of its sets (spec §8.2)",
+                            if extra.len() == 1 { " is" } else { "s are" },
+                            extra.join(", "),
+                            self.tn(expected)
+                        ));
+                    }
+                }
+            }
             (Ty::String, Ty::Str) if at.kind() == K::LITERAL => {
                 d = d.with_fix(
                     "make an owned String",
@@ -2067,6 +2205,31 @@ impl Checker {
         }
         match t {
             Ty::Union(u) => {
+                let named_ret = match ret {
+                    Ty::Union(r) => self.unions[r as usize].set.clone(),
+                    _ => None,
+                };
+                if let (Some(want), None) = (&named_ret, &self.unions[u as usize].set) {
+                    let shown = want
+                        .iter()
+                        .map(|&s| self.enums[s as usize].name.clone())
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0803",
+                            format!(
+                                "`try` on {}, whose error set is not known, in a function returning {}",
+                                self.tn(t),
+                                self.tn(ret)
+                            ),
+                            span(e),
+                        )
+                        .with_note(format!(
+                            "the inferred set of `!T` is not computed yet, so its errors may lie outside `{shown}`; give the callee a named set, or handle the error with `catch` or `match` (spec §8.3)"
+                        )),
+                    );
+                }
                 if let (Ty::Union(r), Some(have)) = (ret, self.unions[u as usize].set.clone()) {
                     if let Some(want) = self.unions[r as usize].set.clone() {
                         let missing: Vec<String> = have

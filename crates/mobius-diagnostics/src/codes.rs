@@ -239,7 +239,9 @@ a field, a function type) has no body to infer from and is rejected too.",
         title: "`try` on an error set the function does not return",
         explain: "`try e` returns `e`'s error from the current function, so every error set of \
 `e` must be one of the sets in the function's return type `E!T` (spec §8.3). Add the set \
-(`LoadError | FsError!T`) or handle the error with `catch` or `match`.",
+(`LoadError | FsError!T`) or handle the error with `catch` or `match`. `try` on a `!T` value inside \
+a function with a named set is also E0803: the inferred set is not computed yet, so its errors \
+could lie outside the named set.",
     },
     CodeInfo {
         code: "E0804",
@@ -276,6 +278,12 @@ diverges nor uses the bound error; `let _ = e` or a bare `e` statement does not 
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \
 arm will never be reached; remove it (spec §5.2).",
+    },
+    CodeInfo {
+        code: "W0801",
+        title: "error set listed twice in a union",
+        explain: "`A | A!T` names the same error set twice; the repeat adds nothing. The fix removes \
+it (spec §8.1).",
     },
 ];
 
