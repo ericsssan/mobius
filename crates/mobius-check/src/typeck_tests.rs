@@ -617,8 +617,9 @@ fn match_ok_error_patterns() {
 
 #[test]
 fn match_error_bind_pattern() {
-    // Error bind pattern (|e|).
-    let src = "enum Result<T, E> {\n    Ok(val: T)\n    Err(err: E)\n}\nfn f(r: Result<i32, String>) i32 {\n    match r {\n        Ok(v) => v\n        error e => 0\n    }\n}\n".to_string();
+    // Error bind pattern (|e|) on an error union, untyped until its slice.
+    // (On a declared generic enum it is E0501: the enum is not an error union.)
+    let src = "fn f(r: Result<i32, String>) i32 {\n    match r {\n        Ok(v) => v\n        error e => 0\n    }\n}\n".to_string();
     assert_eq!(codes(&src), Vec::<&str>::new());
 }
 
@@ -1089,4 +1090,89 @@ fn unwrap_needs_error_union() {
         check_source(src).diagnostics[0].message,
         "mismatched types: `!` unwraps an error union, found i64"
     );
+}
+
+// Generic enums and the prelude's Option<T> (spec §4.6, §9).
+
+#[test]
+fn option_exhaustive_match_is_clean() {
+    let src = "fn get(x: i64) Option<i64> {\n    if x > 0 { return Some(x) }\n    None\n}\nfn show(o: Option<i64>) i64 = match o {\n    Some(v) => v + 1,\n    None => 0,\n}\nfn main() {\n    let a: Option<u8> = Some(255)\n    let b = Some(1)\n    let n: i64 = show(b) + show(None) + show(get(2))\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn option_missing_none() {
+    let src = "fn f(o: Option<i64>) i64 {\n    match o {\n        Some(v) => v\n    }\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0501"]);
+    assert!(r.diagnostics[0].message.ends_with("missing `None`"));
+    assert!(codes(&fixed(src)).is_empty());
+}
+
+#[test]
+fn option_missing_some() {
+    let src = "fn f(o: Option<i64>) i64 {\n    match o {\n        None => 0\n    }\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0501"]);
+    assert!(r.diagnostics[0].message.ends_with("missing `Some`"));
+    assert!(codes(&fixed(src)).is_empty());
+}
+
+#[test]
+fn option_nested_witness() {
+    let src = "fn f(o: Option<Option<i64>>) i64 {\n    match o {\n        Some(Some(v)) => v\n        None => 0\n    }\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0501"]);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "match on enum `Option<Option<i64>>` is not exhaustive: missing `Some(None)`"
+    );
+    assert!(codes(&fixed(src)).is_empty());
+    let full = "fn f(o: Option<Option<i64>>) i64 = match o {\n    Some(Some(v)) => v,\n    Some(None) => 1,\n    None => 0,\n}\nfn g() Option<Option<i64>> = Some(None)\n";
+    assert_eq!(codes(full), Vec::<&str>::new());
+}
+
+#[test]
+fn option_payload_binding_takes_substituted_type() {
+    let src = "fn f(o: Option<bool>) i64 = match o {\n    Some(v) => v,\n    None => 0,\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0401"]);
+    assert!(
+        r.diagnostics[0]
+            .message
+            .starts_with("mismatched types: expected bool")
+    );
+}
+
+#[test]
+fn option_payload_mismatch() {
+    let src = "fn f() {\n    let a: Option<i64> = Some(\"x\")\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "mismatched types: expected i64, found &str"
+    );
+    let src = "fn f() {\n    let a = Some(1)\n    let b: Option<bool> = a\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn option_none_without_expected_type() {
+    let src = "fn f() {\n    let a = None\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0401"]);
+    assert!(
+        r.diagnostics[0]
+            .message
+            .starts_with("cannot infer the type of `None`")
+    );
+}
+
+#[test]
+fn user_generic_enum() {
+    let src = "enum Either<L, R> { Left(l: L), Right(r: R) }\nfn f(e: Either<i64, bool>) i64 = match e {\n    Left(n) => n,\n    Right(b) => 0,\n}\nfn g() Either<i64, bool> = Right(true)\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src = "enum Either<L, R> { Left(l: L), Right(r: R) }\nfn f(e: Either<i64, bool>) i64 = match e {\n    Left(n) => n,\n}\n";
+    assert_eq!(codes(src), ["E0501"]);
 }
