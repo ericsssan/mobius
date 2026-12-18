@@ -629,7 +629,7 @@ fn openBoth(fs: Fs) !(File, File) {
 
 ---
 
-## 9. Absence: Option [M1]
+## 9. Absence: Option [M1, with the generic enums it needs; other generics M2]
 
 Mobius has no null. A value that may be missing is an `Option<T>`, an ordinary enum from the prelude (usable without an import):
 ```

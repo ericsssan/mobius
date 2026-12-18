@@ -77,7 +77,7 @@ The starter code moves a `List<User>` into a function and then uses it again (E0
 
 ### 004-config-defaults (extend, M1)
 Given a working config loader that parses `key=value` lines, add optional keys `timeout` (default 30) and `retries` (default 3). Return `ConfigError.BadValue(key, line)` for values that are not integers, and close the file on every path using `defer`.
-*Exercises:* `T?`, `??`, smart casts, `defer`/`errdefer`, error payloads.
+*Exercises:* `Option<T>` handled with `match`, `defer`/`errdefer`, error payloads.
 
 ### 005-counter-process (write, M2)
 Implement a counter process with a `CounterMsg` mailbox (`Inc`, `Get(reply)`, `Stop`), and a supervisor that restarts it when it panics on `Inc` with a negative amount. Hidden tests check that state resets after a restart and that `Get` replies.
