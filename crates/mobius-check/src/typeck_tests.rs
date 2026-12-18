@@ -194,7 +194,6 @@ fn e0308_unknown_type_name() {
     let src = "fn g(x: Strng) {}\n";
     assert_eq!(codes(src), ["E0308"]);
     assert_eq!(fixed(src), "fn g(x: String) {}\n");
-    assert_eq!(codes("fn g() Foo? = null\n"), ["E0308"]);
     let ok = "struct User { age: i32 }\nfn g<T>(u: &User, t: T, fs: Fs, xs: List<i32>) User = u\n";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
@@ -572,12 +571,23 @@ fn match_literal_pattern_on_enum() {
 }
 
 #[test]
-fn match_null_pattern_on_enum() {
-    // `null` only matches an optional (§5.4), never an enum value.
+fn match_null_pattern_is_unknown_name() {
+    // Mobius has no null (§9); `null` is not a catch-all binding either.
     let src = format!(
         "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        null => 0\n        Circle(_) => 1\n        Rect(_, _) => 2\n    }}\n}}\n"
     );
-    assert_eq!(codes(&src), ["E0501"]);
+    assert_eq!(codes(&src), ["E0308"]);
+    let r = check_source(&src);
+    assert!(r.diagnostics[0].notes[0].contains("Option<T>"));
+}
+
+#[test]
+fn null_is_unknown_name() {
+    let src = "fn f() i32 {\n    let x = null\n    0\n}\n";
+    assert_eq!(codes(src), ["E0308"]);
+    let r = check_source(src);
+    assert_eq!(r.diagnostics[0].message, "cannot find `null` in this scope");
+    assert!(r.diagnostics[0].notes[0].starts_with("Mobius has no null"));
 }
 
 #[test]
@@ -925,13 +935,6 @@ fn match_qualified_case_path() {
 }
 
 #[test]
-fn match_optional_patterns() {
-    // `null` matches the absent case; a plain binding binds the value (§5.4).
-    let src = "fn f(x: i32?) i32 {\n    match x {\n        null => 0\n        v => v\n    }\n}\n";
-    assert_eq!(codes(src), Vec::<&str>::new());
-}
-
-#[test]
 fn match_error_union_patterns() {
     // `ok(p)`, `error.Case` and `error e` on `E!T` (§8.4) bind their names.
     let src = "enum FileError {\n    NotFound\n    Denied\n}\nfn f(r: FileError!i32) i32 {\n    match r {\n        ok(v) => v\n        error.NotFound => 0\n        error e => 1\n    }\n}\n";
@@ -971,7 +974,7 @@ fn match_nested_case_partial() {
     );
     let r = check_source(&src);
     assert_eq!(codes(&src), ["E0501"]);
-    assert!(r.diagnostics[0].message.ends_with("missing `Wrap`"));
+    assert!(r.diagnostics[0].message.ends_with("missing `Wrap(Blue)`"));
     assert!(codes(&fixed(&src)).is_empty());
 }
 
@@ -1049,4 +1052,31 @@ fn match_qualified_case_wrong_enum() {
         "{SHAPE}enum Other {{ Circle(r: f64) }}\nfn f(s: Shape) i32 {{\n    match s {{\n        Other.Circle(r) => 0\n        _ => 1\n    }}\n}}\n"
     );
     assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_witness_names_payload_and_fix() {
+    let src = format!(
+        "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        None2 => 1\n    }}\n}}\n"
+    );
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        None2 => 1\n        Wrap(Blue) => todo()\n    }}\n}}\n"
+        )
+    );
+    // Two payload fields: the witness keeps `_` for the covered one.
+    let src = "enum C { R, B }\nenum P { Two(a: C, b: C), N }\nfn f(p: P) i32 {\n    match p {\n        Two(_, R) => 0\n        N => 1\n    }\n}\n";
+    assert_eq!(
+        check_source(src).diagnostics[0].message,
+        "match on enum `P` is not exhaustive: missing `Two(_, B)`"
+    );
+    // A case with no arm at all keeps the `(..)` arm.
+    let src = format!("{WRAP}fn f(w: W) i32 {{\n    match w {{\n        None2 => 1\n    }}\n}}\n");
+    assert!(
+        check_source(&src).diagnostics[0]
+            .message
+            .ends_with("missing `Wrap`")
+    );
+    assert!(fixed(&src).contains("Wrap(..) => todo()"));
 }
