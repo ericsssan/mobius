@@ -619,7 +619,7 @@ fn match_ok_error_patterns() {
 fn match_error_bind_pattern() {
     // Error bind pattern (|e|) on an error union, untyped until its slice.
     // (On a declared generic enum it is E0501: the enum is not an error union.)
-    let src = "fn f(r: Result<i32, String>) i32 {\n    match r {\n        Ok(v) => v\n        error e => 0\n    }\n}\n".to_string();
+    let src = "fn f(r: List<i32>) i32 {\n    match r {\n        Ok(v) => v\n        error e => 0\n    }\n}\n".to_string();
     assert_eq!(codes(&src), Vec::<&str>::new());
 }
 
@@ -1175,4 +1175,135 @@ fn user_generic_enum() {
     assert_eq!(codes(src), Vec::<&str>::new());
     let src = "enum Either<L, R> { Left(l: L), Right(r: R) }\nfn f(e: Either<i64, bool>) i64 = match e {\n    Left(n) => n,\n}\n";
     assert_eq!(codes(src), ["E0501"]);
+}
+
+#[test]
+fn generic_enum_wrong_type_arg_count() {
+    let src =
+        "enum P<A, B> { Both(a: A, b: B), One(a: A) }\nfn f(a: Option<i64, bool>, b: P<i64>) {}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0309", "E0309"]);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "`Option` takes 1 type argument, found 2"
+    );
+    assert_eq!(
+        r.diagnostics[1].message,
+        "`P` takes 2 type arguments, found 1"
+    );
+}
+
+#[test]
+fn generic_enum_unfixed_type_params() {
+    for (body, case) in [
+        ("let x = 1 + None", "None"),
+        ("let x = if true { None } else { None }", "None"),
+        ("let x = [None, None]", "None"),
+        ("let x = One(1)", "One"),
+        ("let x = Option.None", "None"),
+    ] {
+        let src =
+            format!("enum P<A, B> {{ Both(a: A, b: B), One(a: A) }}\nfn f() {{\n    {body}\n}}\n");
+        let r = check_source(&src);
+        let cs = codes(&src);
+        assert!(
+            !cs.is_empty() && cs.iter().all(|&c| c == "E0401"),
+            "{body}: {cs:?}"
+        );
+        assert!(
+            r.diagnostics[0]
+                .message
+                .starts_with(&format!("cannot infer the type of `{case}`")),
+            "{body}"
+        );
+    }
+    // Fixed by the expected type, also through `if` and `match`.
+    let src = "enum P<A, B> { Both(a: A, b: B), One(a: A) }\nfn f(b: bool) Option<i64> = if b { None } else { Some(1) }\nfn g(o: Option<i64>) Option<i64> = match o {\n    Some(v) => Some(v + 1),\n    None => None,\n}\nfn h() P<i64, bool> = One(1)\nstruct S { o: Option<i64> }\nfn k() S = S { o: None }\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn qualified_option_case_is_typed() {
+    let src = "fn f() {\n    let a: Option<i64> = Option.Some(true)\n    let b: Option<i64> = Option.None\n    let c: Option<i64> = Option.Some(1)\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "mismatched types: expected i64, found bool"
+    );
+}
+
+#[test]
+fn case_pattern_on_non_enum_payload() {
+    let src = "fn f(o: Option<i64>) i64 = match o {\n    Some(None) => 0,\n    Some(v) => v,\n    None => 1,\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0501"]);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "case pattern `None` cannot match a value of type i64"
+    );
+    let src = "fn f(n: i64) i64 = match n {\n    Some(x) => x,\n    _ => 0,\n}\n";
+    assert_eq!(codes(src), ["E0501"]);
+}
+
+#[test]
+fn unreachable_fix_keeps_reachable_arms() {
+    // Only the third arm is unreachable; removing it leaves a clean match.
+    let src = "fn f(o: Option<Option<i64>>) i64 = match o {\n    Some(None) => 0,\n    Some(Some(v)) => v,\n    Some(x) => 2,\n    None => 1,\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["W0502"]);
+    let out = fixed(src);
+    assert_eq!(
+        out,
+        "fn f(o: Option<Option<i64>>) i64 = match o {\n    Some(None) => 0,\n    Some(Some(v)) => v,\n    None => 1,\n}\n"
+    );
+    assert!(codes(&out).is_empty());
+    let _ = r;
+}
+
+#[test]
+fn unknown_type_in_generic_args() {
+    let src = "fn f(o: Option<Fooo>) {}\n";
+    assert_eq!(codes(src), ["E0308"]);
+}
+
+#[test]
+fn growing_generic_enum_is_capped() {
+    // Each case grows its own type arguments: without a cap this would
+    // create instances without bound.
+    let src = "enum E<T> { A(a: E<Option<T>>), B(b: E<E<T>>) }\nfn f(e: E<i64>) {}\n";
+    let r = check_source(src);
+    assert!(!r.diagnostics.is_empty());
+    assert!(r.diagnostics.iter().all(|d| d.code == "E0311"));
+}
+
+#[test]
+fn user_option_shadows_prelude() {
+    let src = "enum Option { Some(n: i64), None }\nfn f(o: Option) i64 = match o {\n    Some(n) => n,\n    None => 0,\n}\nfn g() Option = None\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src = "enum Option { Some(n: i64), None }\nfn f(o: Option) i64 = match o {\n    Some(n) => n,\n}\n";
+    assert_eq!(codes(src), ["E0501"]);
+}
+
+#[test]
+fn recursive_generic_enum() {
+    let src = "enum List<T> { Cons(head: T, tail: List<T>), Nil }\nfn len(l: List<i64>) i64 = match l {\n    Cons(h, t) => 1,\n    Nil => 0,\n}\nfn one() List<i64> = Cons(1, Nil)\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src = "enum List<T> { Cons(head: T, tail: List<T>), Nil }\nfn bad() List<i64> = Cons(true, Nil)\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn two_parameter_enum_payload_types() {
+    let src = "enum P<A, B> { Both(a: A, b: B), One(a: A) }\nfn f(p: P<i64, bool>) bool = match p {\n    Both(n, b) => b,\n    One(n) => n,\n}\n";
+    let r = check_source(src);
+    assert_eq!(codes(src), ["E0401"]);
+    assert!(
+        r.diagnostics[0]
+            .message
+            .starts_with("mismatched types: expected bool")
+    );
+    let src =
+        "enum P<A, B> { Both(a: A, b: B), One(a: A) }\nfn g() P<i64, bool> = Both(1, \"x\")\n";
+    assert_eq!(codes(src), ["E0401"]);
 }
