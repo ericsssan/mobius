@@ -1260,3 +1260,59 @@ fn match_optional_missing_both() {
     );
     assert!(codes(&fixed(src)).is_empty());
 }
+
+#[test]
+fn integer_literal_joined_with_null() {
+    let src = "fn f(c: bool) i32? = if c { 1 } else { null }\nfn g(c: bool) u8? = if c { null } else { 2 }\nfn h(c: bool) i64? {\n    let x = if c { 1 } else { null }\n    x\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src = format!("{COLOR}fn f(c: Color) i32? = match c {{ Red => 1, _ => null }}\n");
+    assert_eq!(codes(&src), Vec::<&str>::new());
+    assert_eq!(
+        codes("fn f(c: bool) bool? = if c { 1 } else { null }\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn null_check_narrows_local() {
+    let src = "fn g(x: i64?) i64 {\n    if x != null { return x }\n    0\n}\nfn h(x: i64?) i64 {\n    if x == null { return 0 }\n    x\n}\nfn k(x: i64?) i64 {\n    if null == x { 0 } else { x }\n}\nfn m(x: i64?) i64 {\n    let y = x\n    if y != null { y } else { 0 }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    // Outside the guarded region the local is still optional.
+    let src = "fn g(x: i64?) i64 {\n    if x != null { return x }\n    x\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+    let src = "fn h(x: i64?) i64 {\n    if x == null { 0 }\n    x\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn match_optional_bool() {
+    let src = "fn f(b: bool?) i32 {\n    match b {\n        true => 1\n        false => 0\n        null => 2\n    }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    let src =
+        "fn f(b: bool?) i32 {\n    match b {\n        true => 1\n        null => 2\n    }\n}\n";
+    assert_eq!(codes(src), ["E0501"]);
+    let src = "fn f(b: bool?) i32 {\n    match b {\n        true => 1\n        false => 0\n        null => 2\n        _ => 3\n    }\n}\n";
+    assert_eq!(codes(src), ["W0502"]);
+}
+
+#[test]
+fn unwrap_needs_optional() {
+    let src = "fn f(x: i32) i32 = x!\n";
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(
+        messages(src),
+        ["mismatched types: `!` needs an optional, found i32"]
+    );
+}
+
+#[test]
+fn optional_field_on_plain_receiver() {
+    let src = "struct User { name: String }\nfn f(u: User) String = u?.name\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn coalesce_on_null() {
+    assert_eq!(codes("fn f() i32 = null ?? 3\n"), Vec::<&str>::new());
+    assert_eq!(codes("fn f() bool = null ?? 3\n"), ["E0401"]);
+}

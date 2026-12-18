@@ -138,7 +138,9 @@ fn fits(opts: &[Ty], expected: Ty, found: Ty) -> bool {
         (Ty::Unknown, _) | (_, Ty::Unknown) | (_, Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
         (Ty::Optional(_), Ty::Null) => true,
-        (Ty::Optional(a), Ty::Optional(b)) => a == b,
+        (Ty::Optional(a), Ty::Optional(b)) => {
+            a == b || fits(opts, opts[a as usize], opts[b as usize])
+        }
         (Ty::Optional(i), f) => fits(opts, opts[i as usize], f),
         (a, b) => a == b,
     }
@@ -149,7 +151,6 @@ fn intern_optional(opts: &mut Vec<Ty>, t: Ty) -> Ty {
     match t {
         Ty::Optional(_) | Ty::Null | Ty::Unknown | Ty::Never => t,
         t => {
-            let t = t.defaulted();
             let i = opts.iter().position(|&o| o == t).unwrap_or_else(|| {
                 opts.push(t);
                 opts.len() - 1
@@ -542,6 +543,16 @@ struct Local {
     ty: Ty,
     /// The `let` keyword, for the E0301 fix.
     let_kw: Option<Span>,
+}
+
+impl Local {
+    fn clone_with(&self, ty: Ty) -> Local {
+        Local {
+            mutable: self.mutable,
+            ty,
+            let_kw: self.let_kw.clone(),
+        }
+    }
 }
 
 struct Checker {
@@ -1072,6 +1083,13 @@ impl Checker {
             }
             (None, None) => found.defaulted(),
         };
+        // `integer?` from `if c { 1 } else { null }` defaults to `int?`.
+        let ty = match ty {
+            Ty::Optional(i) if self.opts[i as usize] == Ty::IntLit => {
+                intern_optional(&mut self.opts, Ty::Int(Int::I64))
+            }
+            t => t,
+        };
         let mutable = s.kind() == K::VAR_STMT;
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
         let pats: Vec<_> = s
@@ -1325,7 +1343,18 @@ impl Checker {
                 match t {
                     Ty::Optional(i) => self.opts[i as usize],
                     // Error unions are typed by a later slice.
-                    _ => Ty::Unknown,
+                    Ty::Unknown | Ty::Never => t,
+                    t => {
+                        self.diags.push(Diagnostic::error(
+                            "E0401",
+                            format!(
+                                "mismatched types: `!` needs an optional, found {}",
+                                self.tn(t)
+                            ),
+                            span(e),
+                        ));
+                        Ty::Unknown
+                    }
                 }
             }
             K::RETURN_EXPR => {
@@ -1565,24 +1594,22 @@ impl Checker {
         Ty::Struct(id)
     }
 
-    /// `x.f`: a field of a struct value. Method calls (`x.f()`) are left to
-    /// method resolution, a later slice.
-    /// `x.f`, and `x?.f`, whose type is the field's made optional (§9).
+    /// `x.f`: a field of a struct value, and `x?.f` on an optional `x`, whose
+    /// type is the field's made optional (§9). Method calls (`x.f()`) are
+    /// left to method resolution, a later slice.
     fn field(&mut self, e: &SyntaxNode) -> Ty {
-        let t = self.plain_field(e);
-        if e.kind() == K::OPT_FIELD_EXPR {
-            intern_optional(&mut self.opts, t)
-        } else {
-            t
+        let recv = e.children().find(|c| is_expr(c.kind()));
+        let rt = recv.as_ref().map_or(Ty::Unknown, |r| self.expr(r));
+        match (e.kind(), rt) {
+            (K::OPT_FIELD_EXPR, Ty::Optional(i)) => {
+                let t = self.struct_field(e, self.opts[i as usize]);
+                intern_optional(&mut self.opts, t)
+            }
+            _ => self.struct_field(e, rt),
         }
     }
 
-    fn plain_field(&mut self, e: &SyntaxNode) -> Ty {
-        let recv = e.children().find(|c| is_expr(c.kind()));
-        let mut rt = recv.as_ref().map_or(Ty::Unknown, |r| self.expr(r));
-        if let (K::OPT_FIELD_EXPR, Ty::Optional(i)) = (e.kind(), rt) {
-            rt = self.opts[i as usize];
-        }
+    fn struct_field(&mut self, e: &SyntaxNode, rt: Ty) -> Ty {
         let callee = e.parent().is_some_and(|p| {
             p.kind() == K::CALL_EXPR && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
         });
@@ -1750,6 +1777,68 @@ impl Checker {
         inner
     }
 
+    /// `x == null` or `x != null` (either order) on a local `x: T?`: the
+    /// name, whether it is `==`, and the local as it is inside the region
+    /// where `x` is known present. Smart casts (§9) are limited to `let`
+    /// bindings and parameters here; a `var` becomes untyped instead, since
+    /// reassignments are not tracked yet.
+    fn null_test(&self, cond: &SyntaxNode) -> Option<(String, bool, Local)> {
+        if cond.kind() != K::BIN_EXPR {
+            return None;
+        }
+        let eq = match cond
+            .children_with_tokens()
+            .filter_map(|x| x.into_token())
+            .find(|t| !t.kind().is_trivia())?
+            .kind()
+        {
+            K::EQ2 => true,
+            K::NEQ => false,
+            _ => return None,
+        };
+        let ops: Vec<_> = cond.children().filter(|c| is_expr(c.kind())).collect();
+        let [l, r] = ops.as_slice() else {
+            return None;
+        };
+        let is_null = |n: &SyntaxNode| {
+            n.kind() == K::LITERAL && n.first_token().is_some_and(|t| t.kind() == K::NULL_KW)
+        };
+        let x = if is_null(r) {
+            l
+        } else if is_null(l) {
+            r
+        } else {
+            return None;
+        };
+        let tok = single_ident(x)?;
+        let local = self.lookup(tok.text())?;
+        let Ty::Optional(i) = local.ty else {
+            return None;
+        };
+        let ty = if local.mutable {
+            Ty::Unknown
+        } else {
+            self.opts[i as usize]
+        };
+        Some((tok.text().to_string(), eq, local.clone_with(ty)))
+    }
+
+    /// Run `f` with the narrowed local, if any, in scope.
+    fn narrowed<T>(
+        &mut self,
+        test: Option<&(String, bool, Local)>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let Some((name, _, local)) = test else {
+            return f(self);
+        };
+        self.scopes.push(HashMap::new());
+        self.declare(name, local.clone_with(local.ty));
+        let out = f(self);
+        self.scopes.pop();
+        out
+    }
+
     fn mismatch_operands(&mut self, lt: Ty, rt: Ty, r: &SyntaxNode) {
         self.expect(lt, rt, r);
     }
@@ -1765,8 +1854,21 @@ impl Checker {
         };
         let ct = self.expr(cond);
         self.expect(Ty::Bool, ct, cond);
-        let then = parts.get(1).map(|b| self.expr(b));
-        let els = parts.get(2).map(|b| (self.expr(b), b.clone()));
+        let test = self.null_test(cond);
+        let narrowed = |eq: bool, now: bool| test.as_ref().filter(|t| t.1 == eq && now);
+        let then = parts
+            .get(1)
+            .map(|b| self.narrowed(narrowed(false, true), |c| c.expr(b)));
+        let els = parts.get(2).map(|b| {
+            (
+                self.narrowed(narrowed(true, true), |c| c.expr(b)),
+                b.clone(),
+            )
+        });
+        // `if x == null { return }`: `x` is present after the `if`.
+        if let (Some((name, true, local)), Some(Ty::Never), None) = (&test, then, &els) {
+            self.declare(name, local.clone_with(local.ty));
+        }
         match (then, els) {
             (Some(t), Some((et, eb))) => match join(&mut self.opts, t, et) {
                 Some(j) => j,
@@ -2046,6 +2148,11 @@ impl Checker {
                 }
                 ok.then_some(Pat::Or(alts))
             }
+            K::LITERAL_PAT if ty == Ty::Bool => match pat.first_token().map(|t| t.kind()) {
+                Some(K::FALSE_KW) => Some(Pat::Ctor(0, Vec::new())),
+                Some(K::TRUE_KW) => Some(Pat::Ctor(1, Vec::new())),
+                _ => Some(Pat::Lit),
+            },
             K::LITERAL_PAT | K::RANGE_PAT | K::NULL_PAT => {
                 if let Some(id) = on_enum {
                     let what = match pat.kind() {
@@ -2160,6 +2267,8 @@ impl Checker {
                     .collect(),
             ),
             Ty::Optional(i) => Some(vec![Vec::new(), vec![self.opts[i as usize]]]),
+            // `false` and `true`.
+            Ty::Bool => Some(vec![Vec::new(), Vec::new()]),
             _ => None,
         }
     }
