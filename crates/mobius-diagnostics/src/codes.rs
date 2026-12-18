@@ -187,10 +187,24 @@ capability, `Pid` and `Inbox` fields (spec §4.5). Status: the checker does not 
 the parser accepts field attributes.",
     },
     CodeInfo {
+        code: "E0501",
+        title: "non-exhaustive match or invalid enum pattern",
+        explain: "A `match` on an enum must handle every case (spec §5.2). The message lists the \
+missing cases and the fix inserts an arm for each. The same code covers a pattern that cannot \
+match the enum: an unknown case name, a payload with the wrong number of fields, or a struct, \
+tuple or slice pattern.",
+    },
+    CodeInfo {
         code: "E0703",
         title: "borrow in a field",
         explain: "A struct field owns its value, so its type cannot be or contain a borrow (`&T`, \
 `&mut T`, `[]T`, `&str`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
+    },
+    CodeInfo {
+        code: "W0502",
+        title: "unreachable match arm",
+        explain: "A match arm comes after one that already matches all remaining cases. The later \
+arm will never be reached; remove it (spec §5.2).",
     },
 ];
 

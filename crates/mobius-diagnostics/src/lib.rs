@@ -100,6 +100,14 @@ impl Diagnostic {
         }
     }
 
+    /// A warning with `code`. Panics in debug builds if `code` is not registered.
+    pub fn warning(code: &'static str, message: impl Into<String>, span: Span) -> Self {
+        Diagnostic {
+            severity: Severity::Warning,
+            ..Diagnostic::error(code, message, span)
+        }
+    }
+
     pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Self {
         self.labels.push(Label {
             span,
@@ -402,7 +410,16 @@ fn fixed_line(src: &str, idx: &LineIndex, fix: &Fix) -> Option<String> {
             .collect(),
     };
     let fixed = apply_fix(&src[lines.clone()], &local);
-    let first = first - lines.start;
+    // An insertion that starts on a new line (added match arms, say) is
+    // shown by its own first line, not the line it is appended to.
+    let lead = fix
+        .edits
+        .iter()
+        .filter(|e| e.span.start == first && e.replacement.starts_with('\n'))
+        .map(|e| e.replacement.len() - e.replacement.trim_start().len())
+        .next()
+        .unwrap_or(0);
+    let first = first - lines.start + lead;
     let line_start = fixed[..first].rfind('\n').map_or(0, |i| i + 1);
     let line_end = fixed[first..].find('\n').map_or(fixed.len(), |i| first + i);
     let line = fixed[line_start..line_end].trim();
@@ -797,5 +814,20 @@ mod tests {
             "{\"version\":1,\"diagnostics\":[{\"code\":\"E0006\",\"severity\":\"error\",\"message\":\"unexpected `;`\",\"file\":\"a\\\"b.mob\",\"span\":{\"start\":{\"line\":1,\"col\":10,\"offset\":9},\"end\":{\"line\":1,\"col\":11,\"offset\":10}},\"labels\":[],\"notes\":[],\"fixes\":[{\"message\":\"remove the semicolon\",\"applicability\":\"machine-applicable\",\"edits\":[{\"file\":\"a\\\"b.mob\",\"span\":{\"start\":{\"line\":1,\"col\":10,\"offset\":9},\"end\":{\"line\":1,\"col\":11,\"offset\":10}},\"replacement\":\"\"}]}],\"explain\":\"mobius check --explain E0006\"}],\"truncated\":0,\"summary\":{\"errors\":1,\"warnings\":0},\"counts\":{\"panicSites\":0,\"catchSites\":0,\"nativeCalls\":0}}"
         );
         assert_eq!(apply_fix(src, &diags[0].fixes[0]), "let x = 1\n");
+    }
+
+    #[test]
+    fn fixed_line_shows_inserted_line() {
+        let src = "match s {\n    A => 0\n}\n";
+        let fix = Fix {
+            message: String::new(),
+            applicability: Applicability::MachineApplicable,
+            edits: vec![Edit {
+                span: 20..20,
+                replacement: "\n    B => todo()".into(),
+            }],
+        };
+        let idx = LineIndex::new(src);
+        assert_eq!(fixed_line(src, &idx, &fix).as_deref(), Some("B => todo()"));
     }
 }

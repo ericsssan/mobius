@@ -372,3 +372,681 @@ fn e0309_missing_named_and_types() {
     let ty = format!("{GREET}fn f() {{\n    let a = greet(\"Ada\", greeting: 1)\n}}\n");
     assert_eq!(codes(&ty), ["E0401"]);
 }
+
+// ── Enum and match tests (slice 4) ──────────────────────────────────────
+
+const SHAPE: &str = "enum Shape { Circle(r: f64), Rect(w: f64, h: f64), Empty }\n";
+
+#[test]
+fn enum_cases_clean() {
+    // Enum declaration with cases is clean.
+    assert!(codes(SHAPE).is_empty());
+}
+
+#[test]
+fn enum_duplicate_case() {
+    let src = "enum Color {\n    Red\n    Blue\n    Red\n}\n";
+    assert_eq!(codes(src), ["E0302"]);
+}
+
+#[test]
+fn match_on_enum_clean() {
+    // Match on an enum-typed value with all cases covered is clean.
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n        Rect(w, h) => w * h\n        Empty => 0.0\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_on_enum_missing_arm() {
+    // Missing one case → E0501.
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n        Rect(w, h) => w * h\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_on_enum_all_missing() {
+    // No cases at all → E0501.
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_case_not_in_enum() {
+    // Case name doesn't exist in this enum.
+    let src =
+        format!("{SHAPE}fn f(s: Shape) {{\n    match s {{\n        Triangle => 0\n    }}\n}}\n");
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_wrong_payload_count() {
+    // Case expects 2 fields but pattern gives 1.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        Rect(w) => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_wildcard_matches_all() {
+    // Wildcard pattern matches every case → clean (but not exhaustive for
+    // payload extraction; the arm body type is checked).
+    let src =
+        format!("{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        _ => 42\n    }}\n}}\n");
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_identifier_matches_all() {
+    // Identifier pattern matches every case (binds the value).
+    let src =
+        format!("{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        x => 42\n    }}\n}}\n");
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_name_mismatch() {
+    // Case name doesn't exist in this enum.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        Triangle => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_on_non_enum() {
+    // Match on a non-enum type is silently typed as unknown (no false errors).
+    let src = "fn f(x: i32) {\n    match x { n => n }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_struct_pattern_on_enum() {
+    // Struct/tuple/slice patterns are not valid on enums.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        {{ r }} => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_tuple_pattern_on_enum() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        (r, w) => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_slice_pattern_on_enum() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        [a, b] => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn enum_type_annotation_resolves() {
+    // A type annotation referencing an enum resolves to Ty::Enum, not Unknown.
+    let src = format!("{SHAPE}fn f(s: Shape) {{\n    let x: Shape = Empty\n}}\n");
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn enum_param_type_resolves() {
+    // Function parameter typed as an enum resolves correctly.
+    let src = format!("{SHAPE}fn f(s: Shape) {{\n    let e = s\n}}\n");
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_exhaustive_with_wildcard() {
+    // A single wildcard arm covers all cases → clean.
+    let src = format!(
+        "{SHAPE}fn describe(s: Shape) &str {{\n    match s {{\n        _ => \"unknown\"\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_payload_mismatch() {
+    // Case expects 2 fields but pattern gives 0.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        Rect => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn error_enum_cases_clean() {
+    // Error declarations with cases are clean.
+    let src = "enum FileError {\n    NotFound\n    PermissionDenied\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_error_enum() {
+    // Match on an error enum.
+    let src = "enum FileError {\n    NotFound\n    PermissionDenied\n}\nfn handle(e: FileError) {\n    match e {\n        NotFound => print(\"missing\")\n        PermissionDenied => print(\"denied\")\n    }\n}\n".to_string();
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_error_enum_missing() {
+    // Missing arm on error enum → E0501.
+    let src = "enum FileError {\n    NotFound\n    PermissionDenied\n}\nfn handle(e: FileError) {\n    match e {\n        NotFound => print(\"missing\")\n    }\n}\n".to_string();
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_multiple_cases_clean() {
+    // Multiple enum declarations, each matched exhaustively.
+    let src = format!(
+        "{SHAPE}enum Color {{\n    Red\n    Blue\n    Green\n}}\nfn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n        Rect(w, h) => w * h\n        Empty => 0.0\n    }}\n}}\nfn color_name(c: Color) &str {{\n    match c {{\n        Red => \"red\"\n        Blue => \"blue\"\n        Green => \"green\"\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_or_pattern_on_enum() {
+    // Or-pattern (e.g., `Circle(_) | Empty`) matches multiple cases.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(_) | Empty => 0\n        Rect(_, _) => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_literal_pattern_on_enum() {
+    // Literal/null patterns on enums (unit cases).
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Empty => 0\n        Circle(_) => 1\n        Rect(_, _) => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_null_pattern_on_enum() {
+    // `null` only matches an optional (§5.4), never an enum value.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        null => 0\n        Circle(_) => 1\n        Rect(_, _) => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_range_pattern_on_enum() {
+    // A range pattern cannot match an enum value.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        -10..=-1 => 0\n        Circle(_) => 1\n        Rect(_, _) => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_rest_pattern_on_enum() {
+    // Rest pattern in case payload.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Rect(..) => 0\n        Circle(_) => 1\n        Empty => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_ok_error_patterns() {
+    // OK and error patterns on enums.
+    let src = "enum Result<T, E> {\n    Ok(val: T)\n    Err(err: E)\n}\nfn f(r: Result<i32, String>) i32 {\n    match r {\n        Ok(v) => v\n        Err(_) => 0\n    }\n}\n".to_string();
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_error_bind_pattern() {
+    // Error bind pattern (|e|).
+    let src = "enum Result<T, E> {\n    Ok(val: T)\n    Err(err: E)\n}\nfn f(r: Result<i32, String>) i32 {\n    match r {\n        Ok(v) => v\n        error e => 0\n    }\n}\n".to_string();
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_exhaustive_fix_inserts_placeholder() {
+    // When E0501 fires, the fix should insert placeholder arms for missing cases.
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n        Rect(w, h) => w * h\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics.len(), 1);
+    assert_eq!(r.diagnostics[0].code, "E0501");
+    // The fix should contain placeholder for the missing `Empty` case.
+    assert!(
+        !r.diagnostics[0].fixes.is_empty(),
+        "E0501 should have a fix"
+    );
+}
+
+#[test]
+fn match_exhaustive_fix_inserts_multiple_placeholders() {
+    // When only one case is matched, fix should insert placeholders for all missing.
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics.len(), 1);
+    assert_eq!(r.diagnostics[0].code, "E0501");
+    assert!(
+        !r.diagnostics[0].fixes.is_empty(),
+        "E0501 should have a fix"
+    );
+}
+
+#[test]
+fn match_exhaustive_fix_is_machine_applicable() {
+    // The exhaustiveness fix should be machine applicable.
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n        Rect(w, h) => w * h\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics[0].code, "E0501");
+    assert_eq!(
+        r.diagnostics[0].fixes[0].applicability,
+        Applicability::MachineApplicable
+    );
+}
+
+#[test]
+fn match_exhaustive_fix_applies_cleanly() {
+    // Applying the fix should produce a clean program.
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n        Rect(w, h) => w * h\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics[0].code, "E0501");
+    let fixed = apply_fix(&src, &r.diagnostics[0].fixes[0]);
+    assert!(
+        codes(&fixed).is_empty(),
+        "Fixed program should be clean: {:?}",
+        codes(&fixed)
+    );
+}
+
+#[test]
+fn match_case_list_includes_all_cases() {
+    // The error message should list all valid cases.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        Triangle => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert!(r.diagnostics[0].message.contains("Circle"));
+    assert!(r.diagnostics[0].message.contains("Rect"));
+}
+
+#[test]
+fn match_case_payload_count_message() {
+    // The error message should mention the expected payload count.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) {{\n    match s {{\n        Rect(w) => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert!(r.diagnostics[0].message.contains("1"));
+}
+
+#[test]
+fn match_unreachable_arm_warning() {
+    // A wildcard arm followed by specific cases → W0502.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        _ => 0\n        Circle(_) => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["W0502"]);
+}
+
+#[test]
+fn match_unreachable_arm_after_specific() {
+    // Specific cases after a wildcard → unreachable.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(_) => 1\n        _ => 0\n        Rect(_, _) => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["W0502"]);
+}
+
+#[test]
+fn match_unreachable_fix_removes_arm() {
+    // The W0502 fix should remove the unreachable arm.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        _ => 0\n        Circle(_) => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics[0].code, "W0502");
+    let fixed = apply_fix(&src, &r.diagnostics[0].fixes[0]);
+    // After removing the unreachable Circle arm, only _ remains → clean.
+    assert!(
+        codes(&fixed).is_empty(),
+        "Fixed program should be clean: {:?}",
+        codes(&fixed)
+    );
+}
+
+#[test]
+fn match_unit_case_no_payload() {
+    // Unit cases (no payload) should work fine.
+    let src = "enum Status {\n    Active\n    Inactive\n}\nfn f(s: Status) i32 {\n    match s {\n        Active => 1\n        Inactive => 0\n    }\n}\n".to_string();
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_unit_case_with_payload_enum() {
+    // Matching a unit case on an enum that has payload cases is allowed.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Empty => 0\n        Circle(_) => 1\n        Rect(_, _) => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_no_payload_fields() {
+    // Case pattern without payload fields on a case that has none.
+    let src = "enum Status {\n    Active\n    Inactive\n}\nfn f(s: Status) i32 {\n    match s {\n        Active => 1\n        Inactive => 0\n    }\n}\n".to_string();
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_payload_fields() {
+    // Case pattern with payload fields matching the case definition.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(r) => 1\n        Rect(w, h) => 2\n        Empty => 0\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_rest_fields() {
+    // Rest pattern in case payload.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(..) => 1\n        Rect(..) => 2\n        Empty => 0\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_field_names_rejected() {
+    // Case payload patterns are positional (spec §2 grammar); `r: r` is a
+    // parse error, not a named field.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(r: r) => 1\n        Rect(w, h) => 2\n        Empty => 0\n    }}\n}}\n"
+    );
+    assert!(codes(&src).contains(&"E0001"));
+}
+
+#[test]
+fn match_case_with_guard() {
+    // Match arm with guard condition.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(r) if r > 10.0 => 1\n        Circle(_) => 0\n        Rect(_, _) => 2\n        Empty => -1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_guard_missing() {
+    // Missing case with guard → E0501.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(r) if r > 10.0 => 1\n        Circle(_) => 0\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_case_with_guard_exhaustive() {
+    // Guards don't affect exhaustiveness — all cases covered.
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(r) if r > 10.0 => 1\n        Circle(_) => 0\n        Rect(_, _) => 2\n        Empty => -1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_tuple_payload() {
+    // Case with tuple-like payload (multiple fields).
+    let src = "enum Point {\n    Origin\n    Named(x: i32, y: i32)\n}\nfn f(p: Point) i32 {\n    match p {\n        Origin => 0\n        Named(x, y) => x + y\n    }\n}\n".to_string();
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_case_with_nested_enum() {
+    // Nested enum types.
+    let src = format!(
+        "{SHAPE}enum Option<T> {{\n    Some(val: T)\n    None\n}}\nfn f(s: Shape) i32 {{\n    match s {{\n        Circle(r) => 1\n        Rect(w, h) => 2\n        Empty => 0\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+// ── Exhaustiveness, wildcards, optional and error-union patterns ────────
+
+#[test]
+fn match_missing_case_message_and_fix() {
+    let src = format!(
+        "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics.len(), 1);
+    let d = &r.diagnostics[0];
+    assert_eq!(d.code, "E0501");
+    assert_eq!(
+        d.message,
+        "match on enum `Shape` is not exhaustive: missing `Rect`, `Empty`"
+    );
+    assert_eq!(&src[d.span.clone()], "match");
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{SHAPE}fn area(s: Shape) f64 {{\n    match s {{\n        Circle(r) => 3.14 * r * r\n        Rect(..) => todo()\n        Empty => todo()\n    }}\n}}\n"
+        )
+    );
+}
+
+#[test]
+fn match_bare_case_is_not_a_binding() {
+    // `Empty` names the case, so it covers only `Empty`.
+    let src =
+        format!("{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Empty => 0\n    }}\n}}\n");
+    let r = check_source(&src);
+    assert_eq!(codes(&src), ["E0501"]);
+    assert!(
+        r.diagnostics[0]
+            .message
+            .ends_with("missing `Circle`, `Rect`")
+    );
+}
+
+#[test]
+fn match_binding_covers_all_and_is_in_scope() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) Shape {{\n    match s {{\n        Empty => Empty\n        other => other\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_guarded_wildcard_does_not_cover() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape, b: bool) i32 {{\n    match s {{\n        _ if b => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn match_arm_after_wildcard_is_warning() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        _ => 0\n        Empty => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(r.diagnostics.len(), 1);
+    assert_eq!(r.diagnostics[0].code, "W0502");
+    assert_eq!(
+        r.diagnostics[0].severity,
+        mobius_diagnostics::Severity::Warning
+    );
+    assert_eq!(&src[r.diagnostics[0].span.clone()], "Empty => 1");
+}
+
+#[test]
+fn match_repeated_case_is_unreachable() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Empty => 0\n        Circle(_) => 1\n        Rect(..) => 2\n        Empty => 3\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["W0502"]);
+}
+
+#[test]
+fn match_arm_types_are_joined() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Empty => 0\n        _ => true\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0401"]);
+}
+
+#[test]
+fn match_arm_body_checked_once() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Empty => nope\n        _ => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0308"]);
+}
+
+#[test]
+fn match_qualified_case_path() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Shape.Circle(_) => 1\n        Shape.Rect(..) => 2\n        Empty => 0\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_optional_patterns() {
+    // `null` matches the absent case; a plain binding binds the value (§5.4).
+    let src = "fn f(x: i32?) i32 {\n    match x {\n        null => 0\n        v => v\n    }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_error_union_patterns() {
+    // `ok(p)`, `error.Case` and `error e` on `E!T` (§8.4) bind their names.
+    let src = "enum FileError {\n    NotFound\n    Denied\n}\nfn f(r: FileError!i32) i32 {\n    match r {\n        ok(v) => v\n        error.NotFound => 0\n        error e => 1\n    }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_error_bind_in_scope() {
+    let src = "enum FileError {\n    NotFound\n}\nfn f(r: FileError!i32) {\n    match r {\n        ok(v) => print(\"${v}\")\n        error e => eprint(\"${e:?}\")\n    }\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_refutable_payload_does_not_cover_case() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(0.0) => 0\n        Rect(w, h) => 1\n        Empty => 2\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(codes(&src), ["E0501"]);
+    assert!(r.diagnostics[0].message.ends_with("missing `Circle`"));
+}
+
+#[test]
+fn match_binding_after_refutable_payload_is_reachable() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(0.0) => 0\n        Circle(r) => 1\n        Rect(..) => 2\n        Empty => 3\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+const WRAP: &str = "enum Color { Red, Blue }\nenum W { Wrap(c: Color), None2 }\n";
+
+#[test]
+fn match_nested_case_partial() {
+    let src = format!(
+        "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        None2 => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(codes(&src), ["E0501"]);
+    assert!(r.diagnostics[0].message.ends_with("missing `Wrap`"));
+    assert!(codes(&fixed(&src)).is_empty());
+}
+
+#[test]
+fn match_nested_cases_exhaustive_and_unreachable() {
+    let src = format!(
+        "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        Wrap(Blue) => 1\n        None2 => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+    let src = format!(
+        "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        Wrap(Blue) => 1\n        Wrap(_) => 2\n        None2 => 3\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["W0502"]);
+}
+
+#[test]
+fn match_literal_pattern_on_enum_rejected() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        0 => 0\n        _ => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(codes(&src), ["E0501"]);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "a literal pattern cannot match a value of enum `Shape`"
+    );
+}
+
+#[test]
+fn match_payload_binding_is_typed() {
+    let src = "enum Boxed { Val(n: i32), Nothing }\nfn f(b: Boxed) bool {\n    match b {\n        Val(n) => n && true\n        Nothing => false\n    }\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn match_result_checked_against_return_type() {
+    let src = "enum Boxed { Val(n: i32), Nothing }\nfn f(b: Boxed) bool {\n    match b {\n        Val(n) => n\n        Nothing => 0\n    }\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn match_fix_on_one_line() {
+    let src = format!("{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0 }}\n");
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0, Rect(..) => todo(), Empty => todo() }}\n"
+        )
+    );
+    let src = format!("{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0, }}\n");
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0, Rect(..) => todo(), Empty => todo(), }}\n"
+        )
+    );
+}
+
+#[test]
+fn match_fix_with_trailing_commas() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(_) => 0,\n    }}\n}}\n"
+    );
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(_) => 0,\n        Rect(..) => todo(),\n        Empty => todo(),\n    }}\n}}\n"
+        )
+    );
+}
+
+#[test]
+fn match_qualified_case_wrong_enum() {
+    let src = format!(
+        "{SHAPE}enum Other {{ Circle(r: f64) }}\nfn f(s: Shape) i32 {{\n    match s {{\n        Other.Circle(r) => 0\n        _ => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
+}
