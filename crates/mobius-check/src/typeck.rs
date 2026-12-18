@@ -353,8 +353,8 @@ struct Missing {
     name: String,
     /// The pattern of the arm the fix inserts.
     arm: String,
-    /// Where an enum case is declared.
-    declared: Option<Span>,
+    /// Where an enum case is declared, and its name.
+    declared: Option<(Span, String)>,
 }
 
 /// A match pattern lowered for the exhaustiveness check.
@@ -2373,8 +2373,8 @@ impl Checker {
             at,
         );
         for m in &missing {
-            if let Some(s) = &m.declared {
-                d = d.with_label(s.clone(), format!("{} declared here", m.name));
+            if let Some((s, case)) = &m.declared {
+                d = d.with_label(s.clone(), format!("`{case}` declared here"));
             }
         }
         if let Some(last) = arms.last() {
@@ -2396,6 +2396,75 @@ impl Checker {
         true
     }
 
+    /// A value no row of `rows` matches, as one pattern per column of
+    /// types `tys` (`_` where any value will do), or None if every value is
+    /// matched.
+    fn witness(&self, rows: &[Vec<Pat>], tys: &[Ty]) -> Option<Vec<String>> {
+        let Some((&t, rest)) = tys.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        let mut flat = Vec::new();
+        for r in rows {
+            expand_or(r, &mut flat);
+        }
+        let default = |this: &Self| -> Option<Vec<String>> {
+            let w = this.witness(&default_rows(&flat), rest)?;
+            Some(std::iter::once("_".to_string()).chain(w).collect())
+        };
+        let Some(cases) = self.ctors(t) else {
+            return default(self);
+        };
+        let mut seen = vec![false; cases.len()];
+        for r in &flat {
+            if let Pat::Ctor(c, _) = &r[0] {
+                seen[*c] = true;
+            }
+        }
+        if cases.is_empty() || !seen.iter().all(|&s| s) {
+            let mut w = default(self)?;
+            if let Some(c) = seen
+                .iter()
+                .position(|&s| !s)
+                .filter(|_| seen.contains(&true))
+            {
+                let n = cases[c].len();
+                w[0] = self.render(t, c, &vec!["_".to_string(); n]);
+            }
+            return Some(w);
+        }
+        cases.iter().enumerate().find_map(|(c, payload)| {
+            let n = payload.len();
+            let tys: Vec<Ty> = payload.iter().chain(rest).copied().collect();
+            let w = self.witness(&specialize(&flat, c, n), &tys)?;
+            let head = self.render(t, c, &w[..n]);
+            Some(
+                std::iter::once(head)
+                    .chain(w[n..].iter().cloned())
+                    .collect(),
+            )
+        })
+    }
+
+    /// Case `c` of `t` as a pattern with payload patterns `fields`.
+    fn render(&self, t: Ty, c: usize, fields: &[String]) -> String {
+        match t {
+            Ty::Enum(e) => {
+                let name = &self.enums[e as usize].cases[c].name;
+                if fields.is_empty() {
+                    name.clone()
+                } else if fields.iter().all(|f| f == "_") {
+                    format!("{name}(..)")
+                } else {
+                    format!("{name}({})", fields.join(", "))
+                }
+            }
+            Ty::Optional(_) if c == 0 => "null".to_string(),
+            Ty::Optional(_) => fields.first().cloned().unwrap_or_else(|| "_".to_string()),
+            Ty::Bool => (if c == 0 { "false" } else { "true" }).to_string(),
+            _ => "_".to_string(),
+        }
+    }
+
     /// The cases of `ty` that no row of `rows` covers. For `T?` these are
     /// `null` and, when the present value is not fully covered, the missing
     /// cases of an enum `T` or else any present value (`_`).
@@ -2410,14 +2479,35 @@ impl Checker {
                     let p = if wrap { Pat::Ctor(1, vec![p]) } else { p };
                     self.useful(rows, &[p], &[ty])
                 })
-                .map(|(_, case)| Missing {
-                    name: format!("`{}`", case.name),
-                    arm: format!(
-                        "{}{}",
-                        case.name,
-                        if case.payload.is_empty() { "" } else { "(..)" }
-                    ),
-                    declared: Some(case.name_span.clone()),
+                .map(|(c, case)| {
+                    // Name the uncovered payload, e.g. `A(null)` when only
+                    // `A(v)` is written, so the fix does not repeat `A(..)`.
+                    let mut flat = Vec::new();
+                    for r in rows {
+                        expand_or(r, &mut flat);
+                    }
+                    if wrap {
+                        let inner = specialize(&flat, 1, 1);
+                        flat.clear();
+                        for r in &inner {
+                            expand_or(r, &mut flat);
+                        }
+                    }
+                    let n = case.payload.len();
+                    let fields = self
+                        .witness(&specialize(&flat, c, n), &case.payload)
+                        .unwrap_or_else(|| vec!["_".to_string(); n]);
+                    let arm = self.render(Ty::Enum(id), c, &fields);
+                    let name = if fields.iter().all(|f| f == "_") {
+                        case.name.clone()
+                    } else {
+                        arm.clone()
+                    };
+                    Missing {
+                        name: format!("`{name}`"),
+                        arm,
+                        declared: Some((case.name_span.clone(), case.name.clone())),
+                    }
                 })
                 .collect()
         };

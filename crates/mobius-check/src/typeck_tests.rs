@@ -971,7 +971,7 @@ fn match_nested_case_partial() {
     );
     let r = check_source(&src);
     assert_eq!(codes(&src), ["E0501"]);
-    assert!(r.diagnostics[0].message.ends_with("missing `Wrap`"));
+    assert!(r.diagnostics[0].message.ends_with("missing `Wrap(Blue)`"));
     assert!(codes(&fixed(&src)).is_empty());
 }
 
@@ -1216,7 +1216,7 @@ fn match_optional_payload_in_enum() {
     assert_eq!(codes(&src), ["E0501"]);
     assert_eq!(
         messages(&src),
-        ["match on enum `Slot` is not exhaustive: missing `Has`"]
+        ["match on enum `Slot` is not exhaustive: missing `Has(Green)`"]
     );
     let src = format!(
         "{COLOR}enum Slot {{ Has(c: Color?), Empty }}\nfn f(s: Slot) i32 {{\n    match s {{\n        Has(null) => 0\n        Has(c) => 1\n        Empty => 2\n    }}\n}}\n"
@@ -1315,4 +1315,51 @@ fn optional_field_on_plain_receiver() {
 fn coalesce_on_null() {
     assert_eq!(codes("fn f() i32 = null ?? 3\n"), Vec::<&str>::new());
     assert_eq!(codes("fn f() bool = null ?? 3\n"), ["E0401"]);
+}
+
+const OPT_PAYLOAD: &str = "enum E { A(x: i64?), B }\n";
+
+#[test]
+fn match_names_missing_null_payload() {
+    let src = format!(
+        "{OPT_PAYLOAD}fn f(e: E) i32 {{\n    match e {{\n        A(v) => 0\n        B => 1\n    }}\n}}\n"
+    );
+    assert_eq!(
+        messages(&src),
+        ["match on enum `E` is not exhaustive: missing `A(null)`"]
+    );
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{OPT_PAYLOAD}fn f(e: E) i32 {{\n    match e {{\n        A(v) => 0\n        B => 1\n        A(null) => todo()\n    }}\n}}\n"
+        )
+    );
+    assert!(codes(&fixed(&src)).is_empty());
+}
+
+#[test]
+fn match_payload_wildcard_covers_null() {
+    let src = format!(
+        "{OPT_PAYLOAD}fn f(e: E) i32 {{\n    match e {{\n        A(_) => 0\n        B => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+    // A whole case still missing keeps the `A(..)` arm.
+    let src =
+        format!("{OPT_PAYLOAD}fn f(e: E) i32 {{\n    match e {{\n        B => 1\n    }}\n}}\n");
+    assert_eq!(
+        messages(&src),
+        ["match on enum `E` is not exhaustive: missing `A`"]
+    );
+    assert!(fixed(&src).contains("A(..) => todo()"));
+}
+
+#[test]
+fn match_names_missing_present_payload() {
+    let src = format!(
+        "{COLOR}enum S {{ Has(c: Color?), No }}\nfn f(s: S) i32 {{\n    match s {{\n        Has(null) => 0\n        Has(Red) => 1\n        No => 2\n    }}\n}}\n"
+    );
+    assert_eq!(
+        messages(&src),
+        ["match on enum `S` is not exhaustive: missing `Has(Green)`"]
+    );
 }
