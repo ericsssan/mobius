@@ -83,9 +83,10 @@ pub enum Ty {
     String,
     Void,
     Never,
-    /// A named function used as a value. Opaque in this slice: it matches
-    /// only another function value.
-    Fn,
+    /// A function type `fn(A) R` by index into the checker's function
+    /// type table: a named function used as a value, a lambda, or a
+    /// parameter of function type (§3, §7.6).
+    Func(u32),
     /// A non-generic struct declared in this file, by index into the
     /// checker's struct table.
     Struct(u32),
@@ -108,7 +109,7 @@ impl Ty {
             Ty::String => "String",
             Ty::Void => "void",
             Ty::Never => "never",
-            Ty::Fn => "a function",
+            Ty::Func(_) => "a function",
             Ty::Struct(_) => "a struct",
             Ty::Enum(_) => "an enum",
             Ty::Union(_) => "an error union",
@@ -447,6 +448,15 @@ struct FnSig {
     ret: Ty,
 }
 
+/// A function type (§2 `type`, §7.6). `escaping` is kept for display;
+/// the escaping and pure rules belong to the ownership and effects slices.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FnTy {
+    params: Vec<Ty>,
+    ret: Ty,
+    escaping: bool,
+}
+
 struct Field {
     name: String,
     ty: Ty,
@@ -552,6 +562,11 @@ struct Checker {
     union_enums: HashMap<u32, u32>,
     /// Expressions whose type is an error union, for E0807.
     union_exprs: std::collections::HashSet<Span>,
+    fn_tys: Vec<FnTy>,
+    fn_ty_ids: HashMap<FnTy, u32>,
+    /// Nesting of lambda bodies being checked, so messages about `try`,
+    /// `return` and `errdefer` can say "lambda" instead of "function".
+    lambdas: usize,
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
@@ -579,6 +594,9 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         union_ids: HashMap::new(),
         union_enums: HashMap::new(),
         union_exprs: std::collections::HashSet::new(),
+        fn_tys: Vec::new(),
+        fn_ty_ids: HashMap::new(),
+        lambdas: 0,
     };
     c.collect(root);
     c.type_names(root);
@@ -921,6 +939,22 @@ impl Checker {
                 }
             }
             K::ERROR_UNION_TYPE => self.lower_union(n),
+            K::FN_TYPE => {
+                let params: Vec<Ty> = n
+                    .children()
+                    .filter(|c| is_type(c.kind()))
+                    .map(|t| self.lower(&t))
+                    .collect();
+                let ret = match child(n, K::RET_TYPE) {
+                    Some(r) => r
+                        .children()
+                        .find(|c| is_type(c.kind()))
+                        .map_or(Ty::Unknown, |t| self.lower(&t)),
+                    None => Ty::Void,
+                };
+                let escaping = first_token(n, K::ESCAPING_KW).is_some();
+                self.fn_ty(params, ret, escaping)
+            }
             _ => Ty::Unknown,
         }
     }
@@ -1231,6 +1265,18 @@ impl Checker {
         if fits(expected, found) {
             return true;
         }
+        if let (Ty::Func(a), Ty::Func(b)) = (expected, found) {
+            let (a, b) = (&self.fn_tys[a as usize], &self.fn_tys[b as usize]);
+            // Parameters are invariant; the result may coerce (`never`, a
+            // set into a wider union).
+            return a.params.len() == b.params.len()
+                && a
+                    .params
+                    .iter()
+                    .zip(&b.params)
+                    .all(|(&x, &y)| self.fits(x, y) && self.fits(y, x))
+                && self.fits(a.ret, b.ret);
+        }
         let Ty::Union(u) = expected else {
             return false;
         };
@@ -1343,8 +1389,45 @@ impl Checker {
                 });
                 format!("{set}!{}", self.tn(def.ok))
             }
+            Ty::Func(f) => {
+                let def = &self.fn_tys[f as usize];
+                let params: Vec<String> = def.params.iter().map(|&p| self.tn(p)).collect();
+                let ret = if def.ret == Ty::Void {
+                    String::new()
+                } else {
+                    format!(" {}", self.tn(def.ret))
+                };
+                let esc = if def.escaping { "escaping " } else { "" };
+                format!("{esc}fn({}){ret}", params.join(", "))
+            }
             t => t.name().to_string(),
         }
+    }
+
+    /// The function type `fn(params) ret`, interned.
+    fn fn_ty(&mut self, params: Vec<Ty>, ret: Ty, escaping: bool) -> Ty {
+        let def = FnTy {
+            params,
+            ret,
+            escaping,
+        };
+        if let Some(&id) = self.fn_ty_ids.get(&def) {
+            return Ty::Func(id);
+        }
+        let id = self.fn_tys.len() as u32;
+        self.fn_tys.push(def.clone());
+        self.fn_ty_ids.insert(def, id);
+        Ty::Func(id)
+    }
+
+    /// The type of the named function `name` used as a value: every
+    /// parameter, defaults included, in order (§3).
+    fn fn_value(&mut self, name: &str) -> Ty {
+        let Some(sig) = self.fns.get(name) else {
+            return Ty::Unknown;
+        };
+        let (params, ret) = (sig.params.clone(), sig.ret);
+        self.fn_ty(params, ret, false)
     }
 
     /// E0308 for a single-segment type name that is not a primitive, an item,
@@ -1710,18 +1793,13 @@ impl Checker {
         let errdefer = kw.as_ref().is_some_and(|t| t.kind() == K::ERRDEFER_KW);
         let kw_span = kw.as_ref().map_or_else(|| span(s), tspan);
         let word = if errdefer { "errdefer" } else { "defer" };
-        let in_lambda = s.ancestors().any(|a| a.kind() == K::LAMBDA);
-        if errdefer && !in_lambda && !matches!(self.ret, Ty::Union(_) | Ty::Unknown) {
-            let fname = s
-                .ancestors()
-                .find(|a| a.kind() == K::FN_DECL)
-                .and_then(|f| first_token(&f, K::IDENT))
-                .map_or_else(String::new, |t| format!(" `{}`", t.text()));
+        if errdefer && !matches!(self.ret, Ty::Union(_) | Ty::Unknown) {
+            let fname = self.fn_label(s);
             self.diags.push(
                 Diagnostic::error(
                     "E0808",
                     format!(
-                        "`errdefer` in function{fname}, which returns {}, not an error union",
+                        "`errdefer` in {fname}, which returns {}, not an error union",
                         self.tn(self.ret)
                     ),
                     kw_span.clone(),
@@ -1781,6 +1859,131 @@ impl Checker {
         self.block_as(&body, Ty::Void);
         self.ret = ret;
         self.scopes.pop();
+    }
+
+    /// "a lambda" or "function `name`": the function whose return type
+    /// `self.ret` is, for messages about `try`, `return` and `errdefer`.
+    fn fn_label(&self, n: &SyntaxNode) -> String {
+        if self.lambdas > 0 {
+            return "a lambda".to_string();
+        }
+        n.ancestors()
+            .find(|a| a.kind() == K::FN_DECL)
+            .and_then(|f| first_token(&f, K::IDENT))
+            .map_or_else(|| "function".to_string(), |t| format!("function `{}`", t.text()))
+    }
+
+    /// A lambda (§3, §7.6), where a value of type `want` is expected. It is
+    /// its own function: parameters without a type take theirs from an
+    /// expected `fn(A) R`, and `return`, `try` and `errdefer` in the body
+    /// refer to its return type `R`. Without an expected type the result is
+    /// the body's type. Captured locals keep their types; the move and
+    /// borrow rules for captures are left to the ownership slices.
+    fn lambda(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        let expected = match want {
+            Ty::Func(f) => Some(self.fn_tys[f as usize].clone()),
+            _ => None,
+        };
+        let lparams: Vec<SyntaxNode> = child(e, K::PARAM_LIST)
+            .map_or_else(|| e.children().collect::<Vec<_>>(), |l| l.children().collect())
+            .into_iter()
+            .filter(|c| c.kind() == K::LAMBDA_PARAM)
+            .collect();
+        if let Some(x) = &expected {
+            if x.params.len() != lparams.len() {
+                let at = child(e, K::PARAM_LIST)
+                    .or_else(|| lparams.first().cloned())
+                    .map_or_else(|| span(e), |n| span(&n));
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0401",
+                        format!(
+                            "mismatched types: expected {}, found a lambda taking {}",
+                            self.tn(want),
+                            plural(lparams.len())
+                        ),
+                        at,
+                    )
+                    .with_note(format!(
+                        "the lambda must take exactly the {} of the function type (spec §3)",
+                        plural(x.params.len())
+                    )),
+                );
+            }
+        }
+        self.scopes.push(HashMap::new());
+        let mut params = Vec::new();
+        for (i, lp) in lparams.iter().enumerate() {
+            let from = expected
+                .as_ref()
+                .and_then(|x| x.params.get(i).copied())
+                .unwrap_or(Ty::Unknown);
+            let ty = match lp.children().find(|c| is_type(c.kind())) {
+                Some(t) => {
+                    let declared = self.lower(&t);
+                    if !(self.fits(declared, from) && self.fits(from, declared)) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0401",
+                                format!(
+                                    "mismatched types: parameter expected {}, found {}",
+                                    self.tn(from),
+                                    self.tn(declared)
+                                ),
+                                span(&t),
+                            )
+                            .with_note(format!("the lambda is used as {}", self.tn(want))),
+                        );
+                    }
+                    declared
+                }
+                None => from,
+            };
+            if let Some(pat) = lp.children().find(|c| !is_type(c.kind())) {
+                let single = pat.kind() == K::IDENT_PAT;
+                let mutable = first_token(&pat, K::VAR_KW).is_some();
+                for t in idents_of_pat(&pat) {
+                    self.declare(
+                        t.text(),
+                        Local {
+                            mutable,
+                            ty: if single { ty } else { Ty::Unknown },
+                            let_kw: None,
+                            untyped_err: false,
+                        },
+                    );
+                }
+            }
+            params.push(ty);
+        }
+        let ret_want = expected.as_ref().map_or(Ty::Unknown, |x| x.ret);
+        let saved = std::mem::replace(&mut self.ret, ret_want);
+        self.lambdas += 1;
+        let body = e.children().filter(|c| is_expr(c.kind())).last();
+        let found = match &body {
+            Some(b) if b.kind() == K::BLOCK => {
+                let (t, tail) = self.block_as(b, ret_want);
+                let at = tail.unwrap_or_else(|| b.clone());
+                self.expect(ret_want, t, &at);
+                t
+            }
+            Some(b) => {
+                let t = self.expr_as(b, ret_want);
+                self.expect(ret_want, t, b);
+                t
+            }
+            None => Ty::Void,
+        };
+        self.lambdas -= 1;
+        self.ret = saved;
+        self.scopes.pop();
+        let ret = match ret_want {
+            Ty::Unknown => found.defaulted(),
+            r => r,
+        };
+        let params = params.into_iter().map(Ty::defaulted).collect();
+        let escaping = expected.is_some_and(|x| x.escaping);
+        self.fn_ty(params, ret, escaping)
     }
 
     /// E0809 for control flow in `n` that leaves the defer body `d`:
@@ -2174,6 +2377,7 @@ impl Checker {
             K::CATCH_EXPR => self.catch_expr(e, want),
             K::ERROR_EXPR => self.error_expr(e, want),
             K::OK_EXPR => self.ok_expr(e, want),
+            K::LAMBDA => self.lambda(e, want),
             // A generic case where a union is expected is its success value.
             _ => match self.generic_ctor(
                 e,
@@ -2278,7 +2482,8 @@ impl Checker {
             K::CATCH_EXPR => self.catch_expr(e, Ty::Unknown),
             K::ERROR_EXPR => self.error_expr(e, Ty::Unknown),
             K::OK_EXPR => self.ok_expr(e, Ty::Unknown),
-            K::LAMBDA | K::FOR_EXPR => {
+            K::LAMBDA => self.lambda(e, Ty::Unknown),
+            K::FOR_EXPR => {
                 self.scoped_with_patterns(e);
                 Ty::Unknown
             }
@@ -2357,21 +2562,16 @@ impl Checker {
     /// one (E0804), and `e`'s sets must be among the function's (E0803).
     fn try_expr(&mut self, e: &SyntaxNode, t: Ty) -> Ty {
         let kw = first_token(e, K::TRY_KW).map_or_else(|| span(e), |t| tspan(&t));
-        let in_lambda = e.ancestors().any(|a| a.kind() == K::LAMBDA);
-        let ret = if in_lambda { Ty::Unknown } else { self.ret };
+        let ret = self.ret;
         match ret {
             Ty::Union(_) | Ty::Unknown => {}
             other => {
-                let fname = e
-                    .ancestors()
-                    .find(|a| a.kind() == K::FN_DECL)
-                    .and_then(|f| first_token(&f, K::IDENT))
-                    .map_or_else(String::new, |t| format!(" `{}`", t.text()));
+                let fname = self.fn_label(e);
                 self.diags.push(
                     Diagnostic::error(
                         "E0804",
                         format!(
-                            "`try` in function{fname}, which returns {}, not an error union",
+                            "`try` in {fname}, which returns {}, not an error union",
                             self.tn(other)
                         ),
                         kw,
@@ -2701,7 +2901,7 @@ impl Checker {
             return if simple { l.ty } else { Ty::Unknown };
         }
         if simple && self.fns.contains_key(name) {
-            return Ty::Fn;
+            return self.fn_value(name);
         }
         if let Some(t) = self.case_value(name) {
             return if simple { t } else { Ty::Unknown };
@@ -2741,7 +2941,7 @@ impl Checker {
             return l.ty;
         }
         if self.fns.contains_key(name) {
-            return Ty::Fn;
+            return self.fn_value(name);
         }
         if !self.items.contains_key(name) {
             self.unknown_name(tok);
