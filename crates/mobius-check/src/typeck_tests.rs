@@ -940,13 +940,13 @@ fn match_qualified_case_path() {
 #[test]
 fn match_error_union_patterns() {
     // `ok(p)`, `error.Case` and `error e` on `E!T` (§8.4) bind their names.
-    let src = "enum FileError {\n    NotFound\n    Denied\n}\nfn f(r: FileError!i32) i32 {\n    match r {\n        ok(v) => v\n        error.NotFound => 0\n        error e => 1\n    }\n}\n";
+    let src = "error FileError {\n    NotFound\n    Denied\n}\nfn f(r: FileError!i32) i32 {\n    match r {\n        ok(v) => v\n        error.NotFound => 0\n        error e => 1\n    }\n}\n";
     assert_eq!(codes(src), Vec::<&str>::new());
 }
 
 #[test]
 fn match_error_bind_in_scope() {
-    let src = "enum FileError {\n    NotFound\n}\nfn f(r: FileError!i32) {\n    match r {\n        ok(v) => print(\"${v}\")\n        error e => eprint(\"${e:?}\")\n    }\n}\n";
+    let src = "error FileError {\n    NotFound\n}\nfn f(r: FileError!i32) {\n    match r {\n        ok(v) => print(\"${v}\")\n        error e => eprint(\"${e:?}\")\n    }\n}\n";
     assert_eq!(codes(src), Vec::<&str>::new());
 }
 

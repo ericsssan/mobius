@@ -221,6 +221,57 @@ tuple or slice pattern.",
 `&mut T`, `[]T`, `&str`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
     },
     CodeInfo {
+        code: "E0801",
+        title: "error sets in a union share a case name",
+        explain: "Error sets compose with `|`: `LoadError | FsError` is the union of their cases, so \
+no case name may appear in two of the sets (spec §8.1). Rename one of the cases.",
+    },
+    CodeInfo {
+        code: "E0802",
+        title: "inferred error set outside a private function's return type",
+        explain: "`!T` (no set before `!`) infers the error set from the body. Only a private \
+function, or `main`, may do that in its return type; a `pub fn` must list its sets: \
+`pub fn load(fs: Fs) LoadError!User` (spec §8.2). `!T` anywhere else (a parameter, a `let` type, \
+a field, a function type) has no body to infer from and is rejected too.",
+    },
+    CodeInfo {
+        code: "E0803",
+        title: "`try` on an error set the function does not return",
+        explain: "`try e` returns `e`'s error from the current function, so every error set of \
+`e` must be one of the sets in the function's return type `E!T` (spec §8.3). Add the set \
+(`LoadError | FsError!T`) or handle the error with `catch` or `match`.",
+    },
+    CodeInfo {
+        code: "E0804",
+        title: "`try` outside a function returning an error union",
+        explain: "`try` propagates an error to the caller, so it is only valid in a function whose \
+return type is an error union `E!T` or `!T` (spec §8.3). Handle the error in place with `catch` \
+or `match`, or change the return type.",
+    },
+    CodeInfo {
+        code: "E0805",
+        title: "`catch` on a value that is not an error union",
+        explain: "The left operand of `catch` must be an error union (spec §8.4). `try a catch b` is \
+`(try a) catch b`, whose left side is no longer a union; the fix removes `try`. `x catch y catch z` \
+needs the result of `x catch y` to be an error union itself.",
+    },
+    CodeInfo {
+        code: "E0806",
+        title: "`catch` swallows the error",
+        explain: "A `catch` must handle the error: produce a fallback value, diverge (`return`, \
+`panic`, `break`, `continue`), or use the bound error (log, wrap or rethrow it). `catch _ => {}`, \
+`catch {}` and `catch ()` discard it, as does any handler on an `E!void` operand that neither \
+diverges nor uses the bound error; `let _ = e` or a bare `e` statement does not count as a use \
+(spec §8.4).",
+    },
+    CodeInfo {
+        code: "E0807",
+        title: "error union discarded unhandled",
+        explain: "A call that returns an error union may fail, and its error cannot be dropped: \
+`f()` as a statement and `let _ = f()` are rejected (spec §8.4). Use `try f()`, `f() catch ...`, \
+`match f() { ... }`, or `f()!` to panic on error.",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \

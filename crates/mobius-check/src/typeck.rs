@@ -90,6 +90,8 @@ pub enum Ty {
     /// An enum by index into the checker's enum table: a non-generic enum
     /// of this file, or one instance of a generic enum (`Option<i64>`).
     Enum(u32),
+    /// An error union `E!T` by index into the checker's union table.
+    Union(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
 }
@@ -107,6 +109,7 @@ impl Ty {
             Ty::Fn => "a function",
             Ty::Struct(_) => "a struct",
             Ty::Enum(_) => "an enum",
+            Ty::Union(_) => "an error union",
             Ty::Unknown => "_",
         }
     }
@@ -461,6 +464,8 @@ struct EnumCase {
     name_span: Option<Span>,
     /// Payload field types (empty for unit cases like `Empty`).
     payload: Vec<Ty>,
+    /// Payload field names, parallel to `payload`.
+    fields: Vec<String>,
 }
 
 /// An enum declaration, stored by index (parallel to structs).
@@ -472,6 +477,16 @@ struct EnumDef {
     cases: Vec<EnumCase>,
     /// For an instance of a generic enum: the generic and its arguments.
     generic: Option<(u32, Vec<Ty>)>,
+    /// Declared with `error` (an error set, §8.1).
+    error_set: bool,
+}
+
+/// An error union `E!T` (§8.2). `set` lists the error sets of `E` (sorted
+/// enum ids), or is None when the set is inferred (`!T`) or not known.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UnionDef {
+    set: Option<Vec<u32>>,
+    ok: Ty,
 }
 
 /// A payload field of a generic enum's case: its name, and the type
@@ -525,6 +540,13 @@ struct Checker {
     prelude_root: SyntaxNode,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
+    unions: Vec<UnionDef>,
+    union_ids: HashMap<UnionDef, u32>,
+    /// The enum that stands for a union in pattern matching: `ok(T)` and
+    /// one `error.Case` per case of its sets.
+    union_enums: HashMap<u32, u32>,
+    /// Expressions whose type is an error union, for E0807.
+    union_exprs: std::collections::HashSet<Span>,
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
@@ -548,9 +570,14 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
+        unions: Vec::new(),
+        union_ids: HashMap::new(),
+        union_enums: HashMap::new(),
+        union_exprs: std::collections::HashSet::new(),
     };
     c.collect(root);
     c.type_names(root);
+    c.inferred_sets(root);
     for item in root.children() {
         c.item(&item);
     }
@@ -610,6 +637,7 @@ impl Checker {
                         name_span: Some(tspan(&name)),
                         cases: Vec::new(),
                         generic: None,
+                        error_set: item.kind() == K::ERROR_DECL,
                     });
                 }
             }
@@ -624,8 +652,17 @@ impl Checker {
                 self.add_generic(name.text().to_string(), None, &item);
             }
         }
-        // Signatures and field types may name any struct of the file.
-        for item in root.children() {
+        // Signatures and field types may name any struct of the file. Enum
+        // and error cases come first: an error union's sets need them.
+        let items: Vec<SyntaxNode> = root
+            .children()
+            .filter(|i| matches!(i.kind(), K::ENUM_DECL | K::ERROR_DECL))
+            .chain(
+                root.children()
+                    .filter(|i| !matches!(i.kind(), K::ENUM_DECL | K::ERROR_DECL)),
+            )
+            .collect();
+        for item in items {
             let Some(name) = first_token(&item, K::IDENT) else {
                 continue;
             };
@@ -788,6 +825,7 @@ impl Checker {
             name_span,
             cases: Vec::new(),
             generic: Some((g, args.clone())),
+            error_set: false,
         });
         self.instances.insert((g, args), id);
         let saved = std::mem::replace(&mut self.env, env);
@@ -877,7 +915,180 @@ impl Checker {
                     _ => Ty::Unknown,
                 }
             }
+            K::ERROR_UNION_TYPE => self.lower_union(n),
             _ => Ty::Unknown,
+        }
+    }
+
+    /// `E!T`, `A | B!T` or `!T` (§8.1, §8.2). Each set must be an error
+    /// set (E0401), and the sets of a union must not share a case name
+    /// (E0801).
+    fn lower_union(&mut self, n: &SyntaxNode) -> Ty {
+        let bang = first_token(n, K::BANG).map(|t| tspan(&t).start);
+        let mut sets: Vec<SyntaxNode> = Vec::new();
+        let mut ok = None;
+        for c in n.children().filter(|c| is_type(c.kind())) {
+            if bang.is_some_and(|b| span(&c).start > b) {
+                ok = Some(c);
+            } else {
+                sets.push(c);
+            }
+        }
+        let ok = ok.map_or(Ty::Unknown, |t| self.lower(&t));
+        let mut ids: Vec<u32> = Vec::new();
+        let mut known = true;
+        for t in &sets {
+            match self.lower(t) {
+                Ty::Enum(id) if self.enums[id as usize].error_set => {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                Ty::Unknown => known = false,
+                other => {
+                    let d = Diagnostic::error(
+                        "E0401",
+                        format!(
+                            "mismatched types: expected an error set before `!`, found {}",
+                            self.tn(other)
+                        ),
+                        span(t),
+                    )
+                    .with_note("an error set is declared with `error Name { ... }` (spec §8.1)");
+                    self.report_once(t, d);
+                    known = false;
+                }
+            }
+        }
+        // E0801: one case name in two sets of the union.
+        let mut owner: HashMap<String, u32> = HashMap::new();
+        for &id in &ids {
+            for c in self.enums[id as usize].cases.iter() {
+                if let Some(&prev) = owner.get(&c.name) {
+                    let (a, b) = (
+                        self.enums[prev as usize].name.clone(),
+                        self.enums[id as usize].name.clone(),
+                    );
+                    let mut d = Diagnostic::error(
+                        "E0801",
+                        format!("error sets `{a}` and `{b}` both have a case `{}`", c.name),
+                        span(n),
+                    )
+                    .with_note("the sets of an error union must not share case names (spec §8.1)");
+                    for at in [&self.enums[prev as usize], &self.enums[id as usize]]
+                        .iter()
+                        .filter_map(|d| d.cases.iter().find(|x| x.name == c.name))
+                        .filter_map(|x| x.name_span.clone())
+                        .collect::<Vec<_>>()
+                    {
+                        d = d.with_label(at, "declared here");
+                    }
+                    self.report_once(n, d);
+                    known = false;
+                    break;
+                }
+                owner.insert(c.name.clone(), id);
+            }
+        }
+        ids.sort_unstable();
+        let set = (known && bang.is_some() && !sets.is_empty()).then_some(ids);
+        Ty::Union(self.union(set, ok))
+    }
+
+    /// The union with error set `set` and success type `ok`.
+    fn union(&mut self, set: Option<Vec<u32>>, ok: Ty) -> u32 {
+        let def = UnionDef { set, ok };
+        if let Some(&u) = self.union_ids.get(&def) {
+            return u;
+        }
+        let u = self.unions.len() as u32;
+        self.unions.push(def.clone());
+        self.union_ids.insert(def, u);
+        u
+    }
+
+    /// The enum standing for union `u` in patterns: case 0 is `ok` with the
+    /// success type, then `error.Case` for every case of its sets, or a
+    /// single `error e` when the set is not known.
+    fn union_enum(&mut self, u: u32) -> u32 {
+        if let Some(&id) = self.union_enums.get(&u) {
+            return id;
+        }
+        let def = self.unions[u as usize].clone();
+        let mut cases = vec![EnumCase {
+            name: "ok".into(),
+            name_span: None,
+            payload: vec![def.ok],
+            fields: vec!["value".into()],
+        }];
+        match &def.set {
+            Some(set) => {
+                for &s in set {
+                    for c in &self.enums[s as usize].cases {
+                        cases.push(EnumCase {
+                            name: format!("error.{}", c.name),
+                            name_span: c.name_span.clone(),
+                            payload: c.payload.clone(),
+                            fields: c.fields.clone(),
+                        });
+                    }
+                }
+            }
+            None => cases.push(EnumCase {
+                name: "error e".into(),
+                name_span: None,
+                payload: Vec::new(),
+                fields: Vec::new(),
+            }),
+        }
+        let id = self.enums.len() as u32;
+        let display = self.tn(Ty::Union(u));
+        self.enums.push(EnumDef {
+            name: display.clone(),
+            display,
+            name_span: None,
+            cases,
+            generic: None,
+            error_set: false,
+        });
+        self.union_enums.insert(u, id);
+        id
+    }
+
+    /// The type of the error held by union `u`: its set when it has exactly
+    /// one, otherwise not known here.
+    fn error_ty(&self, u: u32) -> Ty {
+        match self.unions[u as usize].set.as_deref() {
+            Some([s]) => Ty::Enum(*s),
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// Whether `found` may be used where `expected` is required (§4.2,
+    /// §8.2): besides `fits`, a union takes a value of its success type
+    /// (wrapped as success), a value of one of its error sets (an error
+    /// return) or a union whose sets are a subset of its own.
+    fn fits(&self, expected: Ty, found: Ty) -> bool {
+        if fits(expected, found) {
+            return true;
+        }
+        let Ty::Union(u) = expected else {
+            return false;
+        };
+        let def = &self.unions[u as usize];
+        match found {
+            Ty::Union(v) => {
+                let other = &self.unions[v as usize];
+                fits(def.ok, other.ok)
+                    && match (&def.set, &other.set) {
+                        (Some(a), Some(b)) => b.iter().all(|s| a.contains(s)),
+                        _ => true,
+                    }
+            }
+            Ty::Enum(id) if self.enums[id as usize].error_set => {
+                def.set.as_ref().is_none_or(|s| s.contains(&id)) || self.fits(def.ok, found)
+            }
+            _ => self.fits(def.ok, found),
         }
     }
 
@@ -925,24 +1136,32 @@ impl Checker {
             seen.insert(text.clone(), tspan(&name_tok));
 
             // Collect payload field types from the optional FIELD_LIST.
-            let payload: Vec<Ty> = case_node
+            let nodes: Vec<SyntaxNode> = case_node
                 .children()
                 .find(|c| c.kind() == K::FIELD_LIST)
                 .map_or(Vec::new(), |fl| {
-                    fl.children()
-                        .filter(|f| f.kind() == K::FIELD)
-                        .map(|f| {
-                            f.children()
-                                .find(|c| is_type(c.kind()))
-                                .map_or(Ty::Unknown, |t| self.lower(&t))
-                        })
-                        .collect()
+                    fl.children().filter(|f| f.kind() == K::FIELD).collect()
                 });
+            let payload: Vec<Ty> = nodes
+                .iter()
+                .map(|f| {
+                    f.children()
+                        .find(|c| is_type(c.kind()))
+                        .map_or(Ty::Unknown, |t| self.lower(&t))
+                })
+                .collect();
+            let fields = nodes
+                .iter()
+                .map(|f| {
+                    first_token(f, K::IDENT).map_or_else(String::new, |t| t.text().to_string())
+                })
+                .collect();
 
             cases.push(EnumCase {
                 name: text,
                 name_span: has_spans.then(|| tspan(&name_tok)),
                 payload,
+                fields,
             });
         }
         cases
@@ -953,6 +1172,16 @@ impl Checker {
         match t {
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
             Ty::Enum(i) => self.enums[i as usize].display.clone(),
+            Ty::Union(u) => {
+                let def = &self.unions[u as usize];
+                let set = def.set.as_ref().map_or_else(String::new, |s| {
+                    s.iter()
+                        .map(|&i| self.enums[i as usize].name.clone())
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                });
+                format!("{set}!{}", self.tn(def.ok))
+            }
             t => t.name().to_string(),
         }
     }
@@ -1031,6 +1260,55 @@ impl Checker {
                 );
             }
             self.diags.push(d);
+        }
+    }
+
+    /// E0802: an inferred error set `!T` only as the return type of a
+    /// private function, or of `main` (§8.2).
+    fn inferred_sets(&mut self, root: &SyntaxNode) {
+        for t in root
+            .descendants()
+            .filter(|n| n.kind() == K::ERROR_UNION_TYPE)
+        {
+            let inferred = t
+                .children_with_tokens()
+                .find(|x| !x.kind().is_trivia())
+                .is_some_and(|x| x.kind() == K::BANG);
+            if !inferred {
+                continue;
+            }
+            let f = t
+                .parent()
+                .filter(|p| p.kind() == K::RET_TYPE)
+                .and_then(|p| p.parent())
+                .filter(|f| f.kind() == K::FN_DECL);
+            let Some(f) = f else {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0802",
+                        "an inferred error set `!T` is only allowed as a function's return type",
+                        span(&t),
+                    )
+                    .with_note("name the error set: `E!T` (spec §8.2)"),
+                );
+                continue;
+            };
+            let name = first_token(&f, K::IDENT).map(|n| n.text().to_string());
+            if child(&f, K::VISIBILITY).is_some() && name.as_deref() != Some("main") {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0802",
+                        format!(
+                            "pub fn `{}` must list its error set",
+                            name.unwrap_or_default()
+                        ),
+                        span(&t),
+                    )
+                    .with_note(
+                        "`!T` infers the error set, which only private functions (and `main`) may do; write `E!T` (spec §8.2)",
+                    ),
+                );
+            }
         }
     }
 
@@ -1159,7 +1437,7 @@ impl Checker {
             let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
                 Some(tail) => self.expect(sig.ret, ty, &tail),
-                None if ty != Ty::Never && !fits(sig.ret, Ty::Void) => {
+                None if ty != Ty::Never && !self.fits(sig.ret, Ty::Void) => {
                     let at = body
                         .last_token()
                         .filter(|t| t.kind() == K::R_BRACE)
@@ -1213,11 +1491,16 @@ impl Checker {
                 }
                 K::EXPR_STMT => {
                     let e = s.children().find(|c| is_expr(c.kind()));
-                    let t = match &e {
+                    let mut t = match &e {
                         Some(e) if last => self.expr_as(e, want),
                         Some(e) => self.expr(e),
                         None => Ty::Void,
                     };
+                    if let Some(e) = &e {
+                        if (!last || want == Ty::Void) && self.discarded(e) {
+                            t = Ty::Void;
+                        }
+                    }
                     ty = if last { t } else { Ty::Void };
                     if t == Ty::Never {
                         ty = Ty::Never;
@@ -1232,11 +1515,14 @@ impl Checker {
                 }
                 _ => {
                     if is_expr(s.kind()) {
-                        let t = if last {
+                        let mut t = if last {
                             self.expr_as(s, want)
                         } else {
                             self.expr(s)
                         };
+                        if (!last || want == Ty::Void) && self.discarded(s) {
+                            t = Ty::Void;
+                        }
                         ty = if last { t } else { Ty::Void };
                         if last {
                             tail = Some(s.clone());
@@ -1249,6 +1535,55 @@ impl Checker {
         }
         self.scopes.pop();
         (ty, tail)
+    }
+
+    /// E0807 when the value of statement-position expression `e` (or of a
+    /// branch whose value it is) is an error union (§8.4).
+    fn discarded(&mut self, e: &SyntaxNode) -> bool {
+        let inner: Vec<SyntaxNode> = match e.kind() {
+            K::PAREN_EXPR => e.children().filter(|c| is_expr(c.kind())).collect(),
+            K::BLOCK => match e.children().last() {
+                Some(s) if s.kind() == K::EXPR_STMT => {
+                    s.children().filter(|c| is_expr(c.kind())).collect()
+                }
+                Some(s) if is_expr(s.kind()) => vec![s],
+                _ => Vec::new(),
+            },
+            K::IF_EXPR => e
+                .children()
+                .filter(|c| is_expr(c.kind()))
+                .skip(usize::from(child(e, K::LET_COND).is_none()))
+                .collect(),
+            K::MATCH_EXPR => e
+                .children()
+                .filter(|c| c.kind() == K::MATCH_ARM)
+                .filter_map(|a| a.children().filter(|c| is_expr(c.kind())).last())
+                .collect(),
+            _ => {
+                if !self.union_exprs.contains(&span(e)) {
+                    return false;
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0807",
+                        format!(
+                            "error union discarded: `{}` may fail, and its error is not handled",
+                            e.text().to_string().trim()
+                        ),
+                        span(e),
+                    )
+                    .with_note(
+                        "handle the error with `try`, `catch` or `match`, or unwrap it with `!` (spec §8.4)",
+                    ),
+                );
+                return true;
+            }
+        };
+        let mut any = false;
+        for i in inner {
+            any |= self.discarded(&i);
+        }
+        any
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
@@ -1281,6 +1616,11 @@ impl Checker {
             .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        if pats.len() == 1 && pats[0].kind() == K::WILDCARD_PAT {
+            if let Some(e) = &init {
+                self.discarded(e);
+            }
+        }
         for p in &pats {
             for t in idents_of_pat(p) {
                 self.declare(
@@ -1390,7 +1730,7 @@ impl Checker {
 
     /// Report E0401 if `found` cannot be used as `expected`.
     fn expect(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
-        if fits(expected, found) {
+        if self.fits(expected, found) {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
             }
@@ -1488,6 +1828,24 @@ impl Checker {
     /// `Ty::Unknown`): the expected type fixes the arguments of a generic
     /// enum case such as `None`.
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        let t = self.expr_as_inner(e, want);
+        self.note_union(e, t);
+        t
+    }
+
+    fn expr(&mut self, e: &SyntaxNode) -> Ty {
+        let t = self.expr_inner(e);
+        self.note_union(e, t);
+        t
+    }
+
+    fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
+        if matches!(t, Ty::Union(_)) {
+            self.union_exprs.insert(span(e));
+        }
+    }
+
+    fn expr_as_inner(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         match e.kind() {
             K::PAREN_EXPR => match e.children().find(|c| is_expr(c.kind())) {
                 Some(i) => self.expr_as(&i, want),
@@ -1496,6 +1854,9 @@ impl Checker {
             K::BLOCK => self.block_as(e, want).0,
             K::IF_EXPR => self.if_expr(e, want),
             K::MATCH_EXPR => self.match_expr(e, want),
+            K::CATCH_EXPR => self.catch_expr(e, want),
+            K::ERROR_EXPR => self.error_expr(e, want),
+            K::OK_EXPR => self.ok_expr(e, want),
             _ => match self.generic_ctor(e, want) {
                 Some(t) => t,
                 None => self.expr(e),
@@ -1503,7 +1864,7 @@ impl Checker {
         }
     }
 
-    fn expr(&mut self, e: &SyntaxNode) -> Ty {
+    fn expr_inner(&mut self, e: &SyntaxNode) -> Ty {
         if let Some(t) = self.generic_ctor(e, Ty::Unknown) {
             return t;
         }
@@ -1545,8 +1906,9 @@ impl Checker {
                     Some(v) => self.expr(&v),
                     None => Ty::Unknown,
                 };
-                // Error unions are typed by a later slice and are Unknown
-                // until then; any type known here is not one.
+                if let Ty::Union(u) = t {
+                    return self.unions[u as usize].ok;
+                }
                 if !matches!(t, Ty::Unknown | Ty::Never) {
                     self.diags.push(Diagnostic::error(
                         "E0401",
@@ -1566,7 +1928,7 @@ impl Checker {
                         self.expect(self.ret, t, &v);
                     }
                     None => {
-                        if !fits(self.ret, Ty::Void) {
+                        if !self.fits(self.ret, Ty::Void) {
                             self.diags.push(Diagnostic::error(
                                 "E0401",
                                 format!(
@@ -1589,7 +1951,10 @@ impl Checker {
                 self.scoped_with_patterns(e);
                 Ty::Void
             }
-            K::LAMBDA | K::FOR_EXPR | K::CATCH_EXPR => {
+            K::CATCH_EXPR => self.catch_expr(e, Ty::Unknown),
+            K::ERROR_EXPR => self.error_expr(e, Ty::Unknown),
+            K::OK_EXPR => self.ok_expr(e, Ty::Unknown),
+            K::LAMBDA | K::FOR_EXPR => {
                 self.scoped_with_patterns(e);
                 Ty::Unknown
             }
@@ -1660,6 +2025,304 @@ impl Checker {
         self.walk(e);
         self.loose -= 1;
         self.scopes.pop();
+    }
+
+    /// `try e` (§8.3): `e` must be an error union, the function must return
+    /// one (E0804), and `e`'s sets must be among the function's (E0803).
+    fn try_expr(&mut self, e: &SyntaxNode, t: Ty) -> Ty {
+        let kw = first_token(e, K::TRY_KW).map_or_else(|| span(e), |t| tspan(&t));
+        let in_lambda = e.ancestors().any(|a| a.kind() == K::LAMBDA);
+        let ret = if in_lambda { Ty::Unknown } else { self.ret };
+        match ret {
+            Ty::Union(_) | Ty::Unknown => {}
+            other => {
+                let fname = e
+                    .ancestors()
+                    .find(|a| a.kind() == K::FN_DECL)
+                    .and_then(|f| first_token(&f, K::IDENT))
+                    .map_or_else(String::new, |t| format!(" `{}`", t.text()));
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0804",
+                        format!(
+                            "`try` in function{fname}, which returns {}, not an error union",
+                            self.tn(other)
+                        ),
+                        kw,
+                    )
+                    .with_note(
+                        "`try` returns the error from the current function, so it needs a return type `E!T`; handle the error here with `catch` or `match` instead (spec §8.3)",
+                    ),
+                );
+            }
+        }
+        match t {
+            Ty::Union(u) => {
+                if let (Ty::Union(r), Some(have)) = (ret, self.unions[u as usize].set.clone()) {
+                    if let Some(want) = self.unions[r as usize].set.clone() {
+                        let missing: Vec<String> = have
+                            .iter()
+                            .filter(|s| !want.contains(s))
+                            .map(|&s| format!("`{}`", self.enums[s as usize].name))
+                            .collect();
+                        if !missing.is_empty() {
+                            let (s, are) = if missing.len() == 1 {
+                                ("", "is")
+                            } else {
+                                ("s", "are")
+                            };
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0803",
+                                    format!(
+                                        "error set{s} {} {are} not part of the function's error type {}",
+                                        missing.join(", "),
+                                        self.tn(ret)
+                                    ),
+                                    span(e),
+                                )
+                                .with_note(
+                                    "`try` returns the operand's error from this function; add the set to the return type (`A | B!T`) or handle it with `catch` (spec §8.3)",
+                                ),
+                            );
+                        }
+                    }
+                }
+                self.unions[u as usize].ok
+            }
+            Ty::Unknown | Ty::Never => Ty::Unknown,
+            other => {
+                self.diags.push(Diagnostic::error(
+                    "E0401",
+                    format!(
+                        "mismatched types: `try` needs an error union, found {}",
+                        self.tn(other)
+                    ),
+                    span(e),
+                ));
+                other
+            }
+        }
+    }
+
+    /// `e catch fallback` and `e catch err => body` (§8.4).
+    fn catch_expr(&mut self, e: &SyntaxNode, _want: Ty) -> Ty {
+        let exprs: Vec<SyntaxNode> = e.children().filter(|c| is_expr(c.kind())).collect();
+        let Some(left) = exprs.first() else {
+            self.walk(e);
+            return Ty::Unknown;
+        };
+        let handler = child(e, K::CATCH_HANDLER);
+        let lt = self.expr(left);
+        let (ok, err, union) = match lt {
+            Ty::Union(u) => (self.unions[u as usize].ok, self.error_ty(u), true),
+            Ty::Unknown | Ty::Never => (Ty::Unknown, Ty::Unknown, false),
+            other => {
+                let mut d = Diagnostic::error(
+                    "E0805",
+                    format!(
+                        "`catch` needs an error union on its left, found {}",
+                        self.tn(other)
+                    ),
+                    span(left),
+                );
+                if let Some(kw) = (left.kind() == K::PREFIX_EXPR)
+                    .then(|| first_token(left, K::TRY_KW))
+                    .flatten()
+                {
+                    let end = left
+                        .children()
+                        .find(|c| is_expr(c.kind()))
+                        .map_or_else(|| tspan(&kw).end, |i| span(&i).start);
+                    d = d
+                        .with_note("`try a catch b` is `(try a) catch b`: `try` already unwrapped the union (spec §8.4)")
+                        .with_fix(
+                            "remove `try`",
+                            Applicability::MachineApplicable,
+                            vec![Edit {
+                                span: tspan(&kw).start..end,
+                                replacement: String::new(),
+                            }],
+                        );
+                }
+                self.diags.push(d);
+                (Ty::Unknown, Ty::Unknown, false)
+            }
+        };
+        let (name, body) = match &handler {
+            Some(h) => (
+                h.children_with_tokens()
+                    .filter_map(|x| x.into_token())
+                    .find(|t| matches!(t.kind(), K::IDENT | K::UNDERSCORE))
+                    .map(|t| t.text().to_string()),
+                h.children().find(|c| is_expr(c.kind())),
+            ),
+            None => (None, exprs.get(1).cloned()),
+        };
+        self.scopes.push(HashMap::new());
+        if let Some(n) = &name {
+            self.bind(n, err);
+        }
+        let empty = body.as_ref().is_some_and(|b| {
+            matches!(b.kind(), K::BLOCK | K::TUPLE_EXPR) && b.children().next().is_none()
+        });
+        let bt = match &body {
+            Some(b) if !empty => self.expr_as(b, ok),
+            Some(b) => {
+                self.walk(b);
+                Ty::Void
+            }
+            None => Ty::Unknown,
+        };
+        self.scopes.pop();
+        let used = match (&name, &body) {
+            (Some(n), Some(b)) if n != "_" => uses_meaningfully(b, n),
+            _ => false,
+        };
+        let swallows = union && (empty || (ok == Ty::Void && bt != Ty::Never && !used));
+        if swallows {
+            let at = body.as_ref().map_or_else(|| span(e), span);
+            let what = if empty {
+                "the handler does nothing".to_string()
+            } else if name.as_deref().is_some_and(|n| n != "_") {
+                "the handler neither diverges nor uses the error".to_string()
+            } else {
+                format!(
+                    "on {} the handler must diverge or use the error",
+                    self.tn(lt)
+                )
+            };
+            self.diags.push(
+                Diagnostic::error("E0806", format!("`catch` swallows the error: {what}"), at)
+                    .with_note(
+                        "a catch must produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error: log, wrap or rethrow it (spec §8.4)",
+                    ),
+            );
+        } else if let Some(b) = &body {
+            self.expect(ok, bt, b);
+        }
+        ok
+    }
+
+    /// `error.Case(args)` (§8.2): the case is looked up in the expected
+    /// error set or union; the value has the type of the set that has it.
+    fn error_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
+            .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
+            .unwrap_or_default();
+        let sets = match want {
+            Ty::Union(u) => self.unions[u as usize].set.clone(),
+            Ty::Enum(id) if self.enums[id as usize].error_set => Some(vec![id]),
+            Ty::Unknown | Ty::Never => None,
+            other => {
+                self.walk(e);
+                self.diags.push(Diagnostic::error(
+                    "E0401",
+                    format!(
+                        "mismatched types: expected {}, found an error",
+                        self.tn(other)
+                    ),
+                    span(e),
+                ));
+                return Ty::Unknown;
+            }
+        };
+        let (Some(sets), Some(tok)) = (sets, first_token(e, K::IDENT)) else {
+            self.walk(e);
+            return Ty::Unknown;
+        };
+        let found = sets.iter().find_map(|&s| {
+            self.enums[s as usize]
+                .cases
+                .iter()
+                .position(|c| c.name == tok.text())
+                .map(|c| (s, c))
+        });
+        let Some((s, c)) = found else {
+            self.walk(e);
+            let names: Vec<String> = sets
+                .iter()
+                .flat_map(|&s| self.enums[s as usize].cases.iter().map(|c| c.name.clone()))
+                .collect();
+            let best = closest(tok.text(), names.iter().map(String::as_str));
+            let d = Diagnostic::error(
+                "E0308",
+                format!("{} has no error `{}`", self.tn(want), tok.text()),
+                tspan(&tok),
+            );
+            let d = with_suggestion(d, &tok, best);
+            self.diags.push(d);
+            return Ty::Unknown;
+        };
+        let case = &self.enums[s as usize].cases[c];
+        let (payload, fields) = (case.payload.clone(), case.fields.clone());
+        let mut positional = 0;
+        let mut ok = args.len() == payload.len();
+        let mut typed = Vec::new();
+        for a in &args {
+            let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
+            let slot = match label {
+                Some(l) => fields.iter().position(|n| n == l.text()),
+                None => {
+                    positional += 1;
+                    Some(positional - 1).filter(|&k| k < payload.len())
+                }
+            };
+            ok &= slot.is_some();
+            typed.push((a.children().find(|c| is_expr(c.kind())), slot));
+        }
+        if !ok {
+            for a in &args {
+                self.walk(a);
+            }
+            self.diags.push(Diagnostic::error(
+                "E0309",
+                format!(
+                    "error `{}` takes {}, found {}",
+                    tok.text(),
+                    plural(payload.len()),
+                    args.len()
+                ),
+                child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l)),
+            ));
+            return Ty::Enum(s);
+        }
+        for (v, k) in typed {
+            let (Some(v), Some(k)) = (v, k) else { continue };
+            let t = self.expr_as(&v, payload[k]);
+            self.expect(payload[k], t, &v);
+        }
+        Ty::Enum(s)
+    }
+
+    /// `ok(v)`: success of the expected union, even when `v`'s type is one
+    /// of its error sets (§8.2).
+    fn ok_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        let Ty::Union(u) = want else {
+            self.walk(e);
+            return Ty::Unknown;
+        };
+        let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
+            .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
+            .unwrap_or_default();
+        let okt = self.unions[u as usize].ok;
+        match args.as_slice() {
+            [a] => {
+                if let Some(v) = a.children().find(|c| is_expr(c.kind())) {
+                    let t = self.expr_as(&v, okt);
+                    self.expect(okt, t, &v);
+                }
+            }
+            _ => {
+                self.walk(e);
+                self.diags.push(Diagnostic::error(
+                    "E0309",
+                    format!("`ok` takes 1 argument, found {}", args.len()),
+                    child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l)),
+                ));
+            }
+        }
+        want
     }
 
     fn path(&mut self, e: &SyntaxNode) -> Ty {
@@ -1842,6 +2505,9 @@ impl Checker {
         let callee = e.parent().is_some_and(|p| {
             p.kind() == K::CALL_EXPR && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
         });
+        if let Some(t) = recv.as_ref().and_then(|r| self.error_case_value(r, e)) {
+            return t;
+        }
         let Ty::Struct(id) = rt else {
             return Ty::Unknown;
         };
@@ -1866,6 +2532,24 @@ impl Checker {
         Ty::Unknown
     }
 
+    /// `Set.Case` naming a unit case of error set `Set`: a value of the set.
+    fn error_case_value(&mut self, recv: &SyntaxNode, e: &SyntaxNode) -> Option<Ty> {
+        let set = single_ident(recv)?;
+        if self.lookup(set.text()).is_some() {
+            return None;
+        }
+        let &id = self.enum_ids.get(set.text())?;
+        if !self.enums[id as usize].error_set {
+            return None;
+        }
+        let tok = first_token(e, K::IDENT)?;
+        let c = self.case_index(id, tok.text())?;
+        self.enums[id as usize].cases[c]
+            .payload
+            .is_empty()
+            .then_some(Ty::Enum(id))
+    }
+
     fn suggest(&self, name: &str) -> Option<String> {
         let candidates = self
             .scopes
@@ -1883,7 +2567,9 @@ impl Checker {
             return Ty::Unknown;
         };
         let t = self.expr(&inner);
-        if first_token(e, K::BANG).is_some() {
+        if first_token(e, K::TRY_KW).is_some() {
+            self.try_expr(e, t)
+        } else if first_token(e, K::BANG).is_some() {
             self.expect(Ty::Bool, t, &inner);
             Ty::Bool
         } else if first_token(e, K::MINUS).is_some() {
@@ -2019,6 +2705,11 @@ impl Checker {
             ),
         };
         match (then, els) {
+            (Some(t), Some((et, eb))) if matches!(want, Ty::Union(_)) => {
+                self.expect(want, t, &parts[1]);
+                self.expect(want, et, &eb);
+                want
+            }
             (Some(t), Some((et, eb))) => match join(t, et) {
                 Some(j) => j,
                 None => {
@@ -2041,6 +2732,7 @@ impl Checker {
             .map_or(Ty::Unknown, |s| self.expr(&s));
         let enum_id = match scrut_ty {
             Ty::Enum(id) => Some(id),
+            Ty::Union(u) => Some(self.union_enum(u)),
             _ => None,
         };
         let arms: Vec<SyntaxNode> = e.children().filter(|c| c.kind() == K::MATCH_ARM).collect();
@@ -2087,6 +2779,12 @@ impl Checker {
             }
         }
         let bodies: Vec<(Ty, SyntaxNode)> = bodies.into_iter().flatten().collect();
+        let as_union = |this: &mut Self, bodies: &[(Ty, SyntaxNode)]| {
+            for (t, b) in bodies {
+                this.expect(want, *t, b);
+            }
+            want
+        };
 
         let Some(id) = enum_id else {
             // Patterns must still fit a known scrutinee type: a case
@@ -2097,6 +2795,9 @@ impl Checker {
                         self.lower_pattern(&p, scrut_ty);
                     }
                 }
+            }
+            if matches!(want, Ty::Union(_)) {
+                return as_union(self, &bodies);
             }
             // Exhaustiveness is only checked on enums, so arm types are not
             // reported here. When the arms agree on an enum (`Some(1)` and
@@ -2113,6 +2814,9 @@ impl Checker {
         if !self.match_cases(e, &arms, id) {
             // Don't report the arms' types on top of a broken pattern.
             return Ty::Unknown;
+        }
+        if matches!(want, Ty::Union(_)) {
+            return as_union(self, &bodies);
         }
         // Every arm must have the type of the first one that is not `never`.
         let mut ty = Ty::Never;
@@ -2132,6 +2836,39 @@ impl Checker {
     /// `ty`. A bare identifier naming a case of `ty`'s enum is that case, not
     /// a binding; a case's payload bindings get the payload field types.
     fn declare_pattern(&mut self, pat: &SyntaxNode, ty: Ty) {
+        if let Ty::Union(u) = ty {
+            match pat.kind() {
+                K::OK_PAT => {
+                    let ok = self.unions[u as usize].ok;
+                    for c in pat.children() {
+                        self.declare_pattern(&c, ok);
+                    }
+                    return;
+                }
+                K::ERROR_CASE_PAT => {
+                    let id = self.union_enum(u);
+                    let case = case_name(pat)
+                        .and_then(|t| self.case_index(id, &format!("error.{}", t.text())));
+                    let fields = case_fields(pat);
+                    let payload = case.map_or_else(Vec::new, |c| {
+                        self.enums[id as usize].cases[c].payload.clone()
+                    });
+                    for (f, k) in field_slots(&fields, fields.len().max(payload.len())) {
+                        let t = payload.get(k).copied().unwrap_or(Ty::Unknown);
+                        self.declare_pattern(&f, t);
+                    }
+                    return;
+                }
+                K::ERROR_BIND_PAT => {
+                    if let Some(tok) = first_token(pat, K::IDENT) {
+                        let t = self.error_ty(u);
+                        self.bind(tok.text(), t);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match pat.kind() {
             K::IDENT_PAT => {
                 let Some(tok) = first_token(pat, K::IDENT) else {
@@ -2536,10 +3273,19 @@ impl Checker {
     /// exhaustiveness check, reporting (E0501) a pattern that cannot match
     /// a value of an enum. `None` after an error.
     fn lower_pattern(&mut self, pat: &SyntaxNode, ty: Ty) -> Option<Pat> {
+        let ty = match ty {
+            Ty::Union(u) => Ty::Enum(self.union_enum(u)),
+            t => t,
+        };
         let on_enum = match ty {
             Ty::Enum(id) => Some(id),
             _ => None,
         };
+        if let Some(u) = on_enum.and_then(|id| self.union_of(id)) {
+            if let Some(p) = self.union_pattern(pat, u) {
+                return p;
+            }
+        }
         match pat.kind() {
             K::WILDCARD_PAT | K::REST_PAT => Some(Pat::Wild),
             K::IDENT_PAT => {
@@ -2672,6 +3418,17 @@ impl Checker {
                     self.bad_pattern(pat, "an error-union", id);
                     return None;
                 }
+                if ty != Ty::Unknown {
+                    self.diags.push(Diagnostic::error(
+                        "E0501",
+                        format!(
+                            "error-union pattern cannot match a value of type {}",
+                            self.tn(ty)
+                        ),
+                        span(pat),
+                    ));
+                    return None;
+                }
                 Some(Pat::Lit)
             }
             _ => {
@@ -2683,6 +3440,88 @@ impl Checker {
                 None
             }
         }
+    }
+
+    /// The union whose pattern enum is `id`, if any.
+    fn union_of(&self, id: u32) -> Option<u32> {
+        self.union_enums
+            .iter()
+            .find_map(|(&u, &e)| (e == id).then_some(u))
+    }
+
+    /// Lower an `ok(p)`, `error.Case(...)` or `error e` pattern against
+    /// union `u` (§8.4). None for any other pattern, which is lowered as
+    /// on an enum; Some(None) after an error.
+    fn union_pattern(&mut self, pat: &SyntaxNode, u: u32) -> Option<Option<Pat>> {
+        let id = self.union_enum(u);
+        let shown = self.tn(Ty::Union(u));
+        Some(match pat.kind() {
+            K::OK_PAT => {
+                let subs: Vec<SyntaxNode> = pat.children().collect();
+                let [sub] = subs.as_slice() else {
+                    self.diags.push(Diagnostic::error(
+                        "E0501",
+                        format!("`ok` takes one pattern, but the pattern has {}", subs.len()),
+                        span(pat),
+                    ));
+                    return Some(None);
+                };
+                let ok = self.unions[u as usize].ok;
+                self.lower_pattern(sub, ok)
+                    .map(|p| Pat::Ctor(id, 0, vec![p]))
+            }
+            K::ERROR_CASE_PAT => {
+                let tok = case_name(pat)?;
+                let Some(c) = self.case_index(id, &format!("error.{}", tok.text())) else {
+                    if self.unions[u as usize].set.is_none() {
+                        // The set is not known: any case may be in it.
+                        for f in case_fields(pat) {
+                            self.lower_pattern(&f, Ty::Unknown)?;
+                        }
+                        return Some(Some(Pat::Lit));
+                    }
+                    let cases = self.enums[id as usize].cases[1..]
+                        .iter()
+                        .map(|c| format!("`{}`", c.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.diags.push(Diagnostic::error(
+                        "E0501",
+                        format!(
+                            "error union `{shown}` has no error `{}`; its errors are {cases}",
+                            tok.text()
+                        ),
+                        tspan(&tok),
+                    ));
+                    return Some(None);
+                };
+                let fields = case_fields(pat);
+                let rest = fields.iter().any(|f| f.kind() == K::REST_PAT);
+                let got = fields.iter().filter(|f| f.kind() != K::REST_PAT).count();
+                let parens = first_token(pat, K::L_PAREN).is_some();
+                if self.check_arity(&tok, id, c, got, rest, parens).is_none() {
+                    return Some(None);
+                }
+                let payload = self.enums[id as usize].cases[c].payload.clone();
+                let mut sub = vec![Pat::Wild; payload.len()];
+                let mut ok = true;
+                for (f, k) in field_slots(&fields, payload.len()) {
+                    match self.lower_pattern(&f, payload[k]) {
+                        Some(p) => sub[k] = p,
+                        None => ok = false,
+                    }
+                }
+                ok.then_some(Pat::Ctor(id, c, sub))
+            }
+            K::ERROR_BIND_PAT => {
+                let cases = &self.enums[id as usize].cases;
+                let alts: Vec<Pat> = (1..cases.len())
+                    .map(|c| Pat::Ctor(id, c, vec![Pat::Wild; cases[c].payload.len()]))
+                    .collect();
+                Some(Pat::Or(alts))
+            }
+            _ => return None,
+        })
     }
 
     /// E0501 unless a case pattern gives `got` payload patterns (`rest`:
@@ -2836,7 +3675,12 @@ impl Checker {
         let mut d = Diagnostic::error(
             "E0501",
             format!(
-                "match on enum `{}` is not exhaustive: missing {names}",
+                "match on {} `{}` is not exhaustive: missing {names}",
+                if self.union_enums.values().any(|&x| x == id) {
+                    "error union"
+                } else {
+                    "enum"
+                },
                 def.display
             ),
             at,
@@ -3159,6 +4003,22 @@ impl Checker {
         }
         ret
     }
+}
+
+/// Whether `body` uses the binding `name` other than as a bare statement
+/// or in `let _ = name` (§8.4).
+fn uses_meaningfully(body: &SyntaxNode, name: &str) -> bool {
+    std::iter::once(body.clone())
+        .chain(body.descendants())
+        .filter(|d| d.kind() == K::PATH_EXPR)
+        .filter(|d| single_ident(d).is_some_and(|t| t.text() == name))
+        .any(|d| {
+            let Some(p) = d.parent() else { return false };
+            if &d == body || p.kind() == K::EXPR_STMT || p.kind() == K::BLOCK {
+                return false;
+            }
+            !(p.kind() == K::LET_STMT && p.children().any(|c| c.kind() == K::WILDCARD_PAT))
+        })
 }
 
 /// The candidate closest to `name` by edit distance, if close enough.
