@@ -637,6 +637,13 @@ fn openBoth(fs: Fs) !(File, File) {
     (a, b)
 }
 ```
+Rules (checked in M1):
+- `errdefer` is allowed only in a function returning an error union, `E!T` or `!T` (E0808). `defer` may appear in any block.
+- The body is a statement or block of type void, in its own scope. Its statements follow the usual rules: an error union discarded there is E0807, so a fallible cleanup is written `defer f.close() catch e => log(e)`. A `defer` is never a block's value.
+- The body may not leave itself: `return`, `try`, and a `break` or `continue` that targets a loop outside the body are E0809 (a loop inside the body may break out of itself). `try` in a defer body is E0809, not E0804, even in a function returning an error union.
+- A `defer` or `errdefer` inside a defer body is E0810.
+- In `errdefer |e|`, `e` has the function's error set when it names exactly one set; with several sets or an inferred set its type is not known yet. `e` is scoped to the body.
+- Lambdas inside a defer body are their own functions; their `return` and `try` are not checked against the defer.
 
 ---
 
@@ -947,6 +954,9 @@ Security-relevant codes (this table lists security codes only):
 | E0711 | manual `impl Sendable` |
 | E0806 | `catch` that swallows the error (§8.4) |
 | E0807 | error union discarded unhandled (§8.4) |
+| E0808 | `errdefer` in a function that does not return an error union (§8.5) |
+| E0809 | `return`, `try`, `break` or `continue` that leaves a `defer`/`errdefer` body (§8.5) |
+| E0810 | `defer` or `errdefer` inside a defer body (§8.5) |
 | E1001 | capability constructed by user code |
 | E1301 | generic body uses an operation not provided by its bounds (incl. sending `T` without `T: Sendable`) |
 | E1302 | borrow-carrying generic type argument (except std iterator item types, §7.7) |
