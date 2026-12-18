@@ -573,20 +573,20 @@ fn match_literal_pattern_on_enum() {
 
 #[test]
 fn match_null_pattern_on_enum() {
-    // Null pattern matching a unit case.
+    // `null` only matches an optional (§5.4), never an enum value.
     let src = format!(
         "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        null => 0\n        Circle(_) => 1\n        Rect(_, _) => 2\n    }}\n}}\n"
     );
-    assert_eq!(codes(&src), Vec::<&str>::new());
+    assert_eq!(codes(&src), ["E0501"]);
 }
 
 #[test]
 fn match_range_pattern_on_enum() {
-    // Range pattern on enum (for unit cases with integer-like names).
+    // A range pattern cannot match an enum value.
     let src = format!(
         "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        -10..=-1 => 0\n        Circle(_) => 1\n        Rect(_, _) => 2\n    }}\n}}\n"
     );
-    assert_eq!(codes(&src), Vec::<&str>::new());
+    assert_eq!(codes(&src), ["E0501"]);
 }
 
 #[test]
@@ -942,4 +942,111 @@ fn match_error_union_patterns() {
 fn match_error_bind_in_scope() {
     let src = "enum FileError {\n    NotFound\n}\nfn f(r: FileError!i32) {\n    match r {\n        ok(v) => print(\"${v}\")\n        error e => eprint(\"${e:?}\")\n    }\n}\n";
     assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn match_refutable_payload_does_not_cover_case() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(0.0) => 0\n        Rect(w, h) => 1\n        Empty => 2\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(codes(&src), ["E0501"]);
+    assert!(r.diagnostics[0].message.ends_with("missing `Circle`"));
+}
+
+#[test]
+fn match_binding_after_refutable_payload_is_reachable() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(0.0) => 0\n        Circle(r) => 1\n        Rect(..) => 2\n        Empty => 3\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+const WRAP: &str = "enum Color { Red, Blue }\nenum W { Wrap(c: Color), None2 }\n";
+
+#[test]
+fn match_nested_case_partial() {
+    let src = format!(
+        "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        None2 => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(codes(&src), ["E0501"]);
+    assert!(r.diagnostics[0].message.ends_with("missing `Wrap`"));
+    assert!(codes(&fixed(&src)).is_empty());
+}
+
+#[test]
+fn match_nested_cases_exhaustive_and_unreachable() {
+    let src = format!(
+        "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        Wrap(Blue) => 1\n        None2 => 2\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+    let src = format!(
+        "{WRAP}fn f(w: W) i32 {{\n    match w {{\n        Wrap(Red) => 0\n        Wrap(Blue) => 1\n        Wrap(_) => 2\n        None2 => 3\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["W0502"]);
+}
+
+#[test]
+fn match_literal_pattern_on_enum_rejected() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        0 => 0\n        _ => 1\n    }}\n}}\n"
+    );
+    let r = check_source(&src);
+    assert_eq!(codes(&src), ["E0501"]);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "a literal pattern cannot match a value of enum `Shape`"
+    );
+}
+
+#[test]
+fn match_payload_binding_is_typed() {
+    let src = "enum Boxed { Val(n: i32), Nothing }\nfn f(b: Boxed) bool {\n    match b {\n        Val(n) => n && true\n        Nothing => false\n    }\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn match_result_checked_against_return_type() {
+    let src = "enum Boxed { Val(n: i32), Nothing }\nfn f(b: Boxed) bool {\n    match b {\n        Val(n) => n\n        Nothing => 0\n    }\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn match_fix_on_one_line() {
+    let src = format!("{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0 }}\n");
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0, Rect(..) => todo(), Empty => todo() }}\n"
+        )
+    );
+    let src = format!("{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0, }}\n");
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{SHAPE}fn f(s: Shape) i32 = match s {{ Circle(_) => 0, Rect(..) => todo(), Empty => todo(), }}\n"
+        )
+    );
+}
+
+#[test]
+fn match_fix_with_trailing_commas() {
+    let src = format!(
+        "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(_) => 0,\n    }}\n}}\n"
+    );
+    assert_eq!(
+        fixed(&src),
+        format!(
+            "{SHAPE}fn f(s: Shape) i32 {{\n    match s {{\n        Circle(_) => 0,\n        Rect(..) => todo(),\n        Empty => todo(),\n    }}\n}}\n"
+        )
+    );
+}
+
+#[test]
+fn match_qualified_case_wrong_enum() {
+    let src = format!(
+        "{SHAPE}enum Other {{ Circle(r: f64) }}\nfn f(s: Shape) i32 {{\n    match s {{\n        Other.Circle(r) => 0\n        _ => 1\n    }}\n}}\n"
+    );
+    assert_eq!(codes(&src), ["E0501"]);
 }
