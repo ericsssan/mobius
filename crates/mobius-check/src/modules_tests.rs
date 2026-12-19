@@ -2470,6 +2470,100 @@ fn enumerate_types_each_named_slot_without_shifting_wildcards() {
 }
 
 #[test]
+fn written_rebindable_shared_lists_check_known_assignment_sources() {
+    for (params, setup, rhs, expected) in [
+        (
+            "var xs: &List<i64>, ys: &List<i64>",
+            "",
+            "ys",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs: &List<i64>, ys: &List<bool>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<List<i64>>, ys: List<List<bool>>",
+            "",
+            "(&ys)",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: List<i64>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        ("var xs: &List<i64>", "", "false", &["E0401"][..]),
+        ("var xs: &List<i64>", "", "[]", &["E0401"][..]),
+        (
+            "var xs: &List<i64>",
+            "let empty = []",
+            "&empty",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs: &List<i64>, ys: List<bool>",
+            "let shared = &ys",
+            "(shared)",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: List<i64>",
+            "var other = ys",
+            "&mut other",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: &mut List<i64>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: Set<bool>",
+            "",
+            "ys.opaque()",
+            NONE.as_slice(),
+        ),
+        (
+            "seed: &List<i64>, ys: List<i64>",
+            "var xs: &List<i64> = seed",
+            "&ys",
+            NONE.as_slice(),
+        ),
+        (
+            "seed: &List<i64>, ys: &List<bool>",
+            "var xs: &List<i64> = seed",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "seed: &List<i64>, ys: &List<bool>",
+            "var xs = seed",
+            "ys",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!("fn f({params}) {{\n {setup}\n (xs) = {rhs}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let generic = "fn g<T>(var xs: &List<T>, ys: &List<T>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic)]), NONE);
+    let generic_mismatch = "fn g<T, U>(var xs: &List<T>, ys: &List<U>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic_mismatch)]), ["E0401"]);
+    let generic_unknown = "fn g<T>(var xs: &List<T>, ys: &List<Set<i64>>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic_unknown)]), NONE);
+    let lambda = "fn f(ys: &List<bool>) {\n let set = (var xs: &List<i64>) => { xs = ys }\n}\n";
+    assert_eq!(all(&[("app", "main", lambda)]), ["E0401"]);
+    let method_fallback =
+        "fn g<T>(var xs: &List<T>, ys: &List<T>) List<T> {\n xs = ys\n xs.filter(x => true)\n}\n";
+    assert_eq!(all(&[("app", "main", method_fallback)]), ["E0401"]);
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",

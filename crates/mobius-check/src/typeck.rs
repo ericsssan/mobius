@@ -724,12 +724,20 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
+    /// The declared reference mode for assignment checks.
+    written_ref: Option<WrittenRef>,
     pointee: SharedPointee,
     /// Item type of an immutable local holding a resolved string iterator.
     string_item: Option<Ty>,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
+}
+
+#[derive(Clone, Copy)]
+enum WrittenRef {
+    Shared(Ty),
+    Exclusive,
 }
 
 #[derive(Clone, Copy)]
@@ -2909,14 +2917,17 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                // A `var` binding can be rebound to an unverified borrow.
-                let pointee = if mutable || child(&p, K::IDENT_PAT).is_none() {
-                    SharedPointee::Unknown
+                let written_ref = if child(&p, K::IDENT_PAT).is_some() {
+                    self.written_reference(written.as_ref())
                 } else {
-                    match self.deref_of(written.as_ref()) {
-                        Ty::Unknown => SharedPointee::Unknown,
-                        t => SharedPointee::Resolved(t),
+                    None
+                };
+                // A `var` binding can be rebound to an unverified borrow.
+                let pointee = match written_ref {
+                    Some(WrittenRef::Shared(t)) if !mutable && t != Ty::Unknown => {
+                        SharedPointee::Resolved(t)
                     }
+                    _ => SharedPointee::Unknown,
                 };
                 let hint = match &written {
                     Some(w) if *ty == Ty::Unknown && idents_of_pat(&p).len() == 1 => {
@@ -2932,6 +2943,7 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
+                            written_ref,
                             pointee,
                             string_item: None,
                             hint,
@@ -3110,6 +3122,7 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
+                        written_ref: None,
                         pointee: SharedPointee::Unknown,
                         string_item: None,
                         hint: Hint::None,
@@ -3225,9 +3238,10 @@ impl Checker<'_> {
             // On a mismatch the lambda still counts as the expected type,
             // so the use is not reported a second time.
             let mut as_param = None;
-            let ty = match lp.children().find(|c| is_type(c.kind())) {
+            let written = lp.children().find(|c| is_type(c.kind()));
+            let ty = match &written {
                 Some(t) => {
-                    let declared = self.lower(&t);
+                    let declared = self.lower(t);
                     if !(self.fits(declared, from) && self.fits(from, declared)) {
                         self.diags.push(
                             Diagnostic::error(
@@ -3237,7 +3251,7 @@ impl Checker<'_> {
                                     self.tn(from),
                                     self.tn(declared)
                                 ),
-                                span(&t),
+                                span(t),
                             )
                             .with_note(format!("the lambda is used as {}", self.tn(want))),
                         );
@@ -3250,6 +3264,11 @@ impl Checker<'_> {
             if let Some(pat) = lp.children().find(|c| !is_type(c.kind())) {
                 let single = pat.kind() == K::IDENT_PAT;
                 let mutable = first_token(&pat, K::VAR_KW).is_some();
+                let written_ref = if single {
+                    self.written_reference(written.as_ref())
+                } else {
+                    None
+                };
                 for t in idents_of_pat(&pat) {
                     let hint = if single {
                         self.lambda_hints
@@ -3266,6 +3285,7 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
+                            written_ref,
                             pointee: SharedPointee::Unknown,
                             string_item: None,
                             hint,
@@ -3446,10 +3466,8 @@ impl Checker<'_> {
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
-        let declared = s
-            .children()
-            .find(|c| is_type(c.kind()))
-            .map(|t| self.lower(&t));
+        let written = s.children().find(|c| is_type(c.kind()));
+        let declared = written.as_ref().map(|t| self.lower(t));
         let init = s.children().find(|c| is_expr(c.kind()));
         let found = init.as_ref().map_or(Ty::Unknown, |e| {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
@@ -3475,6 +3493,11 @@ impl Checker<'_> {
             .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        let written_ref = if single {
+            self.written_reference(written.as_ref())
+        } else {
+            None
+        };
         if pats.len() == 1 && pats[0].kind() == K::WILDCARD_PAT {
             if let Some(e) = &init {
                 self.discarded(e);
@@ -3509,7 +3532,6 @@ impl Checker<'_> {
         };
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
-            let written = s.children().find(|c| is_type(c.kind()));
             if let Some(w) = &written {
                 hint = self.type_hints(w);
             }
@@ -3534,6 +3556,7 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
+                        written_ref,
                         pointee,
                         string_item,
                         hint,
@@ -3573,9 +3596,18 @@ impl Checker<'_> {
                 None => break,
             }
         }
+        let mut shared_list = None;
         if root.kind() == K::PATH_EXPR {
             if let Some(name) = single_ident(&root) {
                 if let Some(local) = self.lookup(name.text()) {
+                    if local.mutable
+                        && !through_field
+                        && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
+                    {
+                        if let Some(WrittenRef::Shared(t @ Ty::List(_))) = local.written_ref {
+                            shared_list = Some(t);
+                        }
+                    }
                     let owned_struct = matches!(local.ty, Ty::Struct(_));
                     if !local.mutable && (!through_field || owned_struct) {
                         let msg = if through_field {
@@ -3617,9 +3649,66 @@ impl Checker<'_> {
                     ),
                     span(&target),
                 ));
+            } else if let Some(expected) = shared_list {
+                self.expect_shared_list_assignment(expected, value_ty, &v);
             } else {
                 self.expect(target_ty, value_ty, &v);
             }
+        }
+    }
+
+    fn expect_shared_list_assignment(&mut self, expected: Ty, value_ty: Ty, value: &SyntaxNode) {
+        if value_ty == Ty::Never {
+            return;
+        }
+        let mut rhs = value.clone();
+        while rhs.kind() == K::PAREN_EXPR {
+            let Some(inner) = rhs.children().find(|c| is_expr(c.kind())) else {
+                return;
+            };
+            rhs = inner;
+        }
+        let reference = match rhs.kind() {
+            K::PATH_EXPR => single_ident(&rhs)
+                .and_then(|name| self.lookup(name.text()))
+                .and_then(|local| local.written_ref),
+            K::PREFIX_EXPR if first_token(&rhs, K::AMP_MUT).is_some() => {
+                Some(WrittenRef::Exclusive)
+            }
+            _ => None,
+        };
+        let reference = reference.or_else(|| {
+            let pointee = self.shared_pointee(&rhs);
+            (pointee != Ty::Unknown).then_some(WrittenRef::Shared(pointee))
+        });
+        let found = match reference {
+            Some(WrittenRef::Shared(t)) if self.shared_list_assignment_fits(expected, t) => return,
+            Some(WrittenRef::Shared(Ty::Str)) if value_ty == Ty::Str => self.tn(value_ty),
+            Some(WrittenRef::Shared(t)) => format!("&{}", self.tn(t)),
+            Some(WrittenRef::Exclusive) => "an exclusive reference".into(),
+            None if value_ty != Ty::Unknown => self.tn(value_ty),
+            None if rhs.kind() == K::LIST_EXPR => "an owned list".into(),
+            None => return,
+        };
+        self.diags.push(Diagnostic::error(
+            "E0401",
+            format!(
+                "mismatched types: expected &{}, found {found}",
+                self.tn(expected)
+            ),
+            span(value),
+        ));
+    }
+
+    fn shared_list_assignment_fits(&self, expected: Ty, found: Ty) -> bool {
+        match (expected, found) {
+            (Ty::List(a), Ty::List(b)) => {
+                self.shared_list_assignment_fits(self.lists[a as usize], self.lists[b as usize])
+            }
+            // An unresolved element cannot disprove compatibility, even for a
+            // parameter such as T in &List<T>.
+            (Ty::Unknown, _) | (_, Ty::Unknown) => true,
+            _ => self.fits(expected, found),
         }
     }
 
@@ -4115,6 +4204,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
+                            written_ref: None,
                             pointee: SharedPointee::Unknown,
                             string_item: None,
                             hint: Hint::None,
@@ -4132,6 +4222,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
+                                written_ref: None,
                                 pointee: SharedPointee::Unknown,
                                 string_item: None,
                                 hint: Hint::None,
@@ -5094,15 +5185,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
-    /// `T` of a written `&T` (not `&str`), lowered.
-    fn deref_of(&mut self, t: Option<&SyntaxNode>) -> Ty {
-        match t {
-            Some(r) if r.kind() == K::REF_TYPE && first_token(r, K::AMP_MUT).is_none() => r
+    fn written_reference(&mut self, t: Option<&SyntaxNode>) -> Option<WrittenRef> {
+        let t = t.filter(|t| t.kind() == K::REF_TYPE)?;
+        Some(if first_token(t, K::AMP_MUT).is_some() {
+            WrittenRef::Exclusive
+        } else {
+            let pointee = t
                 .children()
                 .find(|c| is_type(c.kind()))
-                .map_or(Ty::Unknown, |i| self.lower(&i)),
-            _ => Ty::Unknown,
-        }
+                .map_or(Ty::Unknown, |i| self.lower(&i));
+            WrittenRef::Shared(pointee)
+        })
     }
 
     /// The receiver type and method name of a std method callee.
@@ -6105,6 +6198,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ty: Ty::Unknown,
                     let_kw: None,
                     untyped_err: false,
+                    written_ref: None,
                     pointee: SharedPointee::Unknown,
                     string_item: None,
                     hint: self.hint_elems[i as usize],
@@ -6714,6 +6808,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 ty,
                 let_kw: None,
                 untyped_err: false,
+                written_ref: None,
                 pointee: SharedPointee::Unknown,
                 string_item: None,
                 hint: Hint::None,
