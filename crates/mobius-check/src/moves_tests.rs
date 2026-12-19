@@ -679,3 +679,44 @@ fn std_receiver_typed_through_a_function_return() {
         ["E0701"]
     );
 }
+
+#[test]
+fn package_types_named_like_std_stay_strict() {
+    let string = "struct String {\n    v: i64\n}\nimpl String {\n    fn trim(self: String) i64 = self.v\n}\nfn mkstr() String = String { v: 1 }\n";
+    assert_has_e0701(codes(&format!(
+        "{string}fn f(s: String) String {{\n    let t = s.trim()\n    s\n}}\n"
+    )));
+    assert_has_e0701(codes(&format!(
+        "{string}fn f() String {{\n    let s: String = mkstr()\n    let t = s.trim()\n    s\n}}\n"
+    )));
+    let list = "struct List<T> {\n    v: T\n}\nimpl List {\n    fn find(self: List<i64>) i64 = self.v\n}\nfn mklist() List<i64> = List { v: 1 }\n";
+    assert_has_e0701(codes(&format!(
+        "{list}fn f(xs: List<i64>) List<i64> {{\n    let t = xs.find()\n    xs\n}}\n"
+    )));
+    assert_has_e0701(codes(&format!(
+        "{list}fn f() List<i64> {{\n    let xs: List<i64> = mklist()\n    let t = xs.find()\n    xs\n}}\n"
+    )));
+    // A generic parameter named like a std type is not std either.
+    assert_has_e0701(codes(
+        "fn f<String>(s: String) String {\n    let t = s.trim()\n    s\n}\n",
+    ));
+}
+
+/// The type checker also reads a package `String` as std (E0401 there);
+/// what matters here is that the move is still caught.
+#[track_caller]
+fn assert_has_e0701(got: Vec<&'static str>) {
+    assert!(got.contains(&"E0701"), "{got:?}");
+}
+
+#[test]
+fn package_list_reached_through_fields_and_indexing_stays_strict() {
+    let list = "struct List {\n    n: String\n}\nimpl List {\n    fn find(self, s: str) i64 = 1\n    fn trim(self) i64 = 1\n}\nstruct Bag {\n    l: List\n}\n";
+    for f in [
+        "fn a1(bs: &[]Bag) i64 = bs[0].l.find(\"a\")\n",
+        "fn a3(ls: &[]List) i64 = ls[0].trim()\n",
+        "fn a7(b: &Bag) i64 = b.l.trim()\n",
+    ] {
+        assert!(codes(&format!("{list}{f}")).contains(&"E0702"), "{f}");
+    }
+}

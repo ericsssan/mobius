@@ -40,7 +40,10 @@ const STD_TYPES: &[&str] = &["List", "Map", "Set", "String", "str", "Option", "I
 const STD_COLLECTIONS: &[&str] = &["List", "Map", "Set", "String", "str"];
 
 /// Std collection and string methods that read their receiver, beyond
-/// [`STD_BORROWING`] and the mutating ones (spec §7.2).
+/// [`STD_BORROWING`] and the mutating ones: the spec §7.1 std method lists
+/// that return a borrow of the receiver or an owned value, plus `find` and
+/// `splitWhitespace`. Iterator adapters are not here: on a collection they
+/// stay unknown and move it.
 const STD_COLLECTION_READING: &[&str] = &[
     "trim",
     "asStr",
@@ -64,21 +67,6 @@ const STD_COLLECTION_READING: &[&str] = &[
     "eq",
     "cmp",
     "containsKey",
-    "enumerate",
-    "flatMap",
-    "reduce",
-    "sorted",
-    "sortedBy",
-    "reversed",
-    "rev",
-    "dedup",
-    "take",
-    "skip",
-    "takeWhile",
-    "skipWhile",
-    "copied",
-    "cloned",
-    "inspect",
 ];
 
 fn span(n: &SyntaxNode) -> Span {
@@ -376,6 +364,11 @@ struct Mover<'a> {
     /// Struct name -> field name -> its written type and the resolved-name
     /// prefix of the module declaring it.
     field_tys: HashMap<String, HashMap<String, (SyntaxNode, Option<String>)>>,
+    /// Std type names some module of the package declares as its own item.
+    /// A type written with one of these names is never taken as std, and
+    /// with a std collection name here the type checker's `Std` facts are
+    /// not trusted either (it resolves these names by spelling).
+    shadowed: HashSet<String>,
     /// The `impl` target while checking its methods.
     impl_self: Option<String>,
     /// Enum case name -> per payload field, whether its written type copies
@@ -412,6 +405,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         typed_methods: HashMap::new(),
         fields: HashMap::new(),
         field_tys: HashMap::new(),
+        shadowed: HashSet::new(),
         impl_self: None,
         cases: HashMap::new(),
         bw: Borrows::default(),
@@ -488,6 +482,16 @@ impl Mover<'_> {
 
     fn collect(&mut self, root: &SyntaxNode) {
         for item in root.children() {
+            if !matches!(
+                item.kind(),
+                K::FN_DECL | K::IMPL_DECL | K::CONST_DECL | K::TEST_DECL
+            ) {
+                if let Some(n) = first_token(&item, K::IDENT) {
+                    if STD_TYPES.contains(&n.text()) {
+                        self.shadowed.insert(n.text().to_string());
+                    }
+                }
+            }
             match item.kind() {
                 K::FN_DECL => {
                     let Some(name) = first_token(&item, K::IDENT) else {
@@ -725,9 +729,9 @@ impl Mover<'_> {
         let Some(ty) = ty else {
             return;
         };
-        self.vars[id].std = std_type(ty);
+        self.vars[id].std = std_type(ty, &self.shadowed);
         self.vars[id].ty = Some(ty.clone());
-        self.vars[id].elem = elem_type(ty).map(|t| (syn_copy(&t), self.tname(&t)));
+        self.vars[id].elem = elem_type(ty, &self.shadowed).map(|t| (syn_copy(&t), self.tname(&t)));
     }
 
     /// Declare every name a parameter or `let` pattern binds. A single
@@ -1612,7 +1616,7 @@ impl Mover<'_> {
             }
             K::INDEX_EXPR => {
                 let (base, prefix) = self.written_ty(&exprs(&e).next()?)?;
-                Some((elem_type(&base)?, prefix))
+                Some((elem_type(&base, &self.shadowed)?, prefix))
             }
             _ => None,
         }
@@ -1836,12 +1840,15 @@ impl Mover<'_> {
     /// Whether `recv` is known to be a std collection or string (not an
     /// `Option` or iterator), whose methods read it unless they consume.
     fn std_collection(&self, recv: &SyntaxNode) -> bool {
+        if STD_COLLECTIONS.iter().any(|n| self.shadowed.contains(*n)) {
+            return false;
+        }
         if let Some(o) = self.facts.expr_owner.get(&span(recv)) {
             // The type checker gives `Std` only for `String`, `str` and lists.
             return matches!(o, Owner::Std);
         }
         self.written_ty(recv)
-            .is_some_and(|(t, _)| std_collection_type(&t))
+            .is_some_and(|(t, _)| std_collection_type(&t, &self.shadowed))
     }
 
     /// A lambda body is its own function. `nonescaping`: passed straight to
@@ -2169,33 +2176,53 @@ fn generic_args(t: &SyntaxNode) -> Vec<SyntaxNode> {
         .unwrap_or_default()
 }
 
+/// The std name (one of `names`) a written path type refers to: not when
+/// a module of the package declares an item of that name or a generic parameter
+/// of that name is in scope.
+fn std_named(
+    t: &SyntaxNode,
+    names: &[&'static str],
+    shadowed: &HashSet<String>,
+) -> Option<&'static str> {
+    let head = path_head(t);
+    let name = names.iter().copied().find(|&n| n == head)?;
+    let generic = t.ancestors().any(|a| {
+        child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
+            g.descendants_with_tokens()
+                .filter_map(|e| e.into_token())
+                .any(|x| x.kind() == K::IDENT && x.text() == name)
+        })
+    });
+    (!shadowed.contains(name) && !generic).then_some(name)
+}
+
 fn path_head(t: &SyntaxNode) -> String {
     child(t, K::PATH).map_or_else(String::new, |p| p.text().to_string().trim().to_string())
 }
 
 /// A written std type (through a borrow): slices, arrays and the std
 /// collections and strings.
-fn std_type(t: &SyntaxNode) -> bool {
+fn std_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> bool {
     match t.kind() {
         K::SLICE_TYPE | K::ARRAY_TYPE => true,
         K::REF_TYPE => t
             .children()
             .find(|c| is_type(c.kind()))
-            .is_some_and(|i| std_type(&i)),
-        K::PATH_TYPE => STD_TYPES.contains(&path_head(t).as_str()),
+            .is_some_and(|i| std_type(&i, shadowed)),
+        K::PATH_TYPE => std_named(t, STD_TYPES, shadowed).is_some(),
         _ => false,
     }
 }
 
 /// A written std collection or string type, through a borrow.
-fn std_collection_type(t: &SyntaxNode) -> bool {
+fn std_collection_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> bool {
     match t.kind() {
         K::SLICE_TYPE | K::ARRAY_TYPE => true,
         K::REF_TYPE => t
             .children()
             .find(|c| is_type(c.kind()))
-            .is_some_and(|i| std_collection_type(&i)),
-        K::PATH_TYPE => STD_COLLECTIONS.contains(&path_head(t).as_str()),
+            .is_some_and(|i| std_collection_type(&i, shadowed)),
+        K::PATH_TYPE => std_named(t, STD_COLLECTIONS, shadowed).is_some(),
         _ => false,
     }
 }
@@ -2210,13 +2237,13 @@ fn std_consuming(m: &str) -> bool {
 
 /// The element type of a written `[]T`, `[N]T`, `List<T>` or `Set<T>`, or
 /// the value type of `Map<K, V>`, through a borrow.
-fn elem_type(t: &SyntaxNode) -> Option<SyntaxNode> {
+fn elem_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> Option<SyntaxNode> {
     match t.kind() {
         K::SLICE_TYPE | K::ARRAY_TYPE => t.children().find(|c| is_type(c.kind())),
-        K::REF_TYPE => elem_type(&t.children().find(|c| is_type(c.kind()))?),
+        K::REF_TYPE => elem_type(&t.children().find(|c| is_type(c.kind()))?, shadowed),
         K::PATH_TYPE => {
             let args = generic_args(t);
-            match (path_head(t).as_str(), args.as_slice()) {
+            match (std_named(t, STD_COLLECTIONS, shadowed)?, args.as_slice()) {
                 ("List" | "Set", [e]) | ("Map", [_, e]) => Some(e.clone()),
                 _ => None,
             }

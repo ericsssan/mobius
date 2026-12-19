@@ -1000,3 +1000,11 @@ fn indexed_element_of_an_imported_struct() {
     assert_eq!(run("fn f(ps: &List<m.P>) String = ps[0].name\n"), ["E0702"]);
     assert_eq!(run("fn f(b: &m.Bag) String = b.ps[0].name\n"), ["E0702"]);
 }
+
+#[test]
+fn imported_struct_named_string_stays_strict() {
+    let m = "pub struct String {\n    pub n: i64\n}\nimpl String {\n    pub fn trim(self) i64 = self.n\n}\npub struct Bag {\n    pub s: String\n}\n";
+    let main = "import app.m\nfn f(bs: &[]m.Bag) i64 = bs[0].s.trim()\n";
+    let got = all(&[("app", "main", main), ("app", "m", m)]);
+    assert!(got.contains(&"E0702"), "{got:?}");
+}
