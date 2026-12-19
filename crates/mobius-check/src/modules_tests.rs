@@ -651,6 +651,22 @@ fn copy_fact_comes_from_the_known_struct() {
 }
 
 #[test]
+fn shared_struct_copy_fields_use_the_resolved_type() {
+    for (param, receiver) in [("p: &m.P", "(p)"), ("p: m.P", "(&p)")] {
+        for (ret, field, expected) in [
+            ("i64", "x", NONE.as_slice()),
+            ("bool", "x", &["E0401"]),
+            ("i64", "y", &["E1505"]),
+        ] {
+            let main = format!("import app.m\nfn f({param}) {ret} = {receiver}.{field}\n");
+            assert_eq!(with_p(&main), expected, "{main}");
+        }
+    }
+    let rebindable = "import app.m\nfn f(var p: &m.P) i64 = p.x\n";
+    assert_eq!(with_p(rebindable), NONE);
+}
+
+#[test]
 fn copy_fact_of_unknown_receiver_needs_agreement() {
     // Truly unknown receiver: the candidates are the package's structs
     // only. With one candidate (`m.P.x: i64`) the read copies.
@@ -1071,6 +1087,12 @@ fn indexing_shared_lists_checks_resolved_element_fields() {
     }
     let unresolved = "fn f() i64 {\n let xs = []\n let r = &xs\n r[0].y\n}\n";
     assert_eq!(with_p(unresolved), ["E1505"]);
+
+    let unknown_index = "import app.m\nfn f(xs: &List<m.P>, s: String) bool {\n let alias = xs\n alias[s.len()].n == 0\n}\n";
+    assert_eq!(
+        all(&[("app", "main", unknown_index), ("app", "m", defs)]),
+        ["E1505"]
+    );
 }
 
 #[test]
