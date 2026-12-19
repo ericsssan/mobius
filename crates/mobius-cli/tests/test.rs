@@ -147,15 +147,109 @@ fn a_filter_selects_tests_by_name_substring() {
         "{}",
         r.stdout
     );
+}
 
+#[test]
+fn a_filter_matching_nothing_fails_and_no_tests_warns() {
     let r = mobius_test("filtered-none", MIXED, &["nothing matches"]);
-    assert_eq!(r.code, Some(0));
+    assert_eq!(r.code, Some(1), "{}", r.stdout);
+    assert!(
+        r.stderr
+            .contains("no test name contains `nothing matches` (3 filtered out)"),
+        "{}",
+        r.stderr
+    );
+
+    let r = mobius_test("no-tests", "fn f() i32 = 1\n", &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning: the package has no tests"),
+        "{}",
+        r.stderr
+    );
+}
+
+#[test]
+fn a_test_over_its_time_limit_is_killed_and_fails() {
+    let r = mobius_test(
+        "timeout",
+        "test \"spins\" {\n    print(\"started\")\n    while true {\n    }\n}\n",
+        &["--timeout", "1"],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert!(
         r.stdout
-            .ends_with("0 passed; 0 failed; 0 skipped; 3 filtered out\n"),
+            .contains("test \"spins\" ... FAILED (timed out after 1 s)\n"),
         "{}",
         r.stdout
     );
+    assert!(r.stdout.contains("started\n"), "{}", r.stdout);
+    for bad in ["0", "x"] {
+        let r = mobius_test(
+            "timeout-usage",
+            "test \"t\" {\n    assert(true)\n}\n",
+            &["--timeout", bad],
+        );
+        assert_eq!(r.code, Some(2));
+    }
+}
+
+#[test]
+fn each_result_line_is_printed_when_its_test_finishes() {
+    use std::io::BufRead;
+    let dir = package(
+        "streaming",
+        "test \"fast\" {\n    assert(true)\n}\n\ntest \"slow\" {\n    while true {\n    }\n}\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mobius"))
+        .current_dir(&dir)
+        .args(["test", "--timeout", "20"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    loop {
+        let l = lines.next().expect("a line").unwrap();
+        if l == "test \"fast\" ... ok" {
+            break;
+        }
+    }
+    // The slow test is still running when the fast one has been reported.
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    let _ = child.wait();
+}
+
+#[test]
+fn test_output_is_capped_and_escaped() {
+    let line = "x".repeat(100);
+    let src = format!(
+        "test \"loud\" {{\n    print(\"\\u{{1b}}[31mred\")\n    for i in 0..20000 {{\n        print(\"{line}\")\n    }}\n    assert(false)\n}}\n"
+    );
+    let r = mobius_test("loud", &src, &[]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(
+        r.stdout.contains("[output truncated at 1 MiB]"),
+        "{}",
+        r.stdout.len()
+    );
+    assert!(r.stdout.len() < (1 << 20) + 4096, "{}", r.stdout.len());
+    assert!(!r.stdout.contains('\u{1b}'));
+    assert!(r.stdout.contains("?[31mred"), "{}", &r.stdout[..300]);
+}
+
+#[test]
+fn duplicate_test_names_are_a_check_error() {
+    let r = mobius_test(
+        "duplicate",
+        "test \"same\" {\n    assert(true)\n}\n\ntest \"same\" {\n    assert(true)\n}\n",
+        &[],
+    );
+    assert_eq!(r.code, Some(1));
+    assert!(r.stderr.contains("E1807"), "{}", r.stderr);
+    assert!(r.stderr.contains("main.mob:1"), "{}", r.stderr);
+    assert!(!r.stdout.contains("running"), "{}", r.stdout);
 }
 
 #[test]

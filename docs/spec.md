@@ -941,7 +941,8 @@ test "reads config" {
 - `skip("reason")` ends a test as skipped. Tests cannot be skipped silently: `mobius test` exits 1 when any test is skipped unless the trust file's `[project."<path>"] allowSkip` lists it (§16) (E1707).
 - A test fails if it panics or returns an error. `assertEq(a, b)` requires `Eq`. Floats support `==` with IEEE-754 semantics but do not implement `Eq` (NaN), so they cannot be `assertEq` arguments or map keys; compare with a tolerance.
 - `mobius test [filter]` runs tests whose name contains `filter`; each test runs in its own process.
-- M1 `mobius test` (package in the current directory): checks the package and runs nothing unless the check reports no errors; then builds each selected test with the M1 code generator (§19) into its own executable `target/test/<package>-<n>` (a test needs no `main`), runs each with the package root as its working directory and stdin closed, prints `ok`, `FAILED` or `skipped` per test with the output of every test that did not pass, and exits 1 when any test fails or is skipped. If a selected test does not build, no test runs. `--release` builds the tests as a release build. Known gaps:
+- Test names are unique in a package (E1807).
+- M1 `mobius test [--release] [--timeout <seconds>] [filter]` (package in the current directory; no directory argument): checks the package and runs nothing unless the check reports no errors; then builds each selected test with the M1 code generator (§19) into its own executable in a fresh directory `target/test/run-<pid>-<time>/` that is removed when the run ends (a test needs no `main`), runs each with the package root as its working directory and stdin closed, prints `ok`, `FAILED` or `skipped` for each test as it finishes, then the output of every test that did not pass, and exits 1 when any test fails or is skipped. If a selected test does not build, no test runs. `--release` builds the tests as a release build. A test running longer than its limit (60 s, or `--timeout <seconds>`) is killed and fails (`FAILED (timed out after N s)`). Each test's stdout and stderr are each kept up to 1 MiB, then marked `[output truncated at 1 MiB]`; control characters in printed output are shown as `?`. A filter that matches no test exits 1 with a message; a package with no tests and no filter exits 0 with a warning. Known gaps:
   - `allowSkip` is not read (the trust file arrives in M2), so every skipped test fails the run with E1707.
   - `caps.fs` path methods fail the build with E1805, as in `mobius build` (§19): the confined test root above is enforced only from M2. `caps.env` and `caps.stdio` are the process's own, as for `main`.
   - `assertEq` compiles for integers, `bool` and strings; on other types it fails the build with E1805. The checker does not yet reject floats as `assertEq` arguments (floats are outside its typed subset); the code generator rejects them (E1805).
@@ -982,7 +983,7 @@ One binary, `mobius`:
 |---|---|
 | `mobius build [--release]` | compile to a native executable via Cranelift into `target/` |
 | `mobius run [--no-sandbox] [--watch] [-- args]` | build and run, in the OS sandbox (§10) [M2]; opting out needs the trust file. `--watch` [M2]: dev hot reload (below) |
-| `mobius test [--no-sandbox] [filter]` | build and run tests, in the OS sandbox (§10) [M2] |
+| `mobius test [--release] [--timeout <seconds>] [--no-sandbox] [filter]` | build and run the tests of the package in the current directory (no directory argument), each in its own process with a time limit (§17); in the OS sandbox (§10) [M2] |
 | `mobius check [<file|dir>] [--json] [--release]` | type/borrow check without codegen; a directory is a package (§15), and a lone file resolves only std imports; also lists approved crates containing `unsafe` (§16) |
 | `mobius audit` [M2] | check locked packages and crates against OSV advisories |
 | `mobius check --explain E0701` | long-form explanation of an error code (case-insensitive) |
@@ -1098,6 +1099,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E1803 | live upgrade of a stateful process, or one whose message type changed, without `migrate` (§12.5) | add `migrate` / `migrateMsg` |
 | E1805 | construct not supported by the M1 code generator yet (§19); the build stops instead of compiling it | |
 | E1806 | `mobius build`/`mobius run` on a package without `main` (§19) | |
+| E1807 | two `test` blocks of one package with the same name (§17) | |
 | W0801 | error set listed twice in a union (§8.1) | remove the repeat |
 | W1801 | deterministic replay read files that changed since the failure (§17) | |
 

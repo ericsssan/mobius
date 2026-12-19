@@ -497,6 +497,13 @@ rather than compile it wrongly. Rewrite that part with supported constructs, or 
 still be checked with `mobius check`.",
     },
     CodeInfo {
+        code: "E1807",
+        title: "two tests with the same name",
+        explain: "Two `test` blocks of one package have the same name. `mobius test [filter]` \
+selects and reports tests by name, so a repeated name would make its results ambiguous. Rename \
+one of them (spec §17).",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \
