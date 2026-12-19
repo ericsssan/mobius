@@ -11,16 +11,23 @@ use std::collections::{HashMap, HashSet};
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
-use crate::typeck::Facts;
+use crate::typeck::{Facts, Owner};
 
 const PRIMS: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "int", "isize", "usize",
     "f32", "f64", "bool", "char", "void", "never",
 ];
 
-/// Std methods the spec shows borrowing their receiver: `clone` (§4.9),
-/// `push` (§7.2), and those returning a borrow into it (§4.4, §7.7, §7.8).
-const STD_BORROWING: &[&str] = &["clone", "push", "iter", "iterMut", "get", "getMut"];
+/// Std collection, `String` and iterator methods that take their receiver
+/// by reference (spec §4.3, §4.4, §4.9, §7.2, §7.7, §7.8).
+const STD_BORROWING: &[&str] = &[
+    "clone", "push", "iter", "iterMut", "get", "getMut", "len", "isEmpty", "contains", "first",
+    "last", "pop", "insert", "remove", "keys", "values", "toString", "sum", "count", "map",
+    "filter", "bytes", "chars", "parse", "join",
+];
+
+/// Std types whose methods are std methods.
+const STD_TYPES: &[&str] = &["List", "Map", "Set", "String", "str", "Option", "Iter"];
 
 fn span(n: &SyntaxNode) -> Span {
     let r = n.text_range();
@@ -228,6 +235,11 @@ struct Var {
     copy: Option<bool>,
     /// The struct it holds (through a borrow), for field copyness.
     ty_name: Option<String>,
+    /// Its written type is a std type (methods are std methods).
+    std: bool,
+    /// For a written list, slice, array or map type: whether its element
+    /// (map value) type copies, and the element's struct name.
+    elem: Option<(Option<bool>, Option<String>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,6 +289,8 @@ struct Mover<'a> {
     /// Method names declared in an `impl`: whether some declaration takes
     /// `self` by value. A method not declared here moves its receiver.
     methods: HashMap<String, bool>,
+    /// (impl target, method) -> takes `self` by value.
+    typed_methods: HashMap<(String, String), bool>,
     /// Struct name -> field name -> written field type copies.
     fields: HashMap<String, HashMap<String, Option<bool>>>,
     /// The `impl` target while checking its methods.
@@ -300,6 +314,7 @@ pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
         in_defer: 0,
         fns: HashMap::new(),
         methods: HashMap::new(),
+        typed_methods: HashMap::new(),
         fields: HashMap::new(),
         impl_self: None,
         cases: HashMap::new(),
@@ -353,6 +368,10 @@ impl Mover<'_> {
                             });
                         if let Some(n) = first_token(&f, K::IDENT) {
                             *self.methods.entry(n.text().to_string()).or_insert(false) |= by_value;
+                            if let Some(target) = impl_target(&item) {
+                                self.typed_methods
+                                    .insert((target, n.text().to_string()), by_value);
+                            }
                         }
                     }
                 }
@@ -490,12 +509,23 @@ impl Mover<'_> {
             borrow,
             copy: if borrow { Some(true) } else { copy },
             ty_name,
+            std: false,
+            elem: None,
         });
         self.state.slots.remove(&id);
         if let Some(s) = self.scopes.last_mut() {
             s.push((name.to_string(), id));
         }
         id
+    }
+
+    /// What a written type tells about a binding's methods and elements.
+    fn written(&mut self, id: usize, ty: Option<&SyntaxNode>) {
+        let Some(ty) = ty else {
+            return;
+        };
+        self.vars[id].std = std_type(ty);
+        self.vars[id].elem = elem_type(ty).map(|t| (syn_copy(&t), type_name(&t)));
     }
 
     /// Declare every name a parameter or `let` pattern binds. A single
@@ -512,7 +542,8 @@ impl Mover<'_> {
         for p in &pats {
             for t in binders(p) {
                 if single {
-                    self.declare(t.text(), borrow, copy, ty_name.clone());
+                    let id = self.declare(t.text(), borrow, copy, ty_name.clone());
+                    self.written(id, ty);
                 } else {
                     let c = self.binder_copy(&t);
                     self.declare(t.text(), false, c, None);
@@ -725,7 +756,8 @@ impl Mover<'_> {
                             .as_ref()
                             .is_some_and(|t| matches!(t.kind(), K::REF_TYPE | K::SLICE_TYPE));
                     let copy = ty.as_ref().and_then(syn_copy);
-                    self.declare(t.text(), borrow, copy, ty_name.clone());
+                    let id = self.declare(t.text(), borrow, copy, ty_name.clone());
+                    self.written(id, ty.as_ref());
                 } else {
                     let c = self.binder_copy(&t);
                     self.declare(t.text(), false, c, None);
@@ -1070,7 +1102,27 @@ impl Mover<'_> {
             K::FIELD_EXPR => {
                 // A field of a temporary or of something that is not a place.
                 // Reading a field, or taking a copy one, only reads the base.
-                let copy = self.facts.expr_copy.get(&span(e)).copied().flatten();
+                let copy = self
+                    .facts
+                    .expr_copy
+                    .get(&span(e))
+                    .copied()
+                    .flatten()
+                    .or_else(|| {
+                        // A field of an indexed element of a known struct type.
+                        let base = exprs(e).next()?;
+                        let sname = self.index_elem(&strip_parens(&base))?.1?;
+                        let fname = e
+                            .children_with_tokens()
+                            .filter_map(|x| x.into_token())
+                            .filter(|t| t.kind() == K::IDENT)
+                            .last()?;
+                        self.fields
+                            .get(&sname)?
+                            .get(fname.text())
+                            .copied()
+                            .flatten()
+                    });
                 if let Some(b) = exprs(e).next() {
                     let m = if mode == Mode::Read || copy == Some(true) {
                         Mode::Read
@@ -1195,7 +1247,13 @@ impl Mover<'_> {
                 for x in it {
                     self.expr(&x, Mode::Read);
                 }
-                let copy = self.facts.expr_copy.get(&span(e)).copied().flatten();
+                let copy = self
+                    .facts
+                    .expr_copy
+                    .get(&span(e))
+                    .copied()
+                    .flatten()
+                    .or_else(|| self.index_elem(e).and_then(|x| x.0));
                 if mode == Mode::Move && copy != Some(true) {
                     let mut d = Diagnostic::error(
                         "E0702",
@@ -1232,6 +1290,19 @@ impl Mover<'_> {
                 }
             }
         }
+    }
+
+    /// For `xs[i]` with `xs` a binding of a written collection type: the
+    /// element's copyness and struct name.
+    fn index_elem(&self, e: &SyntaxNode) -> Option<(Option<bool>, Option<String>)> {
+        if e.kind() != K::INDEX_EXPR {
+            return None;
+        }
+        let (v, f) = self.place(&exprs(e).next()?)?;
+        if !f.is_empty() {
+            return None;
+        }
+        self.vars[v].elem.clone()
     }
 
     fn shorthand(&mut self, c: &SyntaxNode, v: usize) {
@@ -1320,12 +1391,7 @@ impl Mover<'_> {
                         .last()
                         .map(|t| t.text().to_string());
                     if let Some(recv) = exprs(&c).next() {
-                        // Unknown methods move their receiver, like values
-                        // of unknown type; a copy receiver is unaffected.
-                        let consuming = method.as_ref().is_none_or(|m| match self.methods.get(m) {
-                            Some(&by_value) => by_value,
-                            None => !STD_BORROWING.contains(&m.as_str()),
-                        });
+                        let consuming = method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         self.expr(&recv, if consuming { Mode::Move } else { Mode::Read });
                     }
                 }
@@ -1356,6 +1422,38 @@ impl Mover<'_> {
             } else {
                 self.expr(&x, Mode::Move);
             }
+        }
+    }
+
+    /// Whether calling method `m` on `recv` moves it. With the receiver's
+    /// type known, only that type's methods (or the std ones) apply; with
+    /// it unknown, methods match by name. A method found nowhere moves its
+    /// receiver, like a value of unknown type (a copy receiver is unaffected).
+    fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
+        let std_m = STD_BORROWING.contains(&m);
+        let mut owner = self.facts.expr_owner.get(&span(recv)).cloned();
+        if owner.is_none() {
+            if let Some((v, f)) = self.place(recv) {
+                if f.is_empty() {
+                    let var = &self.vars[v];
+                    owner = if var.std {
+                        Some(Owner::Std)
+                    } else {
+                        var.ty_name.clone().map(Owner::Named)
+                    };
+                }
+            }
+        }
+        match owner {
+            Some(Owner::Std) => !std_m,
+            Some(Owner::Named(t)) => match self.typed_methods.get(&(t, m.to_string())) {
+                Some(&by_value) => by_value,
+                None => !std_m,
+            },
+            None => match self.methods.get(m) {
+                Some(&by_value) => by_value,
+                None => !std_m,
+            },
         }
     }
 
@@ -1641,4 +1739,50 @@ fn binders(p: &SyntaxNode) -> Vec<SyntaxToken> {
         }
     }
     out
+}
+
+fn generic_args(t: &SyntaxNode) -> Vec<SyntaxNode> {
+    child(t, K::GENERIC_ARGS)
+        .map(|g| g.children().filter(|c| is_type(c.kind())).collect())
+        .unwrap_or_default()
+}
+
+fn path_head(t: &SyntaxNode) -> String {
+    child(t, K::PATH).map_or_else(String::new, |p| p.text().to_string().trim().to_string())
+}
+
+/// A written std type (through a borrow): slices, arrays and the std
+/// collections and strings.
+fn std_type(t: &SyntaxNode) -> bool {
+    match t.kind() {
+        K::SLICE_TYPE | K::ARRAY_TYPE => true,
+        K::REF_TYPE => t
+            .children()
+            .find(|c| is_type(c.kind()))
+            .is_some_and(|i| std_type(&i)),
+        K::PATH_TYPE => STD_TYPES.contains(&path_head(t).as_str()),
+        _ => false,
+    }
+}
+
+/// The element type of a written `[]T`, `[N]T`, `List<T>` or `Set<T>`, or
+/// the value type of `Map<K, V>`, through a borrow.
+fn elem_type(t: &SyntaxNode) -> Option<SyntaxNode> {
+    match t.kind() {
+        K::SLICE_TYPE | K::ARRAY_TYPE => t.children().find(|c| is_type(c.kind())),
+        K::REF_TYPE => elem_type(&t.children().find(|c| is_type(c.kind()))?),
+        K::PATH_TYPE => {
+            let args = generic_args(t);
+            match (path_head(t).as_str(), args.as_slice()) {
+                ("List" | "Set", [e]) | ("Map", [_, e]) => Some(e.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn impl_target(item: &SyntaxNode) -> Option<String> {
+    let t = item.children().find(|c| c.kind() == K::PATH_TYPE)?;
+    Some(path_head(&t))
 }

@@ -588,12 +588,23 @@ struct Checker {
     expr_copy: HashMap<Span, Option<bool>>,
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
+    expr_owner: HashMap<Span, Owner>,
+}
+
+/// Whose methods a receiver has: a type declared in the file (its `impl`s)
+/// or a std type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Named(String),
+    Std,
 }
 
 /// What the move checker needs from type checking.
 pub struct Facts {
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub bind_copy: HashMap<Span, Option<bool>>,
+    /// Per expression span of a known type: whose methods it has.
+    pub expr_owner: HashMap<Span, Owner>,
     /// Expressions whose type is an error union.
     pub union_exprs: std::collections::HashSet<Span>,
 }
@@ -632,6 +643,7 @@ pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
         infer_ret: false,
         expr_copy: HashMap::new(),
         bind_copy: HashMap::new(),
+        expr_owner: HashMap::new(),
     };
     c.collect(root);
     c.type_names(root);
@@ -642,6 +654,7 @@ pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
     let facts = Facts {
         expr_copy: c.expr_copy,
         bind_copy: c.bind_copy,
+        expr_owner: c.expr_owner,
         union_exprs: c.union_exprs,
     };
     (c.diags, facts)
@@ -2604,6 +2617,18 @@ impl Checker {
     fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
         let copy = self.copy_of(t);
         self.expr_copy.insert(span(e), copy);
+        let owner = match t {
+            Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
+            Ty::Enum(id) => Some(Owner::Named(match &self.enums[id as usize].generic {
+                Some((g, _)) => self.generics[*g as usize].name.clone(),
+                None => self.enums[id as usize].name.clone(),
+            })),
+            Ty::String | Ty::Str | Ty::List(_) => Some(Owner::Std),
+            _ => None,
+        };
+        if let Some(o) = owner {
+            self.expr_owner.insert(span(e), o);
+        }
         if matches!(t, Ty::Union(_)) {
             self.union_exprs.insert(span(e));
         }

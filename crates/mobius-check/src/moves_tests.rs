@@ -429,7 +429,7 @@ fn unknown_method_moves_receiver() {
         ["E0701"]
     );
     assert_eq!(
-        codes("fn f(s: String) {\n    let n = s.len()\n    print(s)\n}\n"),
+        codes("fn f(s: String) {\n    let n = s.frob()\n    print(s)\n}\n"),
         ["E0701"]
     );
     // A copy receiver never moves; a borrow is copy.
@@ -472,6 +472,78 @@ fn index_move_is_e0702() {
     );
     assert_eq!(
         codes("fn f(xs: []i64) i64 {\n    let a = xs[0]\n    a + xs[1]\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn std_methods_borrow() {
+    assert_eq!(
+        codes("fn f(s: String) {\n    let n = s.len()\n    print(s)\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: List<i64>) List<i64> {\n    let a = xs.contains(1)\n    let b = xs.isEmpty()\n    xs\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(xs: List<i64>) List<i64> {\n    let a = xs.frob()\n    xs\n}\n"),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn method_lookup_uses_receiver_type() {
+    // A by-value `get` on `Bag` does not make `List.get` move.
+    let bag = "struct Bag {\n    n: i64\n}\nimpl Bag {\n    fn get(self) i64 = self.n\n}\n";
+    assert_eq!(
+        codes(&format!(
+            "{bag}fn f(xs: List<User>) List<User> {{\n    let a = xs.get(0)\n    xs\n}}\n"
+        )),
+        NONE
+    );
+    assert_eq!(
+        codes(&format!(
+            "{bag}fn f(b: Bag) {{\n    let a = b.get()\n    let c = b\n}}\n"
+        )),
+        ["E0701"]
+    );
+    // `User` declares no `get`, so its std-named `clone` still borrows.
+    assert_eq!(
+        codes(&format!(
+            "{bag}fn f(u: User) {{\n    let a = u.clone()\n    take(u)\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn list_and_map_index_element_type() {
+    assert_eq!(
+        codes("fn f(xs: List<i64>) i64 {\n    let a = xs[0]\n    a + xs[1]\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(m: Map<String, i64>) i64 {\n    let a = m[\"k\"]\n    a\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(xs: List<User>) {\n    let u = xs[0]\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("fn f(m: Map<String, User>) {\n    let u = m[\"k\"]\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(codes("fn f(xs: List<User>) i64 = xs[0].age\n"), NONE);
+}
+
+#[test]
+fn not_on_bool_param_reads() {
+    assert_eq!(
+        codes("fn f(b: bool) bool {\n    let c = !b\n    !b && c\n}\n"),
         NONE
     );
 }
