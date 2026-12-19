@@ -906,6 +906,39 @@ fn immutable_string_iterator_aliases_preserve_source_and_item_loans() {
     );
 }
 
+#[test]
+fn enumerate_index_does_not_extend_the_iterators_source_loan() {
+    let setup = "fn f() {\n var xs = [1, 2]\n let shared = &xs\n var saved: i64 = 0\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} for (i, _) in shared.iter().enumerate() {{ xs.push(3) }}\n}}\n"
+        )),
+        ["E0709"]
+    );
+    for pattern in ["(i, _)", "(i, item)"] {
+        assert_eq!(
+            codes(&format!(
+                "{setup} for {pattern} in shared.iter().enumerate() {{ use(i)\n use(i)\n saved = i }}\n xs.push(3)\n use(saved)\n}}\n"
+            )),
+            NONE,
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
+fn enumerate_element_keeps_its_borrowed_source() {
+    let setup = "fn f(input: String) {\n var s = input\n let xs = [s.trim()]\n var saved: &str = \"\"\n for (_, item) in xs.iter().enumerate() { saved = item }\n";
+    assert_eq!(
+        codes(&format!("{setup} s.push(\"x\")\n print(saved)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!("{setup} print(saved)\n s.push(\"x\")\n}}\n")),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

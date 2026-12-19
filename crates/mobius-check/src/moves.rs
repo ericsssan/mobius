@@ -1963,8 +1963,11 @@ impl Mover<'_> {
         for t in binders(p) {
             let c = self.binder_copy(&t);
             let id = self.declare(t.text(), false, c, None);
-            self.vars[id].decl = tspan(&t);
-            self.hold(id, srcs, tspan(&t), false);
+            let at = tspan(&t);
+            self.vars[id].decl = at.clone();
+            if !self.facts.owned_loop_bindings.contains(&at) {
+                self.hold(id, srcs, at, false);
+            }
         }
     }
 
@@ -2095,12 +2098,7 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
-                let item_srcs = if self.facts.owned_loop_items.contains(&span(e)) {
-                    &[]
-                } else {
-                    srcs.as_slice()
-                };
-                self.declare_binders(p, item_srcs);
+                self.declare_binders(p, &srcs);
             }
             if let Some(b) = &body {
                 self.block(b);

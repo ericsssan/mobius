@@ -940,7 +940,7 @@ struct Checker<'a> {
     bind_copy: HashMap<Span, Option<bool>>,
     expr_owner: HashMap<Span, Owner>,
     pass_through_calls: std::collections::HashSet<Span>,
-    owned_loop_items: std::collections::HashSet<Span>,
+    owned_loop_bindings: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
     types: Vec<(Span, String)>,
@@ -965,8 +965,8 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Resolved std calls whose result carries receiver and argument loans.
     pub pass_through_calls: std::collections::HashSet<Span>,
-    /// Loops whose iterator loans do not carry into their item bindings.
-    pub owned_loop_items: std::collections::HashSet<Span>,
+    /// Binding tokens for owned loop values that do not carry iterator loans.
+    pub owned_loop_bindings: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
     pub union_exprs: std::collections::HashSet<Span>,
     /// Member accesses reported as E1505 (the whole `x.f` span).
@@ -1038,7 +1038,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         bind_copy: HashMap::new(),
         expr_owner: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
-        owned_loop_items: std::collections::HashSet::new(),
+        owned_loop_bindings: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
     };
@@ -1067,7 +1067,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         bind_copy: c.bind_copy,
         expr_owner: c.expr_owner,
         pass_through_calls: c.pass_through_calls,
-        owned_loop_items: c.owned_loop_items,
+        owned_loop_bindings: c.owned_loop_bindings,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
         types: c.types,
@@ -4174,26 +4174,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     // `for (i, v) in xs.enumerate()`: an index and an element.
                     if let Some(&et) = self.enumerated.get(&span(&c)) {
                         if let Some(tp) = child(e, K::TUPLE_PAT) {
-                            let names: Vec<_> = tp
-                                .children()
-                                .filter(|p| p.kind() == K::IDENT_PAT)
-                                .filter_map(|p| first_token(&p, K::IDENT))
-                                .collect();
-                            if names.len() == 2 && tp.children().count() == 2 {
-                                if let Some(scope) = self.scopes.last_mut() {
-                                    for (n, t) in names.iter().zip([Ty::Int(Int::I64), et]) {
-                                        if let Some(l) = scope.get_mut(n.text()) {
-                                            l.ty = t;
-                                        }
-                                    }
-                                }
-                            }
+                            self.type_enumerated_bindings(&tp, et);
                         }
                     }
                     let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
                     if let (Some(n), Some(item)) = (name.as_ref(), string_item) {
                         if matches!(item, Ty::Int(Int::U8) | Ty::Char) {
-                            self.owned_loop_items.insert(span(e));
+                            self.owned_loop_bindings.insert(tspan(n));
                         }
                         self.bind_copy.insert(tspan(n), Some(true));
                         self.record_type(tspan(n), el);
@@ -4213,6 +4200,33 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         }
         self.loose -= 1;
         self.scopes.pop();
+    }
+
+    fn type_enumerated_bindings(&mut self, pattern: &SyntaxNode, item: Ty) {
+        let slots: Vec<_> = pattern.children().collect();
+        let [index, element] = slots.as_slice() else {
+            return;
+        };
+        if slots
+            .iter()
+            .any(|slot| !matches!(slot.kind(), K::IDENT_PAT | K::WILDCARD_PAT))
+        {
+            return;
+        }
+        for (slot, ty) in [(index, Ty::Int(Int::I64)), (element, item)] {
+            let Some(name) = first_token(slot, K::IDENT) else {
+                continue;
+            };
+            if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
+                local.ty = ty;
+            }
+            let at = tspan(&name);
+            if slot == index {
+                self.bind_copy.insert(at.clone(), Some(true));
+                self.owned_loop_bindings.insert(at.clone());
+            }
+            self.record_type(at, ty);
+        }
     }
 
     /// `try e` (§8.3): `e` must be an error union, the function must return
