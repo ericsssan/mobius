@@ -1022,6 +1022,44 @@ fn map_result_carries_the_lambda_body() {
 }
 
 #[test]
+fn flat_map_result_carries_the_callback_element_type() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, result, tail, expected) in [
+        ("P", "i64", "items.first()!.n", NONE.as_slice()),
+        ("P", "bool", "items.first()!.n", &["E0401"]),
+        ("Hidden", "bool", "items.first()!.n == 0", &["E1505"]),
+    ] {
+        let main = format!(
+            "import app.m\nfn f(xs: List<List<m.{ty}>>) {result} {{\n let items = xs.iter().flatMap(row => row)\n {tail}\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn flat_map_result_requires_a_resolved_std_receiver_and_callback() {
+    let prefix = "fn expand(n: i64) List<i64> = [n]\n";
+    for (receiver, callback, expected) in [
+        ("List<i64>", "expand", &["E0401"][..]),
+        ("List<i64>", "n => todo()", NONE.as_slice()),
+        ("List<i64>", "n => n", NONE.as_slice()),
+        ("List<bool>", "expand", NONE.as_slice()),
+        ("Set<i64>", "expand", NONE.as_slice()),
+    ] {
+        let main = format!("{prefix}fn f(xs: {receiver}) bool = xs.flatMap({callback})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let main = format!(
+        "{prefix}struct S {{ n: i64 }}\nimpl S {{\n fn flatMap(self: &S, f: fn(i64) List<i64>) i64 = self.n\n}}\nfn f(s: &S) bool = s.flatMap(expand)\n"
+    );
+    assert_eq!(all(&[("app", "main", &main)]), NONE);
+}
+
+#[test]
 fn fold_and_reduce_lambdas_are_typed() {
     let main =
         "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";

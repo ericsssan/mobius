@@ -350,6 +350,19 @@ fn collection_extrema_keep_the_shared_alias_loan() {
     }
 }
 
+#[test]
+fn flat_map_result_keeps_the_shared_alias_loan() {
+    let setup = "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n    let items = alias.iter().flatMap(n => [n])\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n    print(items)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    print(items)\n    xs.push(3)")),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

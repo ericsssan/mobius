@@ -5068,6 +5068,22 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
                         Some(self.list_of(r))
                     }
+                    "flatMap" => {
+                        let [Ty::Func(f)] = args.as_slice() else {
+                            return None;
+                        };
+                        let arg_list = child(e, K::ARG_LIST)?;
+                        let mut slots = arg_list.children();
+                        let arg = slots.next()?;
+                        let f = &self.fn_tys[*f as usize];
+                        (arg.kind() == K::ARG
+                            && first_token(&arg, K::COLON).is_none()
+                            && slots.next().is_none()
+                            && el != Ty::Unknown
+                            && f.params.as_slice() == [el]
+                            && matches!(f.ret, Ty::List(_)))
+                        .then_some(f.ret)
+                    }
                     "find" => self.option_of(el),
                     "min" | "max"
                         if args.is_empty()
