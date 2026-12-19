@@ -6489,20 +6489,28 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(id) = enum_id else {
             // Patterns must still fit a known scrutinee type: a case
             // pattern cannot match an integer.
+            let mut patterns_valid = true;
             if scrut_ty != Ty::Unknown {
                 for arm in &arms {
                     if let Some(p) = arm_pattern(arm) {
-                        self.lower_pattern(&p, scrut_ty);
+                        patterns_valid &= self.lower_pattern(&p, scrut_ty).is_some();
                     }
                 }
             }
             if matches!(want, Ty::Union(_)) {
                 return as_union(self, &bodies);
             }
-            // Exhaustiveness is only checked on enums, so arm types are not
-            // reported here. When the arms agree on an enum (`Some(1)` and
-            // `None`), the match has that type; anything else stays unknown,
-            // as before matches on non-enums are typed.
+            if patterns_valid
+                && matches!(
+                    scrut_ty,
+                    Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Char | Ty::Str | Ty::String
+                )
+                && bodies.iter().any(|(t, _)| matches!(t, Ty::List(_)))
+            {
+                return self.join_match_bodies(&bodies);
+            }
+            // Other non-enum matches keep the existing result fallback:
+            // only agreeing enum arms establish a result type.
             return match bodies
                 .iter()
                 .try_fold(Ty::Never, |acc, (t, _)| join(acc, *t))
@@ -6518,15 +6526,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if matches!(want, Ty::Union(_)) {
             return as_union(self, &bodies);
         }
+        self.join_match_bodies(&bodies)
+    }
+
+    fn join_match_bodies(&mut self, bodies: &[(Ty, SyntaxNode)]) -> Ty {
         // Keep compatibility evidence even when an unknown arm prevents us
         // from reporting a known result type.
         let mut known = Ty::Never;
         let mut ty = Ty::Never;
-        for (t, body) in bodies {
+        for &(t, ref body) in bodies {
             match self.join_branch_value(&mut known, ty, t) {
                 Ok(joined) => ty = joined,
                 Err(earlier) => {
-                    self.type_mismatch(earlier, t, &body);
+                    self.type_mismatch(earlier, t, body);
                     return Ty::Unknown;
                 }
             }
