@@ -769,3 +769,15 @@ fn named_missing_methods_move_except_implicit_clone() {
         ["E0701"]
     );
 }
+
+#[test]
+fn generic_clone_stays_strict_even_with_same_named_struct() {
+    let f = "fn f<T>(x: T) {\n    let y = x.clone()\n    let z = x\n}\n";
+    assert_eq!(codes(f), ["E0701"]);
+    assert_eq!(
+        codes(&format!(
+            "struct T {{ n: i64 }}\nimpl T {{\n    fn clone(self: &Self) i64 = 1\n}}\n{f}"
+        )),
+        ["E0701"]
+    );
+}

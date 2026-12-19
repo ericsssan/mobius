@@ -1077,3 +1077,18 @@ fn inferred_std_reads_ignore_unrelated_shadows_and_module_aliases() {
         );
     }
 }
+
+#[test]
+fn list_module_alias_does_not_shadow_std_list_receiver() {
+    assert_eq!(
+        all(&[
+            (
+                "app",
+                "main",
+                "import app.m as List\nfn f(xs: List<i64>) List<i64> {\n    let n = xs.len()\n    xs\n}\n"
+            ),
+            ("app", "m", "pub fn g() i64 = 1\n")
+        ]),
+        NONE
+    );
+}

@@ -456,7 +456,8 @@ impl Mover<'_> {
     }
 
     fn tname(&self, t: &SyntaxNode) -> Option<String> {
-        type_name(t).map(|n| self.canon(&n))
+        let name = type_name(t)?;
+        (!generic_in_scope(t, &name)).then(|| self.canon(&name))
     }
 
     /// `alias.f` naming a function of an imported module (no local of the
@@ -479,7 +480,7 @@ impl Mover<'_> {
         for item in root.children() {
             if !matches!(
                 item.kind(),
-                K::FN_DECL | K::IMPL_DECL | K::CONST_DECL | K::TEST_DECL
+                K::FN_DECL | K::IMPL_DECL | K::CONST_DECL | K::TEST_DECL | K::IMPORT
             ) {
                 if let Some(n) = first_token(&item, K::IDENT) {
                     if STD_TYPES.contains(&n.text()) {
@@ -982,6 +983,12 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
+                    if ty.is_none() {
+                        self.vars[id].std = init.as_ref().is_some_and(|e| {
+                            strip_parens(e).kind() == K::LIST_EXPR
+                                || matches!(self.facts.expr_owner.get(&span(e)), Some(Owner::Std))
+                        });
+                    }
                     id
                 } else {
                     let c = self.binder_copy(&t);
@@ -2185,14 +2192,17 @@ fn std_named(
 ) -> Option<&'static str> {
     let head = path_head(t);
     let name = names.iter().copied().find(|&n| n == head)?;
-    let generic = t.ancestors().any(|a| {
+    (!shadowed.contains(name) && !generic_in_scope(t, name)).then_some(name)
+}
+
+fn generic_in_scope(t: &SyntaxNode, name: &str) -> bool {
+    t.ancestors().any(|a| {
         child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
             g.children()
                 .filter(|c| c.kind() == K::GENERIC_PARAM)
                 .any(|c| first_token(&c, K::IDENT).is_some_and(|x| x.text() == name))
         })
-    });
-    (!shadowed.contains(name) && !generic).then_some(name)
+    })
 }
 
 fn path_head(t: &SyntaxNode) -> String {
