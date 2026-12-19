@@ -474,6 +474,14 @@ of a type it cannot name. Make the type as visible as the item, or the item as p
 the missing code, or build without `--release` (spec §21).",
     },
     CodeInfo {
+        code: "E1707",
+        title: "skipped test not allowed by the trust file",
+        explain: "A test ended with `skip(\"reason\")`. Tests cannot be skipped silently: \
+`mobius test` exits 1 when any test is skipped, unless the trust file's \
+`[project.\"<path>\"] allowSkip` lists it (spec §16, §17). The trust file is not read before M2, \
+so in M1 every skipped test fails the run. Make the test pass, or remove it.",
+    },
+    CodeInfo {
         code: "E1805",
         title: "construct not supported by the code generator yet",
         explain: "The package passes `mobius check`, but it uses something the M1 code generator \

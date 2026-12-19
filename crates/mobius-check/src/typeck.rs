@@ -381,7 +381,14 @@ fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
 }
 
 /// Functions in scope everywhere: the panicking built-ins of §11 and §21.
-const BUILTIN_FNS: &[&str] = &["panic", "todo", "unimplemented", "assert"];
+const BUILTIN_FNS: &[&str] = &[
+    "panic",
+    "todo",
+    "unimplemented",
+    "assert",
+    "assertEq",
+    "skip",
+];
 
 /// Output functions every program may call without a capability (spec §10).
 const AMBIENT_FNS: &[&str] = &["print", "eprint"];
@@ -867,6 +874,8 @@ struct Checker<'a> {
     cap_rets: HashMap<Span, Ty>,
     /// Checking a default argument (outside any lambda in it).
     in_default: bool,
+    /// Checking a `test` body, where `caps` and `skip` are in scope (§17).
+    in_test: bool,
     /// `Map<K, V>` key and value types.
     maps: Vec<(Ty, Ty)>,
     /// Generic structs (declaration, type parameters), by name, and their
@@ -973,6 +982,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         reported: std::collections::HashSet::new(),
         cap_rets: HashMap::new(),
         in_default: false,
+        in_test: false,
         tparams: Vec::new(),
         maps: Vec::new(),
         generic_structs: HashMap::new(),
@@ -2778,6 +2788,7 @@ impl Checker<'_> {
                 if item.kind() == K::TEST_DECL {
                     // A test body has `caps: Caps` in scope (§17).
                     self.bind("caps", Ty::Caps);
+                    self.in_test = true;
                 }
                 let mut values = Vec::new();
                 for c in item.children().filter(|c| is_expr(c.kind())) {
@@ -2790,6 +2801,7 @@ impl Checker<'_> {
                         self.comptime_cap(&c, t);
                     }
                 }
+                self.in_test = false;
                 self.scopes.pop();
             }
             _ => {}
@@ -7149,6 +7161,53 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         );
     }
 
+    /// `assertEq(a, b)`: two values of one type (§17).
+    fn assert_eq(&mut self, e: &SyntaxNode, args: &[Option<(Ty, SyntaxNode)>]) {
+        match args {
+            // A `String` compares with a `&str` (both are text).
+            [Some((a, _)), Some((b, bn))] => {
+                let text = |t: Ty| matches!(t, Ty::Str | Ty::String);
+                if !(text(*a) && text(*b)) {
+                    self.expect(*a, *b, bn);
+                }
+            }
+            [_, _] => {}
+            _ => self.diags.push(Diagnostic::error(
+                "E0309",
+                format!(
+                    "wrong number of arguments: `assertEq` takes 2, found {}",
+                    args.len()
+                ),
+                span(e),
+            )),
+        }
+    }
+
+    /// `skip("reason")`: only in a test body, with one string (§17).
+    fn skip(&mut self, e: &SyntaxNode, args: &[Option<(Ty, SyntaxNode)>]) {
+        if !self.in_test {
+            let at = e.first_child().map_or_else(|| span(e), |c| span(&c));
+            self.diags.push(
+                Diagnostic::error("E0308", "cannot find `skip` in this scope", at).with_note(
+                    "`skip` ends a test; it is in scope only in a `test` body (spec §17)",
+                ),
+            );
+            return;
+        }
+        match args {
+            [Some((t, n))] => self.expect(Ty::Str, *t, n),
+            [_] => {}
+            _ => self.diags.push(Diagnostic::error(
+                "E0309",
+                format!(
+                    "wrong number of arguments: `skip` takes 1, found {}",
+                    args.len()
+                ),
+                span(e),
+            )),
+        }
+    }
+
     fn call(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.call_inner(e);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
@@ -7312,12 +7371,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         self.map_result(e, callee.as_ref());
         if let Some(n) = name.as_deref() {
-            if BUILTIN_FNS.contains(&n)
-                && n != "assert"
-                && !local_shadows
-                && !self.items.contains_key(n)
-            {
-                return Ty::Never;
+            if BUILTIN_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {
+                match n {
+                    "assert" => {}
+                    "assertEq" => {
+                        self.assert_eq(e, &arg_tys);
+                        return Ty::Void;
+                    }
+                    _ => {
+                        if n == "skip" {
+                            self.skip(e, &arg_tys);
+                        }
+                        return Ty::Never;
+                    }
+                }
             }
         }
         let Some((params, names, defaults, required, ret)) = sig else {

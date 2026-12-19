@@ -12,7 +12,12 @@
 
 mod lower;
 
-pub use lower::{BuildOptions, lower_package};
+pub use lower::{BuildOptions, TestDecl, discover_tests, lower_package};
+
+/// Exit code of a test executable that ended with `skip("reason")`
+/// (spec §17). Nothing else in a built program exits with it: a returned
+/// error exits 1 and a panic 101.
+pub const SKIP_EXIT: u8 = 77;
 
 /// Name of this compiler component.
 pub const COMPONENT: &str = "ir";
@@ -221,6 +226,9 @@ pub enum ExprKind {
     /// Panic with a message (`panic`, `todo`, `unimplemented`, a failed
     /// `assert`); the operand is the message, a string.
     Panic(Box<Expr>),
+    /// `skip("reason")` in a test: print the reason and exit with
+    /// [`SKIP_EXIT`].
+    Skip(Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// Integer to integer; traps when the value does not fit.

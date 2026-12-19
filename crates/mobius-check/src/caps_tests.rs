@@ -1097,3 +1097,39 @@ fn fold_and_unwrap_or_else_check_the_lambda_return() {
         NONE
     );
 }
+
+// ---- tests (§17) ----
+
+#[test]
+fn test_bodies_have_assert_eq_and_skip() {
+    assert_eq!(
+        codes(
+            "fn two() i32 = 2
+test \"two\" {
+    assertEq(two(), 2)
+    assertEq(\"a\", \"a\")
+}
+test \"later\" {
+    skip(\"not yet\")
+}
+"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn assert_eq_needs_two_values_of_one_type() {
+    assert_eq!(
+        codes("test \"t\" {\n    assertEq(1, \"a\")\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(codes("test \"t\" {\n    assertEq(1)\n}\n"), ["E0309"]);
+}
+
+#[test]
+fn skip_is_only_in_scope_in_a_test() {
+    assert_eq!(codes("fn f() {\n    skip(\"x\")\n}\n"), ["E0308"]);
+    assert_eq!(codes("test \"t\" {\n    skip(1)\n}\n"), ["E0401"]);
+    assert_eq!(codes("test \"t\" {\n    skip()\n}\n"), ["E0309"]);
+}
