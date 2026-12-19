@@ -1720,6 +1720,26 @@ fn collection_is_empty_types_list_backed_iterators_and_aliases() {
 }
 
 #[test]
+fn string_is_empty_infers_bool_only_for_resolved_zero_argument_calls() {
+    for receiver in ["String", "&str", "&String"] {
+        for (args, ret, expected) in [
+            ("", "bool", NONE.as_slice()),
+            ("", "i64", &["E0401"][..]),
+            ("1", "i64", NONE.as_slice()),
+            ("...[]", "i64", NONE.as_slice()),
+        ] {
+            let main = format!("fn f(s: {receiver}) {ret} = s.isEmpty({args})\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+    let local = "struct String { n: i64 }\nimpl String { fn isEmpty(self: &String) i64 = self.n }\nfn f(s: String) i64 = s.isEmpty()\nfn literal() i64 = \"\".isEmpty()\n";
+    assert_eq!(all(&[("app", "main", local)]), ["E0401"]);
+    let defs = "pub struct String { pub n: i64 }\nimpl String { fn isEmpty(self: &String) i64 = self.n }\n";
+    let main = "import app.m\nfn std(s: String) bool = s.isEmpty()\nfn custom(s: m.String) i64 = s.isEmpty()\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "m", defs)]), ["E1505"]);
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
