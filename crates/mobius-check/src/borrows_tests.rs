@@ -331,6 +331,32 @@ fn returned_borrow_ties_the_argument() {
 }
 
 #[test]
+fn returned_reborrow_uses_the_named_parameter_slot() {
+    let setup = "fn first(xs: &mut List<i64>, tag: i64) &i64 = &xs[0]\nfn f() {\n var xs = [1, 2]\n let holder = &mut xs\n";
+    for call in [
+        "first(holder, 0)",
+        "first(xs: holder, tag: 0)",
+        "first(tag: 0, xs: holder)",
+    ] {
+        let setup = format!("{setup} let result = {call}\n");
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(holder.len())\n print(result)\n}}\n"
+            )),
+            ["E0708"],
+            "{call}"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(result)\n print(holder.len())\n}}\n"
+            )),
+            NONE,
+            "{call}"
+        );
+    }
+}
+
+#[test]
 fn copied_borrow_keeps_the_loan() {
     assert_eq!(
         body("    var v = [1]\n    let r = &v\n    let r2 = r\n    v.push(1)\n    print(r2)"),

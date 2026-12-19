@@ -942,6 +942,7 @@ struct Checker<'a> {
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     expr_owner: HashMap<Span, Owner>,
+    named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
     owned_loop_bindings: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
@@ -968,6 +969,8 @@ pub struct Facts {
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Per expression span of a known type: whose methods it has.
     pub expr_owner: HashMap<Span, Owner>,
+    /// Actual parameter slots for arguments in checked direct calls with names.
+    pub named_call_arg_slots: HashMap<Span, usize>,
     /// Resolved std calls whose result carries receiver and argument loans.
     pub pass_through_calls: std::collections::HashSet<Span>,
     /// Binding tokens for owned loop values that do not carry iterator loans.
@@ -1042,6 +1045,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         expr_copy: HashMap::new(),
         bind_copy: HashMap::new(),
         expr_owner: HashMap::new(),
+        named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
         owned_loop_bindings: std::collections::HashSet::new(),
         record_types,
@@ -1071,6 +1075,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         expr_copy: c.expr_copy,
         bind_copy: c.bind_copy,
         expr_owner: c.expr_owner,
+        named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
         owned_loop_bindings: c.owned_loop_bindings,
         union_exprs: c.union_exprs,
@@ -7820,6 +7825,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     fn call_inner(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
+        let start_diags = self.diags.len();
         let callee = e.children().find(|c| is_expr(c.kind()));
         let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
             .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
@@ -7836,6 +7842,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .as_deref()
             .filter(|_| !local_shadows)
             .and_then(|n| self.fns.get(n));
+        let direct_call = named_sig.is_some();
         let std_iter =
             named_sig.is_some_and(|s| s.returns_std_iter && has_positional_args(e, s.params.len()));
         let mut sig = named_sig.map(|s| {
@@ -8024,6 +8031,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let mut positional = 0;
         // An unmatched argument makes a missing-argument error noise.
         let mut bad_name = false;
+        let complete_args = arg_tys.iter().all(Option::is_some);
         for (a, ty) in args.iter().zip(arg_tys) {
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
             let slot = match &label {
@@ -8124,6 +8132,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 self.diags.push(d);
             }
+        }
+        if direct_call && complete_args && first_named.is_some() && self.diags.len() == start_diags
+        {
+            self.named_call_arg_slots.extend(
+                filled
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(slot, arg)| arg.map(|at| (at, slot))),
+            );
         }
         ret
     }
