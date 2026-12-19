@@ -234,7 +234,7 @@ fn report_package(dir: &str, sources: &[mobius_check::ModuleSource], json: bool)
 }
 
 /// The `mobius run --json` fields when the program did not run.
-const RUN_NOT_RUN: &str = ",\"executable\":null,\"exitCode\":null,\"stdout\":\"\",\"stderr\":\"\"";
+const RUN_NOT_RUN: &str = ",\"executable\":null,\"exitCode\":null,\"stdout\":\"\",\"stderr\":\"\",\"stdoutTruncated\":false,\"stderrTruncated\":false";
 
 /// `mobius build` and `mobius run` options.
 struct BuildArgs {
@@ -575,13 +575,13 @@ fn run(args: &[String]) -> ExitCode {
     let out = test::capped(child.stdout.take().expect("piped stdout"));
     let err = test::capped(child.stderr.take().expect("piped stderr"));
     let code = child.wait().ok().map_or(101, |st| st.code().unwrap_or(101));
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    let (stdout, stdout_truncated) = out.join().unwrap_or_default();
+    let (stderr, stderr_truncated) = err.join().unwrap_or_default();
     rep.finish(
         "run",
         code == 0,
         &format!(
-            ",\"executable\":{},\"exitCode\":{code},\"stdout\":{},\"stderr\":{}",
+            ",\"executable\":{},\"exitCode\":{code},\"stdout\":{},\"stderr\":{},\"stdoutTruncated\":{stdout_truncated},\"stderrTruncated\":{stderr_truncated}",
             json_string(&exe.display().to_string()),
             json_string(&stdout),
             json_string(&stderr)
@@ -637,7 +637,13 @@ fn main() -> ExitCode {
             }
         }
     }
-    match args.first().map(String::as_str) {
+    let cmd = args.first().map(String::as_str);
+    if let Some(c @ ("build" | "run" | "test" | "query")) = cmd {
+        if report::wants_json(&args[1..]) {
+            report::json_panics(c.to_string());
+        }
+    }
+    match cmd {
         Some("--version" | "-V") => {
             println!("mobius {VERSION}");
             ExitCode::SUCCESS

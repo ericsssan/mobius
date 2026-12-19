@@ -373,6 +373,8 @@ fn run_captures_output() {
     assert_eq!(o.json.get("exitCode").num(), 0.0);
     assert_eq!(o.json.get("stdout").str(), "hi \"there\"\n");
     assert_eq!(o.json.get("stderr").str(), "");
+    assert_eq!(o.json.get("stdoutTruncated"), &J::Bool(false));
+    assert_eq!(o.json.get("stderrTruncated"), &J::Bool(false));
 }
 
 #[test]
@@ -616,4 +618,119 @@ fn json_strings_escape_control_characters() {
         "{text}"
     );
     assert_eq!(parse(&text).get("stdout").str(), "a\u{7}b\u{202e}c\n");
+}
+
+#[test]
+fn query_refuses_files_over_16_mib() {
+    let dir = package("query-big", &[("main.mob", HELLO)]);
+    let big = dir.join("big.mob");
+    std::fs::write(&big, vec![b' '; (16 << 20) + 1]).unwrap();
+    let o = mobius(&dir, &["query", "type-at", "big.mob:1:1", "--json"]);
+    assert_eq!(o.code, Some(2));
+    common(&o, "query", false);
+    assert_eq!(codes(&o), ["E1809"]);
+}
+
+#[test]
+fn internal_panics_are_one_json_document() {
+    let dir = package("panic-hook", &[("main.mob", HELLO)]);
+    for cmd in ["build", "run", "test", "query"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
+            .current_dir(&dir)
+            .args([cmd, "--json"])
+            .env("MOBIUS_TEST_INTERNAL_PANIC", "1")
+            .output()
+            .unwrap();
+        if !cfg!(debug_assertions) {
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(101), "{cmd}");
+        assert!(out.stderr.is_empty(), "{cmd}");
+        let j = parse(&String::from_utf8(out.stdout).unwrap());
+        assert_eq!(j.get("command").str(), cmd);
+        assert_eq!(j.get("ok"), &J::Bool(false));
+        let d = j.get("diagnostics").arr();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].get("code").str(), "E1812");
+    }
+}
+
+#[test]
+fn truncated_output_is_flagged() {
+    // About 2 MiB on stdout, in a loop of prints.
+    let src = "pub fn main() {\n    for i in 0..40000 {\n        print(\"0123456789012345678901234567890123456789012345678\")\n    }\n}\n";
+    let dir = package("run-big", &[("main.mob", src)]);
+    let o = mobius(&dir, &["run", "--json"]);
+    assert_eq!(o.code, Some(0));
+    assert_eq!(o.json.get("stdoutTruncated"), &J::Bool(true));
+    assert_eq!(o.json.get("stderrTruncated"), &J::Bool(false));
+    let test_src = "test \"big\" {\n    for i in 0..40000 {\n        print(\"0123456789012345678901234567890123456789012345678\")\n    }\n    assert(false)\n}\n";
+    let dir = package("test-big", &[("main.mob", test_src)]);
+    let o = mobius(&dir, &["test", "--json"]);
+    assert_eq!(o.code, Some(1));
+    let t = &o.json.get("tests").arr()[0];
+    assert_eq!(t.get("stdoutTruncated"), &J::Bool(true));
+    assert_eq!(t.get("stderrTruncated"), &J::Bool(false));
+}
+
+/// A package under a directory whose name holds a quote, a backslash and a
+/// newline, so paths in every document need escaping.
+fn odd_package(name: &str, src: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("json")
+        .join(format!("odd \"q\" \\ \n{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("mobius.toml"), "[package]\nname = \"odd\"\n").unwrap();
+    std::fs::write(dir.join("src/main.mob"), src).unwrap();
+    dir
+}
+
+#[test]
+fn quotes_backslashes_and_newlines_are_escaped() {
+    let odd = r#"a \"q\" \\ b\nc"#;
+    let decoded = "a \"q\" \\ b\nc";
+    // build: the diagnostic message names the file under the odd path.
+    let dir = odd_package("build", "pub fn main() {\n    let x: i32 = \"no\"\n}\n");
+    let o = mobius(&dir, &["build", "--json", dir.to_str().unwrap()]);
+    common(&o, "build", false);
+    let f = o.json.get("diagnostics").arr()[0].get("file").str();
+    assert!(f.contains("odd \"q\" \\ \nbuild"), "{f}");
+
+    // run: the program prints the odd text; the executable path is odd.
+    let dir = odd_package(
+        "run",
+        &format!("pub fn main() {{\n    print(\"{odd}\")\n}}\n"),
+    );
+    let o = mobius(&dir, &["run", "--json", dir.to_str().unwrap()]);
+    common(&o, "run", true);
+    assert_eq!(o.json.get("stdout").str(), format!("{decoded}\n"));
+    assert!(o.json.get("executable").str().contains("\"q\" \\ \n"));
+
+    // test: the test name and its output.
+    let dir = odd_package(
+        "test",
+        &format!("test \"{odd}\" {{\n    print(\"{odd}\")\n    assert(false)\n}}\n"),
+    );
+    let o = mobius(&dir, &["test", "--json"]);
+    common(&o, "test", false);
+    let t = &o.json.get("tests").arr()[0];
+    assert_eq!(t.get("name").str(), decoded);
+    assert!(t.get("output").str().starts_with(&format!("{decoded}\n")));
+
+    // query: the position's path, echoed in `file` and in messages.
+    let dir = odd_package("query", "fn f() bool {\n    let b = true\n    b\n}\n");
+    let file = dir.join("src/main.mob");
+    let at = format!("{}:3:5", file.display());
+    let o = mobius(&dir, &["query", "type-at", &at, "--json"]);
+    common(&o, "query", true);
+    assert_eq!(
+        o.json.get("result").get("file").str(),
+        file.to_str().unwrap()
+    );
+    let miss = format!("{}:1:1", file.display());
+    let o = mobius(&dir, &["query", "type-at", &miss, "--json"]);
+    common(&o, "query", false);
+    let m = o.json.get("diagnostics").arr()[0].get("message").str();
+    assert!(m.contains(file.to_str().unwrap()), "{m}");
 }

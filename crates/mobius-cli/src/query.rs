@@ -156,6 +156,15 @@ fn type_at(pos: &str, rep: &mut Reporter) -> ExitCode {
         Some(m) => m,
         // A lone file resolves only std imports, as in `mobius check`.
         None => {
+            let too_big = std::fs::metadata(&canon).is_ok_and(|m| m.len() > crate::MAX_FILE_BYTES);
+            if too_big {
+                return fail(
+                    rep,
+                    report::IO,
+                    &format!("{path} is larger than {} MiB", crate::MAX_FILE_BYTES >> 20),
+                    2,
+                );
+            }
             let src = match std::fs::read(&canon).map(String::from_utf8) {
                 Ok(Ok(s)) => s,
                 Ok(Err(_)) => {

@@ -17,6 +17,37 @@ pub const IO: &str = "E1809";
 pub const NOT_FOUND: &str = "E1810";
 /// A query or option that is not implemented yet.
 pub const UNSUPPORTED: &str = "E1811";
+/// A bug in the compiler itself: it panicked.
+pub const INTERNAL: &str = "E1812";
+
+/// Under `--json`, make an internal panic print one JSON document with
+/// E1812 (and nothing on stderr), then exit 101.
+pub fn json_panics(command: String) {
+    std::panic::set_hook(Box::new(move |info| {
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let at = info
+            .location()
+            .map(|l| format!(" at {}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let mut rep = Reporter::new(true);
+        rep.error(
+            INTERNAL,
+            &format!("internal compiler error{at}: {what}; please report it"),
+        );
+        rep.finish(&command, false, "");
+        let _ = std::io::stdout().flush();
+        std::process::exit(101);
+    }));
+    // Lets the tests reach the hook; debug builds only.
+    if cfg!(debug_assertions) && std::env::var_os("MOBIUS_TEST_INTERNAL_PANIC").is_some() {
+        panic!("forced by MOBIUS_TEST_INTERNAL_PANIC");
+    }
+}
 
 pub struct Reporter {
     pub json: bool,

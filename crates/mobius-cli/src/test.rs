@@ -32,6 +32,9 @@ pub struct TestResult {
     pub reason: String,
     /// What the test wrote to stdout, then stderr.
     pub output: String,
+    /// Whether stdout or stderr went over the 1 MiB cap.
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 /// A whole run: the results of the selected tests, in source order.
@@ -65,14 +68,16 @@ impl Summary {
             .iter()
             .map(|r| {
                 format!(
-                    "{{\"name\":{},\"file\":{},\"line\":{},\"col\":{},\"outcome\":\"{}\",\"reason\":{},\"output\":{}}}",
+                    "{{\"name\":{},\"file\":{},\"line\":{},\"col\":{},\"outcome\":\"{}\",\"reason\":{},\"output\":{},\"stdoutTruncated\":{},\"stderrTruncated\":{}}}",
                     json_string(&r.name),
                     json_string(&r.file),
                     r.line,
                     r.col,
                     r.outcome.as_str(),
                     json_string(&r.reason),
-                    json_string(&r.output)
+                    json_string(&r.output),
+                    r.stdout_truncated,
+                    r.stderr_truncated
                 )
             })
             .collect();
@@ -361,7 +366,8 @@ impl Drop for RunDir {
 }
 
 /// Read a stream to its end, keeping at most [`OUTPUT_CAP`] bytes.
-pub fn capped(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+/// Also says whether anything was cut off.
+pub fn capped(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<(String, bool)> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
@@ -385,7 +391,7 @@ pub fn capped(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Stri
             }
             s.push_str("[output truncated at 1 MiB]\n");
         }
-        s
+        (s, truncated)
     })
 }
 
@@ -396,7 +402,9 @@ fn run_one(
     (file, line, col): (String, usize, usize),
     limit: Duration,
 ) -> TestResult {
-    let fail = |reason: String, output: String| TestResult {
+    let fail = |reason: String, output: String, (so, se): (bool, bool)| TestResult {
+        stdout_truncated: so,
+        stderr_truncated: se,
         name: name.clone(),
         file: file.clone(),
         line,
@@ -419,7 +427,13 @@ fn run_one(
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return fail(format!("could not be started: {e}"), String::new()),
+        Err(e) => {
+            return fail(
+                format!("could not be started: {e}"),
+                String::new(),
+                (false, false),
+            );
+        }
     };
     let out = capped(child.stdout.take().expect("piped stdout"));
     let err = capped(child.stderr.take().expect("piped stderr"));
@@ -439,10 +453,16 @@ fn run_one(
             }
         }
     };
-    let mut output = out.join().unwrap_or_default();
-    output.push_str(&err.join().unwrap_or_default());
+    let (mut output, stdout_truncated) = out.join().unwrap_or_default();
+    let (err_text, stderr_truncated) = err.join().unwrap_or_default();
+    output.push_str(&err_text);
+    let truncated = (stdout_truncated, stderr_truncated);
     let Some(status) = status else {
-        return fail(format!("timed out after {} s", limit.as_secs()), output);
+        return fail(
+            format!("timed out after {} s", limit.as_secs()),
+            output,
+            truncated,
+        );
     };
     let (outcome, reason) = match status.code() {
         Some(0) => (Outcome::Passed, String::new()),
@@ -456,6 +476,8 @@ fn run_one(
         None => (Outcome::Failed, "was killed by a signal".to_string()),
     };
     TestResult {
+        stdout_truncated: truncated.0,
+        stderr_truncated: truncated.1,
         name,
         file,
         line,

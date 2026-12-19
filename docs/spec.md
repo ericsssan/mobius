@@ -997,7 +997,7 @@ One binary, `mobius`:
 | `mobius mcp` [M3] | MCP server exposing check/query/rename |
 | `mobius --version` | print version |
 
-M1 `mobius query type-at FILE:LINE:COL` prints the type of the innermost expression or `let`/pattern binding whose span contains the position (1-based line and column, the column in Unicode scalar values, as in §20.2). A file under the `src/` of a directory with `mobius.toml` is checked as a module of that package, so its imports resolve; any other file is checked alone, resolving only std imports. The answer comes even when the module has type errors (they are listed in the JSON `diagnostics`); a module with syntax errors is not type checked, so the query lists them and fails with E1810, as it does for a position with no typed expression. Without `--json` the output is the type alone on stdout. `defs` and `callers` fail with E1811 until M2. Known gaps: an unsuffixed integer literal whose type comes only from context (a call argument) shows as `integer`; function parameters, items and type names have no type of their own yet, and types the checker does not cover (§19 check gaps) are not reported.
+M1 `mobius query type-at FILE:LINE:COL` prints the type of the innermost expression or `let`/pattern binding whose span contains the position (1-based line and column, the column in Unicode scalar values, as in §20.2). A file under the `src/` of a directory with `mobius.toml` is checked as a module of that package, so its imports resolve; any other file is checked alone, resolving only std imports. The answer comes even when the module has type errors (they are listed in the JSON `diagnostics`); a module with syntax errors is not type checked, so the query lists them and fails with E1810, as it does for a position with no typed expression. Without `--json` the output is the type alone on stdout. `defs` and `callers` fail with E1811 until M2. Known gaps: an unsuffixed integer literal whose type comes only from context (a call argument) shows as `integer`; a method name in a call (`len` in `s.len()`) and operator tokens (`+`) have no type of their own, so a position on one answers with the smallest enclosing expression the checker typed, or fails with E1810 when there is none; function parameters, items and type names have no type of their own yet, and types the checker does not cover (§19 check gaps) are not reported.
 
 Exit codes: 0 success, 1 diagnostics with errors, 2 usage error, 101 program panic, or the root process killed by a resource limit (the total memory cap or its own `Limits`, §12.1). A compiled program exits 0 when `main` returns normally; when `main` returns an error it prints the error's `Debug` form to stderr and exits 1.
 
@@ -1107,6 +1107,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E1809 | package or file that cannot be read, or a build that cannot create, link or move its output (§19, §20.3) | |
 | E1810 | nothing matched: no typed expression at a `query type-at` position, or no test name containing the `mobius test` filter (§17, §19) | |
 | E1811 | query not implemented yet (`defs`, `callers` before M2) (§19) | |
+| E1812 | internal compiler error: the compiler panicked; under `--json` reported as a diagnostic with exit code 101 (§20.3) | |
 | W0801 | error set listed twice in a union (§8.1) | remove the repeat |
 | W1801 | deterministic replay read files that changed since the failure (§17) | |
 
@@ -1188,15 +1189,17 @@ Syntax and literal codes (§1–§2):
 }
 ```
 - `version` is 1 and changes only when a field is removed or changes meaning; new fields may be added.
-- `command` is `build`, `run`, `test` or `query`; `ok` is true exactly when the command exits 0.
+- `command` is `build`, `run`, `test` or `query`; `ok` is true exactly when the command exits 0. So `run` of a program that exits non-zero has `ok` false with no diagnostics; its `exitCode` says why.
+- An internal compiler panic still writes one document: the common fields only, with an E1812 diagnostic, `ok` false and exit code 101.
 - `diagnostics`, `truncated` and `summary` are as in §20.2: check and code generator diagnostics (E1805, E1806) carry `file` and `span`. An error that belongs to no source position has `file` and `span` set to `null`: a usage error (E1808), a package that cannot be read or a build that cannot write or link (E1809), nothing matched (E1810), or a query that is not implemented (E1811).
 - Text is escaped as in §20.2, program output included.
+- Under `--json` the output of a program (`run`) or test is captured and written into the document when it ends, never streamed.
 
 Then per command:
 - `build`: `"executable"`: the path of the built executable, or `null` when the build failed.
-- `run`: `"executable"` as for `build`; `"exitCode"`: the program's exit code (101 when it was killed by a signal, §19), or `null` when it did not run; `"stdout"` and `"stderr"`: what the program wrote, each kept up to 1 MiB as for tests (§17), empty when it did not run. The program's stdin is the command's own.
-- `test`: `"tests"`: one object per selected test, in source order, with `name`, `file`, `line` and `col` of the `test` keyword, `outcome` (`passed | failed | skipped`), `reason` (empty on a pass; `panicked`, `returned an error`, `timed out after N s`, `skipped`, ...) and `output` (the test's stdout, then its stderr, capped as in §17); `"totals"`: `{ "passed", "failed", "skipped", "filteredOut" }`. A run that stops before any test runs (a check or build error) has an empty `tests` and zero totals.
-- `query`: `"query"`: the query asked for (`type-at`, or `null` when none was understood); `"result"`: for `type-at`, `{ "file": "src/main.mob", "span": { ... }, "type": "i32" }` with `file` as given on the command line and `span` as in §20.2, or `null` when the query failed.
+- `run`: `"executable"` as for `build`; `"exitCode"`: the program's exit code (101 when it was killed by a signal, §19), or `null` when it did not run; `"stdout"` and `"stderr"`: what the program wrote, each kept up to 1 MiB as for tests (§17), empty when it did not run; `"stdoutTruncated"` and `"stderrTruncated"`: whether that stream went over 1 MiB and was cut (false when it did not run). The program's stdin is the command's own.
+- `test`: `"tests"`: one object per selected test, in source order, with `name`, `file`, `line` and `col` of the `test` keyword, `outcome` (`passed | failed | skipped`), `reason` (empty on a pass; `panicked`, `returned an error`, `timed out after N s`, `skipped`, ...) `output` (the test's stdout, then its stderr, capped as in §17), and `stdoutTruncated` and `stderrTruncated` as for `run`; `"totals"`: `{ "passed", "failed", "skipped", "filteredOut" }`. A run that stops before any test runs (a check or build error) has an empty `tests` and zero totals.
+- `query`: `"query"`: the query asked for (`type-at`, or `null` when none was understood); `"result"`: for `type-at`, `{ "file": "src/main.mob", "span": { ... }, "type": "i32" }` with `file` as given on the command line and `span` as in §20.2, or `null` when the query failed. `type` is the type as written in source (`i32`, `List<String>`, `fn(i32, i32) i32`), or `integer` for an unsuffixed integer literal whose type is not fixed (§19).
 
 ---
 

@@ -535,6 +535,13 @@ checked), or `mobius test <filter>` matched no test name. Check the position or 
 than give a partial answer.",
     },
     CodeInfo {
+        code: "E1812",
+        title: "internal compiler error",
+        explain: "The compiler panicked: this is a bug in Mobius, not in your code. With `--json` \
+it is reported as this diagnostic (with `file` and `span` null) and the exit code is 101 \
+(spec §20.3). Please report it with the input that triggers it.",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \
