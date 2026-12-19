@@ -1080,3 +1080,20 @@ fn var_borrow_binding_is_not_typed_through() {
     let src = "fn use(fs: Fs) {}\nfn f(var xs: &List<Fs>, ys: List<i64>) {\n    xs = ys.handle()\n    use(xs.first().unwrap())\n}\n";
     assert!(codes(src).contains(&"E0401"), "{:?}", codes(src));
 }
+
+#[test]
+fn fold_and_unwrap_or_else_check_the_lambda_return() {
+    for src in [
+        "fn f(xs: List<i64>, e: Env, fs: Fs) Env = xs.fold(e, (a, x) => fs)\n",
+        "fn f(xs: List<Env>, fs: Fs) Fs = xs.fold(fs, (a, x) => x)\n",
+        "fn f(o: Option<Env>, fs: Fs) Env = o.unwrapOrElse(() => fs)\n",
+        "fn f<T, U>(xs: List<U>, d: T) T = xs.fold(d, (a, x) => x)\n",
+        "fn h<T>(o: Option<T>, d: i64) T = o.unwrapOrElse(() => d)\n",
+    ] {
+        assert!(codes(src).contains(&"E0401"), "{src}: {:?}", codes(src));
+    }
+    assert_eq!(
+        codes("fn f(xs: List<i64>, fs: Fs) Fs = xs.fold(fs, (a, x) => a)\n"),
+        NONE
+    );
+}
