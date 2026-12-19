@@ -1008,3 +1008,20 @@ fn imported_struct_named_string_stays_strict() {
     let got = all(&[("app", "main", main), ("app", "m", m)]);
     assert!(got.contains(&"E0702"), "{got:?}");
 }
+
+#[test]
+fn std_name_declared_in_another_module_keeps_std_here() {
+    let m = "pub struct List {\n    pub n: i64\n}\n";
+    for main in [
+        "import app.m\nfn f(s: String) String {\n    let t = s.trim()\n    s\n}\n",
+        "import app.m\nfn f(xs: List<i64>) List<i64> {\n    let t = xs.any((x) => x > 1)\n    xs\n}\n",
+        "import app.m\nfn f(s: String) String {\n    let t = s.split(\",\")\n    s\n}\n",
+        "import app.m\nfn f(bs: &[]String) i64 = bs[0].trim().len()\n",
+    ] {
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "m", m)]),
+            NONE,
+            "{main}"
+        );
+    }
+}

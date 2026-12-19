@@ -726,3 +726,11 @@ fn package_list_reached_through_fields_and_indexing_stays_strict() {
         assert!(codes(&format!("{list}{f}")).contains(&"E0702"), "{f}");
     }
 }
+
+#[test]
+fn generic_bound_mentioning_a_std_name_is_not_a_shadow() {
+    assert_eq!(
+        codes("fn f<T: Eq<String>>(bs: &[]String, x: T) i64 = bs[0].trim().len()\n"),
+        NONE
+    );
+}

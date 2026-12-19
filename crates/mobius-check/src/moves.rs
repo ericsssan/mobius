@@ -364,11 +364,10 @@ struct Mover<'a> {
     /// Struct name -> field name -> its written type and the resolved-name
     /// prefix of the module declaring it.
     field_tys: HashMap<String, HashMap<String, (SyntaxNode, Option<String>)>>,
-    /// Std type names some module of the package declares as its own item.
-    /// A type written with one of these names is never taken as std, and
-    /// with a std collection name here the type checker's `Std` facts are
-    /// not trusted either (it resolves these names by spelling).
-    shadowed: HashSet<String>,
+    /// Per module (by resolved-name prefix, `None` for the checked one),
+    /// the std type names it declares as its own items or binds as import
+    /// aliases: a type written there with one of these names is not std.
+    shadowed: HashMap<Option<String>, HashSet<String>>,
     /// The `impl` target while checking its methods.
     impl_self: Option<String>,
     /// Enum case name -> per payload field, whether its written type copies
@@ -405,7 +404,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         typed_methods: HashMap::new(),
         fields: HashMap::new(),
         field_tys: HashMap::new(),
-        shadowed: HashSet::new(),
+        shadowed: HashMap::new(),
         impl_self: None,
         cases: HashMap::new(),
         bw: Borrows::default(),
@@ -423,6 +422,11 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         }
     }
     m.prefix = None;
+    for a in pkg.mods[me].aliases.keys() {
+        if STD_TYPES.contains(&a.as_str()) {
+            m.shadowed.entry(None).or_default().insert(a.clone());
+        }
+    }
     for item in root.children() {
         m.item(&item);
     }
@@ -488,7 +492,10 @@ impl Mover<'_> {
             ) {
                 if let Some(n) = first_token(&item, K::IDENT) {
                     if STD_TYPES.contains(&n.text()) {
-                        self.shadowed.insert(n.text().to_string());
+                        self.shadowed
+                            .entry(self.prefix.clone())
+                            .or_default()
+                            .insert(n.text().to_string());
                     }
                 }
             }
@@ -729,9 +736,10 @@ impl Mover<'_> {
         let Some(ty) = ty else {
             return;
         };
-        self.vars[id].std = std_type(ty, &self.shadowed);
+        self.vars[id].std = std_type(ty, self.shadow(None));
         self.vars[id].ty = Some(ty.clone());
-        self.vars[id].elem = elem_type(ty, &self.shadowed).map(|t| (syn_copy(&t), self.tname(&t)));
+        self.vars[id].elem =
+            elem_type(ty, self.shadow(None)).map(|t| (syn_copy(&t), self.tname(&t)));
     }
 
     /// Declare every name a parameter or `let` pattern binds. A single
@@ -1616,7 +1624,8 @@ impl Mover<'_> {
             }
             K::INDEX_EXPR => {
                 let (base, prefix) = self.written_ty(&exprs(&e).next()?)?;
-                Some((elem_type(&base, &self.shadowed)?, prefix))
+                let e = elem_type(&base, self.shadow(prefix.as_deref()))?;
+                Some((e, prefix))
             }
             _ => None,
         }
@@ -1803,9 +1812,8 @@ impl Mover<'_> {
     /// receiver, like a value of unknown type (a copy receiver is unaffected).
     fn recv_owner(&self, recv: &SyntaxNode) -> Option<Owner> {
         let mut owner = self.facts.expr_owner.get(&span(recv)).cloned();
-        // The type checker names std types by spelling (#55): with a std
-        // name declared in the package, its `Std` is not trusted.
-        if matches!(owner, Some(Owner::Std)) && !self.shadowed.is_empty() {
+        // The type checker names std types by spelling (#55).
+        if matches!(owner, Some(Owner::Std)) && !self.std_fact_trusted(recv) {
             owner = None;
         }
         if owner.is_none() {
@@ -1845,15 +1853,31 @@ impl Mover<'_> {
     /// Whether `recv` is known to be a std collection or string (not an
     /// `Option` or iterator), whose methods read it unless they consume.
     fn std_collection(&self, recv: &SyntaxNode) -> bool {
-        if STD_COLLECTIONS.iter().any(|n| self.shadowed.contains(*n)) {
-            return false;
+        if let Some((t, p)) = self.written_ty(recv) {
+            return std_collection_type(&t, self.shadow(p.as_deref()));
         }
-        if let Some(o) = self.facts.expr_owner.get(&span(recv)) {
-            // The type checker gives `Std` only for `String`, `str` and lists.
-            return matches!(o, Owner::Std);
+        // The type checker gives `Std` only for `String`, `str` and lists.
+        matches!(self.facts.expr_owner.get(&span(recv)), Some(Owner::Std))
+            && self.std_fact_trusted(recv)
+    }
+
+    /// Whether the type checker's `Std` fact for `recv` can be trusted: it
+    /// resolves std names by spelling (#55). With a written type, that type
+    /// decides in the module it is written in; without one, the fact holds
+    /// only when no module of the package declares a std name.
+    fn std_fact_trusted(&self, recv: &SyntaxNode) -> bool {
+        match self.written_ty(recv) {
+            Some((t, p)) => std_type(&t, self.shadow(p.as_deref())),
+            None => self.shadowed.values().all(HashSet::is_empty),
         }
-        self.written_ty(recv)
-            .is_some_and(|(t, _)| std_collection_type(&t, &self.shadowed))
+    }
+
+    /// The std names shadowed in the module with resolved-name prefix `p`.
+    fn shadow(&self, p: Option<&str>) -> &HashSet<String> {
+        static EMPTY: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        self.shadowed
+            .get(&p.map(str::to_string))
+            .unwrap_or_else(|| EMPTY.get_or_init(HashSet::new))
     }
 
     /// A lambda body is its own function. `nonescaping`: passed straight to
@@ -2182,8 +2206,8 @@ fn generic_args(t: &SyntaxNode) -> Vec<SyntaxNode> {
 }
 
 /// The std name (one of `names`) a written path type refers to: not when
-/// a module of the package declares an item of that name or a generic parameter
-/// of that name is in scope.
+/// the module it is written in declares an item of that name (`shadowed`)
+/// or a generic parameter of that name is in scope.
 fn std_named(
     t: &SyntaxNode,
     names: &[&'static str],
@@ -2193,9 +2217,9 @@ fn std_named(
     let name = names.iter().copied().find(|&n| n == head)?;
     let generic = t.ancestors().any(|a| {
         child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
-            g.descendants_with_tokens()
-                .filter_map(|e| e.into_token())
-                .any(|x| x.kind() == K::IDENT && x.text() == name)
+            g.children()
+                .filter(|c| c.kind() == K::GENERIC_PARAM)
+                .any(|c| first_token(&c, K::IDENT).is_some_and(|x| x.text() == name))
         })
     });
     (!shadowed.contains(name) && !generic).then_some(name)
