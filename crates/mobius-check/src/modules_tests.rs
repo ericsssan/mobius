@@ -2343,6 +2343,60 @@ fn inferred_list_recursive_shape_compatibility() {
 }
 
 #[test]
+fn inferred_list_branch_results_preserve_known_shapes() {
+    for (left, right, tail, expected) in [
+        ("[1]", "false", "let n: i64 = items", &["E0401"][..]),
+        ("false", "[1]", "let n: i64 = items", &["E0401"][..]),
+        ("[[1]]", "[[false]]", "", &["E0401"][..]),
+        ("[[1]]", "[1]", "", &["E0401"][..]),
+        (
+            "[[1]]",
+            "[[2]]",
+            "let n: bool = items[0][0]",
+            &["E0401"][..],
+        ),
+        (
+            "[[1]]",
+            "[[2]]",
+            "let n: i64 = items[0][0]",
+            NONE.as_slice(),
+        ),
+        ("[1]", "todo()", "let n: bool = items[0]", &["E0401"][..]),
+        ("todo()", "[1]", "let n: i64 = items[0]", NONE.as_slice()),
+        ("[]", "[1]", "accept(items)", NONE.as_slice()),
+        ("[1]", "[]", "accept(items)", NONE.as_slice()),
+        ("[]", "[]", "", NONE.as_slice()),
+        (
+            "[1]",
+            "opaque.value()",
+            "let n: bool = items",
+            NONE.as_slice(),
+        ),
+    ] {
+        for expr in [
+            format!("if b {{ {left} }} else {{ {right} }}"),
+            format!("match side {{ Left => {left}, Right => {right} }}"),
+        ] {
+            let main = format!(
+                "enum Side {{ Left, Right }}\nfn accept(xs: List<i64>) {{}}\nfn f(b: bool, side: Side, opaque: Set<i64>) {{\n let items = {expr}\n {tail}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn agreeing_list_branches_preserve_element_visibility() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+        let main = format!(
+            "import app.m\nfn f(b: bool, a: List<m.{ty}>, c: List<m.{ty}>) {{\n let items = if b {{ a }} else {{ c }}\n for item in items {{ let n: i64 = item.n }}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main), ("app", "m", defs)]), expected);
+    }
+}
+
+#[test]
 fn resolved_values_bindings_keep_lambda_and_payload_identity() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, expected) in [("P", false), ("Hidden", true)] {
