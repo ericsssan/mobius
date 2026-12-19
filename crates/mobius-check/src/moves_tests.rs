@@ -683,36 +683,35 @@ fn std_receiver_typed_through_a_function_return() {
 #[test]
 fn package_types_named_like_std_stay_strict() {
     let string = "struct String {\n    v: i64\n}\nimpl String {\n    fn trim(self: String) i64 = self.v\n}\nfn mkstr() String = String { v: 1 }\n";
-    assert_has_e0701(codes(&format!(
+    assert_e0701(codes(&format!(
         "{string}fn f(s: String) String {{\n    let t = s.trim()\n    s\n}}\n"
     )));
-    assert_has_e0701(codes(&format!(
+    assert_e0701(codes(&format!(
         "{string}fn f() String {{\n    let s: String = mkstr()\n    let t = s.trim()\n    s\n}}\n"
     )));
     let list = "struct List<T> {\n    v: T\n}\nimpl List {\n    fn find(self: List<i64>) i64 = self.v\n}\nfn mklist() List<i64> = List { v: 1 }\n";
-    assert_has_e0701(codes(&format!(
+    assert_e0701(codes(&format!(
         "{list}fn f(xs: List<i64>) List<i64> {{\n    let t = xs.find()\n    xs\n}}\n"
     )));
-    assert_has_e0701(codes(&format!(
+    assert_e0701(codes(&format!(
         "{list}fn f() List<i64> {{\n    let xs: List<i64> = mklist()\n    let t = xs.find()\n    xs\n}}\n"
     )));
     let data = "struct Data {\n    n: i64\n}\nstruct String {\n    buf: Data\n}\nimpl String {\n    fn get(self) Data = self.buf\n    fn clone(self) Data = self.buf\n}\nfn use(s: String) {}\n";
     for m in ["get", "clone"] {
-        assert_has_e0701(codes(&format!(
+        assert_e0701(codes(&format!(
             "{data}fn f(s: String) {{\n    let a = s.{m}()\n    use(s)\n}}\n"
         )));
     }
     // A generic parameter named like a std type is not std either.
-    assert_has_e0701(codes(
+    assert_e0701(codes(
         "fn f<String>(s: String) String {\n    let t = s.trim()\n    s\n}\n",
     ));
 }
 
-/// The type checker also reads a package `String` as std (E0401 there);
-/// what matters here is that the move is still caught.
+/// A shadowed std name must retain the user method's move semantics.
 #[track_caller]
-fn assert_has_e0701(got: Vec<&'static str>) {
-    assert!(got.contains(&"E0701"), "{got:?}");
+fn assert_e0701(got: Vec<&'static str>) {
+    assert_eq!(got, ["E0701"]);
 }
 
 #[test]
