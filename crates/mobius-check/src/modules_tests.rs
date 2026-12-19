@@ -1175,3 +1175,18 @@ fn inferred_list_recursive_shape_compatibility() {
         assert_eq!(all(&[("app", "main", &main)]), NONE, "{literal}");
     }
 }
+
+#[test]
+fn resolved_values_bindings_keep_lambda_and_payload_identity() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, expected) in [("P", false), ("Hidden", true)] {
+        let main = format!(
+            "import app.m\nfn f(xs: Map<String, m.{ty}>) {{\n let values = xs.values()\n let mapped = values.map(x => x)\n let selected = mapped.find(x => x.n == 1)\n let payload = selected!\n let n = payload.n\n}}\n"
+        );
+        let got = all(&[("app", "main", &main), ("app", "m", defs)]);
+        assert_eq!(got.contains(&"E1505"), expected, "{ty}: {got:?}");
+        if !expected {
+            assert_eq!(got, NONE);
+        }
+    }
+}

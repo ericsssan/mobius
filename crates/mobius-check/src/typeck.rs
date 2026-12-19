@@ -3422,7 +3422,7 @@ impl Checker<'_> {
             self.scopes.pop();
         }
         let mut hint = Hint::None;
-        if single {
+        if single && ty == Ty::Unknown {
             let written = s.children().find(|c| is_type(c.kind()));
             if let Some(w) = &written {
                 hint = self.type_hints(w);
@@ -5478,7 +5478,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         match t {
             Ty::Struct(id) => Hint::Struct(id),
             // A package enum may have methods of any name: not std.
-            Ty::Unknown | Ty::Never | Ty::Enum(_) => Hint::None,
+            Ty::Unknown | Ty::Never | Ty::Enum(_) | Ty::Param(_) => Hint::None,
             // `String` is std only while no package item takes the name.
             Ty::String | Ty::Str if self.items.contains_key("String") => Hint::None,
             Ty::String | Ty::Str => Hint::Str,
@@ -5573,10 +5573,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
         if let Some(t) = single_ident(&e) {
             if let Some(l) = self.lookup(t.text()) {
-                return match l.hint {
-                    Hint::None => self.hint_of_ty(l.ty),
-                    h => h,
-                };
+                // Resolved locals carry receiver identity in their type.
+                // Hints remain only for constructs outside the typed subset.
+                if l.ty != Ty::Unknown {
+                    return self.hint_of_ty(l.ty);
+                }
+                return l.hint;
             }
         }
         if e.kind() == K::PREFIX_EXPR
