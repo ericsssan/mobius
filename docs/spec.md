@@ -466,18 +466,18 @@ Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and
 ## 6. Traits and methods [M1 for methods; traits M2 except built-ins]
 
 ### 6.1 Methods
-Methods live in `impl Type { ... }` blocks in the **same module** as the type. The receiver is the first parameter named `self` with type `Self`, `&Self`, or `&mut Self`; the type may be omitted (`self` = `&Self`, `var self`/`mut self` not allowed—write `self: &mut Self`).
+Methods live in `impl Type { ... }` blocks in the **same module** as the type. The receiver is the first parameter named `self` with type `Self`, `&Self`, or `&mut Self`. A bare `self` takes the receiver by value, like `self: Self`. Use `self: &mut Self` for exclusive borrowing. The forms `var self` and `mut self` are invalid.
 ```
 impl User {
     pub fn new(name: String) User = User { name, email: None }
-    pub fn greet(self) String = "Hi ${self.name}"        // template: String
+    pub fn greet(self: &Self) String = "Hi ${self.name}" // template: String
     pub fn rename(self: &mut Self, n: String) { self.name = n }   // no return type: void
     pub fn intoName(self: Self) String = self.name      // consumes
 }
 u.greet()
 u.rename("Bo".toString())
 ```
-Method calls auto-borrow the receiver (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
+Methods with a reference receiver auto-borrow it (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
 
 ### 6.2 Traits
 ```

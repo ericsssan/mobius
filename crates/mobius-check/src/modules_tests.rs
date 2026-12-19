@@ -708,12 +708,14 @@ fn self_field_resolution_preserves_privacy_and_fallback() {
 #[test]
 fn self_field_reads_keep_owned_and_borrowed_field_move_rules() {
     let foreign = "pub struct Q { x: i64 }\n";
-    for (receiver, expected) in [
-        ("self: Self", NONE.as_slice()),
-        ("self: &Self", &["E0702"][..]),
+    for (receiver, ret, expected) in [
+        ("self", "String", NONE.as_slice()),
+        ("self", "i64", &["E0401"][..]),
+        ("self: Self", "String", NONE.as_slice()),
+        ("self: &Self", "String", &["E0702"][..]),
     ] {
         let main = format!(
-            "import app.m\nstruct P {{ x: String }}\nimpl P {{ fn read({receiver}) String = self.x }}\n"
+            "import app.m\nstruct P {{ x: String }}\nimpl P {{ fn read({receiver}) {ret} = self.x }}\n"
         );
         assert_eq!(
             all(&[("app", "main", &main), ("app", "m", foreign)]),

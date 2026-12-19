@@ -5068,7 +5068,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return None;
         }
         let Some(mut written) = param.children().find(|c| is_type(c.kind())) else {
-            return Some((owner, true));
+            return Some((owner, false));
         };
         let shared = written.kind() == K::REF_TYPE;
         if shared {
