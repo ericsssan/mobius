@@ -2564,6 +2564,87 @@ fn written_rebindable_shared_lists_check_known_assignment_sources() {
 }
 
 #[test]
+fn shared_list_assignment_preserves_written_sequence_identity() {
+    for (target, source, setup, value, errors) in [
+        ("List<i64>", "&[2]i64", "", "ys", &["E0401"][..]),
+        ("List<i64>", "&[]i64", "", "ys", &["E0401"][..]),
+        ("List<i64>", "[2]i64", "", "(&ys)", &["E0401"][..]),
+        (
+            "List<i64>",
+            "[]i64",
+            "let alias = &ys",
+            "(alias)",
+            &["E0401"][..],
+        ),
+        ("[2]i64", "&List<bool>", "", "ys", NONE.as_slice()),
+        ("[]i64", "&List<bool>", "", "ys", NONE.as_slice()),
+        ("List<List<i64>>", "&List<[2]i64>", "", "ys", &["E0401"][..]),
+        (
+            "List<[]i64>",
+            "&List<List<i64>>",
+            "",
+            "ys",
+            &["E0703", "E0401"][..],
+        ),
+        (
+            "List<[]i64>",
+            "&List<[]i64>",
+            "",
+            "ys",
+            &["E0703", "E0703"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[2]i64",
+            "let nested = [ys]\n let r = &nested",
+            "r",
+            &["E0401"][..],
+        ),
+        ("List<[2]i64>", "&List<[3]i64>", "", "ys", &["E0401"][..]),
+        ("List<[2]i64>", "&List<[2]i64>", "", "ys", NONE.as_slice()),
+    ] {
+        let main =
+            format!("fn f(var xs: &{target}, ys: {source}) {{\n {setup}\n xs = {value}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+    for sequence in ["[2]i64", "[]i64"] {
+        let params = format!("seed: &{sequence}, ys: &List<bool>");
+        let main = format!("fn f({params}) {{\n var xs: &{sequence} = seed\n xs = ys\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+}
+
+#[test]
+fn shared_list_assignment_requires_known_element_identity() {
+    for (target, source, errors) in [
+        ("List<E!i64>", "List<i64>", &["E0401"][..]),
+        ("List<i64>", "List<E!i64>", &["E0401"][..]),
+        ("List<List<E!i64>>", "List<List<i64>>", &["E0401"][..]),
+        ("List<E|F!i64>", "List<E!i64>", &["E0401"][..]),
+        ("List<E|F!i64>", "List<F|E!i64>", NONE.as_slice()),
+        ("List<List<E!i64>>", "List<List<E!i64>>", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "error E {{ A }}\nerror F {{ B }}\nfn f(var xs: &{target}, ys: &{source}) {{\n xs = ys\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+}
+
+#[test]
+fn shared_list_assignment_retains_exclusive_mode_through_immutable_aliases() {
+    for (parameter, setup) in [
+        ("ys: &mut List<i64>", "let first = ys"),
+        ("ys: List<i64>", "var local = ys\n let first = &mut local"),
+    ] {
+        let main = format!(
+            "fn f(var xs: &List<i64>, {parameter}) {{\n {setup}\n let alias = (first)\n xs = (alias)\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+    }
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",

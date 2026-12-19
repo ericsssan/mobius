@@ -724,8 +724,9 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
-    /// The declared reference mode for assignment checks.
-    written_ref: Option<WrittenRef>,
+    /// Reference information for assignment checks, independent of receiver typing.
+    assignment_ref: Option<AssignmentRef>,
+    assignment_sequence: Vec<SequenceKind>,
     pointee: SharedPointee,
     /// Item type of an immutable local holding a resolved string iterator.
     string_item: Option<Ty>,
@@ -735,9 +736,17 @@ struct Local {
 }
 
 #[derive(Clone, Copy)]
-enum WrittenRef {
+enum AssignmentRef {
     Shared(Ty),
     Exclusive,
+}
+
+/// The written sequence constructors collapsed into `Ty::List`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SequenceKind {
+    List,
+    Slice,
+    Array(Option<u128>),
 }
 
 #[derive(Clone, Copy)]
@@ -2917,14 +2926,18 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                let written_ref = if child(&p, K::IDENT_PAT).is_some() {
-                    self.written_reference(written.as_ref())
+                let (written_ref, assignment_sequence) = if child(&p, K::IDENT_PAT).is_some() {
+                    let reference = self.written_reference(written.as_ref());
+                    (
+                        reference,
+                        self.written_sequence(written.as_ref(), *ty, reference),
+                    )
                 } else {
-                    None
+                    (None, Vec::new())
                 };
                 // A `var` binding can be rebound to an unverified borrow.
                 let pointee = match written_ref {
-                    Some(WrittenRef::Shared(t)) if !mutable && t != Ty::Unknown => {
+                    Some(AssignmentRef::Shared(t)) if !mutable && t != Ty::Unknown => {
                         SharedPointee::Resolved(t)
                     }
                     _ => SharedPointee::Unknown,
@@ -2943,7 +2956,8 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
-                            written_ref,
+                            assignment_ref: written_ref,
+                            assignment_sequence: assignment_sequence.clone(),
                             pointee,
                             string_item: None,
                             hint,
@@ -3122,7 +3136,8 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
-                        written_ref: None,
+                        assignment_ref: None,
+                        assignment_sequence: Vec::new(),
                         pointee: SharedPointee::Unknown,
                         string_item: None,
                         hint: Hint::None,
@@ -3269,6 +3284,11 @@ impl Checker<'_> {
                 } else {
                     None
                 };
+                let assignment_sequence = if single {
+                    self.written_sequence(written.as_ref(), ty, written_ref)
+                } else {
+                    Vec::new()
+                };
                 for t in idents_of_pat(&pat) {
                     let hint = if single {
                         self.lambda_hints
@@ -3285,7 +3305,8 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
-                            written_ref,
+                            assignment_ref: written_ref,
+                            assignment_sequence: assignment_sequence.clone(),
                             pointee: SharedPointee::Unknown,
                             string_item: None,
                             hint,
@@ -3525,6 +3546,22 @@ impl Checker<'_> {
         } else {
             SharedPointee::Unknown
         };
+        let (assignment_ref, assignment_sequence) = if !single {
+            (None, Vec::new())
+        } else if inferred_immutable {
+            match &init {
+                Some(e) => self.assignment_reference(e).map_or_else(
+                    || (None, self.expression_sequence(e)),
+                    |(reference, shape)| (Some(reference), shape),
+                ),
+                None => (None, Vec::new()),
+            }
+        } else {
+            (
+                written_ref,
+                self.written_sequence(written.as_ref(), ty, written_ref),
+            )
+        };
         let string_item = if inferred_immutable {
             init.as_ref().and_then(|e| self.string_iterator_item(e))
         } else {
@@ -3556,7 +3593,8 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
-                        written_ref,
+                        assignment_ref,
+                        assignment_sequence: assignment_sequence.clone(),
                         pointee,
                         string_item,
                         hint,
@@ -3604,8 +3642,10 @@ impl Checker<'_> {
                         && !through_field
                         && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
                     {
-                        if let Some(WrittenRef::Shared(t @ Ty::List(_))) = local.written_ref {
-                            shared_list = Some(t);
+                        if let Some(AssignmentRef::Shared(t @ Ty::List(_))) = local.assignment_ref {
+                            if local.assignment_sequence.first() == Some(&SequenceKind::List) {
+                                shared_list = Some((t, local.assignment_sequence.clone()));
+                            }
                         }
                     }
                     let owned_struct = matches!(local.ty, Ty::Struct(_));
@@ -3649,43 +3689,46 @@ impl Checker<'_> {
                     ),
                     span(&target),
                 ));
-            } else if let Some(expected) = shared_list {
-                self.expect_shared_list_assignment(expected, value_ty, &v);
+            } else if let Some((expected, shape)) = shared_list {
+                self.expect_shared_list_assignment(expected, &shape, value_ty, &v);
             } else {
                 self.expect(target_ty, value_ty, &v);
             }
         }
     }
 
-    fn expect_shared_list_assignment(&mut self, expected: Ty, value_ty: Ty, value: &SyntaxNode) {
+    fn expect_shared_list_assignment(
+        &mut self,
+        expected: Ty,
+        expected_shape: &[SequenceKind],
+        value_ty: Ty,
+        value: &SyntaxNode,
+    ) {
         if value_ty == Ty::Never {
             return;
         }
-        let mut rhs = value.clone();
-        while rhs.kind() == K::PAREN_EXPR {
-            let Some(inner) = rhs.children().find(|c| is_expr(c.kind())) else {
-                return;
-            };
-            rhs = inner;
-        }
-        let reference = match rhs.kind() {
-            K::PATH_EXPR => single_ident(&rhs)
-                .and_then(|name| self.lookup(name.text()))
-                .and_then(|local| local.written_ref),
-            K::PREFIX_EXPR if first_token(&rhs, K::AMP_MUT).is_some() => {
-                Some(WrittenRef::Exclusive)
+        let rhs = Self::ungroup_assignment_expr(value);
+        let found = match self.assignment_reference(&rhs) {
+            Some((AssignmentRef::Shared(t), shape)) => {
+                if expected_shape
+                    .iter()
+                    .zip(&shape)
+                    .all(|(a, b)| match (a, b) {
+                        (SequenceKind::Array(None), SequenceKind::Array(_))
+                        | (SequenceKind::Array(_), SequenceKind::Array(None)) => true,
+                        _ => a == b,
+                    })
+                    && self.shared_list_elements_match(expected, t)
+                {
+                    return;
+                }
+                if value_ty == Ty::Str {
+                    self.tn(value_ty)
+                } else {
+                    format!("&{}", self.assignment_type_name(t, &shape))
+                }
             }
-            _ => None,
-        };
-        let reference = reference.or_else(|| {
-            let pointee = self.shared_pointee(&rhs);
-            (pointee != Ty::Unknown).then_some(WrittenRef::Shared(pointee))
-        });
-        let found = match reference {
-            Some(WrittenRef::Shared(t)) if self.shared_list_assignment_fits(expected, t) => return,
-            Some(WrittenRef::Shared(Ty::Str)) if value_ty == Ty::Str => self.tn(value_ty),
-            Some(WrittenRef::Shared(t)) => format!("&{}", self.tn(t)),
-            Some(WrittenRef::Exclusive) => "an exclusive reference".into(),
+            Some((AssignmentRef::Exclusive, _)) => "an exclusive reference".into(),
             None if value_ty != Ty::Unknown => self.tn(value_ty),
             None if rhs.kind() == K::LIST_EXPR => "an owned list".into(),
             None => return,
@@ -3694,21 +3737,104 @@ impl Checker<'_> {
             "E0401",
             format!(
                 "mismatched types: expected &{}, found {found}",
-                self.tn(expected)
+                self.assignment_type_name(expected, expected_shape)
             ),
             span(value),
         ));
     }
 
-    fn shared_list_assignment_fits(&self, expected: Ty, found: Ty) -> bool {
+    fn shared_list_elements_match(&self, expected: Ty, found: Ty) -> bool {
         match (expected, found) {
             (Ty::List(a), Ty::List(b)) => {
-                self.shared_list_assignment_fits(self.lists[a as usize], self.lists[b as usize])
+                self.shared_list_elements_match(self.lists[a as usize], self.lists[b as usize])
             }
-            // An unresolved element cannot disprove compatibility, even for a
-            // parameter such as T in &List<T>.
             (Ty::Unknown, _) | (_, Ty::Unknown) => true,
-            _ => self.fits(expected, found),
+            // A reference cannot perform a value coercion on its elements.
+            _ => expected == found,
+        }
+    }
+
+    fn assignment_type_name(&self, ty: Ty, shape: &[SequenceKind]) -> String {
+        match (ty, shape.split_first()) {
+            (Ty::List(i), Some((kind, rest))) => {
+                let element = self.assignment_type_name(self.lists[i as usize], rest);
+                match kind {
+                    SequenceKind::List => format!("List<{element}>"),
+                    SequenceKind::Slice => format!("[]{element}"),
+                    SequenceKind::Array(Some(n)) => format!("[{n}]{element}"),
+                    SequenceKind::Array(None) => format!("[…]{element}"),
+                }
+            }
+            _ => self.tn(ty),
+        }
+    }
+
+    fn ungroup_assignment_expr(e: &SyntaxNode) -> SyntaxNode {
+        let mut e = e.clone();
+        while e.kind() == K::PAREN_EXPR {
+            let Some(inner) = e.children().find(|c| is_expr(c.kind())) else {
+                break;
+            };
+            e = inner;
+        }
+        e
+    }
+
+    fn assignment_reference(&self, e: &SyntaxNode) -> Option<(AssignmentRef, Vec<SequenceKind>)> {
+        let e = Self::ungroup_assignment_expr(e);
+        match e.kind() {
+            K::PATH_EXPR => {
+                let local = self.lookup(single_ident(&e)?.text())?;
+                if let Some(reference) = local.assignment_ref {
+                    return Some((reference, local.assignment_sequence.clone()));
+                }
+                let pointee = self.shared_pointee(&e);
+                (pointee != Ty::Unknown).then_some((AssignmentRef::Shared(pointee), Vec::new()))
+            }
+            K::PREFIX_EXPR if first_token(&e, K::AMP_MUT).is_some() => {
+                Some((AssignmentRef::Exclusive, Vec::new()))
+            }
+            K::PREFIX_EXPR if first_token(&e, K::AMP).is_some() => {
+                let inner = e.children().find(|c| is_expr(c.kind()))?;
+                Some((
+                    AssignmentRef::Shared(self.shared_pointee(&e)),
+                    self.expression_sequence(&inner),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn expression_sequence(&self, e: &SyntaxNode) -> Vec<SequenceKind> {
+        let e = Self::ungroup_assignment_expr(e);
+        match e.kind() {
+            K::PATH_EXPR => single_ident(&e)
+                .and_then(|name| self.lookup(name.text()))
+                .filter(|local| local.assignment_ref.is_none())
+                .map_or_else(Vec::new, |local| local.assignment_sequence.clone()),
+            K::LIST_EXPR => {
+                let mut items = e.children().filter(|c| is_expr(c.kind()));
+                let mut element = items
+                    .next()
+                    .map_or_else(Vec::new, |first| self.expression_sequence(&first));
+                for item in items {
+                    if element.is_empty() {
+                        break;
+                    }
+                    let shape = self.expression_sequence(&item);
+                    element.truncate(
+                        element
+                            .iter()
+                            .zip(&shape)
+                            .take_while(|(a, b)| a == b)
+                            .count(),
+                    );
+                }
+                let mut shape = vec![SequenceKind::List];
+                shape.extend(element);
+                shape
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -4204,7 +4330,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
-                            written_ref: None,
+                            assignment_ref: None,
+                            assignment_sequence: Vec::new(),
                             pointee: SharedPointee::Unknown,
                             string_item: None,
                             hint: Hint::None,
@@ -4222,7 +4349,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
-                                written_ref: None,
+                                assignment_ref: None,
+                                assignment_sequence: Vec::new(),
                                 pointee: SharedPointee::Unknown,
                                 string_item: None,
                                 hint: Hint::None,
@@ -5185,17 +5313,67 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
-    fn written_reference(&mut self, t: Option<&SyntaxNode>) -> Option<WrittenRef> {
+    fn written_reference(&mut self, t: Option<&SyntaxNode>) -> Option<AssignmentRef> {
         let t = t.filter(|t| t.kind() == K::REF_TYPE)?;
         Some(if first_token(t, K::AMP_MUT).is_some() {
-            WrittenRef::Exclusive
+            AssignmentRef::Exclusive
         } else {
             let pointee = t
                 .children()
                 .find(|c| is_type(c.kind()))
                 .map_or(Ty::Unknown, |i| self.lower(&i));
-            WrittenRef::Shared(pointee)
+            AssignmentRef::Shared(pointee)
         })
+    }
+
+    fn written_sequence(
+        &self,
+        t: Option<&SyntaxNode>,
+        value_ty: Ty,
+        reference: Option<AssignmentRef>,
+    ) -> Vec<SequenceKind> {
+        let Some(t) = t else { return Vec::new() };
+        let (mut node, mut ty) = match reference {
+            Some(AssignmentRef::Shared(pointee)) => {
+                (t.children().find(|c| is_type(c.kind())), pointee)
+            }
+            Some(AssignmentRef::Exclusive) => return Vec::new(),
+            None => (Some(t.clone()), value_ty),
+        };
+        let mut shape = Vec::new();
+        while let (Some(t), Ty::List(i)) = (node, ty) {
+            let (kind, element) = match t.kind() {
+                K::PATH_TYPE if child(&t, K::PATH).is_some_and(|p| p.text() == "List") => (
+                    SequenceKind::List,
+                    child(&t, K::GENERIC_ARGS)
+                        .and_then(|args| args.children().find(|c| is_type(c.kind()))),
+                ),
+                K::SLICE_TYPE => (
+                    SequenceKind::Slice,
+                    t.children().find(|c| is_type(c.kind())),
+                ),
+                K::ARRAY_TYPE => {
+                    let length = t
+                        .children()
+                        .find(|c| is_expr(c.kind()))
+                        .and_then(|e| {
+                            (e.kind() == K::LITERAL)
+                                .then(|| first_token(&e, K::INT))
+                                .flatten()
+                        })
+                        .and_then(|n| int_value(n.text()));
+                    (
+                        SequenceKind::Array(length),
+                        t.children().find(|c| is_type(c.kind())),
+                    )
+                }
+                _ => break,
+            };
+            shape.push(kind);
+            node = element;
+            ty = self.lists[i as usize];
+        }
+        shape
     }
 
     /// The receiver type and method name of a std method callee.
@@ -6198,7 +6376,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ty: Ty::Unknown,
                     let_kw: None,
                     untyped_err: false,
-                    written_ref: None,
+                    assignment_ref: None,
+                    assignment_sequence: Vec::new(),
                     pointee: SharedPointee::Unknown,
                     string_item: None,
                     hint: self.hint_elems[i as usize],
@@ -6808,7 +6987,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 ty,
                 let_kw: None,
                 untyped_err: false,
-                written_ref: None,
+                assignment_ref: None,
+                assignment_sequence: Vec::new(),
                 pointee: SharedPointee::Unknown,
                 string_item: None,
                 hint: Hint::None,
