@@ -573,6 +573,12 @@ fn indexing_shared_list_alias_copies_only_copy_elements() {
 }
 
 #[test]
+fn shared_struct_non_copy_field_follows_borrow_rules() {
+    assert_eq!(codes("fn f(p: &User) String = (p).name\n"), ["E0702"]);
+    assert_eq!(codes("fn f(p: &User) &str = (p).name\n"), NONE);
+}
+
+#[test]
 fn not_on_bool_param_reads() {
     assert_eq!(
         codes("fn f(b: bool) bool {\n    let c = !b\n    !b && c\n}\n"),

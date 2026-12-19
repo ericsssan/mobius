@@ -723,7 +723,7 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
-    /// Pointee type of a shared borrow, used for supported method calls,
+    /// Pointee type of a shared borrow, used for supported member access,
     /// list iteration and integer indexing.
     deref: Ty,
     /// For a binding of unknown type: the struct or std type it holds or
@@ -878,8 +878,8 @@ struct Checker<'a> {
     in_test: bool,
     /// `Map<K, V>` key and value types.
     maps: Vec<(Ty, Ty)>,
-    /// Pointee types recorded when a shared collection borrow is checked.
-    shared_collections: HashMap<Span, Ty>,
+    /// Pointee types recorded when a shared borrow is checked.
+    shared_pointees: HashMap<Span, Ty>,
     /// Generic structs (declaration, type parameters), by name, and their
     /// instances by (name, arguments), with display names.
     generic_structs: HashMap<String, (SyntaxNode, Vec<String>)>,
@@ -992,7 +992,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         in_test: false,
         tparams: Vec::new(),
         maps: Vec::new(),
-        shared_collections: HashMap::new(),
+        shared_pointees: HashMap::new(),
         generic_structs: HashMap::new(),
         struct_instances: HashMap::new(),
         struct_display: HashMap::new(),
@@ -2856,7 +2856,7 @@ impl Checker<'_> {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
                 // A `var` binding can be rebound to an unverified borrow.
-                let deref = if mutable {
+                let deref = if mutable || child(&p, K::IDENT_PAT).is_none() {
                     Ty::Unknown
                 } else {
                     self.deref_of(written.as_ref())
@@ -4775,6 +4775,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
+        let shared_struct = if rt == Ty::Unknown && !callee {
+            recv.as_ref()
+                .map_or(Ty::Unknown, |r| self.shared_pointee(r))
+        } else {
+            Ty::Unknown
+        };
+        let through_shared = matches!(shared_struct, Ty::Struct(_));
         let rt = if rt == Ty::Unknown && callee {
             recv.as_ref().map_or(rt, |r| {
                 if r.kind() == K::PATH_EXPR {
@@ -4785,6 +4792,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     self.shared_collection(r)
                 }
             })
+        } else if through_shared {
+            shared_struct
         } else {
             rt
         };
@@ -4887,7 +4896,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return Ty::Unknown;
         }
         if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
-            return f.ty;
+            let ty = f.ty;
+            if through_shared && self.copy_of(ty) != Some(true) {
+                // Keep non-copy projections on the existing borrow path.
+                self.expr_copy.insert(span(e), self.copy_of(ty));
+                return Ty::Unknown;
+            }
+            return ty;
         }
         let best = closest(tok.text(), def.fields.iter().map(|f| f.name.as_str()));
         let d = Diagnostic::error(
@@ -4902,23 +4917,26 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
 
     /// The pointee of a shared collection borrow or an immutable alias.
     fn shared_collection(&self, e: &SyntaxNode) -> Ty {
-        let t = match e.kind() {
+        match self.shared_pointee(e) {
+            t @ (Ty::List(_) | Ty::Map(_)) => t,
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn shared_pointee(&self, e: &SyntaxNode) -> Ty {
+        match e.kind() {
             K::PAREN_EXPR => e
                 .children()
                 .find(|c| is_expr(c.kind()))
-                .map_or(Ty::Unknown, |inner| self.shared_collection(&inner)),
+                .map_or(Ty::Unknown, |inner| self.shared_pointee(&inner)),
             K::PATH_EXPR => single_ident(e)
                 .and_then(|n| self.lookup(n.text()))
                 .map_or(Ty::Unknown, |l| l.deref),
             K::PREFIX_EXPR => self
-                .shared_collections
+                .shared_pointees
                 .get(&span(e))
                 .copied()
                 .unwrap_or(Ty::Unknown),
-            _ => Ty::Unknown,
-        };
-        match t {
-            Ty::List(_) | Ty::Map(_) => t,
             _ => Ty::Unknown,
         }
     }
@@ -5953,7 +5971,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
         } else if first_token(e, K::AMP).is_some() {
-            self.shared_collections.insert(span(e), t);
+            self.shared_pointees.insert(span(e), t);
             Ty::Unknown
         } else {
             Ty::Unknown
