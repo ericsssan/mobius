@@ -2470,6 +2470,35 @@ fn enumerate_types_each_named_slot_without_shifting_wildcards() {
 }
 
 #[test]
+fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
+    let tail = "let wrong_index: bool = i\n let wrong_item: i64 = item";
+    for (args, expected) in [
+        ("", &["E0401", "E0401"][..]),
+        ("0", NONE.as_slice()),
+        ("start: 0", NONE.as_slice()),
+        ("...start", NONE.as_slice()),
+    ] {
+        for receiver in ["xs", "(xs).iter()"] {
+            let main = format!(
+                "fn f(xs: &List<bool>, start: List<i64>) {{\n for (i, item) in {receiver}.enumerate({args}) {{ {tail} }}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+    let visible =
+        "pub struct P { n: i64 }\nimpl P { pub fn enumerate(self: &P, start: i64) bool = true }\n";
+    let hidden = visible.replace("pub fn", "fn");
+    let main = format!(
+        "import app.m\nfn f(xs: &m.P) {{\n for (i, item) in xs.enumerate(0) {{ {tail} }}\n}}\n"
+    );
+    assert_eq!(all(&[("app", "main", &main), ("app", "m", visible)]), NONE);
+    assert_eq!(
+        all(&[("app", "main", &main), ("app", "m", &hidden)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",

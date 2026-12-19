@@ -439,7 +439,7 @@ for { name, .. } in users { }      // destructuring pattern
 ```
 `for` consumes the iterable (`for x in list` moves each element out and consumes `list`); iterate by borrow with `for x in list.iter()` (yields `&T`) or `list.iterMut()` (yields `&mut T`).
 
-For a resolved list or list-backed iterator, the checker types the two slots of a direct `enumerate()` loop as `(i64, T)`, where `T` is the resolved element type. Either slot may be a wildcard. The index is an owned copy, and a borrowed element keeps its source loan. Unsupported patterns and unresolved receivers keep the existing fallback. Native lowering remains limited to range-based `for` loops (§19).
+For a resolved list or list-backed iterator, the checker types the two slots of a direct, zero-argument `enumerate()` loop as `(i64, T)`, where `T` is the resolved element type. Either slot may be a wildcard. The index is an owned copy, and a borrowed element keeps its source loan. Calls with positional, named, or spread arguments keep the existing fallback, as do unsupported patterns and unresolved receivers. Native lowering remains limited to range-based `for` loops (§19).
 
 ### 5.2 match
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms). E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
