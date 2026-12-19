@@ -385,6 +385,8 @@ On a resolved prelude `Option<T>`, `orElse(f)` retains `Option<T>` when the sing
 
 The zero-argument `isSome()` and `isNone()` predicates on a resolved prelude `Option<T>` produce an owned `bool`. User-defined predicates and calls with unresolved receiver types or unsupported argument forms keep the existing checks.
 
+Zero-argument `isEmpty()` on a resolved standard list or map produces an owned `bool`, including through a shared collection alias. This also applies to iterators the checker represents as lists, including the results of `iter()` and `intoIter()` and their inferred aliases. An unresolved `Iter<T>` receiver and unsupported argument forms keep the existing checks. The result carries no receiver loan. Native lowering currently supports string `isEmpty()` only (§19).
+
 On a list or typed iterator with a resolved element type `T`, `any(f)` and `all(f)` produce an owned `bool` when the single positional callback takes `T` and returns `bool` or diverges. An inline callback is checked against `fn(T) bool`. Unresolved callbacks and unsupported argument forms keep the existing fallback.
 
 Under the same receiver and callback conditions, `position(f)` produces an owned prelude `Option<usize>` with the zero-based index of the first matching element, or `None` when no element matches. A shadowed prelude `Option` keeps the existing fallback.

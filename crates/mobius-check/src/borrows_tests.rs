@@ -503,6 +503,46 @@ fn list_position_preserves_loans_until_the_call() {
     );
 }
 
+#[test]
+fn collection_is_empty_keeps_the_receiver_loan_until_the_call() {
+    for (ty, mutation) in [
+        ("List<i64>", "xs.push(3)"),
+        ("Map<String, i64>", "xs.insert(\"k\", 3)"),
+    ] {
+        let head =
+            format!("fn f(input: {ty}) {{\n var xs: {ty} = input\n let r = &xs\n let alias = r\n");
+        let call = " let empty = alias.isEmpty()\n";
+        assert_eq!(
+            codes(&format!("{head} {mutation}\n{call} print(empty)\n}}\n")),
+            ["E0709"],
+            "{ty}"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{head}{call} {mutation}\n print(empty)\n print(empty)\n}}\n"
+            )),
+            NONE,
+            "{ty}"
+        );
+    }
+}
+
+#[test]
+fn collection_is_empty_keeps_an_aliased_iterator_loan_until_the_call() {
+    let setup = "    var xs = [1, 2]\n    let it = xs.iter()\n    let alias = it\n";
+    let call = "    let empty = alias.isEmpty()\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n{call}    print(empty)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!(
+            "{setup}{call}    xs.push(3)\n    print(empty)\n    print(empty)"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
