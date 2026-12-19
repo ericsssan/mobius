@@ -100,9 +100,7 @@ pub enum Ty {
     Enum(u32),
     /// An error union `E!T` by index into the checker's union table.
     Union(u32),
-    /// `[]T` or `[N]T` by index into the checker's list element table.
-    /// Lists are outside the typed subset and fit anything; the element
-    /// type is kept only so a list literal's elements expect `T`.
+    /// A list, slice or array by index into the checker's list element table.
     List(u32),
     /// A std capability (§10). It fits only the same capability.
     Cap(Cap),
@@ -299,7 +297,7 @@ fn fits(expected: Ty, found: Ty) -> bool {
         // `expect`), and only an unknown expectation takes one.
         (Ty::Param(a), f) => f == Ty::Param(a) || f == Ty::Never,
         (e, Ty::Param(_)) => e == Ty::Unknown,
-        (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) | (_, Ty::Never) => true,
+        (Ty::Unknown, _) | (_, Ty::Unknown | Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
         (a, b) => a == b,
     }
@@ -2334,12 +2332,7 @@ impl Checker<'_> {
             let ((ak, av), (bk, bv)) = (self.maps[a as usize], self.maps[b as usize]);
             return self.fits(ak, bk) && self.fits(av, bv);
         }
-        // Known list shapes must agree before the legacy wildcard fit.
-        // Unknown values and never retain their existing compatibility.
-        let list_shape_mismatch = matches!(expected, Ty::List(_))
-            && !matches!(found, Ty::List(_) | Ty::Unknown | Ty::Never)
-            || matches!(found, Ty::List(_)) && !matches!(expected, Ty::List(_) | Ty::Unknown);
-        if !list_shape_mismatch && fits(expected, found) {
+        if fits(expected, found) {
             return true;
         }
         if let (Ty::Func(a), Ty::Func(b)) = (expected, found) {
@@ -2372,6 +2365,31 @@ impl Checker<'_> {
                 def.set.as_ref().is_none_or(|s| s.contains(&id)) || self.fits(def.ok, found)
             }
             _ => self.fits(def.ok, found),
+        }
+    }
+
+    /// The compatibility summary keeps known parts through unknown arms.
+    /// The inferred result still uses the conservative unknown fallback.
+    fn join_branches(&mut self, a: Ty, b: Ty, retain_known: bool) -> Option<Ty> {
+        match (a, b) {
+            (Ty::List(a), Ty::List(b)) => {
+                let item = self.join_branches(
+                    self.lists[a as usize],
+                    self.lists[b as usize],
+                    retain_known,
+                )?;
+                Some(self.list_of(item))
+            }
+            (Ty::Unknown, t) | (t, Ty::Unknown)
+                if retain_known && !matches!(t, Ty::Param(_) | Ty::Never) =>
+            {
+                Some(t)
+            }
+            (Ty::List(_), Ty::Never) => Some(a),
+            (Ty::Never, Ty::List(_)) => Some(b),
+            (Ty::List(_), Ty::Unknown) | (Ty::Unknown, Ty::List(_)) => Some(Ty::Unknown),
+            (Ty::List(_), _) | (_, Ty::List(_)) => None,
+            _ => join(a, b),
         }
     }
 
@@ -3617,6 +3635,10 @@ impl Checker<'_> {
             }
             return;
         }
+        self.type_mismatch(expected, found, at);
+    }
+
+    fn type_mismatch(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
         let mut d = Diagnostic::error(
             "E0401",
             format!(
@@ -6361,10 +6383,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.expect(want, et, &eb);
                 want
             }
-            (Some(t), Some((et, eb))) => match join(t, et) {
+            (Some(t), Some((et, eb))) => match self.join_branches(t, et, false) {
                 Some(j) => j,
                 None => {
-                    self.expect(t, et, &eb);
+                    self.type_mismatch(t, et, &eb);
                     Ty::Unknown
                 }
             },
@@ -6474,16 +6496,22 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if matches!(want, Ty::Union(_)) {
             return as_union(self, &bodies);
         }
-        // Every arm must have the type of the first one that is not `never`.
+        // Keep compatibility evidence even when an unknown arm prevents us
+        // from reporting a known result type.
+        let mut known = Ty::Never;
         let mut ty = Ty::Never;
         for (t, body) in bodies {
-            match join(ty, t) {
-                Some(j) => ty = j,
-                None => {
-                    self.expect(ty, t, &body);
-                    return Ty::Unknown;
-                }
+            let Some(joined) = self.join_branches(ty, t, false) else {
+                self.type_mismatch(ty, t, &body);
+                return Ty::Unknown;
+            };
+            let compatible = self.join_branches(known, t, true);
+            if compatible.is_none() && (matches!(known, Ty::List(_)) || matches!(t, Ty::List(_))) {
+                self.type_mismatch(known, t, &body);
+                return Ty::Unknown;
             }
+            known = compatible.unwrap_or(known);
+            ty = joined;
         }
         ty
     }
