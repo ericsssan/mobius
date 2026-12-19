@@ -1823,6 +1823,44 @@ fn string_len_infers_i64_only_for_resolved_zero_argument_calls() {
 }
 
 #[test]
+fn immutable_shared_string_aliases_retain_the_pointee() {
+    for (param, setup, call, ret, expected) in [
+        ("String", "let r = &s", "r.len()", "i64", NONE.as_slice()),
+        ("String", "let r = &s", "r.len()", "bool", &["E0401"][..]),
+        ("&String", "let r = s", "r.len()", "bool", &["E0401"][..]),
+        (
+            "String",
+            "let r = &s\n let alias = r",
+            "alias.asStr()",
+            "bool",
+            &["E0401"][..],
+        ),
+        (
+            "String",
+            "let r = &s\n let alias = r",
+            "\"abc\".startsWith(alias)",
+            "i64",
+            &["E0401"][..],
+        ),
+        ("String", "let r = &s", "r.len(1)", "bool", NONE.as_slice()),
+        ("String", "var r = &s", "r.len()", "bool", NONE.as_slice()),
+        ("Set<i64>", "let r = &s", "r.len()", "bool", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(s: {param}) {ret} {{\n {setup}\n {call}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs =
+        "pub struct String { pub n: i64 }\nimpl String { fn len(self: &String) i64 = self.n }\n";
+    let std = "import app.m\nfn f(s: String) bool {\n let r = &s\n r.len()\n}\n";
+    assert_eq!(all(&[("app", "main", std), ("app", "m", defs)]), ["E0401"]);
+    let custom = "import app.m\nfn f(s: m.String) i64 {\n let r = &s\n r.len()\n}\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn to_string_infers_owned_results_only_for_resolved_primitive_receivers() {
     for receiver in ["String", "&str", "&String", "i64", "bool"] {
         for (args, ret, expected) in [
