@@ -2089,3 +2089,30 @@ fn function_value_call_notes_dropped_defaults() {
     assert!(r.diagnostics[0].message.starts_with("`h` takes"));
     assert!(r.diagnostics[0].notes[0].contains("defaults"));
 }
+
+#[test]
+fn array_literal_elements_take_the_expected_element_type() {
+    let f = |body: &str| codes(&format!("fn main() {{\n    {body}\n}}\n"));
+    assert!(f("let fs: []fn(i32) i32 = [x => x]").is_empty());
+    assert!(f("let fs: []fn(i32) i32 = [x => x, (y: i32) => y + 1]").is_empty());
+    assert_eq!(f("let fs: []fn(i32) i32 = [x => true]"), ["E0401"]);
+    assert_eq!(f("let xs: []i32 = [1, true]"), ["E0401"]);
+}
+
+#[test]
+fn lambda_in_a_default_owns_its_return_and_try() {
+    assert!(codes("fn g(a: fn() i32 = () => { return 1 }) i32 = 0\n").is_empty());
+    assert!(with_load("fn g(a: fn() LoadError!i32 = () => { try load(1) }) i32 = 0\n").is_empty());
+}
+
+#[test]
+fn calls_through_function_fields_are_checked() {
+    let f = |body: &str| {
+        codes(&format!(
+            "struct S {{ f: fn(i32) bool }}\nfn main() {{\n    let s = S {{ f: (x: i32) => x > 0 }}\n    {body}\n}}\n"
+        ))
+    };
+    assert!(f("let b: bool = s.f(1)").is_empty());
+    assert_eq!(f("let b: bool = s.f(true)"), ["E0401"]);
+    assert_eq!(f("let n: i32 = s.f(1)"), ["E0401"]);
+}

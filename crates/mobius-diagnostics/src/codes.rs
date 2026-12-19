@@ -282,10 +282,12 @@ on every exit (spec §8.5).",
     },
     CodeInfo {
         code: "E0809",
-        title: "control flow leaves a defer body",
+        title: "control flow cannot leave here",
         explain: "A `defer` or `errdefer` body runs while its block is already exiting, so it may \
 not `return`, propagate an error with `try`, or `break`/`continue` a loop outside the body. Handle \
-errors inside the body with `catch` (spec §8.5).",
+errors inside the body with `catch` (spec §8.5). A default argument is evaluated at the call site, \
+so it may not `return` or `try` either; a lambda used as a default is its own function and may \
+(spec §3).",
     },
     CodeInfo {
         code: "E0810",

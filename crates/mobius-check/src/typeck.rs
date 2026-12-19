@@ -1881,28 +1881,23 @@ impl Checker {
     }
 
     /// E0809 for `return` or `try` in a default argument: it runs at the
-    /// call site, where neither can leave anything (§3). Lambdas are skipped.
+    /// call site, where neither can leave anything (§3). A lambda is its own
+    /// function, so the walk does not enter one.
     fn leaves_default(&mut self, n: &SyntaxNode) {
-        for c in std::iter::once(n.clone()).chain(n.descendants().skip(1)) {
-            if c.ancestors()
-                .take_while(|a| a != n)
-                .any(|a| a.kind() == K::LAMBDA)
-                || c.kind() == K::LAMBDA
-            {
-                continue;
-            }
-            let what = match c.kind() {
-                K::LAMBDA => continue,
-                K::RETURN_EXPR => Some(("return", span(&c))),
-                K::PREFIX_EXPR => first_token(&c, K::TRY_KW).map(|t| ("try", tspan(&t))),
-                _ => None,
-            };
-            if let Some((what, at)) = what {
-                self.diags.push(
-                    Diagnostic::error("E0809", format!("`{what}` in a default argument"), at)
-                        .with_note("a default is evaluated at the call site, so it must not return or propagate an error (spec §3)"),
-                );
-            }
+        let what = match n.kind() {
+            K::LAMBDA => return,
+            K::RETURN_EXPR => Some(("return", span(n))),
+            K::PREFIX_EXPR => first_token(n, K::TRY_KW).map(|t| ("try", tspan(&t))),
+            _ => None,
+        };
+        if let Some((what, at)) = what {
+            self.diags.push(
+                Diagnostic::error("E0809", format!("`{what}` in a default argument"), at)
+                    .with_note("a default is evaluated at the call site, so it must not return or propagate an error (spec §3)"),
+            );
+        }
+        for c in n.children() {
+            self.leaves_default(&c);
         }
     }
 
@@ -2182,14 +2177,32 @@ impl Checker {
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
-        let declared = s
-            .children()
-            .find(|c| is_type(c.kind()))
-            .map(|t| self.lower(&t));
+        let ty_node = s.children().find(|c| is_type(c.kind()));
+        let declared = ty_node.as_ref().map(|t| self.lower(t));
         let init = s.children().find(|c| is_expr(c.kind()));
-        let found = init.as_ref().map_or(Ty::Unknown, |e| {
-            self.expr_as(e, declared.unwrap_or(Ty::Unknown))
-        });
+        // `[]T` and `[N]T` are not typed yet, but their literal's elements
+        // still expect `T`, so a lambda element takes its parameter types.
+        let elem = ty_node
+            .as_ref()
+            .filter(|t| matches!(t.kind(), K::SLICE_TYPE | K::ARRAY_TYPE))
+            .and_then(|t| t.children().find(|c| is_type(c.kind())));
+        let found = match (&init, elem) {
+            (Some(e), Some(el)) if e.kind() == K::LIST_EXPR => {
+                let want = self.lower(&el);
+                for c in e.children() {
+                    if is_expr(c.kind()) {
+                        let t = self.expr_as(&c, want);
+                        self.expect(want, t, &c);
+                    } else {
+                        self.walk(&c);
+                    }
+                }
+                Ty::Unknown
+            }
+            _ => init.as_ref().map_or(Ty::Unknown, |e| {
+                self.expr_as(e, declared.unwrap_or(Ty::Unknown))
+            }),
+        };
         let ty = match (declared, &init) {
             (Some(d), Some(e)) => {
                 self.expect(d, found, e);
@@ -3188,10 +3201,16 @@ impl Checker {
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
-        if callee {
-            return Ty::Unknown;
-        }
         let def = &self.structs[id as usize];
+        // `s.f(x)` calls a fn-typed field (§3); any other call through a
+        // field is a method call, which is not typed yet.
+        if callee {
+            return def
+                .fields
+                .iter()
+                .find(|f| f.name == tok.text() && matches!(f.ty, Ty::Func(_)))
+                .map_or(Ty::Unknown, |f| f.ty);
+        }
         if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
             return f.ty;
         }
