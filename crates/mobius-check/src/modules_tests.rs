@@ -1633,6 +1633,51 @@ fn list_predicate_results_require_a_resolved_compatible_callback() {
 }
 
 #[test]
+fn list_position_infers_the_index_payload() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, ret, expected) in [
+        ("P", "usize", NONE.as_slice()),
+        ("P", "i64", &["E0401"][..]),
+        ("Hidden", "usize", &["E1505"][..]),
+    ] {
+        let main = format!(
+            "import app.m\nfn f(xs: &List<m.{ty}>) {ret} {{\n let alias = xs\n let found = alias.iter().position((p => p.n == 0))\n found!\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn list_position_requires_a_resolved_standard_predicate_call() {
+    let defs = "fn pick(n: i64) bool = n == 0\nfn wrong(n: i64) i64 = n\n";
+    for (receiver, args, expected) in [
+        ("List<i64>", "pick", &["E0401"][..]),
+        ("List<i64>", "n => n", &["E0401"][..]),
+        ("List<i64>", "n => s.len()", NONE.as_slice()),
+        ("List<i64>", "wrong", NONE.as_slice()),
+        ("List<i64>", "predicate: pick", NONE.as_slice()),
+        ("List<i64>", "pick, ...[]", NONE.as_slice()),
+        ("List<bool>", "pick", NONE.as_slice()),
+        ("Set<i64>", "pick", NONE.as_slice()),
+    ] {
+        let main = format!("{defs}fn f(xs: {receiver}, s: String) bool = xs.position({args})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let shadowed = format!(
+        "{defs}enum Option<T> {{ Value(v: T) }}\nfn f(xs: List<i64>) bool = xs.position(pick)\n"
+    );
+    assert_eq!(all(&[("app", "main", &shadowed)]), NONE);
+    let custom = format!(
+        "{defs}struct Bag {{ n: i64 }}\nimpl Bag {{ fn position(self: &Bag, f: fn(i64) bool) i64 = self.n }}\nfn f(b: Bag) i64 = b.position(pick)\n"
+    );
+    assert_eq!(all(&[("app", "main", &custom)]), NONE);
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
