@@ -602,3 +602,23 @@ fn main_signature() {
         NONE
     );
 }
+
+#[test]
+fn untyped_value_inside_a_capability_type() {
+    assert_eq!(
+        codes("fn f(xs: List<i64>) {\n    let o: Option<Fs> = xs.first()\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("error E { A }\nfn f(xs: List<i64>) E!Fs {\n    xs.first()\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("struct H { fs: Fs }\nfn f(xs: List<i64>) H = xs.first()\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("error E { A }\nfn f(fs: Fs) E!Fs = fs\nfn g(o: Option<Fs>) Option<Fs> = o\n"),
+        NONE
+    );
+}

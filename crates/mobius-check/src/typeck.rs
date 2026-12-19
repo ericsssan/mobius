@@ -4511,7 +4511,8 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
     /// expression (`todo()`, `return`) fits; a binding of type `never`
     /// does not. Returns whether it reported.
     fn untyped_authority(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) -> bool {
-        if !matches!(expected, Ty::Cap(_) | Ty::Caps) {
+        // Also through `Option<Fs>`, `E!Fs`, lists and struct fields.
+        if !self.holds_authority(expected) {
             return false;
         }
         let untyped = match found {
