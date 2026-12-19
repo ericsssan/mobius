@@ -4831,7 +4831,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
             let bool_predicate = match tok.text() {
                 "isSome" | "isNone" => self.prelude_option_payload(rt).is_some(),
-                "isEmpty" => matches!(rt, Ty::List(_) | Ty::Map(_)),
+                "isEmpty" => matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::String | Ty::Str),
                 _ => false,
             };
             let ret = if bool_predicate

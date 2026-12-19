@@ -543,6 +543,22 @@ fn collection_is_empty_keeps_an_aliased_iterator_loan_until_the_call() {
     );
 }
 
+#[test]
+fn string_is_empty_keeps_a_string_view_loan_until_the_call() {
+    let head = "fn view(s: &String) &str = todo()\nfn f(input: String) {\n var s = input\n let r = view(&s)\n";
+    let call = " let empty = r.isEmpty()\n";
+    assert_eq!(
+        codes(&format!("{head} s.push(\"x\")\n{call} print(empty)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{head}{call} s.push(\"x\")\n print(empty)\n print(empty)\n print(s)\n}}\n"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
