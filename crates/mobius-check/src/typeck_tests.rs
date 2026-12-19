@@ -2184,3 +2184,9 @@ fn repeated_impl_clash_is_reported_once() {
     let src = "struct S { f: i32 }\nimpl S {\n    fn f(self) i32 = 1\n}\nimpl S {\n    fn f(self) i32 = 2\n}\n";
     assert_eq!(codes(src).iter().filter(|c| **c == "E0302").count(), 1);
 }
+
+#[test]
+fn trait_impl_for_a_reference_checks_the_struct() {
+    let src = "struct S { f: i32 }\ntrait T { fn f(self) i32 }\nimpl T for &S {\n    fn f(self) i32 = 1\n}\nfn g(s: S) {\n    let n = s.f()\n}\n";
+    assert_eq!(codes(src), ["E0302"]);
+}

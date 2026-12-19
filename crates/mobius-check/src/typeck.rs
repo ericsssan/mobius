@@ -1651,7 +1651,19 @@ impl Checker {
     /// a trait impl, found by its path name so generic structs count too.
     /// Each clashing name is reported once, however many impls repeat it.
     fn method_field_clash(&mut self, root: &SyntaxNode, item: &SyntaxNode) {
-        let Some(target) = item.children().filter(|c| c.kind() == K::PATH_TYPE).last() else {
+        // The type after `for` in a trait impl, through `&` and other
+        // wrappers; otherwise the impl's own type.
+        let after_for = first_token(item, K::FOR_KW).map(|t| t.text_range().end());
+        let Some(target) = item
+            .children()
+            .filter(|c| is_type(c.kind()))
+            .find(|c| after_for.is_none_or(|e| c.text_range().start() >= e))
+            .and_then(|t| {
+                std::iter::once(t.clone())
+                    .chain(t.descendants())
+                    .find(|d| d.kind() == K::PATH_TYPE)
+            })
+        else {
             return;
         };
         let Some(sname) = child(&target, K::PATH).and_then(|p| first_token(&p, K::IDENT)) else {
