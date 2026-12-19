@@ -35,6 +35,40 @@ const STD_BORROWING: &[&str] = &[
 /// Std types whose methods are std methods.
 const STD_TYPES: &[&str] = &["List", "Map", "Set", "String", "str", "Option", "Iter"];
 
+/// The std collections and strings. Their known methods read the receiver
+/// unless they consume it ([`std_consuming`]); a name not known moves it.
+const STD_COLLECTIONS: &[&str] = &["List", "Map", "Set", "String", "str"];
+
+/// Std collection and string methods that read their receiver, beyond
+/// [`STD_BORROWING`] and the mutating ones: the spec §7.1 std method lists
+/// that return a borrow of the receiver or an owned value, plus `find` and
+/// `splitWhitespace`. Iterator adapters are not here: on a collection they
+/// stay unknown and move it.
+const STD_COLLECTION_READING: &[&str] = &[
+    "trim",
+    "asStr",
+    "split",
+    "splitWhitespace",
+    "lines",
+    "windows",
+    "chunks",
+    "collect",
+    "toList",
+    "forEach",
+    "fold",
+    "any",
+    "all",
+    "position",
+    "find",
+    "toUpper",
+    "toLower",
+    "startsWith",
+    "endsWith",
+    "eq",
+    "cmp",
+    "containsKey",
+];
+
 fn span(n: &SyntaxNode) -> Span {
     let r = n.text_range();
     r.start().into()..r.end().into()
@@ -256,6 +290,8 @@ struct Var {
     /// For a written list, slice, array or map type: whether its element
     /// (map value) type copies, and the element's struct name.
     elem: Option<(Option<bool>, Option<String>)>,
+    /// Its written type, when it has a single-name declaration with one.
+    ty: Option<SyntaxNode>,
     /// A parameter of the function.
     param: bool,
     /// Declared `var` or `&mut` (may be borrowed `&mut`).
@@ -325,6 +361,13 @@ struct Mover<'a> {
     typed_methods: HashMap<(String, String), bool>,
     /// Struct name -> field name -> written field type copies.
     fields: HashMap<String, HashMap<String, Option<bool>>>,
+    /// Struct name -> field name -> its written type and the resolved-name
+    /// prefix of the module declaring it.
+    field_tys: HashMap<String, HashMap<String, (SyntaxNode, Option<String>)>>,
+    /// Per module (by resolved-name prefix, `None` for the checked one),
+    /// the std type names it declares as its own items or binds as import
+    /// aliases: a type written there with one of these names is not std.
+    shadowed: HashMap<Option<String>, HashSet<String>>,
     /// The `impl` target while checking its methods.
     impl_self: Option<String>,
     /// Enum case name -> per payload field, whether its written type copies
@@ -360,6 +403,8 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         methods: HashMap::new(),
         typed_methods: HashMap::new(),
         fields: HashMap::new(),
+        field_tys: HashMap::new(),
+        shadowed: HashMap::new(),
         impl_self: None,
         cases: HashMap::new(),
         bw: Borrows::default(),
@@ -377,6 +422,11 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         }
     }
     m.prefix = None;
+    for a in pkg.mods[me].aliases.keys() {
+        if STD_TYPES.contains(&a.as_str()) {
+            m.shadowed.entry(None).or_default().insert(a.clone());
+        }
+    }
     for item in root.children() {
         m.item(&item);
     }
@@ -436,6 +486,19 @@ impl Mover<'_> {
 
     fn collect(&mut self, root: &SyntaxNode) {
         for item in root.children() {
+            if !matches!(
+                item.kind(),
+                K::FN_DECL | K::IMPL_DECL | K::CONST_DECL | K::TEST_DECL
+            ) {
+                if let Some(n) = first_token(&item, K::IDENT) {
+                    if STD_TYPES.contains(&n.text()) {
+                        self.shadowed
+                            .entry(self.prefix.clone())
+                            .or_default()
+                            .insert(n.text().to_string());
+                    }
+                }
+            }
             match item.kind() {
                 K::FN_DECL => {
                     let Some(name) = first_token(&item, K::IDENT) else {
@@ -520,17 +583,20 @@ impl Mover<'_> {
                         continue;
                     };
                     let mut map = HashMap::new();
+                    let mut tys = HashMap::new();
                     if let Some(list) = child(&item, K::FIELD_LIST) {
                         for f in list.children().filter(|c| c.kind() == K::FIELD) {
                             if let Some(n) = first_token(&f, K::IDENT) {
-                                map.insert(
-                                    n.text().to_string(),
-                                    param_type(&f).and_then(|t| syn_copy(&t)),
-                                );
+                                let t = param_type(&f);
+                                map.insert(n.text().to_string(), t.as_ref().and_then(syn_copy));
+                                if let Some(t) = t {
+                                    tys.insert(n.text().to_string(), (t, self.prefix.clone()));
+                                }
                             }
                         }
                     }
                     self.fields.insert(self.key(name.text()), map);
+                    self.field_tys.insert(self.key(name.text()), tys);
                 }
                 _ => {}
             }
@@ -651,6 +717,7 @@ impl Mover<'_> {
             ty_name,
             std: false,
             elem: None,
+            ty: None,
             param: false,
             mutable: false,
             carry: false,
@@ -669,8 +736,10 @@ impl Mover<'_> {
         let Some(ty) = ty else {
             return;
         };
-        self.vars[id].std = std_type(ty);
-        self.vars[id].elem = elem_type(ty).map(|t| (syn_copy(&t), self.tname(&t)));
+        self.vars[id].std = std_type(ty, self.shadow(None));
+        self.vars[id].ty = Some(ty.clone());
+        self.vars[id].elem =
+            elem_type(ty, self.shadow(None)).map(|t| (syn_copy(&t), self.tname(&t)));
     }
 
     /// Declare every name a parameter or `let` pattern binds. A single
@@ -1245,8 +1314,9 @@ impl Mover<'_> {
                 .ty_name
                 .as_ref()
                 .and_then(|t| self.fields.get(t))
-                .and_then(|m| m.get(f).copied().flatten()),
-            _ => None,
+                .and_then(|m| m.get(f).copied().flatten())
+                .or_else(|| self.written_copy(e)),
+            _ => self.written_copy(e),
         }
     }
 
@@ -1314,6 +1384,7 @@ impl Mover<'_> {
                     .get(&span(e))
                     .copied()
                     .flatten()
+                    .or_else(|| self.written_copy(e))
                     .or_else(|| {
                         // A field of an indexed element of a known struct type.
                         let base = exprs(e).next()?;
@@ -1520,11 +1591,61 @@ impl Mover<'_> {
         if e.kind() != K::INDEX_EXPR {
             return None;
         }
-        let (v, f) = self.place(&exprs(e).next()?)?;
-        if !f.is_empty() {
-            return None;
+        let base = exprs(e).next()?;
+        if let Some((v, f)) = self.place(&base) {
+            if f.is_empty() && self.vars[v].ty.is_none() {
+                return self.vars[v].elem.clone();
+            }
         }
-        self.vars[v].elem.clone()
+        let (t, prefix) = self.written_ty(e)?;
+        Some((syn_copy(&t), self.struct_of(&t, prefix.as_deref())))
+    }
+
+    /// The written type of a place-like expression, followed from a
+    /// binding's declared type through struct fields and indexing
+    /// (`s.items[0]`, `xs[0][1]`, `ps[0].y`), with the resolved-name prefix
+    /// of the module the type was written in (`None`: the checked module).
+    fn written_ty(&self, e: &SyntaxNode) -> Option<(SyntaxNode, Option<String>)> {
+        let e = strip_parens(e);
+        match e.kind() {
+            K::PATH_EXPR => {
+                let (v, _) = self.place(&e)?;
+                Some((self.vars[v].ty.clone()?, None))
+            }
+            K::FIELD_EXPR => {
+                let (base, prefix) = self.written_ty(&exprs(&e).next()?)?;
+                let sname = self.struct_of(&base, prefix.as_deref())?;
+                let fname = e
+                    .children_with_tokens()
+                    .filter_map(|x| x.into_token())
+                    .filter(|t| t.kind() == K::IDENT)
+                    .last()?;
+                self.field_tys.get(&sname)?.get(fname.text()).cloned()
+            }
+            K::INDEX_EXPR => {
+                let (base, prefix) = self.written_ty(&exprs(&e).next()?)?;
+                let e = elem_type(&base, self.shadow(prefix.as_deref()))?;
+                Some((e, prefix))
+            }
+            _ => None,
+        }
+    }
+
+    /// The resolved struct name a written type names (through a borrow).
+    /// A type written in another module resolves there only when it is an
+    /// undotted name.
+    fn struct_of(&self, t: &SyntaxNode, prefix: Option<&str>) -> Option<String> {
+        let n = type_name(t)?;
+        match prefix {
+            None => Some(self.canon(&n)),
+            Some(_) if n.contains('.') => None,
+            Some(p) => Some(format!("{p}.{n}")),
+        }
+    }
+
+    /// Whether the value of `e` copies, from its written type.
+    fn written_copy(&self, e: &SyntaxNode) -> Option<bool> {
+        syn_copy(&self.written_ty(e)?.0)
     }
 
     fn shorthand(&mut self, c: &SyntaxNode, v: usize) {
@@ -1691,6 +1812,10 @@ impl Mover<'_> {
     /// receiver, like a value of unknown type (a copy receiver is unaffected).
     fn recv_owner(&self, recv: &SyntaxNode) -> Option<Owner> {
         let mut owner = self.facts.expr_owner.get(&span(recv)).cloned();
+        // The type checker names std types by spelling (#55).
+        if matches!(owner, Some(Owner::Std)) && !self.std_fact_trusted(recv) {
+            owner = None;
+        }
         if owner.is_none() {
             if let Some((v, f)) = self.place(recv) {
                 if f.is_empty() {
@@ -1708,6 +1833,9 @@ impl Mover<'_> {
 
     fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
         let std_m = STD_BORROWING.contains(&m) || borrows::STD_MUTATING.contains(&m);
+        if self.std_collection(recv) {
+            return std_consuming(m) || !(std_m || STD_COLLECTION_READING.contains(&m));
+        }
         match self.recv_owner(recv) {
             Some(Owner::Std) => !std_m,
             Some(Owner::Cap) => false,
@@ -1720,6 +1848,36 @@ impl Mover<'_> {
                 None => !std_m,
             },
         }
+    }
+
+    /// Whether `recv` is known to be a std collection or string (not an
+    /// `Option` or iterator), whose methods read it unless they consume.
+    fn std_collection(&self, recv: &SyntaxNode) -> bool {
+        if let Some((t, p)) = self.written_ty(recv) {
+            return std_collection_type(&t, self.shadow(p.as_deref()));
+        }
+        // The type checker gives `Std` only for `String`, `str` and lists.
+        matches!(self.facts.expr_owner.get(&span(recv)), Some(Owner::Std))
+            && self.std_fact_trusted(recv)
+    }
+
+    /// Whether the type checker's `Std` fact for `recv` can be trusted: it
+    /// resolves std names by spelling (#55). With a written type, that type
+    /// decides in the module it is written in; without one, the fact holds
+    /// only when no module of the package declares a std name.
+    fn std_fact_trusted(&self, recv: &SyntaxNode) -> bool {
+        match self.written_ty(recv) {
+            Some((t, p)) => std_type(&t, self.shadow(p.as_deref())),
+            None => self.shadowed.values().all(HashSet::is_empty),
+        }
+    }
+
+    /// The std names shadowed in the module with resolved-name prefix `p`.
+    fn shadow(&self, p: Option<&str>) -> &HashSet<String> {
+        static EMPTY: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        self.shadowed
+            .get(&p.map(str::to_string))
+            .unwrap_or_else(|| EMPTY.get_or_init(HashSet::new))
     }
 
     /// A lambda body is its own function. `nonescaping`: passed straight to
@@ -2047,33 +2205,74 @@ fn generic_args(t: &SyntaxNode) -> Vec<SyntaxNode> {
         .unwrap_or_default()
 }
 
+/// The std name (one of `names`) a written path type refers to: not when
+/// the module it is written in declares an item of that name (`shadowed`)
+/// or a generic parameter of that name is in scope.
+fn std_named(
+    t: &SyntaxNode,
+    names: &[&'static str],
+    shadowed: &HashSet<String>,
+) -> Option<&'static str> {
+    let head = path_head(t);
+    let name = names.iter().copied().find(|&n| n == head)?;
+    let generic = t.ancestors().any(|a| {
+        child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
+            g.children()
+                .filter(|c| c.kind() == K::GENERIC_PARAM)
+                .any(|c| first_token(&c, K::IDENT).is_some_and(|x| x.text() == name))
+        })
+    });
+    (!shadowed.contains(name) && !generic).then_some(name)
+}
+
 fn path_head(t: &SyntaxNode) -> String {
     child(t, K::PATH).map_or_else(String::new, |p| p.text().to_string().trim().to_string())
 }
 
 /// A written std type (through a borrow): slices, arrays and the std
 /// collections and strings.
-fn std_type(t: &SyntaxNode) -> bool {
+fn std_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> bool {
     match t.kind() {
         K::SLICE_TYPE | K::ARRAY_TYPE => true,
         K::REF_TYPE => t
             .children()
             .find(|c| is_type(c.kind()))
-            .is_some_and(|i| std_type(&i)),
-        K::PATH_TYPE => STD_TYPES.contains(&path_head(t).as_str()),
+            .is_some_and(|i| std_type(&i, shadowed)),
+        K::PATH_TYPE => std_named(t, STD_TYPES, shadowed).is_some(),
         _ => false,
     }
 }
 
+/// A written std collection or string type, through a borrow.
+fn std_collection_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> bool {
+    match t.kind() {
+        K::SLICE_TYPE | K::ARRAY_TYPE => true,
+        K::REF_TYPE => t
+            .children()
+            .find(|c| is_type(c.kind()))
+            .is_some_and(|i| std_collection_type(&i, shadowed)),
+        K::PATH_TYPE => std_named(t, STD_COLLECTIONS, shadowed).is_some(),
+        _ => false,
+    }
+}
+
+/// A std collection or string method that consumes its receiver: the
+/// `into*` conversions (`intoIter`) and `drain`.
+fn std_consuming(m: &str) -> bool {
+    m.strip_prefix("into")
+        .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase()))
+        || m == "drain"
+}
+
 /// The element type of a written `[]T`, `[N]T`, `List<T>` or `Set<T>`, or
 /// the value type of `Map<K, V>`, through a borrow.
-fn elem_type(t: &SyntaxNode) -> Option<SyntaxNode> {
+fn elem_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> Option<SyntaxNode> {
     match t.kind() {
         K::SLICE_TYPE | K::ARRAY_TYPE => t.children().find(|c| is_type(c.kind())),
-        K::REF_TYPE => elem_type(&t.children().find(|c| is_type(c.kind()))?),
+        K::REF_TYPE => elem_type(&t.children().find(|c| is_type(c.kind()))?, shadowed),
         K::PATH_TYPE => {
             let args = generic_args(t);
-            match (path_head(t).as_str(), args.as_slice()) {
+            match (std_named(t, STD_COLLECTIONS, shadowed)?, args.as_slice()) {
                 ("List" | "Set", [e]) | ("Map", [_, e]) => Some(e.clone()),
                 _ => None,
             }

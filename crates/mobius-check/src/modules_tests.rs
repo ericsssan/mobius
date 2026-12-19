@@ -987,3 +987,41 @@ fn package_struct_named_string_is_not_std() {
     let main = "import app.om\nstruct String { a: i64 }\nfn f(s: String) {\n    for o in s.lines() {\n        let q = o.qty\n    }\n}\n";
     assert_eq!(with_o(main), ["E1505"]);
 }
+
+#[test]
+fn indexed_element_of_an_imported_struct() {
+    let m = "pub struct P {\n    pub y: i64\n    pub name: String\n}\npub struct Bag {\n    pub ps: List<P>\n}\n";
+    // A local struct with a `String` field `y` makes the field-name
+    // candidates disagree, so only the written types decide.
+    let local = "import app.m\nstruct Q {\n    y: String\n}\n";
+    let run = |f: &str| all(&[("app", "main", &format!("{local}{f}")), ("app", "m", m)]);
+    assert_eq!(run("fn f(ps: &List<m.P>) i64 = ps[0].y\n"), NONE);
+    assert_eq!(run("fn f(b: &m.Bag) i64 = b.ps[0].y\n"), NONE);
+    assert_eq!(run("fn f(ps: &List<m.P>) String = ps[0].name\n"), ["E0702"]);
+    assert_eq!(run("fn f(b: &m.Bag) String = b.ps[0].name\n"), ["E0702"]);
+}
+
+#[test]
+fn imported_struct_named_string_stays_strict() {
+    let m = "pub struct String {\n    pub n: i64\n}\nimpl String {\n    pub fn trim(self) i64 = self.n\n}\npub struct Bag {\n    pub s: String\n}\n";
+    let main = "import app.m\nfn f(bs: &[]m.Bag) i64 = bs[0].s.trim()\n";
+    let got = all(&[("app", "main", main), ("app", "m", m)]);
+    assert!(got.contains(&"E0702"), "{got:?}");
+}
+
+#[test]
+fn std_name_declared_in_another_module_keeps_std_here() {
+    let m = "pub struct List {\n    pub n: i64\n}\n";
+    for main in [
+        "import app.m\nfn f(s: String) String {\n    let t = s.trim()\n    s\n}\n",
+        "import app.m\nfn f(xs: List<i64>) List<i64> {\n    let t = xs.any((x) => x > 1)\n    xs\n}\n",
+        "import app.m\nfn f(s: String) String {\n    let t = s.split(\",\")\n    s\n}\n",
+        "import app.m\nfn f(bs: &[]String) i64 = bs[0].trim().len()\n",
+    ] {
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "m", m)]),
+            NONE,
+            "{main}"
+        );
+    }
+}
