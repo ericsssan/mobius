@@ -454,6 +454,7 @@ fn borrow_of_temporary() {
 #[test]
 fn returned_borrow_needs_one_borrow_param() {
     assert_eq!(codes("fn longer(a: &str, b: &str) &str = a\n"), ["E0706"]);
+    assert_eq!(codes("fn t() []fn(i32) i32 = [x => x]\n"), ["E0706"]);
     assert_eq!(codes("fn make() &str = \"lit\"\n"), NONE);
     assert_eq!(
         codes("fn make(n: i64) &str = if n > 0 { \"a\" } else { \"b\" }\n"),
@@ -567,4 +568,120 @@ fn messages_name_the_borrow() {
         "cannot assign to or mutate `v` while `v` is borrowed"
     );
     assert_eq!(d.labels.len(), 2);
+}
+
+// ---- reborrows through a holder ----
+
+#[test]
+fn mut_reborrow_of_field_borrows_the_holder() {
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &mut r.age\n    bump(r)\n    print(r2)"
+        ),
+        ["E0708"]
+    );
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &mut r.age\n    print(r2)\n    bump(r)"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn shared_reborrow_through_mut_blocks_writes() {
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &r.age\n    r.age = 3\n    print(r2)"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &r.age\n    print(r2)\n    r.age = 3"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn reborrow_passed_to_a_call() {
+    let pick = "fn pick(u: &mut User) &mut User = u\n";
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f() {{\n    var u = mk()\n    let r = &mut u\n    let r2 = pick(r)\n    bump(r)\n    bump(r2)\n}}\n"
+        )),
+        ["E0708"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f() {{\n    var u = mk()\n    let r = &mut u\n    let r2 = pick(r)\n    bump(r2)\n    bump(r)\n}}\n"
+        )),
+        NONE
+    );
+}
+
+// ---- lambdas held in locals ----
+
+#[test]
+fn local_lambda_borrows_its_captures() {
+    assert_eq!(
+        body("    var u = mk()\n    let g = () => u.age\n    u.age = 2\n    use(g())"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var u = mk()\n    let g = () => u.age\n    use(g())\n    u.age = 2"),
+        NONE
+    );
+    assert_eq!(
+        body("    var n = 1\n    let g = () => { n += 1 }\n    use(n)\n    g()"),
+        ["E0708"]
+    );
+}
+
+// ---- borrows in list literals, payloads and consts ----
+
+#[test]
+fn list_literal_of_borrows() {
+    assert_eq!(
+        codes("fn g(x: &i64) []&i64 {\n    let a = 1\n    let xs = [&a]\n    xs\n}\n"),
+        ["E0707"]
+    );
+    assert_eq!(
+        body(
+            "    var xs = [&1]\n    {\n        let a = 1\n        xs = [&a]\n    }\n    print(xs)"
+        ),
+        ["E0707"]
+    );
+    assert_eq!(
+        body("    let a = 1\n    let xs = [&a]\n    print(xs)"),
+        NONE
+    );
+}
+
+#[test]
+fn payload_of_a_borrow() {
+    assert_eq!(
+        body(
+            "    let b = 2\n    var o = Some(&b)\n    {\n        let a = 1\n        o = Some(&a)\n    }\n    print(o)"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn const_may_not_hold_a_borrow() {
+    assert_eq!(codes("const N: i64 = 1\nconst R: &i64 = &N\n"), ["E0703"]);
+    assert_eq!(codes("const S: &str = \"x\"\n"), NONE);
+}
+
+#[test]
+fn mutating_method_needs_var() {
+    assert_eq!(body("    let xs = ints()\n    xs.push(1)"), ["E0301"]);
+    assert_eq!(body("    var xs = ints()\n    xs.push(1)"), NONE);
+    assert_eq!(
+        body("    let u = mk()\n    u.rename(\"b\".toString())"),
+        ["E0301"]
+    );
+    assert_eq!(body("    let u = mk()\n    u.greet()"), NONE);
 }

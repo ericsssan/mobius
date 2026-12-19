@@ -368,6 +368,7 @@ pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
         }
     }
     m.diags.extend(borrows::check_elem_types(root));
+    m.diags.extend(borrows::check_consts(root));
     m.diags
 }
 
@@ -837,6 +838,9 @@ impl Mover<'_> {
                 Some(p) if p.kind() == K::STRUCT_PAT && self.place(&e).is_some() => {
                     self.destructure(&e, p);
                 }
+                // A lambda kept in a local is non-escaping (§7.6): it
+                // borrows its captures.
+                _ if e.kind() == K::LAMBDA => self.lambda(&e, true),
                 _ => self.expr(&e, Mode::Move),
             }
         }
@@ -1549,6 +1553,7 @@ impl Mover<'_> {
                         if !consuming && method.as_ref().is_some_and(|m| self.mutates(&recv, m)) {
                             if let Some((v, _)) = self.borrow_place(&recv) {
                                 if !self.borrowish(v) {
+                                    self.check_mut_borrow_via(v, &recv, method.as_deref());
                                     self.bw.next_acc = Some(Acc::Write);
                                 }
                             }

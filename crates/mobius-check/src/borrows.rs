@@ -435,7 +435,11 @@ impl Mover<'_> {
         if let Some((v, f)) = self.borrow_place(&e) {
             let held = self.holds_of(v);
             if !held.is_empty() {
-                return held.into_iter().map(Src::Loan).collect();
+                // A reborrow: it keeps the holder's loans and borrows the
+                // holder itself while it is live.
+                let mut out: Vec<Src> = held.into_iter().map(Src::Loan).collect();
+                out.push(Src::Place(v, f, mutable));
+                return out;
             }
             if self.vars[v].borrow || self.vars[v].carry {
                 return vec![Src::Ext];
@@ -519,6 +523,7 @@ impl Mover<'_> {
                 }
                 out
             }
+            K::LAMBDA => self.lambda_srcs(&e),
             K::IF_EXPR | K::MATCH_EXPR | K::BLOCK => {
                 let mut ts = Vec::new();
                 tails(&e, &mut ts);
@@ -587,11 +592,86 @@ impl Mover<'_> {
                     // A function returning a borrow is tied to its borrow
                     // argument (§7.3); a constructor such as `Some(&x)`
                     // holds what its arguments borrow.
-                    _ => self.args_srcs(e),
+                    Some(sig) => {
+                        let mut out = Vec::new();
+                        if let Some(args) = child(e, K::ARG_LIST) {
+                            for (i, a) in args.children().filter(|c| c.kind() == K::ARG).enumerate()
+                            {
+                                let Some(x) = exprs(&a).next() else { continue };
+                                let srcs = self.srcs(&x);
+                                // A holder passed on is reborrowed for as long
+                                // as the result is live.
+                                if let Some((v, f)) = self.place(&strip_parens(&x)) {
+                                    if f.is_empty() && !self.holds_of(v).is_empty() {
+                                        let m =
+                                            sig.params.get(i).and_then(|p| p.1).unwrap_or(false);
+                                        out.push(Src::Place(v, Vec::new(), m));
+                                    }
+                                }
+                                out.extend(srcs);
+                            }
+                        }
+                        out
+                    }
+                    None => self.args_srcs(e),
                 }
             }
             _ => Vec::new(),
         }
+    }
+
+    /// A lambda borrows the outer locals it refers to (§7.2): mutably the
+    /// ones it assigns to or calls a mutating method on.
+    fn lambda_srcs(&self, e: &SyntaxNode) -> Vec<Src> {
+        // An escaping lambda owns its captures (E0705 guards the rest).
+        if self.bw.escaping_lambdas.contains(&span(e)) {
+            return Vec::new();
+        }
+        let mut inner: Vec<String> = Vec::new();
+        for d in e.descendants() {
+            if matches!(
+                d.kind(),
+                K::LAMBDA_PARAM
+                    | K::LET_STMT
+                    | K::VAR_STMT
+                    | K::FOR_EXPR
+                    | K::MATCH_ARM
+                    | K::LET_COND
+            ) {
+                for t in super::binders(&d) {
+                    inner.push(t.text().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for d in e.descendants().filter(|d| d.kind() == K::PATH_EXPR) {
+            let Some((v, _)) = self.place(&d) else {
+                continue;
+            };
+            if inner.contains(&self.vars[v].name) || seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            let mutable = e.descendants().any(|x| {
+                let target = match x.kind() {
+                    K::ASSIGN_STMT => exprs(&x).next(),
+                    K::CALL_EXPR => exprs(&x)
+                        .next()
+                        .filter(|c| c.kind() == K::FIELD_EXPR)
+                        .filter(|c| {
+                            super::last_ident(c).is_some_and(|m| {
+                                exprs(c).next().is_some_and(|r| self.mutates(&r, &m))
+                            })
+                        })
+                        .and_then(|c| exprs(&c).next()),
+                    _ => None,
+                };
+                target.is_some_and(|t| self.borrow_place(&t).is_some_and(|(w, _)| w == v))
+            });
+            out.extend(self.borrow_of(&d, mutable));
+        }
+        out
     }
 
     /// A user-declared method for this receiver: by its type, else by
@@ -779,8 +859,13 @@ impl Mover<'_> {
         self.push(d);
     }
 
-    /// `&mut x` needs `x` declared `var` (or itself `&mut`).
+    /// `&mut x` needs `x` declared `var` (or itself `&mut`); so does a
+    /// method taking `&mut self` (`via` names it).
     pub(super) fn check_mut_borrow(&mut self, v: usize, e: &SyntaxNode) {
+        self.check_mut_borrow_via(v, e, None);
+    }
+
+    pub(super) fn check_mut_borrow_via(&mut self, v: usize, e: &SyntaxNode, via: Option<&str>) {
         let var = &self.vars[v];
         if var.mutable {
             return;
@@ -793,12 +878,14 @@ impl Mover<'_> {
             return;
         }
         let name = var.name.clone();
-        let d = Diagnostic::error(
-            "E0301",
-            format!("cannot borrow `{name}` as `&mut`: it is not declared `var`"),
-            span(e),
-        )
-        .with_note("`&mut x` requires `x` declared `var` (or itself `&mut`) (spec §7.2)");
+        let msg = match via {
+            Some(m) => format!(
+                "cannot call `{m}` on `{name}`: it takes `&mut self` and `{name}` is not declared `var`"
+            ),
+            None => format!("cannot borrow `{name}` as `&mut`: it is not declared `var`"),
+        };
+        let d = Diagnostic::error("E0301", msg, span(e))
+            .with_note("`&mut x` requires `x` declared `var` (or itself `&mut`) (spec §7.2)");
         self.push(d);
     }
 
@@ -1014,6 +1101,35 @@ pub(super) fn check_elem_types(root: &SyntaxNode) -> Vec<Diagnostic> {
                     span(&b),
                 )
                 .with_note("collection elements own their values; store an owned type such as `String` instead (spec §7.2)"),
+            );
+        }
+    }
+    out
+}
+
+/// E0703: a `const` may hold a borrow only as a `&str` literal (§7.2).
+pub(super) fn check_consts(root: &SyntaxNode) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for c in root.descendants().filter(|d| d.kind() == K::CONST_DECL) {
+        let ty = c.children().find(|x| is_type(x.kind()));
+        let bad_ty = ty
+            .as_ref()
+            .filter(|t| carrying(t) && !matches!(t.text().to_string().trim(), "&str" | "str"));
+        let bad_init = exprs(&c).next().map(|e| strip_parens(&e)).filter(|e| {
+            e.descendants().any(|d| {
+                d.kind() == K::PREFIX_EXPR
+                    && (first_token(&d, K::AMP).is_some() || first_token(&d, K::AMP_MUT).is_some())
+                    && !exprs(&d).next().is_some_and(|i| {
+                        i.kind() == K::LITERAL && i.text().to_string().trim_start().starts_with('"')
+                    })
+            })
+        });
+        let at = bad_ty.cloned().or(bad_init);
+        if let Some(at) = at {
+            out.push(
+                Diagnostic::error("E0703", "`const` holds a borrow", span(&at)).with_note(
+                    "a `const` may hold a borrow only as a `&str` string literal, which is static (spec §7.2)",
+                ),
             );
         }
     }

@@ -2107,8 +2107,9 @@ fn list_literal_argument_takes_the_parameter_element_type() {
 
 #[test]
 fn list_literal_result_takes_the_return_element_type() {
-    // A slice is a borrow, so it needs a borrow parameter to return (§7.3).
-    assert!(codes("fn t(_: &i32) []fn(i32) i32 = [x => x]\n").is_empty());
+    // The lambda takes its type from the return type (no E0401). A slice
+    // return without a borrow parameter is E0706 (§7.3).
+    assert_eq!(codes("fn t() []fn(i32) i32 = [x => x]\n"), ["E0706"]);
 }
 
 #[test]

@@ -160,7 +160,24 @@ fn match_binding_moves_scrutinee() {
 #[test]
 fn move_into_lambda_capture() {
     assert_eq!(
-        codes("fn f(u: User) {\n    let g = (x: i64) => u.age > x\n    take(u)\n}\n"),
+        codes(
+            "fn f(u: User) {\n    let g = (x: i64) => u.age > x\n    take(u)\n    let b = g(1)\n}\n"
+        ),
+        ["E0709"]
+    );
+    // A lambda kept in a local borrows its captures (§7.6), so the move
+    // after its last call is fine.
+    assert_eq!(
+        codes(
+            "fn f(u: User) {\n    let g = (x: i64) => u.age > x\n    let b = g(1)\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+    // An escaping lambda moves its captures in.
+    assert_eq!(
+        codes(
+            "fn keep(g: escaping fn(i64) bool) {}\nfn f(u: User) {\n    keep((x: i64) => u.age > x)\n    take(u)\n}\n"
+        ),
         ["E0701"]
     );
     // A lambda passed straight to a non-escaping parameter borrows.
