@@ -399,6 +399,19 @@ fn filter_map_fallback_keeps_the_receiver_loan() {
     );
 }
 
+#[test]
+fn option_or_else_retains_the_receiver_loan() {
+    let setup = "    var xs = [1, 2]\n    let item = xs.first().orElse(() => None)\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n    print(item)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    print(item)\n    xs.push(3)")),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
