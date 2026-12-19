@@ -564,3 +564,121 @@ fn types_through_a_third_module() {
         ["E0401"]
     );
 }
+
+// ---- visibility through borrows and unknown receiver types ----
+
+const PM: &str = "pub struct P {\n    pub x: i64\n    y: i64\n}\nimpl P {\n    fn private(self: &P) {}\n    pub fn open(self: &P) {}\n}\npub fn mk() P = P { x: 1, y: 2 }\n";
+
+fn with_p(main: &str) -> Vec<&'static str> {
+    all(&[("app", "main", main), ("app", "m", PM)])
+}
+
+#[test]
+fn hidden_field_through_borrow_is_e1505() {
+    assert_eq!(with_p("import app.m\nfn f(p: &m.P) i64 = p.y\n"), ["E1505"]);
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &mut m.P) i64 = p.y\n"),
+        ["E1505"]
+    );
+    assert_eq!(with_p("import app.m\nfn f(p: &m.P) i64 = p.x\n"), NONE);
+}
+
+#[test]
+fn hidden_method_through_borrow_is_e1505() {
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &m.P) {\n    p.private()\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &mut m.P) {\n    p.private()\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &m.P) {\n    p.open()\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn hidden_field_through_local_borrow_is_e1505() {
+    assert_eq!(
+        with_p("import app.m\nfn f() i64 {\n    let p = m.mk()\n    let r = &p\n    r.y\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f() i64 {\n    let p = m.mk()\n    let r = &p\n    r.x\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn hidden_field_of_loop_element_is_e1505() {
+    assert_eq!(
+        with_p("import app.m\nfn f() {\n    for p in [m.mk()] {\n        let v = p.y\n    }\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f() {\n    for p in [m.mk()] {\n        let v = p.x\n    }\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn name_visible_on_another_struct_is_not_reported() {
+    // With the type unknown, `y` may be the importer's own field.
+    let main = "import app.m\nstruct Q { y: i64 }\nfn f() {\n    for p in [m.mk()] {\n        let v = p.y\n    }\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+// ---- E1508 ----
+
+#[test]
+fn private_type_in_pub_signature_is_e1508() {
+    let m = "struct Hidden { a: i64 }\npub fn f() Hidden = Hidden { a: 1 }\n";
+    assert_eq!(all(&[("app", "m", m)]), ["E1508"]);
+    let m = "pub struct Shown { a: i64 }\npub fn f(s: &Shown) {}\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+    let m = "struct Hidden { a: i64 }\nfn f() Hidden = Hidden { a: 1 }\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+}
+
+#[test]
+fn private_type_in_pub_field_or_case_is_e1508() {
+    assert_eq!(
+        all(&[(
+            "app",
+            "m",
+            "struct H { a: i64 }\npub struct S { pub h: H }\n"
+        )]),
+        ["E1508"]
+    );
+    // A private field may hold a private type.
+    assert_eq!(
+        all(&[("app", "m", "struct H { a: i64 }\npub struct S { h: H }\n")]),
+        NONE
+    );
+    assert_eq!(
+        all(&[("app", "m", "struct H { a: i64 }\npub enum E { A(h: H) }\n")]),
+        ["E1508"]
+    );
+}
+
+#[test]
+fn pkg_type_in_pub_signature_is_e1508() {
+    let m = "pub(pkg) struct T { a: i64 }\npub fn f(t: Option<T>) {}\n";
+    assert_eq!(all(&[("app", "m", m)]), ["E1508"]);
+    let m = "pub(pkg) struct T { a: i64 }\npub(pkg) fn f(t: Option<T>) {}\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+    // A `pub(pkg)` type of another module in a `pub` signature.
+    let files = [
+        ("app", "main", "import app.m\npub fn g(t: m.T) {}\n"),
+        ("app", "m", "pub(pkg) struct T { a: i64 }\n"),
+    ];
+    assert_eq!(all(&files), ["E1508"]);
+}
+
+#[test]
+fn invalid_directory_name_is_e1506() {
+    assert_eq!(all(&[("app.my-net", "http", "fn f() {}\n")]), ["E1506"]);
+    assert_eq!(all(&[("app.net", "http", "fn f() {}\n")]), NONE);
+}

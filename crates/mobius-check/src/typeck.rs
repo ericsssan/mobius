@@ -683,6 +683,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
     c.reported.clear();
     c.collect_types(root);
     c.type_names(root);
+    c.leaks(root);
     c.inferred_sets(root);
     for item in root.children() {
         c.item(&item);
@@ -815,6 +816,112 @@ impl Checker<'_> {
             return true;
         };
         self.module_member(t, member).is_some()
+    }
+
+    /// E1508: a type in an item's signature less visible than the item.
+    fn leaks(&mut self, root: &SyntaxNode) {
+        fn rank(v: Vis) -> u8 {
+            match v {
+                Vis::Private => 0,
+                Vis::Pkg => 1,
+                Vis::Pub => 2,
+            }
+        }
+        let min = |a: Vis, b: Vis| if rank(a) <= rank(b) { a } else { b };
+        // (item visibility, type nodes of its signature)
+        let mut sigs: Vec<(Vis, Vec<SyntaxNode>)> = Vec::new();
+        let types_of = |n: &SyntaxNode| -> Vec<SyntaxNode> {
+            n.children().filter(|c| is_type(c.kind())).collect()
+        };
+        let fn_types = |f: &SyntaxNode| -> Vec<SyntaxNode> {
+            let mut out = Vec::new();
+            if let Some(l) = child(f, K::PARAM_LIST) {
+                for p in l.children() {
+                    out.extend(types_of(&p));
+                }
+            }
+            if let Some(r) = child(f, K::RET_TYPE) {
+                out.extend(types_of(&r));
+            }
+            out
+        };
+        for item in root.children() {
+            let vis = vis_of(&item);
+            match item.kind() {
+                K::FN_DECL => sigs.push((vis, fn_types(&item))),
+                K::IMPL_DECL => {
+                    for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
+                        for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
+                            sigs.push((vis_of(&f), fn_types(&f)));
+                        }
+                    }
+                }
+                K::STRUCT_DECL => {
+                    for f in child(&item, K::FIELD_LIST)
+                        .into_iter()
+                        .flat_map(|l| l.children().filter(|c| c.kind() == K::FIELD))
+                    {
+                        sigs.push((min(vis, vis_of(&f)), types_of(&f)));
+                    }
+                }
+                K::ENUM_DECL | K::ERROR_DECL => {
+                    for f in item.descendants().filter(|c| c.kind() == K::FIELD) {
+                        sigs.push((vis, types_of(&f)));
+                    }
+                }
+                K::TYPE_ALIAS | K::CONST_DECL => sigs.push((vis, types_of(&item))),
+                _ => {}
+            }
+        }
+        for (vis, tys) in sigs {
+            if vis == Vis::Private {
+                continue;
+            }
+            for t in tys {
+                for pt in t.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
+                    let Some(path) = child(&pt, K::PATH) else {
+                        continue;
+                    };
+                    let text = path.text().to_string();
+                    let text = text.split('<').next().unwrap_or("").trim().to_string();
+                    let Some((m, tvis)) = self.type_vis(&text) else {
+                        continue;
+                    };
+                    if rank(tvis) >= rank(vis) {
+                        continue;
+                    }
+                    let what = match tvis {
+                        Vis::Private => "private".to_string(),
+                        _ => format!("`pub(pkg)` (package `{}`)", self.pkg.mods[m].package),
+                    };
+                    let item = if vis == Vis::Pub {
+                        "`pub`"
+                    } else {
+                        "`pub(pkg)`"
+                    };
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E1508",
+                            format!("type `{text}` is {what} but appears in a {item} signature"),
+                            span(&pt),
+                        )
+                        .with_note("a type in an item's signature must be at least as visible as the item, so its users can name it (spec §15)"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The declaring module and visibility of the item a written type
+    /// path names, when it names an item of a package module.
+    fn type_vis(&self, text: &str) -> Option<(usize, Vis)> {
+        let key = self.canon(text);
+        if !key.contains('.') {
+            return Some((self.me, vis_of(&self.pkg.item(self.me, &key)?)));
+        }
+        let (prefix, name) = key.rsplit_once('.')?;
+        let m = self.pkg.mods.iter().position(|x| x.id == prefix)?;
+        Some((m, vis_of(&self.pkg.item(m, name)?)))
     }
 
     /// Whether `name` is an import's name in the checked module.
@@ -2840,7 +2947,11 @@ impl Checker<'_> {
 
     fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
         let copy = self.copy_of(t);
-        self.expr_copy.insert(span(e), copy);
+        // A copy fact already found for an expression of unknown type (a
+        // field through a borrow) is kept.
+        if copy.is_some() || !self.expr_copy.contains_key(&span(e)) {
+            self.expr_copy.insert(span(e), copy);
+        }
         let owner = match t {
             Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
             Ty::Enum(id) => Some(Owner::Named(match &self.enums[id as usize].generic {
@@ -3689,43 +3800,50 @@ impl Checker<'_> {
         if let Some(t) = recv.as_ref().and_then(|r| self.error_case_value(r, e)) {
             return t;
         }
-        let Ty::Struct(id) = rt else {
-            return Ty::Unknown;
-        };
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
-        let def = &self.structs[id as usize];
-        if let Some(&(m, vis)) = self
-            .method_vis
-            .get(&(def.name.clone(), tok.text().to_string()))
-        {
-            if callee && !self.pkg.visible(self.me, m, vis) {
-                let d = Diagnostic::error(
-                    "E1505",
-                    format!(
-                        "method `{}` of `{}` is not visible here",
-                        tok.text(),
-                        def.name
-                    ),
-                    tspan(&tok),
-                )
-                .with_note(self.pkg.hidden_note(m, vis));
-                self.diags.push(d);
-                return Ty::Unknown;
+        let Ty::Struct(id) = rt else {
+            // The type is not known (a borrow, a loop element): check
+            // visibility through the written type, else by name.
+            let tys: Vec<Ty> = match recv.as_ref().and_then(|r| self.written_struct(r)) {
+                Some(id) => {
+                    self.member_visible(id, &tok, callee);
+                    self.structs[id as usize]
+                        .fields
+                        .iter()
+                        .filter(|f| f.name == tok.text())
+                        .map(|f| f.ty)
+                        .collect()
+                }
+                None => {
+                    self.member_visible_by_name(&tok);
+                    self.structs
+                        .iter()
+                        .flat_map(|d| {
+                            d.fields
+                                .iter()
+                                .filter(|f| f.name == tok.text())
+                                .map(|f| f.ty)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect()
+                }
+            };
+            // Whether the field copies, when every candidate agrees: the
+            // move checker needs it to read a field through a borrow.
+            let copies: Vec<Option<bool>> = tys.iter().map(|&t| self.copy_of(t)).collect();
+            if !callee {
+                if let Some(&Some(c)) = copies.first() {
+                    if copies.iter().all(|&x| x == Some(c)) {
+                        self.expr_copy.insert(span(e), Some(c));
+                    }
+                }
             }
-        }
-        if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
-            if !self.pkg.visible(self.me, def.module, f.vis) {
-                let d = Diagnostic::error(
-                    "E1505",
-                    format!("field `{}` of `{}` is not visible here", f.name, def.name),
-                    tspan(&tok),
-                )
-                .with_note(self.pkg.hidden_note(def.module, f.vis));
-                self.diags.push(d);
-                return Ty::Unknown;
-            }
+            return Ty::Unknown;
+        };
+        if !self.member_visible(id, &tok, callee) {
+            return Ty::Unknown;
         }
         let def = &self.structs[id as usize];
         // `s.f(x)` calls a fn-typed field (§3); any other call through a
@@ -3769,6 +3887,119 @@ impl Checker<'_> {
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// E1505 for a field or method of struct `id` hidden from here.
+    fn member_visible(&mut self, id: u32, tok: &SyntaxToken, callee: bool) -> bool {
+        let def = &self.structs[id as usize];
+        if let Some(&(m, vis)) = self
+            .method_vis
+            .get(&(def.name.clone(), tok.text().to_string()))
+        {
+            if callee && !self.pkg.visible(self.me, m, vis) {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!(
+                        "method `{}` of `{}` is not visible here",
+                        tok.text(),
+                        def.name
+                    ),
+                    tspan(tok),
+                )
+                .with_note(self.pkg.hidden_note(m, vis));
+                self.diags.push(d);
+                return false;
+            }
+        }
+        if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
+            if !self.pkg.visible(self.me, def.module, f.vis) {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!("field `{}` of `{}` is not visible here", f.name, def.name),
+                    tspan(tok),
+                )
+                .with_note(self.pkg.hidden_note(def.module, f.vis));
+                self.diags.push(d);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// With the receiver's type unknown: E1505 when `tok` names a field or
+    /// method hidden from here on a struct of another module and visible on
+    /// no struct this module can see.
+    fn member_visible_by_name(&mut self, tok: &SyntaxToken) {
+        let n = tok.text();
+        let mut hidden: Option<(String, usize, Vis)> = None;
+        let mut visible = false;
+        for def in &self.structs {
+            let mut found = def
+                .fields
+                .iter()
+                .filter(|f| f.name == n)
+                .map(|f| (def.module, f.vis))
+                .collect::<Vec<_>>();
+            if let Some(&mv) = self.method_vis.get(&(def.name.clone(), n.to_string())) {
+                found.push(mv);
+            }
+            for (m, vis) in found {
+                if self.pkg.visible(self.me, m, vis) {
+                    visible = true;
+                } else if hidden.is_none() {
+                    hidden = Some((def.name.clone(), m, vis));
+                }
+            }
+        }
+        if visible {
+            return;
+        }
+        if let Some((sname, m, vis)) = hidden {
+            let d = Diagnostic::error(
+                "E1505",
+                format!("`{n}` of `{sname}` is not visible here"),
+                tspan(tok),
+            )
+            .with_note(self.pkg.hidden_note(m, vis))
+            .with_note("the receiver's type is not known here; every struct with this member hides it from this module");
+            self.diags.push(d);
+        }
+    }
+
+    /// The struct a receiver names through its written type: a parameter
+    /// declared `p: &m.P`, `p: &mut m.P` or `p: m.P`.
+    fn written_struct(&mut self, recv: &SyntaxNode) -> Option<u32> {
+        let name = single_ident(recv)?;
+        self.lookup(name.text())?;
+        let f = recv
+            .ancestors()
+            .find(|a| matches!(a.kind(), K::FN_DECL | K::LAMBDA))?;
+        if f.kind() != K::FN_DECL {
+            return None;
+        }
+        // Rebound in the body: the parameter's type may not apply.
+        let binds = f
+            .descendants()
+            .filter(|d| d.kind() == K::IDENT_PAT)
+            .filter(|d| first_token(d, K::IDENT).is_some_and(|t| t.text() == name.text()))
+            .count();
+        if binds != 1 {
+            return None;
+        }
+        let list = child(&f, K::PARAM_LIST)?;
+        let p = list.children().filter(|p| p.kind() == K::PARAM).find(|p| {
+            child(p, K::IDENT_PAT)
+                .and_then(|i| first_token(&i, K::IDENT))
+                .is_some_and(|t| t.text() == name.text())
+        })?;
+        let mut t = p.children().find(|c| is_type(c.kind()))?;
+        while t.kind() == K::REF_TYPE {
+            t = t.children().find(|c| is_type(c.kind()))?;
+        }
+        match self.lower(&t) {
+            Ty::Struct(id) => Some(id),
+            _ => None,
+        }
     }
 
     /// `Set.Case` naming a unit case of error set `Set`: a value of the set.

@@ -81,8 +81,19 @@ pub fn check_package(sources: &[ModuleSource]) -> Vec<CheckResult> {
 
 fn check_module(pkg: &modules::Pkg, i: usize, mut d: Vec<Diagnostic>) -> Vec<Diagnostic> {
     let (t, facts) = typeck::check_module(pkg, i);
+    // A move error on a member the module may not touch (E1505) adds
+    // nothing: the access itself is the error.
+    let hidden: Vec<std::ops::Range<usize>> = t
+        .iter()
+        .filter(|d| d.code == "E1505")
+        .map(|d| d.span.clone())
+        .collect();
     d.extend(t);
-    d.extend(moves::check(pkg, i, &facts));
+    d.extend(moves::check(pkg, i, &facts).into_iter().filter(|m| {
+        !hidden
+            .iter()
+            .any(|h| m.span.start <= h.start && h.end <= m.span.end)
+    }));
     d.sort_by_key(|d| (d.span.start, d.span.end));
     d
 }
@@ -139,7 +150,13 @@ fn walk(dir: &std::path::Path, package: &str, out: &mut Vec<ModuleSource>) -> Re
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let fname = entry.file_name().to_string_lossy().into_owned();
         if ft.is_dir() {
-            walk(&path, &format!("{package}.{fname}"), out)?;
+            // A `.` in a directory name would read as a package separator;
+            // keep it visible as an invalid name (E1506).
+            walk(
+                &path,
+                &format!("{package}.{}", fname.replace('.', "-")),
+                out,
+            )?;
         } else if ft.is_file() {
             let Some(name) = fname.strip_suffix(".mob") else {
                 continue;

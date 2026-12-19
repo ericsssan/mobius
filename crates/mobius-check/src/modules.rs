@@ -174,6 +174,18 @@ pub(crate) fn resolve(
     // systems).
     let mut seen: HashMap<(String, String), usize> = HashMap::new();
     for (i, s) in sources.iter().enumerate() {
+        // Directory names under `src/` name packages; they follow the same rule.
+        if let Some(dir) = s.package.split('.').skip(1).find(|d| !valid_module_name(d)) {
+            diags[i].push(
+                Diagnostic::error(
+                    "E1506",
+                    format!("directory `{dir}` is not a valid package name"),
+                    0..0,
+                )
+                .with_note("a directory under `src/` is a package named by its path; its name must be an identifier that is not a keyword (spec §15)"),
+            );
+            continue;
+        }
         if !valid_module_name(&s.name) {
             diags[i].push(
                 Diagnostic::error(

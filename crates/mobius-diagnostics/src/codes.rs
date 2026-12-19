@@ -396,7 +396,8 @@ the package is the manifest name for `src/` plus one segment per subdirectory an
 `.mob` file in that directory: `import app.users` reads `src/users.mob` of package `app`. A package \
 itself cannot be imported, only its modules. Dependencies listed in `mobius.toml` are not fetched \
 yet, so their modules do not resolve. A single file checked on its own resolves only std imports; \
-check the package directory instead (spec §15).",
+check the package directory instead. The import path of a module in a subdirectory \
+(`app.net.http` for `src/net/http.mob`) is the current rule of spec §15.",
     },
     CodeInfo {
         code: "E1505",
@@ -409,11 +410,12 @@ constructor function the module exports instead (spec §4.5, §15).",
     },
     CodeInfo {
         code: "E1506",
-        title: "invalid module file name",
+        title: "invalid module file or directory name",
         explain: "A module's name is its file name without `.mob`, so the file name must be an \
 identifier that is not a keyword (`user_store.mob`, not `user-store.mob`), and two modules of one \
 package may not differ only in case (`Users.mob` and `users.mob` collide on case-insensitive file \
-systems). Rename the file (spec §15).",
+systems). A directory under `src/` is a package named by its path, so its name follows the same \
+rule. Rename the file or directory (spec §15).",
     },
     CodeInfo {
         code: "E1507",
@@ -421,6 +423,15 @@ systems). Rename the file (spec §15).",
         explain: "Each module is imported once, under one name: a second import of the same module \
 is rejected, even under another `as` name. A module's own items are in scope without an import, so \
 a module may not import itself (spec §15).",
+    },
+    CodeInfo {
+        code: "E1508",
+        title: "type less visible than the item using it",
+        explain: "A type named in an item's signature must be at least as visible as the item: a \
+`pub fn` may not take or return a private or `pub(pkg)` type, a `pub` field may not have a private \
+type, and a `pub` enum case may not carry one. Otherwise code outside the module would hold values \
+of a type it cannot name. Make the type as visible as the item, or the item as private as the type \
+(spec §15).",
     },
     CodeInfo {
         code: "W0502",

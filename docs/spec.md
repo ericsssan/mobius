@@ -866,13 +866,12 @@ sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }   # a nativ
 - `mobius audit` [M2] checks every locked Mobius package and Rust crate against an advisory database (OSV) and exits 1 on a known vulnerability.
 - Entry point: `src/main.mob` with `pub fn main`. Package root is `src/`.
 - Import errors: a path that names neither a std module (§18) nor a module of the package is E1504 (importing a package rather than one of its modules included); a file name that is not an identifier, is a keyword, or differs only in case from another module of its package is E1506; importing a module twice (under any names) or a module importing itself is E1507. Naming an item, field or method that its visibility hides is E1505; `alias.name` where the module has no such item is E0308, and a module name used as a value is E0308.
-- Known gaps in the M1 checker (each a decision still to make, not a rule):
-  - Subdirectories: the checker treats `src/a/b/` as package `name.a.b` (manifest name plus one segment per directory), so `src/net/http.mob` is imported as `app.net.http`, and `pub(pkg)` and E1501 work per directory. The import path of a nested package is not specified above.
-  - A struct literal of another module's struct needs every field visible, including fields with defaults and fields a `...old` spread would fill (E1505). Whether defaults or spreads may fill hidden fields is not specified.
-  - A private type in a `pub` signature (`pub fn f() Hidden`) is accepted; whether that is an error is not specified. Importers can use the value but cannot name its type.
+- Packages are directories: `src/` is the package named in `mobius.toml`, and each subdirectory is its own package named by its path (`src/net/http.mob` is module `http` of package `app.net`, imported as `app.net.http`). `pub(pkg)` is per directory, so a parent and child directory are different packages. Directory names follow the module-name rule (E1506).
+- A struct literal of another module's struct needs every field visible to the importer (E1505). Defaults and `...old` spreads do not fill hidden fields from outside the module; such a struct is built through a function its module exports.
+- A type in an item's signature must be at least as visible as the item (E1508): a `pub fn` may not take or return a private or `pub(pkg)` type, a `pub` field may not have a private type, and so on. Otherwise importers could hold values of a type they cannot name.
+- Known gaps in the M1 checker:
   - Dependencies in `mobius.toml` are not fetched or resolved, so an import of a dependency's module is E1504, and E1503 is not emitted.
   - `mobius check` does not require the entry point (`src/main.mob` with `pub fn main`); a library package has none, and the spec does not say how one is declared.
-  - Field and method visibility is checked only where the receiver's type is known; borrows (`&T`) are not typed yet, so `p.hidden` on a `p: &m.P` is not checked until they are.
   - Items of std modules (`json.parse`) are not resolved or typed yet.
 
 ---
@@ -965,7 +964,7 @@ One binary, `mobius`:
 | `mobius build [--release]` | compile to a native executable via Cranelift into `target/` |
 | `mobius run [--no-sandbox] [--watch] [-- args]` | build and run in the OS sandbox (§10); opting out needs the trust file. `--watch` [M2]: dev hot reload (below) |
 | `mobius test [--no-sandbox] [filter]` | build and run tests in the OS sandbox (§10) |
-| `mobius check [--json] [--release]` | type/borrow check without codegen; also lists approved crates containing `unsafe` (§16) |
+| `mobius check [<file|dir>] [--json] [--release]` | type/borrow check without codegen; a directory is a package (§15), and a lone file resolves only std imports; also lists approved crates containing `unsafe` (§16) |
 | `mobius audit` [M2] | check locked packages and crates against OSV advisories |
 | `mobius check --explain E0701` | long-form explanation of an error code (case-insensitive) |
 | `mobius query type-at FILE:LINE:COL` / `defs NAME` / `callers NAME` | semantic queries (M1: `type-at`; rest M2) |
@@ -1018,10 +1017,8 @@ Security-relevant codes (this table lists security codes only):
 | E1403 | comptime code does I/O, uses a capability, calls native code or a process operation |
 | E1501 | import cycle between packages (§15) |
 | E1503 | dependency content hash differs from `mobius.lock` |
-| E1504 | import names no std module or module of the package (§15) |
-| E1505 | item, field or method not visible here (§15) |
-| E1506 | module file name is not an identifier, is a keyword, or differs only in case from another module (§15) |
-| E1507 | module imported twice, or a module importing itself (§15) |
+| E1505 | item, field or method not visible here (§15); encapsulation is a security boundary, since a module's private fields and constructors guard its invariants |
+| E1508 | type in an item's signature is less visible than the item (§15) |
 | E1701 | native package or Rust crate not approved by the trust file, or lock/trust mismatch |
 | E1702 | build script or procedural macro in a dependency |
 | E1703 | `todo()`/`unimplemented()` present in a release check or build (§21) |
@@ -1064,6 +1061,9 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |
 | E0713 | borrow of a temporary used after its statement (§7.2) | bind the temporary to a local |
 | E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` (when present) |
+| E1504 | import names no std module or module of the package (§15) | |
+| E1506 | module file or directory name is not an identifier, is a keyword, or differs only in case from another module (§15) | |
+| E1507 | module imported twice, or a module importing itself (§15) | |
 | E1004 | `Net` or `Exec` used in a deterministic test (§17) | fake the dependency or drop `deterministic` |
 | E1801 | `mobius publish` of a breaking API change without a major bump (§19) | bump the major version |
 | E1802 | file differs from `mobius fmt` output (§19) | apply the formatted text |
