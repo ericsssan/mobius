@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
+use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::{Pkg, Vis, vis_of};
@@ -8133,7 +8133,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.diags.push(d);
             }
         }
-        if direct_call && complete_args && first_named.is_some() && self.diags.len() == start_diags
+        if direct_call
+            && complete_args
+            && first_named.is_some()
+            && !self.diags[start_diags..]
+                .iter()
+                .any(|d| d.severity == Severity::Error)
         {
             self.named_call_arg_slots.extend(
                 filled
