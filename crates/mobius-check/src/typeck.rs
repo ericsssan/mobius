@@ -5023,7 +5023,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     fn std_method_ret(&mut self, rt: Ty, m: &str) -> Option<Ty> {
         match rt {
             t if m == "clone" && !matches!(t, Ty::Unknown | Ty::Never) => Some(t),
-            Ty::Map(i) if m == "get" => {
+            Ty::Map(i) if matches!(m, "get" | "getMut") => {
                 let v = self.maps[i as usize].1;
                 if v == Ty::Unknown {
                     return None;
@@ -5036,7 +5036,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 (self.generics[g as usize].name == "Option" && args.len() == 1).then(|| args[0])
             }
             Ty::List(_) if matches!(m, "iter" | "intoIter") => Some(rt),
-            Ty::List(l) if matches!(m, "first" | "last" | "get") => {
+            Ty::List(l) if matches!(m, "first" | "last" | "get" | "getMut") => {
                 let el = self.lists[l as usize];
                 if el == Ty::Unknown {
                     return None;
