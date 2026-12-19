@@ -18,6 +18,10 @@ const PRIMS: &[&str] = &[
     "f32", "f64", "bool", "char", "void", "never",
 ];
 
+/// Std methods the spec shows borrowing their receiver: `clone` (§4.9),
+/// `push` (§7.2), and those returning a borrow into it (§4.4, §7.7, §7.8).
+const STD_BORROWING: &[&str] = &["clone", "push", "iter", "iterMut", "get", "getMut"];
+
 fn span(n: &SyntaxNode) -> Span {
     let r = n.text_range();
     r.start().into()..r.end().into()
@@ -142,6 +146,8 @@ struct Mv {
     unsure: bool,
     /// Moved into a lambda's captures.
     capture: bool,
+    /// Moved on only some of the paths that joined.
+    joined: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +165,23 @@ struct State {
     dead: bool,
 }
 
+fn joined(slot: Slot) -> Slot {
+    match slot {
+        Slot::Moved(mut m) => {
+            m.joined = true;
+            Slot::Moved(m)
+        }
+        Slot::Partial(list) => Slot::Partial(
+            list.into_iter()
+                .map(|(p, mut m)| {
+                    m.joined = true;
+                    (p, m)
+                })
+                .collect(),
+        ),
+    }
+}
+
 fn join(a: State, b: State) -> State {
     if a.dead {
         return b;
@@ -167,9 +190,20 @@ fn join(a: State, b: State) -> State {
         return a;
     }
     let mut out = a;
+    let only_a: Vec<usize> = out
+        .slots
+        .keys()
+        .filter(|k| !b.slots.contains_key(k))
+        .copied()
+        .collect();
+    for k in only_a {
+        if let Some(v) = out.slots.remove(&k) {
+            out.slots.insert(k, joined(v));
+        }
+    }
     for (k, v) in b.slots {
         let merged = match (out.slots.remove(&k), v) {
-            (None, v) => v,
+            (None, v) => joined(v),
             (Some(Slot::Moved(m)), _) | (Some(Slot::Partial(_)), Slot::Moved(m)) => Slot::Moved(m),
             (Some(Slot::Partial(mut x)), Slot::Partial(y)) => {
                 for (p, m) in y {
@@ -240,8 +274,9 @@ struct Mover<'a> {
     /// Top-level functions: per parameter, its name and whether it is a
     /// non-escaping function type.
     fns: HashMap<String, Vec<(Option<String>, bool)>>,
-    /// Method names some `impl` declares with a by-value `self`.
-    consuming: HashSet<String>,
+    /// Method names declared in an `impl`: whether some declaration takes
+    /// `self` by value. A method not declared here moves its receiver.
+    methods: HashMap<String, bool>,
     /// Struct name -> field name -> written field type copies.
     fields: HashMap<String, HashMap<String, Option<bool>>>,
     /// The `impl` target while checking its methods.
@@ -264,7 +299,7 @@ pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
         lambdas: Vec::new(),
         in_defer: 0,
         fns: HashMap::new(),
-        consuming: HashSet::new(),
+        methods: HashMap::new(),
         fields: HashMap::new(),
         impl_self: None,
         cases: HashMap::new(),
@@ -316,10 +351,8 @@ impl Mover<'_> {
                                     && first_token(&s, K::AMP).is_none()
                                     && first_token(&s, K::AMP_MUT).is_none()
                             });
-                        if by_value {
-                            if let Some(n) = first_token(&f, K::IDENT) {
-                                self.consuming.insert(n.text().to_string());
-                            }
+                        if let Some(n) = first_token(&f, K::IDENT) {
+                            *self.methods.entry(n.text().to_string()).or_insert(false) |= by_value;
                         }
                     }
                 }
@@ -745,10 +778,11 @@ impl Mover<'_> {
         let (Some(target), value) = (es.next(), es.next()) else {
             return;
         };
-        if let Some(v) = &value {
-            self.expr(v, Mode::Move);
-        }
         let plain = first_token(s, K::EQ).is_some();
+        if let Some(v) = &value {
+            // `x += v` is arithmetic: `v` is read.
+            self.expr(v, if plain { Mode::Move } else { Mode::Read });
+        }
         let target = strip_parens(&target);
         match self.place(&target) {
             Some((v, fields)) if plain => {
@@ -875,7 +909,9 @@ impl Mover<'_> {
         if mv.unsure {
             d = d.with_note("the checker does not know this value's type, so it treats it as moved; a copy type (§4.9) would not move");
         }
-        d = d.with_note("a value moved on any path is moved after the paths join (spec §7.1)");
+        if mv.joined {
+            d = d.with_note("a value moved on any path is moved after the paths join (spec §7.1)");
+        }
         if !mv.capture {
             d = d.with_fix(
                 "clone the value where it moves",
@@ -907,6 +943,7 @@ impl Mover<'_> {
             at,
             unsure,
             capture: false,
+            joined: false,
         };
         if fields.is_empty() {
             self.state.slots.insert(v, Slot::Moved(mv));
@@ -1032,8 +1069,15 @@ impl Mover<'_> {
             K::PATH_EXPR => {}
             K::FIELD_EXPR => {
                 // A field of a temporary or of something that is not a place.
+                // Reading a field, or taking a copy one, only reads the base.
+                let copy = self.facts.expr_copy.get(&span(e)).copied().flatten();
                 if let Some(b) = exprs(e).next() {
-                    self.expr(&b, Mode::Move);
+                    let m = if mode == Mode::Read || copy == Some(true) {
+                        Mode::Read
+                    } else {
+                        Mode::Move
+                    };
+                    self.expr(&b, m);
                 }
             }
             K::BLOCK => {
@@ -1044,7 +1088,15 @@ impl Mover<'_> {
                     first_token(e, K::AMP).is_some() || first_token(e, K::AMP_MUT).is_some();
                 let inner = exprs(e).next();
                 if let Some(i) = &inner {
-                    self.expr(i, if borrow { Mode::Read } else { Mode::Move });
+                    let tried = first_token(e, K::TRY_KW).is_some();
+                    self.expr(
+                        i,
+                        if borrow || !tried {
+                            Mode::Read
+                        } else {
+                            Mode::Move
+                        },
+                    );
                 }
                 if first_token(e, K::TRY_KW).is_some() {
                     // The error path runs every open defer and errdefer.
@@ -1141,7 +1193,31 @@ impl Mover<'_> {
                     self.expr(&b, Mode::Read);
                 }
                 for x in it {
-                    self.expr(&x, Mode::Move);
+                    self.expr(&x, Mode::Read);
+                }
+                let copy = self.facts.expr_copy.get(&span(e)).copied().flatten();
+                if mode == Mode::Move && copy != Some(true) {
+                    let mut d = Diagnostic::error(
+                        "E0702",
+                        format!(
+                            "cannot move `{}` out of its collection by index",
+                            e.text().to_string().trim()
+                        ),
+                        span(e),
+                    )
+                    .with_note("an element is owned by its collection; indexing only borrows it (spec §7.1)")
+                    .with_fix(
+                        "clone the element",
+                        Applicability::MaybeIncorrect,
+                        vec![Edit {
+                            span: span(e).end..span(e).end,
+                            replacement: ".clone()".into(),
+                        }],
+                    );
+                    if copy.is_none() {
+                        d = d.with_note("the checker does not know the element type, so it treats it as moved; a copy type (§4.9) would not move");
+                    }
+                    self.push(d);
                 }
             }
             _ => {
@@ -1187,6 +1263,7 @@ impl Mover<'_> {
                     at: 0..0,
                     unsure: copy.is_none(),
                     capture: true,
+                    joined: false,
                 },
             ));
         }
@@ -1199,11 +1276,13 @@ impl Mover<'_> {
             .find(|t| !t.kind().is_trivia());
         let ops: Vec<_> = exprs(e).collect();
         let kind = op.map(|t| t.kind());
-        let compare = matches!(
-            kind,
-            Some(K::EQ2 | K::NEQ | K::LT | K::LTEQ | K::GT | K::GTEQ)
-        );
-        let mode = if compare { Mode::Read } else { Mode::Move };
+        // Operators apply to numbers and bools only (no overloading in
+        // M1), so operands are read; `|>` passes its left operand on.
+        let mode = if kind == Some(K::PIPE_GT) {
+            Mode::Move
+        } else {
+            Mode::Read
+        };
         let short = matches!(kind, Some(K::AMP2 | K::PIPE2));
         if let Some(l) = ops.first() {
             self.expr(l, mode);
@@ -1241,7 +1320,12 @@ impl Mover<'_> {
                         .last()
                         .map(|t| t.text().to_string());
                     if let Some(recv) = exprs(&c).next() {
-                        let consuming = method.as_ref().is_some_and(|m| self.consuming.contains(m));
+                        // Unknown methods move their receiver, like values
+                        // of unknown type; a copy receiver is unaffected.
+                        let consuming = method.as_ref().is_none_or(|m| match self.methods.get(m) {
+                            Some(&by_value) => by_value,
+                            None => !STD_BORROWING.contains(&m.as_str()),
+                        });
                         self.expr(&recv, if consuming { Mode::Move } else { Mode::Read });
                     }
                 }

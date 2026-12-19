@@ -466,6 +466,13 @@ print(&a.name)       // ✗ E0701 use of moved value `a` (moved on line 2); fix:
 ```
 Conditional moves: a value moved on any path is treated as moved after the join (E0701).
 
+Operands of arithmetic, comparison and logical operators are read, not moved: in M1 they are numbers or bools. Moving a non-copy element out of a collection by index (`let u = xs[0]`) is E0702; clone it or borrow it (`&xs[0]`).
+
+Known gaps in the M1 checker:
+- A value whose type the checker does not know is treated as moved, and the E0701 note says so. This covers method results, `List<T>` and other std generics, tuples, and `for` bindings over anything but a range. It rejects some valid programs (such a value passed on twice); annotate the binding (`let n: usize = s.len()`) until those types are inferred.
+- A method call is resolved by name. A method declared in an `impl` in the file moves its receiver if any declaration of that name takes `self` by value. Among the std methods, only `clone`, `push`, `iter`, `iterMut`, `get` and `getMut` borrow their receiver. Every other method moves a receiver that is not copy.
+- A lambda borrows its captures (§7.6) only when passed directly to a non-escaping `fn` parameter of a top-level function. A lambda passed to a method (including the std iterator adapters) counts as escaping and moves its non-copy captures in.
+
 ### 7.2 Borrows
 `&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)`. Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`). This includes a temporary auto-borrowed as a method receiver: `let it = makeList().iter()` then iterating `it` is E0713, as is `let n = makeUser().name()` when `name` returns `&str`; fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
 
@@ -545,7 +552,7 @@ fn bad2(xs: &List<i64>) Iter<&i64> {
 }
 ```
 
-Known gaps in the M1 checker: captures are typed (a captured local keeps its type, and re-assigning a captured `let` is E0301), and move-or-borrow captures are checked for use after move (E0701, E0702; see §8.4 for how a lambda is judged escaping), but these capture rules are not checked yet: E0705, `escaping fn` versus `fn`, and the borrow-carrying rules for function values belong to the ownership and borrowing slices. `pure fn` types (E0307) belong to the effects work (§3.1).
+Known gaps in the M1 checker: captures are typed (a captured local keeps its type, and re-assigning a captured `let` is E0301), and move-or-borrow captures are checked for use after move (E0701, E0702; see the known gaps in §7.1 for how a lambda is judged escaping), but these capture rules are not checked yet: E0705, `escaping fn` versus `fn`, and the borrow-carrying rules for function values belong to the ownership and borrowing slices. `pure fn` types (E0307) belong to the effects work (§3.1).
 
 ### 7.7 Non-escapable values
 Values of borrow-carrying types follow the same placement rules: they live in locals and parameters only.
@@ -632,10 +639,6 @@ Known gaps in the M1 checker:
 - A call through a field of a generic struct, or a field whose type names a type parameter, is not checked yet.
 - `try` through a method in a postfix chain (`try load(p).filter(f)`) is not checked while methods are untyped.
 - A lambda passed directly to an untyped method (`xs.iter().filter(x => ...)`) has parameters and a result of unknown type, so `try` in its body is not checked against its return type. The exception closes when methods are typed (§3).
-- Move checking (§7.1, §4.9) treats a value whose type the checker does not know as moved, and says so in the E0701 note: method results, `List<T>` and other std generics, tuples, slices and arrays without a written type, and bindings from `if let` and `for` patterns. This rejects some valid programs (a copy value used twice); annotate the binding (`let n: usize = s.len()`) until those types are inferred.
-- A lambda borrows its captures (§7.6) only when passed directly to a non-escaping `fn` parameter of a top-level function; a lambda passed to a method (including the std iterator adapters) counts as escaping and moves its non-copy captures in.
-- A method receiver is borrowed unless some `impl` in the file declares a method of that name with a by-value `self`; then every call of that name moves its receiver, since methods are resolved by name until they are typed.
-- Moving a non-copy element out by index (`let u = xs[0]`) is not checked: element types are not known yet, and the spec does not yet say whether it is E0702 or allowed.
 
 ### 8.5 `defer` and `errdefer`
 `defer stmt` runs when the enclosing block exits by any path (normal, `return`, `break`, `try` propagation). `errdefer stmt` runs only when the **function** exits via an error return. Multiple defers run in reverse order. `errdefer |e| stmt` binds the error. Defers do not run on panic, so resources owned outside the process arena could leak; the runtime closes std `File`s, sockets and native-package handles (via their Rust `Drop`) of the dead process. A `defer` inside a loop body runs at the end of each iteration. An `errdefer` inside a loop body (or any inner block) is registered when reached and stays armed until the function exits, so on an error return every `errdefer` registered in earlier iterations runs, in reverse order; on normal exit of its block it is discarded.
@@ -1007,7 +1010,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
 | E0417 | generic refined type (§4.10) | use a concrete base type |
 | E0701 | use of a moved value, incl. after a conditional or loop move or in a `defer`/`errdefer` body (§7.1) | clone at the move (`.clone()`) |
-| E0702 | move out of a borrow or out of a lambda's captures (§7.1, §7.6) | clone (`.clone()`) |
+| E0702 | move out of a borrow, out of a collection by index, or out of a lambda's captures (§7.1, §7.6) | clone (`.clone()`) |
 | E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |
 | E0713 | borrow of a temporary used after its statement (§7.2) | bind the temporary to a local |
 | E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` (when present) |

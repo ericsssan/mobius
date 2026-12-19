@@ -2745,6 +2745,17 @@ impl Checker {
                 Ty::Unknown
             }
             K::MATCH_EXPR => self.match_expr(e, Ty::Unknown),
+            K::INDEX_EXPR => {
+                let mut it = e.children().filter(|c| is_expr(c.kind()));
+                let base = it.next().map_or(Ty::Unknown, |b| self.expr(&b));
+                for i in it {
+                    self.expr(&i);
+                }
+                match base {
+                    Ty::List(i) => self.lists[i as usize],
+                    _ => Ty::Unknown,
+                }
+            }
             K::LIST_EXPR => {
                 // `List<T>` is typed by a later slice. A bare `None` element
                 // expects the first known element type, or stays untyped.
@@ -2810,7 +2821,37 @@ impl Checker {
             }
         }
         self.loose += 1;
-        self.walk(e);
+        for c in e.children() {
+            if c.kind() == K::LET_COND {
+                // `if let pat = s`: the pattern takes the scrutinee's type.
+                let ty = c
+                    .children()
+                    .find(|x| is_expr(x.kind()))
+                    .map_or(Ty::Unknown, |x| self.expr(&x));
+                if let Some(p) = c
+                    .children()
+                    .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
+                {
+                    self.declare_pattern(&p, ty);
+                }
+            } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
+                // A range yields integers (copy); other iterables are not
+                // typed yet.
+                let range = e
+                    .children()
+                    .find(|x| is_expr(x.kind()))
+                    .is_some_and(|x| x.kind() == K::RANGE_EXPR);
+                if range {
+                    if let Some(t) = first_token(&c, K::IDENT) {
+                        self.bind_copy.insert(tspan(&t), Some(true));
+                    }
+                }
+            } else if is_expr(c.kind()) {
+                self.expr(&c);
+            } else {
+                self.walk(&c);
+            }
+        }
         self.loose -= 1;
         self.scopes.pop();
     }

@@ -343,3 +343,135 @@ fn struct_literal_moves_fields_and_spread() {
         NONE
     );
 }
+
+#[test]
+fn for_range_binding_is_copy() {
+    assert_eq!(
+        codes(
+            "fn f() i64 {\n    var s = 0\n    for i in 0..3 {\n        s = s + i * i\n    }\n    s\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f() {\n    for i in 0..3 {\n        let a = i\n        let b = i\n    }\n}\n"),
+        NONE
+    );
+    // A non-range iterable is not typed yet: its items are treated as moved.
+    assert_eq!(
+        codes(
+            "fn f(xs: List<User>) {\n    for u in xs {\n        take(u)\n        take(u)\n    }\n}\n"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn if_let_payload_takes_scrutinee_type() {
+    assert_eq!(
+        codes(
+            "fn f(o: Option<i64>) i64 {\n    let r = if let Some(x) = o {\n        let y = x\n        x + y\n    } else {\n        0\n    }\n    r\n}\n"
+        ),
+        NONE
+    );
+    // Binding a copy payload leaves the scrutinee usable.
+    assert_eq!(
+        codes(
+            "fn f(o: Option<i64>) Option<i64> {\n    if let Some(x) = o {\n        print(\"${x}\")\n    }\n    o\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(o: Option<User>) Option<User> {\n    if let Some(u) = o {\n        take(u)\n    }\n    o\n}\n"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn operator_operands_are_read() {
+    assert_eq!(
+        codes(
+            "fn f(s: String) {\n    let n = s.len()\n    let m = n + n\n    let b = n > 1 && n < 5\n    var t = 0\n    t += n\n    t += n\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: &List<i64>) {\n    let t = xs.iter().sum()\n    let u = t + t\n    let v = -t\n}\n"
+        ),
+        NONE
+    );
+    // Passing the same unknown value on twice still moves it.
+    assert_eq!(
+        codes("fn g(x: i64) {}\nfn f(s: String) {\n    let n = s.len()\n    g(n)\n    g(n)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(s: String) {\n    let n = s.len()\n    let a = n\n    let b = n\n}\n"),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn join_note_only_after_a_join() {
+    let straight = "fn f(u: User) {\n    take(u)\n    take(u)\n}\n";
+    assert!(!notes(straight).iter().any(|n| n.contains("paths join")));
+    let branch = "fn f(u: User, c: bool) {\n    if c {\n        take(u)\n    }\n    take(u)\n}\n";
+    assert!(notes(branch).iter().any(|n| n.contains("paths join")));
+}
+
+#[test]
+fn unknown_method_moves_receiver() {
+    // `frob` is declared in no `impl`: the receiver moves.
+    assert_eq!(
+        codes("fn f(u: User) {\n    u.frob()\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(s: String) {\n    let n = s.len()\n    print(s)\n}\n"),
+        ["E0701"]
+    );
+    // A copy receiver never moves; a borrow is copy.
+    assert_eq!(
+        codes(
+            "fn f(n: i64, r: &User) {\n    n.frob()\n    let m = n\n    r.frob()\n    show(r)\n}\n"
+        ),
+        NONE
+    );
+    // Declared methods use their `self` mode.
+    assert_eq!(
+        codes(
+            "impl User {\n    fn greet(self: &Self) i64 = 1\n    fn into(self) String = self.name\n}\nfn f(u: User) {\n    u.greet()\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "impl User {\n    fn into(self) String = self.name\n}\nfn f(u: User) {\n    u.into()\n    take(u)\n}\n"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn index_move_is_e0702() {
+    assert_eq!(
+        codes("fn f(xs: []User) {\n    let u = xs[0]\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("fn f(xs: List<User>) {\n    take(xs[0])\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: []User) {\n    let u = xs[0].clone()\n    show(&xs[1])\n    let a = xs[0].age\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(xs: []i64) i64 {\n    let a = xs[0]\n    a + xs[1]\n}\n"),
+        NONE
+    );
+}

@@ -232,7 +232,8 @@ it treats the value as moved and says so (spec §7.1).",
         code: "E0702",
         title: "move out of a borrow",
         explain: "A borrow (`&T`, `&mut T`, `self: &Self`) does not own its value, so a non-copy field \
-cannot be moved out of it: `let n = r.name` where `r: &User` is rejected. The same holds for a \
+cannot be moved out of it: `let n = r.name` where `r: &User` is rejected. An element cannot be moved out of its \
+collection by index either: `let u = xs[0]` is rejected when the elements do not copy. The same holds for a \
 lambda's captures: a lambda passed straight to a function parameter only borrows them, and any \
 lambda may run more than once, so its body cannot give a captured value away. Fix: clone \
 (`r.name.clone()`) or borrow (`&r.name`) (spec §7.1, §7.6).",
