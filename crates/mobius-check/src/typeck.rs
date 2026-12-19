@@ -2307,7 +2307,12 @@ impl Checker<'_> {
             let ((ak, av), (bk, bv)) = (self.maps[a as usize], self.maps[b as usize]);
             return self.fits(ak, bk) && self.fits(av, bv);
         }
-        if fits(expected, found) {
+        // Known list shapes must agree before the legacy wildcard fit.
+        // Unknown values and never retain their existing compatibility.
+        let list_shape_mismatch = matches!(expected, Ty::List(_))
+            && !matches!(found, Ty::List(_) | Ty::Unknown | Ty::Never)
+            || matches!(found, Ty::List(_)) && !matches!(expected, Ty::List(_) | Ty::Unknown);
+        if !list_shape_mismatch && fits(expected, found) {
             return true;
         }
         if let (Ty::Func(a), Ty::Func(b)) = (expected, found) {

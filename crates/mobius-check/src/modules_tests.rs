@@ -1147,3 +1147,31 @@ fn inferred_user_list_consuming_impl_stays_strict() {
     let main = "struct List { n: i64 }\nimpl List { fn any(self: List) bool = true }\nfn f() { let xs = List { n: 1 }\n let a = xs.any()\n let b = xs.any()\n}\n";
     assert!(all(&[("app", "main", main)]).contains(&"E0701"));
 }
+
+#[test]
+fn inferred_list_recursive_shape_compatibility() {
+    for literal in [
+        "[1, [2]]",
+        "[[2], 1]",
+        "[[1, [2]]]",
+        "[[[2], 1]]",
+        "[[1], [[2]]]",
+        "[[[2]], [1]]",
+    ] {
+        let main = format!("fn f() {{ let xs = {literal} }}\n");
+        assert!(
+            all(&[("app", "main", &main)]).contains(&"E0401"),
+            "{literal}"
+        );
+    }
+    for literal in [
+        "[[1], [2]]",
+        "[[[1]], [[2]]]",
+        "[]",
+        "[[], [1]]",
+        "[[1], []]",
+    ] {
+        let main = format!("fn f() {{ let xs = {literal} }}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{literal}");
+    }
+}
