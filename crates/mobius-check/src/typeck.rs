@@ -2393,6 +2393,18 @@ impl Checker<'_> {
         }
     }
 
+    /// Advance both the inferred result and the known compatibility summary.
+    /// On a mismatch, return the earlier type to use in the diagnostic.
+    fn join_branch_value(&mut self, known: &mut Ty, inferred: Ty, value: Ty) -> Result<Ty, Ty> {
+        let joined = self.join_branches(inferred, value, false).ok_or(inferred)?;
+        let compatible = self.join_branches(*known, value, true);
+        if compatible.is_none() && (matches!(*known, Ty::List(_)) || matches!(value, Ty::List(_))) {
+            return Err(*known);
+        }
+        *known = compatible.unwrap_or(*known);
+        Ok(joined)
+    }
+
     /// Push `d` unless the same code was already reported at its span, and
     /// never for a node of the prelude, whose spans are not in the file.
     fn report_once(&mut self, at: &SyntaxNode, d: Diagnostic) {
@@ -3853,6 +3865,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::BLOCK => self.block_as(e, want).0,
             K::IF_EXPR => self.if_expr(e, want),
             K::MATCH_EXPR => self.match_expr(e, want),
+            K::LOOP_EXPR if matches!(want, Ty::Union(_)) => self.loop_expr(e, want),
             K::STRUCT_LIT => self.struct_lit(e, want),
             K::CATCH_EXPR => self.catch_expr(e, want),
             K::ERROR_EXPR => self.error_expr(e, want),
@@ -3987,33 +4000,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
                 Ty::Never
             }
-            K::LOOP_EXPR => {
-                self.breaks.push(Vec::new());
-                self.walk(e);
-                let vals = self.breaks.pop().unwrap_or_default();
-                let mut ty = Ty::Never;
-                for (t, v) in vals {
-                    match join(ty, t) {
-                        Some(j) => ty = j,
-                        None => {
-                            let msg = format!(
-                                "mismatched types: `break` values are {} and {}",
-                                self.tn(ty),
-                                self.tn(t)
-                            );
-                            self.diags.push(Diagnostic::error("E0401", msg, span(&v)));
-                            ty = Ty::Unknown;
-                        }
-                    }
-                }
-                if ty == Ty::Never && !e.descendants().any(|d| d.kind() == K::BREAK_EXPR) {
-                    Ty::Never
-                } else if ty == Ty::Never {
-                    Ty::Void
-                } else {
-                    ty
-                }
-            }
+            K::LOOP_EXPR => self.loop_expr(e, Ty::Unknown),
             K::IF_EXPR => self.if_expr(e, Ty::Unknown),
             K::WHILE_EXPR => {
                 self.scoped_with_patterns(e);
@@ -6350,6 +6337,44 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.expect(lt, rt, r);
     }
 
+    fn loop_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        self.breaks.push(Vec::new());
+        self.walk(e);
+        let vals = self.breaks.pop().unwrap_or_default();
+        let mut ty = Ty::Never;
+        let mut known = Ty::Never;
+        for (t, v) in &vals {
+            match self.join_branch_value(&mut known, ty, *t) {
+                Ok(joined) => ty = joined,
+                Err(earlier) => {
+                    // Preserve contextual union fitting for list exits without
+                    // using that coercion to infer a union for an untyped loop.
+                    if matches!(want, Ty::Union(_))
+                        && (matches!(earlier, Ty::List(_)) || matches!(t, Ty::List(_)))
+                        && vals.iter().all(|(exit, _)| self.fits(want, *exit))
+                    {
+                        for (exit, value) in &vals {
+                            self.expect(want, *exit, value);
+                        }
+                        return want;
+                    }
+                    let msg = format!(
+                        "mismatched types: `break` values are {} and {}",
+                        self.tn(earlier),
+                        self.tn(*t)
+                    );
+                    self.diags.push(Diagnostic::error("E0401", msg, span(v)));
+                    return Ty::Unknown;
+                }
+            }
+        }
+        if ty == Ty::Never && e.descendants().any(|d| d.kind() == K::BREAK_EXPR) {
+            Ty::Void
+        } else {
+            ty
+        }
+    }
+
     fn if_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         if e.children().any(|c| c.kind() == K::LET_COND) {
             self.scoped_with_patterns(e);
@@ -6501,17 +6526,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let mut known = Ty::Never;
         let mut ty = Ty::Never;
         for (t, body) in bodies {
-            let Some(joined) = self.join_branches(ty, t, false) else {
-                self.type_mismatch(ty, t, &body);
-                return Ty::Unknown;
-            };
-            let compatible = self.join_branches(known, t, true);
-            if compatible.is_none() && (matches!(known, Ty::List(_)) || matches!(t, Ty::List(_))) {
-                self.type_mismatch(known, t, &body);
-                return Ty::Unknown;
+            match self.join_branch_value(&mut known, ty, t) {
+                Ok(joined) => ty = joined,
+                Err(earlier) => {
+                    self.type_mismatch(earlier, t, &body);
+                    return Ty::Unknown;
+                }
             }
-            known = compatible.unwrap_or(known);
-            ty = joined;
         }
         ty
     }

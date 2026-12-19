@@ -2466,6 +2466,88 @@ fn unknown_match_arms_do_not_hide_known_list_conflicts() {
 }
 
 #[test]
+fn inferred_loop_breaks_preserve_known_list_shapes() {
+    for (a, b, tail, expected) in [
+        ("[1]", "false", "let n: i64 = items", &["E0401"][..]),
+        ("false", "[1]", "", &["E0401"][..]),
+        ("[1]", "[false]", "", &["E0401"][..]),
+        ("[[1]]", "[[false]]", "", &["E0401"][..]),
+        ("[[1]]", "[1]", "", &["E0401"][..]),
+        (
+            "[[1]]",
+            "[[2]]",
+            "let n: bool = items[0][0]",
+            &["E0401"][..],
+        ),
+        (
+            "[[1]]",
+            "[[2]]",
+            "let n: i64 = items[0][0]",
+            NONE.as_slice(),
+        ),
+        ("[1]", "[]", "let n: bool = items", NONE.as_slice()),
+        (
+            "opaque.value()",
+            "[1]",
+            "let n: bool = items",
+            NONE.as_slice(),
+        ),
+        ("todo()", "[1]", "let n: i64 = items[0]", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "fn f(b: bool, opaque: Set<i64>) {{\n let items = loop {{ if b {{ break {a} }}\n break {b} }}\n {tail}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
+fn opaque_loop_breaks_do_not_hide_known_list_conflicts() {
+    for (a, b) in [("[1]", "false"), ("[[1]]", "[[false]]")] {
+        for unknown in ["[]", "opaque.value()"] {
+            for [x, y, z] in [
+                [a, unknown, b],
+                [b, unknown, a],
+                [unknown, a, b],
+                [unknown, b, a],
+                [a, b, unknown],
+                [b, a, unknown],
+            ] {
+                let main = format!(
+                    "fn f(first: bool, second: bool, opaque: Set<i64>) {{\n let items = loop {{\n if first {{ break {x} }}\n if second {{ break {y} }}\n break {z}\n }}\n}}\n"
+                );
+                assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+            }
+        }
+    }
+    let nested_unknown = "fn f(first: bool, second: bool, unknown: List<List<Set<i64>>>) {\n let items = loop { if first { break [[1]] }\n if second { break unknown }\n break [[false]] }\n}\n";
+    assert_eq!(all(&[("app", "main", nested_unknown)]), ["E0401"]);
+}
+
+#[test]
+fn list_loop_breaks_keep_target_and_expected_type_rules() {
+    for main in [
+        "fn f() {\n let outer = loop {\n let inner = loop { break false }\n let b: bool = inner\n break [1]\n }\n let n: i64 = outer[0]\n}\n",
+        "fn f() {\n let outer = loop {\n while true { break }\n let inner = loop { break }\n let unit: void = inner\n break [1]\n }\n let n: i64 = outer[0]\n}\n",
+        "fn f() i64 = loop { continue }\n",
+    ] {
+        assert_eq!(all(&[("app", "main", main)]), NONE, "{main}");
+    }
+    let defs = "error E { Bad }\n";
+    for (a, b) in [("[1]", "fallible"), ("fallible", "[1]")] {
+        let expr = format!("loop {{ if pick {{ break {a} }}\n break {b} }}");
+        let head = format!("{defs}fn f(pick: bool, fallible: E!List<i64>)");
+        let expected = format!("{head} E!List<i64> = {expr}\n");
+        assert_eq!(all(&[("app", "main", &expected)]), NONE, "{expected}");
+        let inferred = format!("{head} {{ let items = {expr} }}\n");
+        assert_eq!(all(&[("app", "main", &inferred)]), ["E0401"], "{inferred}");
+    }
+    let invalid =
+        "error E { Bad }\nfn f(b: bool) E!List<i64> = loop { if b { break [1] }\n break false }\n";
+    assert_eq!(all(&[("app", "main", invalid)]), ["E0401"]);
+}
+
+#[test]
 fn agreeing_list_branches_preserve_element_visibility() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
