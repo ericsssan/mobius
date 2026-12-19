@@ -3893,6 +3893,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 },
             ) {
                 Some(t) => t,
+                None if e.kind() == K::CALL_EXPR && self.prelude_option_payload(want).is_some() => {
+                    self.call(e, want)
+                }
                 None => self.expr(e),
             },
         }
@@ -3928,7 +3931,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::PREFIX_EXPR => self.prefix(e),
             K::BIN_EXPR => self.binary(e),
             K::CAST_EXPR => self.cast(e),
-            K::CALL_EXPR => self.call(e),
+            K::CALL_EXPR => self.call(e, Ty::Unknown),
             K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
@@ -5148,6 +5151,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         self.option_payload(t).filter(|&p| p != Ty::Unknown)
     }
 
+    /// A string view retains its source even inside a prelude option.
+    fn carries_string_view(&self, mut t: Ty) -> bool {
+        while let Some(payload) = self.prelude_option_payload(t) {
+            t = payload;
+        }
+        t == Ty::Str
+    }
+
     /// Use the checked body of an inline callback instead of the return
     /// type imposed by its context. Named callbacks use their signature.
     fn callback_return(&self, call: &SyntaxNode, signature: &FnTy) -> Ty {
@@ -5306,11 +5317,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     {
                         self.option_of(el)
                     }
-                    "fold" => args
-                        .first()
-                        .copied()
-                        .filter(|&t| t != Ty::Unknown)
-                        .map(Ty::defaulted),
+                    "fold" => {
+                        let acc = args.first().copied()?.defaulted();
+                        if self.carries_string_view(acc) && has_positional_args(e, 2) {
+                            self.pass_through_calls.insert(span(e));
+                        }
+                        (acc != Ty::Unknown).then_some(acc)
+                    }
                     "enumerate" => {
                         self.enumerated.insert(span(e), el);
                         None
@@ -7649,8 +7662,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
     }
 
-    fn call(&mut self, e: &SyntaxNode) -> Ty {
-        let t = self.call_inner(e);
+    fn call(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
+        let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
@@ -7660,7 +7673,35 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.lambda_method_ret(e, &c).unwrap_or(t)
     }
 
-    fn call_inner(&mut self, e: &SyntaxNode) -> Ty {
+    /// A contextual prelude option can fix a deferred fold initializer
+    /// before the initializer type fixes the inline callback signature.
+    fn fold_seed_want(
+        &mut self,
+        call: &SyntaxNode,
+        callee: Option<&SyntaxNode>,
+        args: &[SyntaxNode],
+        expected: Ty,
+    ) -> Option<Ty> {
+        self.prelude_option_payload(expected)?;
+        let (Ty::List(_), method) = self.std_callee(callee)? else {
+            return None;
+        };
+        let [seed, callback] = args else {
+            return None;
+        };
+        if method != "fold" || !has_positional_args(call, 2) {
+            return None;
+        }
+        let seed = seed.children().find(|c| is_expr(c.kind()))?;
+        if !self.defers(&seed) {
+            return None;
+        }
+        let callback = callback.children().find(|c| is_expr(c.kind()));
+        self.lambda_want(call, callee, callback.as_ref(), &[expected])?;
+        Some(expected)
+    }
+
+    fn call_inner(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let callee = e.children().find(|c| is_expr(c.kind()));
         let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
             .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
@@ -7732,7 +7773,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let mut arg_tys = Vec::new();
         let mut slots = Vec::new();
         let mut nth = 0;
-        for a in &args {
+        let seed_want = self.fold_seed_want(e, callee.as_ref(), &args, expected);
+        for (index, a) in args.iter().enumerate() {
             let v = a.children().find(|c| is_expr(c.kind()));
             // The parameter this argument fills, for its expected type.
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
@@ -7752,6 +7794,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.subst(raw, &foreign, &HashMap::new())
             };
             if sig.is_none() {
+                if let Some(seed) = seed_want.filter(|_| index == 0) {
+                    want = seed;
+                }
                 let prev: Vec<Ty> = arg_tys
                     .iter()
                     .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
@@ -8027,12 +8072,17 @@ fn lambda_argument(lambda: &SyntaxNode) -> Option<SyntaxNode> {
 }
 
 fn has_single_positional_arg(call: &SyntaxNode) -> bool {
+    has_positional_args(call, 1)
+}
+
+fn has_positional_args(call: &SyntaxNode, count: usize) -> bool {
     child(call, K::ARG_LIST).is_some_and(|args| {
         let mut slots = args.children();
-        slots
-            .next()
-            .is_some_and(|arg| arg.kind() == K::ARG && first_token(&arg, K::COLON).is_none())
-            && slots.next().is_none()
+        (0..count).all(|_| {
+            slots
+                .next()
+                .is_some_and(|arg| arg.kind() == K::ARG && first_token(&arg, K::COLON).is_none())
+        }) && slots.next().is_none()
     })
 }
 

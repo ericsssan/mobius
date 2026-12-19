@@ -1169,6 +1169,76 @@ fn option_or_else_checks_a_single_positional_callback() {
 }
 
 #[test]
+fn fold_uses_expected_prelude_option_for_a_deferred_seed() {
+    for (main, expected) in [
+        (
+            "fn f(xs: List<i64>) Option<i64> = xs.fold(None, (a, x) => Some(x))\n",
+            NONE.as_slice(),
+        ),
+        (
+            "fn f(xs: &List<i64>) Option<i64> {\n let r = xs\n ((r).fold((Option.None), ((a, x) => a)))\n}\n",
+            NONE.as_slice(),
+        ),
+        (
+            "fn f(xs: List<i64>) {\n let found: Option<i64> = xs.fold(None, (a, x) => None)\n}\n",
+            NONE.as_slice(),
+        ),
+        (
+            "fn f(xs: List<i64>) Option<i64> = xs.fold(None, (a, x) => Some(true))\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: List<i64>) Option<i64> = xs.fold(Some(true), (a, x) => a)\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: List<i64>) { let found = xs.fold(None, (a, x) => Some(x)) }\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: Set<i64>) Option<i64> = xs.fold(None, (a, x) => Some(x))\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: List<i64>) Option<i64> = xs.fold(init: None, callback: (a, x) => a)\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: List<i64>) Option<i64> = xs.fold(None, (a, x) => a, ...[])\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: List<i64>) Option<i64> = xs.fold(None, a => a)\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn take(x: Option<i64>) {}\nfn f(xs: List<i64>) { take(xs.fold(None, (a, x) => Some(x))) }\n",
+            NONE.as_slice(),
+        ),
+        (
+            "enum Option<T> { None, Some(t: T) }\nfn f(xs: List<i64>) Option<i64> = xs.fold(None, (a, x) => Some(x))\n",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: List<String>) String = xs.fold(\"\".toString(), (a, x) => \"${a}${x}\")\n",
+            NONE.as_slice(),
+        ),
+        (
+            "fn f(xs: List<String>) String = xs.fold(\"\", (a, x) => \"${a}${x}\")\n",
+            &["E0401", "E0401"][..],
+        ),
+    ] {
+        assert_eq!(all(&[("app", "main", main)]), expected, "{main}");
+    }
+    let defs = "pub struct Items { pub n: i64 }\nimpl Items { fn fold(self: &Items, init: Option<i64>, f: fn(Option<i64>, i64) Option<i64>) Option<i64> = init }\n";
+    let custom = "import app.m\nfn f(xs: m.Items) Option<i64> = xs.fold(None, (a: Option<i64>, x: i64) => a)\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505", "E0401"]
+    );
+}
+
+#[test]
 fn option_predicates_type_only_resolved_zero_argument_calls() {
     for method in ["isSome", "isNone"] {
         for (receiver, args, ret, expected) in [
