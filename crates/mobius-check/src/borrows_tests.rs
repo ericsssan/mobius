@@ -808,6 +808,7 @@ fn immutable_string_iterator_aliases_preserve_source_and_item_loans() {
         ("bytes", "u8", "0"),
         ("chars", "char", "'é'"),
         ("lines", "&str", "\"\""),
+        ("splitWhitespace", "&str", "\"\""),
     ] {
         let setup = format!(
             "fn takeItem(v: {ty}) {{}}\nfn f(input: String) {{\n var s = input\n var saved: {ty} = {init}\n let it = s.{method}()\n let alias = it\n"
@@ -821,7 +822,7 @@ fn immutable_string_iterator_aliases_preserve_source_and_item_loans() {
         );
         let after_loop =
             format!("{setup} for v in (alias) {{ takeItem(v)\n takeItem(v)\n saved = v }}\n");
-        let expected: &[&str] = if method == "lines" {
+        let expected: &[&str] = if ty == "&str" {
             &["E0709"]
         } else {
             NONE.as_slice()

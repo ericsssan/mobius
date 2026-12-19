@@ -2211,8 +2211,39 @@ fn for_iterable_resolves_before_loop_and_body_bindings() {
 }
 
 #[test]
+fn split_whitespace_infers_borrowed_str_items_for_direct_calls() {
+    for (receiver, iterable, ty, expected) in [
+        ("String", "s.splitWhitespace()", "&str", NONE.as_slice()),
+        ("String", "s.splitWhitespace()", "String", &["E0401"][..]),
+        ("&String", "((s).splitWhitespace())", "i64", &["E0401"][..]),
+        ("&str", "s.splitWhitespace()", "bool", &["E0401"][..]),
+        (
+            "&str",
+            "s.splitWhitespace(mode: 0)",
+            "bool",
+            NONE.as_slice(),
+        ),
+        ("Set<i64>", "s.splitWhitespace()", "bool", NONE.as_slice()),
+        ("String", "s.split(\",\")", "bool", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "fn f(s: {receiver}) {{\n for word in {iterable} {{ let value: {ty} = word }}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct String { pub n: i64 }\nimpl String { fn splitWhitespace(self: &String) List<i64> = [self.n] }\n";
+    let main = "import app.m\nfn f(s: m.String) {\n let it = s.splitWhitespace()\n for word in it { let value: i64 = word }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "m", defs)]), ["E1505"]);
+}
+
+#[test]
 fn immutable_string_iterator_aliases_retain_items_from_their_initializer() {
-    for (method, ty) in [("bytes", "u8"), ("chars", "char"), ("lines", "&str")] {
+    for (method, ty) in [
+        ("bytes", "u8"),
+        ("chars", "char"),
+        ("lines", "&str"),
+        ("splitWhitespace", "&str"),
+    ] {
         let setup = format!("let r = &s\n let it = ((r).{method}())\n let alias = (it)");
         for (expected_type, expected) in [(ty, NONE.as_slice()), ("bool", &["E0401"][..])] {
             let main = format!(

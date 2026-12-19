@@ -4857,7 +4857,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::String | Ty::Str)
                 && matches!(
                     tok.text(),
-                    "startsWith" | "endsWith" | "bytes" | "chars" | "lines"
+                    "startsWith" | "endsWith" | "bytes" | "chars" | "lines" | "splitWhitespace"
                 )
             {
                 self.method_recv.insert(span(e), rt);
@@ -5090,7 +5090,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         match (recv, method.as_str()) {
             (Ty::String | Ty::Str, "bytes") => Some(Ty::Int(Int::U8)),
             (Ty::String | Ty::Str, "chars") => Some(Ty::Char),
-            (Ty::String | Ty::Str, "lines") => Some(Ty::Str),
+            (Ty::String | Ty::Str, "lines" | "splitWhitespace") => Some(Ty::Str),
             _ => None,
         }
     }
