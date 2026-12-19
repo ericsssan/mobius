@@ -831,3 +831,50 @@ fn std_method_result_types_local() {
     let main = "fn f() {\n    let s = todo()\n    let n = s.len\n}\n";
     assert_eq!(with_priv(main), ["E1505"]);
 }
+
+// ---- std-named methods never type a receiver as std by name alone ----
+
+#[test]
+fn clone_keeps_the_struct_type() {
+    let main = "import app.m\nfn f(p: &m.P) i64 {\n    let c = p.clone()\n    c.y\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nfn f() {\n    for p in todo() {\n        let c = p.clone()\n        let v = c.y\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nfn f(p: &m.P) i64 {\n    let c = p.clone()\n    c.x\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn package_method_named_like_std_is_not_std() {
+    // `Doc.lines()` returns `m.P`s; on an unknown receiver the loop binding
+    // must not be typed as a std string.
+    let doc = "import app.m\npub struct Doc { a: i64 }\nimpl Doc {\n    pub fn lines(self: &Doc) List<m.P> = todo()\n    pub fn iter(self: &Doc) List<m.P> = todo()\n    pub fn split(self: &Doc) List<m.P> = todo()\n    pub fn len(self: &Doc) m.P = todo()\n}\n";
+    for m in ["lines", "iter", "split"] {
+        let main = format!(
+            "fn f() {{\n    for d in todo() {{\n        for p in d.{m}() {{\n            let v = p.y\n        }}\n    }}\n}}\n"
+        );
+        let r = all(&[
+            ("app", "main", &main),
+            ("app", "m", PM),
+            ("app", "doc", doc),
+        ]);
+        assert_eq!(r, ["E1505"], "{m}");
+    }
+    let main =
+        "fn f() {\n    for d in todo() {\n        let p = d.len()\n        let v = p.y\n    }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "m", PM), ("app", "doc", doc)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn package_enum_method_is_not_std() {
+    let e = "import app.m\npub enum E { A }\nimpl E {\n    pub fn lines(self: &E) List<m.P> = todo()\n}\n";
+    let main =
+        "import app.e\nfn f(x: e.E) {\n    for p in x.lines() {\n        let v = p.y\n    }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "m", PM), ("app", "e", e)]),
+        ["E1505"]
+    );
+}

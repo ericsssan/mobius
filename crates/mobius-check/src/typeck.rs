@@ -4194,7 +4194,8 @@ impl Checker<'_> {
     fn hint_of_ty(&self, t: Ty) -> Hint {
         match t {
             Ty::Struct(id) => Hint::Struct(id),
-            Ty::Unknown | Ty::Never => Hint::None,
+            // A package enum may have methods of any name: not std.
+            Ty::Unknown | Ty::Never | Ty::Enum(_) => Hint::None,
             _ => Hint::Std,
         }
     }
@@ -4309,7 +4310,7 @@ impl Checker<'_> {
             Some(Owner::Named(n)) => self
                 .struct_ids
                 .get(n)
-                .map_or(Hint::Std, |&id| Hint::Struct(id)),
+                .map_or(Hint::None, |&id| Hint::Struct(id)),
             Some(Owner::Std) => Hint::Std,
             None => Hint::None,
         }
