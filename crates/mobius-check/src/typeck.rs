@@ -1944,9 +1944,14 @@ impl Checker<'_> {
                         }
                     };
                 }
-                prim(text)
-                    .or_else(|| self.struct_ids.get(text).map(|&i| Ty::Struct(i)))
+                // Resolve declarations before the prelude: a module's
+                // `struct String` is distinct from std String. `canon`
+                // keeps that choice in the declaring module's scope.
+                self.struct_ids
+                    .get(text)
+                    .map(|&i| Ty::Struct(i))
                     .or_else(|| self.enum_ids.get(text).map(|&i| Ty::Enum(i)))
+                    .or_else(|| prim(text))
                     .or_else(|| self.std_cap_type(n, text))
                     .unwrap_or(Ty::Unknown)
             }

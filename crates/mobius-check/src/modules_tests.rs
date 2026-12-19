@@ -1025,3 +1025,29 @@ fn std_name_declared_in_another_module_keeps_std_here() {
         );
     }
 }
+
+#[test]
+fn declared_string_cannot_be_assigned_to_std_string_in_another_module() {
+    // #55: accepting this annotation would let the move checker treat s as
+    // std String and miss the consuming get followed by use(s) (#53).
+    let a = "pub struct String {\n    pub n: i64\n}\nimpl String {\n    pub fn get(self) i64 = self.n\n}\npub fn make() String = String { n: 1 }\n";
+    let b = "import app.a\nfn use(s: String) {}\nfn f() {\n    let s: String = a.make()\n    let x = s.get()\n    use(s)\n}\n";
+    assert_eq!(
+        codes(&[("app", "a", a), ("app", "b", b)]),
+        [vec![], vec!["E0401"]]
+    );
+
+    // With the correct module-qualified annotation the assignment is valid,
+    // and the consuming user method must still cause E0701.
+    let b = b.replace("s: String", "s: a.String");
+    assert_eq!(
+        codes(&[("app", "a", a), ("app", "b", &b)]),
+        [vec![], vec!["E0701"]]
+    );
+    // Inference must preserve the same user type and move semantics.
+    let b = b.replace("let s: a.String", "let s");
+    assert_eq!(
+        codes(&[("app", "a", a), ("app", "b", &b)]),
+        [vec![], vec!["E0701"]]
+    );
+}

@@ -41,6 +41,28 @@ fn log(s: &str) {
 }
 
 #[test]
+fn declared_string_shadows_std_string() {
+    let src = "struct String {\n    n: i64\n}\nimpl String {\n    fn get(self) i64 = self.n\n}\nfn make() String = String { n: 1 }\nfn f() i64 {\n    let s: String = make()\n    s.get()\n}\n";
+    assert_eq!(codes(src), Vec::<&str>::new());
+    assert_eq!(
+        codes(&format!("{src}fn bad() String = \"std ${{1}}\"\n")),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn declared_string_enum_shadows_std_string() {
+    assert_eq!(
+        codes("enum String { Value }\nfn f(s: String) String = s\n"),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        codes("enum String { Value }\nfn f() String = \"std ${1}\"\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
 fn e0301_assign_to_let_fix_var() {
     let src = "fn f() {\n    let x = 1\n    x = 2\n}\n";
     assert_eq!(codes(src), ["E0301"]);
