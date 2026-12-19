@@ -392,7 +392,7 @@ On the same receivers, `filterMap(f)` produces an iterator of `U` when the singl
 
 On a resolved prelude `Option<T>`, `orElse(f)` retains `Option<T>` when the single positional callback takes no arguments and returns `Option<T>` or diverges. An inline callback gets `Option<T>` as its expected result, so `o.orElse(() => None)` takes its payload type from `o`. The result keeps the receiver's and callback's loans.
 
-The zero-argument `isSome()` and `isNone()` predicates on a resolved prelude `Option<T>` produce an owned `bool`. User-defined predicates and calls with unresolved receiver types or unsupported argument forms keep the existing checks.
+The zero-argument `isSome()` and `isNone()` predicates on a resolved prelude `Option<T>` produce an owned `bool`. This includes immutable single-name shared parameters such as `o: &Option<T>`, with or without parentheses around the receiver. User-defined predicates and calls with unresolved receiver types or unsupported argument forms keep the existing checks. The predicates are outside native lowering (§19); `match` and `if let` support native `Option<T>` handling.
 
 Zero-argument `isEmpty()` on a resolved standard list, map, `String`, or `&str` produces an owned `bool`. Collection inference also applies through shared collection aliases and to iterators the checker represents as lists, including the results of `iter()` and `intoIter()` and their inferred aliases. Unresolved receivers and unsupported argument forms keep the existing checks. The result carries no receiver loan. Native lowering currently supports string `isEmpty()` only (§19).
 
