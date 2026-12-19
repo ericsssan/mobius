@@ -485,7 +485,7 @@ rather than compile it wrongly. Rewrite that part with supported constructs, or 
         code: "E1806",
         title: "package has no `main` to build",
         explain: "`mobius build` and `mobius run` compile an executable, which starts at `main`: \
-`fn main()` or `fn main(caps: Caps)`, in `src/main.mob` (spec §10, §19). A package without one can \
+`pub fn main()` or `pub fn main(caps: Caps)` (`pub` is optional), in `src/main.mob` (spec §10, §19). A package without one can \
 still be checked with `mobius check`.",
     },
     CodeInfo {

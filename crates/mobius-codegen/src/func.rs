@@ -670,24 +670,6 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 Vec::new()
             }
             Intrinsic::StrLen => vec![vals[1]],
-            Intrinsic::FsRead => {
-                let r = self.c.helper("fs_read", &[vals[0], vals[1]]);
-                let mut out = r;
-                let n = self.c.cg.err_slots;
-                out.extend(self.c.zeros(&vec![types::I64; n]));
-                out
-            }
-            Intrinsic::FsWrite | Intrinsic::FsRemove => {
-                let name = if i == Intrinsic::FsWrite {
-                    "fs_write"
-                } else {
-                    "fs_remove"
-                };
-                let mut out = self.c.helper(name, &vals);
-                let n = self.c.cg.err_slots;
-                out.extend(self.c.zeros(&vec![types::I64; n]));
-                out
-            }
             Intrinsic::EnvGet => {
                 let r = self.c.helper("env_get", &[vals[0], vals[1]]);
                 // Option<String>: Some is case 0, None case 1.

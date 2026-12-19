@@ -1193,25 +1193,16 @@ impl Lower {
                 ));
             }
             Ty::Cap => {
-                let fs_err = Some(vec![0]);
                 let (i, tys, ret): (Intrinsic, Vec<Ty>, Ty) = match m {
                     "stdout" => (Intrinsic::Stdout, vec![], Ty::Writer),
                     "stderr" => (Intrinsic::Stderr, vec![], Ty::Writer),
-                    "readToString" => (
-                        Intrinsic::FsRead,
-                        vec![Ty::Str],
-                        Ty::Union(Box::new(Ty::Str), fs_err),
-                    ),
-                    "writeString" => (
-                        Intrinsic::FsWrite,
-                        vec![Ty::Str, Ty::Str],
-                        Ty::Union(Box::new(Ty::Void), fs_err),
-                    ),
-                    "remove" => (
-                        Intrinsic::FsRemove,
-                        vec![Ty::Str],
-                        Ty::Union(Box::new(Ty::Void), fs_err),
-                    ),
+                    "readToString" | "writeString" | "remove" => {
+                        self.unsupported(
+                            n,
+                            &format!("`fs.{m}` (until the Fs root is enforced in M2, spec §19)"),
+                        );
+                        return Err(());
+                    }
                     "get" => {
                         let o = self.option(Ty::Str);
                         (Intrinsic::EnvGet, vec![Ty::Str], Ty::Enum(o))

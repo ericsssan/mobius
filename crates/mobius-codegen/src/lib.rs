@@ -14,7 +14,7 @@
 //!
 //! The generated code calls only the platform C library (`write`,
 //! `malloc`, `open`, ...), which every program links anyway; the small
-//! run-time helpers it needs (panics, string building, file reading) are
+//! run-time helpers it needs (panics, string building) are
 //! generated here as Cranelift functions, so building a program never
 //! compiles C.
 
@@ -40,11 +40,6 @@ const PTR: Type = types::I64;
 /// parameter and result types.
 const LIBC: &[(&str, &[Type], &[Type])] = &[
     ("write", &[types::I32, PTR, types::I64], &[types::I64]),
-    ("read", &[types::I32, PTR, types::I64], &[types::I64]),
-    ("open", &[PTR, types::I32], &[types::I32]),
-    ("creat", &[PTR, types::I32], &[types::I32]),
-    ("close", &[types::I32], &[types::I32]),
-    ("unlink", &[PTR], &[types::I32]),
     ("malloc", &[types::I64], &[PTR]),
     ("realloc", &[PTR, types::I64], &[PTR]),
     ("memcpy", &[PTR, PTR, types::I64], &[PTR]),
@@ -52,13 +47,7 @@ const LIBC: &[(&str, &[Type], &[Type])] = &[
     ("getenv", &[PTR], &[PTR]),
     ("strlen", &[PTR], &[types::I64]),
     ("exit", &[types::I32], &[]),
-    (ERRNO, &[], &[PTR]),
 ];
-
-#[cfg(target_os = "macos")]
-const ERRNO: &str = "__error";
-#[cfg(not(target_os = "macos"))]
-const ERRNO: &str = "__errno_location";
 
 /// Compile a program to an object file at `out`.
 pub fn compile(prog: &Program, out: &Path) -> Result<(), String> {
@@ -90,22 +79,53 @@ pub fn compile(prog: &Program, out: &Path) -> Result<(), String> {
     cg.entry()?;
     let product = cg.module.finish();
     let bytes = product.emit().map_err(|e| format!("object file: {e}"))?;
-    std::fs::write(out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))
+    use std::io::Write;
+    // `create_new` never follows or reuses an existing file or symlink.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| format!("cannot write {}: {e}", out.display()))
+}
+
+/// The linker driver: `$MOBIUS_LINKER`, then `$CC`, then `cc`.
+pub fn linker() -> std::ffi::OsString {
+    ["MOBIUS_LINKER", "CC"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| "cc".into())
 }
 
 /// Link an object file into an executable with the platform linker,
-/// reached through the system `cc` driver (spec §10: linking needs a
-/// system linker; no C source is compiled).
+/// reached through a C compiler driver used only to link: no C source is
+/// compiled (spec §19).
 pub fn link(obj: &Path, exe: &Path) -> Result<(), String> {
-    let out = std::process::Command::new("cc")
+    let driver = linker();
+    let out = match std::process::Command::new(&driver)
         .arg("-o")
         .arg(exe)
         .arg(obj)
         .output()
-        .map_err(|e| format!("cannot run the system linker (`cc`): {e}"))?;
+    {
+        Ok(o) => o,
+        Err(e) => {
+            let hint = if cfg!(target_os = "macos") {
+                "install the Xcode command line tools: `xcode-select --install`"
+            } else {
+                "install a linker driver: `build-essential`, `gcc` or `clang`"
+            };
+            return Err(format!(
+                "cannot run the linker driver `{}`: {e}\n{hint}; it is used only to link, no C is compiled \
+(set MOBIUS_LINKER or CC to use another driver)",
+                driver.to_string_lossy()
+            ));
+        }
+    };
     if !out.status.success() {
         return Err(format!(
-            "the system linker failed:\n{}",
+            "the linker failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }

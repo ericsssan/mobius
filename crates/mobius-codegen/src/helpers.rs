@@ -346,11 +346,6 @@ impl Codegen<'_> {
         let i64t = types::I64;
         let i32t = types::I32;
         let i8t = types::I8;
-        let fs_ids: Vec<i64> = self.prog.error_sets[0]
-            .cases
-            .iter()
-            .map(|g| i64::from(*g))
-            .collect();
 
         // write_all(fd, ptr, len): write everything, giving up on an error.
         self.helper_fn("write_all", &[i32t, PTR, i64t], &[], |c, p| {
@@ -523,131 +518,6 @@ impl Codegen<'_> {
             Ok(())
         })?;
 
-        // errno_err() -> the FsError case for errno.
-        let ids = fs_ids.clone();
-        self.helper_fn("errno_err", &[], &[i64t], move |c, _| {
-            let loc = c.libc(ERRNO_NAME, &[])[0];
-            let e = c.b.ins().load(i32t, MemFlags::trusted(), loc, 0);
-            let not_found = c.iconst(i64t, ids[0]);
-            let denied = c.iconst(i64t, ids[1]);
-            let other = c.iconst(i64t, ids[2]);
-            let is_nf = c.b.ins().icmp_imm(IntCC::Equal, e, 2);
-            let is_perm = c.b.ins().icmp_imm(IntCC::Equal, e, 1);
-            let is_acc = c.b.ins().icmp_imm(IntCC::Equal, e, 13);
-            let is_pd = c.b.ins().bor(is_perm, is_acc);
-            let r = c.b.ins().select(is_pd, denied, other);
-            let r = c.b.ins().select(is_nf, not_found, r);
-            c.b.ins().return_(&[r]);
-            Ok(())
-        })?;
-
-        // fs_read(path, len) -> (tag, ptr, len)
-        self.helper_fn("fs_read", &[PTR, i64t], &[i64t, PTR, i64t], |c, p| {
-            let path = c.helper("cstr", &[p[0], p[1]])[0];
-            let rd = c.iconst(i32t, 0);
-            let fd = c.libc("open", &[path, rd])[0];
-            let bad = c.b.ins().icmp_imm(IntCC::SignedLessThan, fd, 0);
-            c.when(bad, |c| {
-                let e = c.helper("errno_err", &[])[0];
-                let z = c.iconst(i64t, 0);
-                c.b.ins().return_(&[e, z, z]);
-                c.dead();
-                Ok(())
-            })?;
-            let buf = c.new_buf();
-            let chunk = c.b.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                4096,
-                3,
-            ));
-            let head = c.b.create_block();
-            let done = c.b.create_block();
-            c.b.ins().jump(head, &[]);
-            c.b.switch_to_block(head);
-            let at = c.b.ins().stack_addr(PTR, chunk, 0);
-            let cap = c.iconst(i64t, 4096);
-            let n = c.libc("read", &[fd, at, cap])[0];
-            let failed = c.b.ins().icmp_imm(IntCC::SignedLessThan, n, 0);
-            c.when(failed, |c| {
-                let e = c.helper("errno_err", &[])[0];
-                c.libc("close", &[fd]);
-                let z = c.iconst(i64t, 0);
-                c.b.ins().return_(&[e, z, z]);
-                c.dead();
-                Ok(())
-            })?;
-            let eof = c.b.ins().icmp_imm(IntCC::Equal, n, 0);
-            let more = c.b.create_block();
-            c.b.ins().brif(eof, done, &[], more, &[]);
-            c.b.switch_to_block(more);
-            c.helper("buf_push", &[buf, at, n]);
-            c.b.ins().jump(head, &[]);
-            c.b.switch_to_block(done);
-            c.libc("close", &[fd]);
-            let [sp, sl] = c.buf_str(buf);
-            let ok = c.iconst(i64t, 0);
-            c.b.ins().return_(&[ok, sp, sl]);
-            Ok(())
-        })?;
-
-        // fs_write(path, len, text, len) -> tag
-        self.helper_fn("fs_write", &[PTR, i64t, PTR, i64t], &[i64t], |c, p| {
-            let path = c.helper("cstr", &[p[0], p[1]])[0];
-            let mode = c.iconst(i32t, 0o644);
-            let fd = c.libc("creat", &[path, mode])[0];
-            let bad = c.b.ins().icmp_imm(IntCC::SignedLessThan, fd, 0);
-            c.when(bad, |c| {
-                let e = c.helper("errno_err", &[])[0];
-                c.b.ins().return_(&[e]);
-                c.dead();
-                Ok(())
-            })?;
-            let head = c.b.create_block();
-            let body = c.b.create_block();
-            let done = c.b.create_block();
-            c.b.append_block_param(head, PTR);
-            c.b.append_block_param(head, i64t);
-            c.b.ins().jump(head, &args(&[p[2], p[3]]));
-            c.b.switch_to_block(head);
-            let hp = c.b.block_params(head).to_vec();
-            let more = c.b.ins().icmp_imm(IntCC::SignedGreaterThan, hp[1], 0);
-            c.b.ins().brif(more, body, &[], done, &[]);
-            c.b.switch_to_block(body);
-            let n = c.libc("write", &[fd, hp[0], hp[1]])[0];
-            let failed = c.b.ins().icmp_imm(IntCC::SignedLessThan, n, 0);
-            c.when(failed, |c| {
-                let e = c.helper("errno_err", &[])[0];
-                c.libc("close", &[fd]);
-                c.b.ins().return_(&[e]);
-                c.dead();
-                Ok(())
-            })?;
-            let np = c.b.ins().iadd(hp[0], n);
-            let nl = c.b.ins().isub(hp[1], n);
-            c.b.ins().jump(head, &args(&[np, nl]));
-            c.b.switch_to_block(done);
-            c.libc("close", &[fd]);
-            let ok = c.iconst(i64t, 0);
-            c.b.ins().return_(&[ok]);
-            Ok(())
-        })?;
-
-        // fs_remove(path, len) -> tag
-        self.helper_fn("fs_remove", &[PTR, i64t], &[i64t], |c, p| {
-            let path = c.helper("cstr", &[p[0], p[1]])[0];
-            let r = c.libc("unlink", &[path])[0];
-            let bad = c.b.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
-            c.when(bad, |c| {
-                let e = c.helper("errno_err", &[])[0];
-                c.b.ins().return_(&[e]);
-                c.dead();
-                Ok(())
-            })?;
-            let ok = c.iconst(i64t, 0);
-            c.b.ins().return_(&[ok]);
-            Ok(())
-        })?;
-
         // env_get(name, len) -> (found, ptr, len)
         self.helper_fn("env_get", &[PTR, i64t], &[i8t, PTR, i64t], |c, p| {
             let name = c.helper("cstr", &[p[0], p[1]])[0];
@@ -706,5 +576,3 @@ impl Codegen<'_> {
         })
     }
 }
-
-const ERRNO_NAME: &str = crate::ERRNO;

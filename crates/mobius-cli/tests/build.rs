@@ -352,43 +352,24 @@ pub fn main() {
 }
 
 #[test]
-fn capabilities_stdio_fs_env() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("build/caps-data");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("note.txt");
-    let src = format!(
-        r#"
-import std.fs
-
-fn load(files: Fs, path: &str) fs.FsError!String {{
-    let text = try files.readToString(path)
-    "read: ${{text}}"
-}}
-
-pub fn main(caps: Caps) !void {{
+fn capabilities_stdio_and_env() {
+    let src = r#"
+pub fn main(caps: Caps) {
     let out = caps.stdio.stdout()
     out.write("no newline, ")
     out.print("then one")
     caps.stdio.stderr().print("to stderr")
-    try caps.fs.writeString("{file}", "hello file")
-    print(try load(caps.fs, "{file}"))
-    let missing = load(caps.fs, "{file}.missing") catch e => "missing: ${{e:?}}".toString()
-    print(missing)
-    try caps.fs.remove("{file}")
-    match caps.env.get("MOBIUS_E2E_VAR") {{
-        Some(v) => print("env ${{v}}"),
+    match caps.env.get("MOBIUS_E2E_VAR") {
+        Some(v) => print("env ${v}"),
         None => print("no env"),
-    }}
-    match caps.env.get("MOBIUS_E2E_UNSET") {{
-        Some(v) => print("env ${{v}}"),
+    }
+    match caps.env.get("MOBIUS_E2E_UNSET") {
+        Some(v) => print("env ${v}"),
         None => print("no env"),
-    }}
-}}
-"#,
-        file = file.display()
-    );
-    let pkg = package("caps", &[("main.mob", &src)]);
+    }
+}
+"#;
+    let pkg = package("caps", &[("main.mob", src)]);
     let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
         .current_dir(&pkg)
         .args(["run"])
@@ -400,10 +381,65 @@ pub fn main(caps: Caps) !void {{
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "no newline, then one\nread: hello file\nmissing: NotFound\nenv set\nno env\n"
+        "no newline, then one\nenv set\nno env\n"
     );
     assert_eq!(stderr, "to stderr\n");
-    assert!(!file.exists());
+}
+
+/// The root of `caps.fs` is not enforced by M1 builds, so its path methods
+/// are refused rather than given the whole file system.
+#[test]
+fn fs_path_methods_are_refused_until_the_root_is_enforced() {
+    for call in [
+        "try caps.fs.readToString(\"/etc/passwd\")",
+        "try caps.fs.writeString(\"../x\", \"y\")",
+        "try caps.fs.remove(\"x\")",
+    ] {
+        let src = format!("pub fn main(caps: Caps) !void {{\n    let _ = {call}\n}}\n");
+        let r = run("fs-refused", &src);
+        assert_eq!(r.code, Some(1), "{call}: {}", r.stderr);
+        assert!(r.stderr.contains("[E1805]"), "{call}: {}", r.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn planted_symlinks_in_target_are_refused() {
+    let outside = Path::new(env!("CARGO_TARGET_TMPDIR")).join("build/symlink-victim");
+    std::fs::write(&outside, "keep").unwrap();
+    for planted in ["target", "target/sym", "target/sym.o"] {
+        let dir = package("sym", &[("main.mob", "pub fn main() {}\n")]);
+        if planted != "target" {
+            std::fs::create_dir_all(dir.join("target")).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, dir.join(planted)).unwrap();
+        let out = mobius(&dir, &["build"]);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{planted}: {stderr}");
+        assert!(stderr.contains("symbolic link"), "{planted}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn a_failed_link_removes_the_old_executable_and_hints() {
+    let dir = package("relink", &[("main.mob", "pub fn main() {}\n")]);
+    assert_eq!(mobius(&dir, &["build"]).status.code(), Some(0));
+    assert!(dir.join("target/relink").exists());
+    let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
+        .current_dir(&dir)
+        .args(["build"])
+        .env("MOBIUS_LINKER", "/nonexistent/mobius-linker")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("/nonexistent/mobius-linker"), "{stderr}");
+    assert!(stderr.contains("only to link"), "{stderr}");
+    assert!(stderr.contains("removed the previous"), "{stderr}");
+    assert!(!dir.join("target/relink").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.join("target")).unwrap().collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]

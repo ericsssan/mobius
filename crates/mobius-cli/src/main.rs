@@ -358,6 +358,18 @@ fn build_package(b: &BuildArgs) -> Result<std::path::PathBuf, ExitCode> {
         return Err(ExitCode::from(2));
     }
     let target = dir.join("target");
+    let obj = target.join(format!("{name}.o"));
+    let exe = target.join(&name);
+    // A planted symlink would make the build write somewhere else.
+    for p in [&target, &exe, &obj] {
+        if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            eprintln!(
+                "mobius: refusing to build: {} is a symbolic link",
+                shown(&p.display().to_string())
+            );
+            return Err(ExitCode::from(1));
+        }
+    }
     if let Err(e) = std::fs::create_dir_all(&target) {
         eprintln!(
             "mobius: cannot create {}: {}",
@@ -366,13 +378,31 @@ fn build_package(b: &BuildArgs) -> Result<std::path::PathBuf, ExitCode> {
         );
         return Err(ExitCode::from(1));
     }
-    let obj = target.join(format!("{name}.o"));
-    let exe = target.join(&name);
-    let built =
-        mobius_codegen::compile(&prog, &obj).and_then(|()| mobius_codegen::link(&obj, &exe));
-    let _ = std::fs::remove_file(&obj);
+    // Build under unique names and rename into place, so a failed build
+    // never leaves a half-written file under the real name.
+    let tag = format!(".{name}.{}.tmp", std::process::id());
+    let tmp_obj = target.join(format!("{tag}.o"));
+    let tmp_exe = target.join(&tag);
+    let _ = std::fs::remove_file(&tmp_obj);
+    let _ = std::fs::remove_file(&tmp_exe);
+    let built = mobius_codegen::compile(&prog, &tmp_obj)
+        .and_then(|()| mobius_codegen::link(&tmp_obj, &tmp_exe))
+        .and_then(|()| {
+            std::fs::rename(&tmp_exe, &exe)
+                .map_err(|e| format!("cannot move the executable into {}: {e}", exe.display()))
+        });
+    let _ = std::fs::remove_file(&tmp_obj);
     if let Err(e) = built {
+        let _ = std::fs::remove_file(&tmp_exe);
+        // An older executable must not look like the result of this build.
+        let removed = std::fs::remove_file(&exe).is_ok();
         eprintln!("mobius: build failed: {}", shown(&e));
+        if removed {
+            eprintln!(
+                "mobius: removed the previous {}",
+                shown(&exe.display().to_string())
+            );
+        }
         return Err(ExitCode::from(1));
     }
     Ok(exe)

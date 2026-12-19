@@ -191,12 +191,6 @@ pub enum Intrinsic {
     WriterPrint,
     /// `s.len()` on a string: its byte length as `i64`.
     StrLen,
-    /// `fs.readToString(path)`: `FsError!String`.
-    FsRead,
-    /// `fs.writeString(path, text)`: `FsError!void`.
-    FsWrite,
-    /// `fs.remove(path)`: `FsError!void`.
-    FsRemove,
     /// `env.get(name)`: `Option<String>`.
     EnvGet,
 }

@@ -496,7 +496,7 @@ impl Lower {
         if found.is_none() {
             let m = entry.unwrap_or(0);
             let d = Diagnostic::error("E1806", "the package has no `main` function to build", 0..0)
-                .with_note("`mobius build` and `mobius run` need `fn main()` or `fn main(caps: Caps)` in `src/main.mob` (spec §10, §19)");
+                .with_note("`mobius build` and `mobius run` need `pub fn main()` or `pub fn main(caps: Caps)` in `src/main.mob` (spec §10, §19)");
             self.diags.push((m, d));
         }
         found
