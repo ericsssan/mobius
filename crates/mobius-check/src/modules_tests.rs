@@ -1215,13 +1215,59 @@ fn option_predicates_distinguish_or_else_callback_shapes() {
 }
 
 #[test]
-fn fold_and_reduce_lambdas_are_typed() {
+fn fold_lambdas_are_typed() {
     let main =
         "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";
     assert_eq!(with_o(main), ["E1505"]);
     let main =
         "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.id)\n";
     assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn reduce_callback_checks_the_resolved_element_type() {
+    for (callback, expected) in [
+        ("(a, b) => a + b", NONE.as_slice()),
+        ("(a, b) => true", &["E0401"][..]),
+        ("(a: bool, b) => b", &["E0401"][..]),
+        ("(a, b: bool) => a", &["E0401"][..]),
+        ("(a, b) => todo()", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "fn f(xs: &List<i64>) {{\n let alias = xs\n let r = alias.iter().reduce({callback})\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
+fn reduce_callback_uses_receiver_visibility_and_retains_fallback() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for collection in ["List", "Set"] {
+        for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+            let main = format!(
+                "import app.m\nfn f(xs: {collection}<m.{ty}>) {{\n let r = xs.reduce((a, b) => if a.n == 0 {{ a }} else {{ b }})\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+    for (receiver, args) in [
+        ("List<i64>", "callback: (a, b) => true"),
+        ("List<i64>", "(a, b) => true, ...[]"),
+        ("List<i64>", "(a, b) => true, 0"),
+        ("List<i64>", "a => true"),
+        ("Set<i64>", "(a, b) => true"),
+        ("UserList", "(a, b) => true"),
+    ] {
+        let main = format!(
+            "struct UserList {{ n: i64 }}\nimpl UserList {{ fn reduce(self: &UserList, f: fn(i64, i64) bool) bool = f(self.n, self.n) }}\nfn f(xs: {receiver}) {{\n let r = xs.reduce({args})\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
 }
 
 #[test]
