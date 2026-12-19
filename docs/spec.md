@@ -629,6 +629,7 @@ A fallback without a binding on an `E!void` operand cannot use the error, so it 
 Known gaps in the M1 checker:
 - Inferred `!T` sets are not computed from the body. Their membership is not checked, so `try` on a `!T` value in a function with a named set is rejected (E0803, with a note saying the set is not known), and a `match` on a `!T` value needs `error e` or `_`.
 - A call through a fn-typed struct field (`s.f(x)`) is typed like any function value: its arguments and result are checked. An `Option<fn(A) R>` field is not callable directly; unwrap it first (`if let Some(f) = s.f { f(x) }`).
+- A call through a field of a generic struct, or a field whose type names a type parameter, is not checked yet.
 - `try` through a method in a postfix chain (`try load(p).filter(f)`) is not checked while methods are untyped.
 - A lambda passed directly to an untyped method (`xs.iter().filter(x => ...)`) has parameters and a result of unknown type, so `try` in its body is not checked against its return type. The exception closes when methods are typed (§3).
 

@@ -572,6 +572,10 @@ struct Checker {
     union_exprs: std::collections::HashSet<Span>,
     fn_tys: Vec<FnTy>,
     fn_ty_ids: HashMap<FnTy, u32>,
+    /// `(struct, method)` for every method in an `impl` of a struct.
+    methods: std::collections::HashSet<(String, String)>,
+    /// Field/method clashes already reported.
+    clashes: std::collections::HashSet<(String, String)>,
     /// Element types of `Ty::List`.
     lists: Vec<Ty>,
     /// Nesting of lambda bodies being checked, so messages about `try`,
@@ -610,6 +614,8 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         fn_tys: Vec::new(),
         fn_ty_ids: HashMap::new(),
         lists: Vec::new(),
+        methods: std::collections::HashSet::new(),
+        clashes: std::collections::HashSet::new(),
         lambdas: 0,
         infer_ret: false,
     };
@@ -701,6 +707,9 @@ impl Checker {
             )
             .collect();
         for item in items {
+            if item.kind() == K::IMPL_DECL {
+                self.method_field_clash(root, &item);
+            }
             let Some(name) = first_token(&item, K::IDENT) else {
                 continue;
             };
@@ -1640,33 +1649,60 @@ impl Checker {
     }
 
     /// E0302 for a method named like a field of its struct: `s.f(x)`
-    /// would mean either one (§4.5).
-    fn method_field_clash(&mut self, item: &SyntaxNode) {
-        let Some(id) = child(item, K::PATH_TYPE)
-            .and_then(|t| self.struct_ids.get(t.text().to_string().trim()).copied())
-        else {
+    /// would mean either one (§4.5). The struct is the type after `for` in
+    /// a trait impl, found by its path name so generic structs count too.
+    /// Each clashing name is reported once, however many impls repeat it.
+    fn method_field_clash(&mut self, root: &SyntaxNode, item: &SyntaxNode) {
+        let Some(target) = item.children().filter(|c| c.kind() == K::PATH_TYPE).last() else {
             return;
         };
+        let Some(sname) = child(&target, K::PATH).and_then(|p| first_token(&p, K::IDENT)) else {
+            return;
+        };
+        let sname = sname.text().to_string();
+        let Some(decl) = root.children().find(|d| {
+            d.kind() == K::STRUCT_DECL
+                && first_token(d, K::IDENT).is_some_and(|t| t.text() == sname)
+        }) else {
+            return;
+        };
+        let fields: Vec<(String, Span)> = child(&decl, K::FIELD_LIST)
+            .into_iter()
+            .flat_map(|l| {
+                l.children()
+                    .filter(|c| c.kind() == K::FIELD)
+                    .collect::<Vec<_>>()
+            })
+            .filter_map(|f| first_token(&f, K::IDENT).map(|t| (t.text().to_string(), tspan(&t))))
+            .collect();
         for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
             for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
                 let Some(name) = first_token(&f, K::IDENT) else {
                     continue;
                 };
-                let def = &self.structs[id as usize];
-                if let Some(field) = def.fields.iter().find(|x| x.name == name.text()) {
-                    let d = Diagnostic::error(
+                self.methods
+                    .insert((sname.clone(), name.text().to_string()));
+                let Some((_, at)) = fields.iter().find(|(n, _)| n == name.text()) else {
+                    continue;
+                };
+                if !self
+                    .clashes
+                    .insert((sname.clone(), name.text().to_string()))
+                {
+                    continue;
+                }
+                self.diags.push(
+                    Diagnostic::error(
                         "E0302",
                         format!(
-                            "method `{}` has the same name as a field of `{}`",
-                            name.text(),
-                            def.name
+                            "method `{}` has the same name as a field of `{sname}`",
+                            name.text()
                         ),
                         tspan(&name),
                     )
-                    .with_label(field.span.clone(), "field declared here")
-                    .with_note("a field and a method of one type share a namespace, since `s.f(x)` could call either (spec §4.5)");
-                    self.diags.push(d);
-                }
+                    .with_label(at.clone(), "field declared here")
+                    .with_note("a field and a method of one type share a namespace, since `s.f(x)` could call either (spec §4.5)"),
+                );
             }
         }
     }
@@ -1675,9 +1711,6 @@ impl Checker {
         match item.kind() {
             K::FN_DECL => self.function(item),
             K::IMPL_DECL | K::TRAIT_DECL => {
-                if item.kind() == K::IMPL_DECL {
-                    self.method_field_clash(item);
-                }
                 for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
                     for f in list.children() {
                         self.item(&f);
@@ -3263,6 +3296,14 @@ impl Checker {
                 return Ty::Unknown;
             };
             let ty = f.ty;
+            // A method of the same name is E0302 on the impl; do not also
+            // call the field.
+            if self
+                .methods
+                .contains(&(def.name.clone(), tok.text().to_string()))
+            {
+                return Ty::Unknown;
+            }
             if matches!(ty, Ty::Func(_) | Ty::Unknown | Ty::List(_)) {
                 return ty;
             }
