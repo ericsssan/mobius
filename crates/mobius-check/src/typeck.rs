@@ -627,6 +627,8 @@ const MAX_INSTANCES: usize = 10_000;
 
 struct FnSig {
     params: Vec<Ty>,
+    /// Pointees of written shared parameters in monomorphic direct signatures.
+    shared_params: Vec<Ty>,
     /// Parameter names, for named arguments (§3).
     names: Vec<Option<String>>,
     /// Whether each parameter has a default value.
@@ -2702,6 +2704,8 @@ impl Checker<'_> {
 
     fn signature(&mut self, f: &SyntaxNode) -> FnSig {
         let mut params = Vec::new();
+        let mut shared_params = Vec::new();
+        let monomorphic = own_generics(f).is_empty();
         let mut names = Vec::new();
         let mut defaults = Vec::new();
         let mut required = 0;
@@ -2725,14 +2729,16 @@ impl Checker<'_> {
                         _ => None,
                     }
                 });
-                match p.kind() {
-                    K::PARAM => params.push(
-                        p.children()
-                            .find(|c| is_type(c.kind()))
-                            .map_or(Ty::Unknown, |t| self.lower(&t)),
-                    ),
-                    _ => params.push(Ty::Unknown),
-                }
+                let written = (p.kind() == K::PARAM)
+                    .then(|| p.children().find(|c| is_type(c.kind())))
+                    .flatten();
+                let ty = written.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
+                params.push(ty);
+                shared_params.push(if monomorphic && ty == Ty::Unknown {
+                    self.deref_of(written.as_ref())
+                } else {
+                    Ty::Unknown
+                });
             }
         }
         let ret = match child(f, K::RET_TYPE) {
@@ -2747,6 +2753,7 @@ impl Checker<'_> {
         };
         FnSig {
             params,
+            shared_params,
             names,
             defaults,
             required,
@@ -5236,6 +5243,35 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .find(|c| is_type(c.kind()))
                 .map_or(Ty::Unknown, |i| self.lower(&i)),
             _ => Ty::Unknown,
+        }
+    }
+
+    fn check_shared_argument(&mut self, expected: Ty, argument: &SyntaxNode) {
+        if expected == Ty::Unknown {
+            return;
+        }
+        let found = self.shared_pointee(argument);
+        if !self.shared_argument_pointees_fit(expected, found) {
+            self.diags.push(Diagnostic::error(
+                "E0401",
+                format!(
+                    "mismatched types: expected &{}, found &{}",
+                    self.tn(expected),
+                    self.tn(found)
+                ),
+                span(argument),
+            ));
+        }
+    }
+
+    fn shared_argument_pointees_fit(&self, expected: Ty, found: Ty) -> bool {
+        match (expected, found) {
+            (Ty::Unknown | Ty::Param(_), _) | (_, Ty::Unknown | Ty::Param(_)) => true,
+            (Ty::List(a), Ty::List(b)) => {
+                self.shared_argument_pointees_fit(self.lists[a as usize], self.lists[b as usize])
+            }
+            // A reference keeps the type of the value it refers to.
+            _ => self.fits(expected, found) && self.fits(found, expected),
         }
     }
 
@@ -7967,6 +8003,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .filter(|_| !local_shadows)
             .and_then(|n| self.fns.get(n));
         let direct_call = named_sig.is_some();
+        let shared_params = named_sig
+            .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
+            .map(|s| s.shared_params.clone());
         let std_iter =
             named_sig.is_some_and(|s| s.returns_std_iter && has_positional_args(e, s.params.len()));
         let mut sig = named_sig.map(|s| {
@@ -8212,6 +8251,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             filled[slot] = Some(span(a));
             if let Some((t, v)) = ty {
                 self.expect(params[slot], t, &v);
+                if let Some(shared_params) = &shared_params {
+                    self.check_shared_argument(shared_params[slot], &v);
+                }
             }
         }
         let list_span = child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l));

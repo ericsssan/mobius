@@ -1676,6 +1676,46 @@ fn map_receivers_from_function_results_use_standard_move_rules() {
 }
 
 #[test]
+fn named_calls_check_known_shared_pointees_at_the_bound_slot() {
+    let factory = "pub fn read(tag: i64, xs: &List<List<i64>>) {}\n";
+    for (parameters, args, expected) in [
+        ("xs: &List<List<bool>>", "xs: xs, tag: 0", &["E0401"][..]),
+        ("xs: List<List<bool>>", "0, xs: (&xs)", &["E0401"][..]),
+        ("xs: &List<List<i64>>", "xs: xs, tag: 0", NONE.as_slice()),
+        ("xs: List<List<i64>>", "0, xs: &xs", NONE.as_slice()),
+        ("xs: Set<i64>", "xs: xs.opaque(), tag: 0", NONE.as_slice()),
+        (
+            "var xs: &List<List<bool>>",
+            "xs: xs, tag: 0",
+            NONE.as_slice(),
+        ),
+        ("xs: &List<List<bool>>", "0, xs", NONE.as_slice()),
+    ] {
+        let main = format!("import app.factory\nfn f({parameters}) {{ factory.read({args}) }}\n");
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{main}"
+        );
+    }
+    let factory = "pub fn read(a: &List<i64>, b: &List<bool>) {}\n";
+    for (args, expected) in [
+        ("b: bits, a: ints", NONE.as_slice()),
+        ("ints, b: bits", NONE.as_slice()),
+        ("b: ints, a: bits", &["E0401", "E0401"][..]),
+    ] {
+        let main = format!(
+            "import app.factory\nfn f(ints: &List<i64>, bits: &List<bool>) {{ factory.read({args}) }}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
 fn written_iterator_results_keep_receiver_identity_in_immutable_aliases() {
     let factory = "pub fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\n";
     for (prefix, call) in [

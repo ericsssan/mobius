@@ -556,6 +556,7 @@ It may **not** appear in struct/enum fields (E0703), list/map element types (E07
 
 Known gaps in the M1 checker:
 - E0712 is checked only for arguments to top-level functions whose parameter is written `&T` or `&mut T`, when the argument is a binding (or a field) that does not hold a borrow. Method arguments and `[]T` parameters are not checked yet.
+- In a direct call to a non-generic function using named arguments, the checker compares a known shared argument's pointee with the written shared parameter at its bound slot. It reports E0401 for incompatible pointee types, including known list element mismatches, and retains its fallback when the pointee is unresolved. This also applies to the positional arguments in a mixed call.
 - E0703 for element types covers written `List`, `Map` and `Set` types, and a `const` whose type or initializer holds a borrow other than a `&str` literal. A list literal of borrows (`[&a]`) or an enum payload (`Some(&a)`) is tracked like any borrowed value: returning it or keeping it past its owner is E0707. Messages (E0704) are not checked yet.
 - A borrow of a temporary (E0713) is tracked when the temporary is borrowed into a `let`, `var` or assignment. A temporary in a `for`, `if let` or `match` head lives for the whole statement.
 
