@@ -1729,6 +1729,42 @@ fn map_contains_key_infers_bool_from_the_resolved_key_type() {
 }
 
 #[test]
+fn map_contains_key_distinguishes_defaulted_literals_from_u32_keys() {
+    let literal = "fn f(m: Map<u32, i64>) i64 = m.containsKey(1)\n";
+    assert_eq!(all(&[("app", "main", literal)]), NONE);
+    let typed = "fn f(m: Map<u32, i64>, key: u32) i64 = m.containsKey(key)\n";
+    assert_eq!(all(&[("app", "main", typed)]), ["E0401"]);
+}
+
+#[test]
+fn list_contains_infers_bool_for_a_matching_positional_element() {
+    for (list, arg, ret, expected) in [
+        ("List<i64>", "1", "bool", NONE.as_slice()),
+        ("List<i64>", "1", "i64", &["E0401"][..]),
+        ("List<u32>", "key", "i64", &["E0401"][..]),
+        ("List<u32>", "1", "i64", NONE.as_slice()),
+        ("List<i64>", "true", "i64", NONE.as_slice()),
+        ("List<i64>", "value: 1", "i64", NONE.as_slice()),
+        ("List<i64>", "1, ...[]", "i64", NONE.as_slice()),
+        ("List<f64>", "1.0", "i64", NONE.as_slice()),
+        ("Set<i64>", "1", "i64", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(xs: {list}, key: u32) {ret} = xs.contains({arg})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let iterator = "fn f(xs: List<i64>) i64 { let alias = xs.iter()\n alias.contains(1)\n}\n";
+    assert_eq!(all(&[("app", "main", iterator)]), ["E0401"]);
+    let defs = "pub struct List { pub n: i64 }\nimpl List { fn contains(self: &List, k: i64) i64 = self.n }\n";
+    let standard = "fn f(xs: &List<i64>) bool {\n let alias = xs\n alias.contains(1)\n}\n";
+    assert_eq!(all(&[("app", "main", standard), ("app", "m", defs)]), NONE);
+    let custom = "import app.m\nfn f(xs: m.List) i64 = xs.contains(1)\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn collection_is_empty_types_list_backed_iterators_and_aliases() {
     for method in ["iter", "intoIter"] {
         for (ret, expected) in [("bool", NONE.as_slice()), ("i64", &["E0401"][..])] {
