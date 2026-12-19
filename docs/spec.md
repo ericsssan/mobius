@@ -868,7 +868,8 @@ sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }   # a nativ
 - Import errors: a path that names neither a std module (§18) nor a module of the package is E1504 (importing a package rather than one of its modules included); a file name that is not an identifier, is a keyword, or differs only in case from another module of its package is E1506; importing a module twice (under any names) or a module importing itself is E1507. Naming an item, field or method that its visibility hides is E1505; `alias.name` where the module has no such item is E0308, and a module name used as a value is E0308.
 - Packages are directories: `src/` is the package named in `mobius.toml`, and each subdirectory is its own package named by its path (`src/net/http.mob` is module `http` of package `app.net`, imported as `app.net.http`). `pub(pkg)` is per directory, so a parent and child directory are different packages. Directory names follow the module-name rule (E1506).
 - A struct literal of another module's struct needs every field visible to the importer (E1505). Defaults and `...old` spreads do not fill hidden fields from outside the module; such a struct is built through a function its module exports.
-- A type in an item's signature must be at least as visible as the item (E1508): a `pub fn` may not take or return a private or `pub(pkg)` type, a `pub` field may not have a private type, and so on. Otherwise importers could hold values of a type they cannot name.
+- A type in an item's signature must be at least as visible as the item (E1508): a `pub fn` may not take or return a private or `pub(pkg)` type, a `pub` field may not have a private type, and a `pub` enum case may not carry one. Otherwise importers could hold values of a type they cannot name.
+- Where a member access's receiver type is not known to the checker (a borrow `let r = &p`, a loop element), visibility is checked by name across the structs of other modules: the access is refused (E1505) if any candidate struct hides the member from here, even when another struct has a visible member of that name; annotate the binding (`let p: m.P = ...`) to check it on one type. Whether such a field read copies is taken from the package's structs that declare a field of that name, only when they all agree.
 - Known gaps in the M1 checker:
   - Dependencies in `mobius.toml` are not fetched or resolved, so an import of a dependency's module is E1504, and E1503 is not emitted.
   - `mobius check` does not require the entry point (`src/main.mob` with `pub fn main`); a library package has none, and the spec does not say how one is declared.
@@ -1061,10 +1062,10 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |
 | E0713 | borrow of a temporary used after its statement (§7.2) | bind the temporary to a local |
 | E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` (when present) |
+| E1004 | `Net` or `Exec` used in a deterministic test (§17) | fake the dependency or drop `deterministic` |
 | E1504 | import names no std module or module of the package (§15) | |
 | E1506 | module file or directory name is not an identifier, is a keyword, or differs only in case from another module (§15) | |
 | E1507 | module imported twice, or a module importing itself (§15) | |
-| E1004 | `Net` or `Exec` used in a deterministic test (§17) | fake the dependency or drop `deterministic` |
 | E1801 | `mobius publish` of a breaking API change without a major bump (§19) | bump the major version |
 | E1802 | file differs from `mobius fmt` output (§19) | apply the formatted text |
 | E1803 | live upgrade of a stateful process, or one whose message type changed, without `migrate` (§12.5) | add `migrate` / `migrateMsg` |

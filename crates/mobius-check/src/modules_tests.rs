@@ -624,10 +624,34 @@ fn hidden_field_of_loop_element_is_e1505() {
 }
 
 #[test]
-fn name_visible_on_another_struct_is_not_reported() {
-    // With the type unknown, `y` may be the importer's own field.
-    let main = "import app.m\nstruct Q { y: i64 }\nfn f() {\n    for p in [m.mk()] {\n        let v = p.y\n    }\n}\n";
+fn own_struct_with_same_field_does_not_unlock_it() {
+    // With the type unknown, a hidden candidate is enough: declaring a
+    // struct with a visible `y` must not unlock `m.P`'s private `y`.
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f() {\n    for p in [m.mk()] {\n        let v = p.y\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    // Annotated, the binding's type decides.
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f(d: Dummy) i64 = d.y\n";
     assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn own_struct_with_same_method_does_not_unlock_it() {
+    let main = "import app.m\nstruct Dummy { a: i64 }\nimpl Dummy {\n    fn private(self: &Dummy) {}\n}\nfn f() {\n    for p in [m.mk()] {\n        p.private()\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nstruct Dummy { a: i64 }\nimpl Dummy {\n    fn private(self: &Dummy) {}\n}\nfn f(d: Dummy) {\n    d.private()\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn copy_fact_comes_from_package_structs() {
+    // Through `&p` the type is unknown; the only struct with `x` is `m.P`,
+    // whose `x` is an `i64`, so reading it twice is two copies.
+    let main = "import app.m\nfn f() {\n    let p = m.mk()\n    let r = &p\n    let a = r.x\n    let b = r.x\n}\n";
+    assert_eq!(with_p(main), NONE);
+    // When candidates disagree (an `i64` and a `String`), nothing is
+    // assumed and moving the field out of a borrow is reported.
+    let main = "import app.m\nstruct S { x: String }\nfn f() {\n    let p = m.mk()\n    let r = &p\n    let a = r.x\n}\n";
+    assert_eq!(with_p(main), ["E0702"]);
 }
 
 // ---- E1508 ----

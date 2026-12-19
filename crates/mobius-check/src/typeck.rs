@@ -555,6 +555,7 @@ struct Checker<'a> {
     cur: Option<usize>,
     /// (resolved type name, method) -> declaring module and visibility.
     method_vis: HashMap<(String, String), (usize, Vis)>,
+    hidden_exprs: std::collections::HashSet<Span>,
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
@@ -624,6 +625,8 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Expressions whose type is an error union.
     pub union_exprs: std::collections::HashSet<Span>,
+    /// Member accesses reported as E1505 (the whole `x.f` span).
+    pub hidden_exprs: std::collections::HashSet<Span>,
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
@@ -636,6 +639,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         me,
         cur: None,
         method_vis: HashMap::new(),
+        hidden_exprs: std::collections::HashSet::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
         structs: Vec::new(),
@@ -693,6 +697,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         bind_copy: c.bind_copy,
         expr_owner: c.expr_owner,
         union_exprs: c.union_exprs,
+        hidden_exprs: c.hidden_exprs,
     };
     (c.diags, facts)
 }
@@ -3808,7 +3813,9 @@ impl Checker<'_> {
             // visibility through the written type, else by name.
             let tys: Vec<Ty> = match recv.as_ref().and_then(|r| self.written_struct(r)) {
                 Some(id) => {
-                    self.member_visible(id, &tok, callee);
+                    if !self.member_visible(id, &tok, callee) {
+                        self.hidden_exprs.insert(span(e));
+                    }
                     self.structs[id as usize]
                         .fields
                         .iter()
@@ -3817,7 +3824,9 @@ impl Checker<'_> {
                         .collect()
                 }
                 None => {
-                    self.member_visible_by_name(&tok);
+                    if !self.member_visible_by_name(&tok) {
+                        self.hidden_exprs.insert(span(e));
+                    }
                     self.structs
                         .iter()
                         .flat_map(|d| {
@@ -3831,7 +3840,10 @@ impl Checker<'_> {
                 }
             };
             // Whether the field copies, when every candidate agrees: the
-            // move checker needs it to read a field through a borrow.
+            // move checker needs it to read a field through a borrow. The
+            // candidates are the package's structs only (std types are not
+            // in the table), so a std receiver with a field of the same
+            // name could disagree; that is accepted until borrows are typed.
             let copies: Vec<Option<bool>> = tys.iter().map(|&t| self.copy_of(t)).collect();
             if !callee {
                 if let Some(&Some(c)) = copies.first() {
@@ -3843,6 +3855,7 @@ impl Checker<'_> {
             return Ty::Unknown;
         };
         if !self.member_visible(id, &tok, callee) {
+            self.hidden_exprs.insert(span(e));
             return Ty::Unknown;
         }
         let def = &self.structs[id as usize];
@@ -3929,10 +3942,9 @@ impl Checker<'_> {
     /// With the receiver's type unknown: E1505 when `tok` names a field or
     /// method hidden from here on a struct of another module and visible on
     /// no struct this module can see.
-    fn member_visible_by_name(&mut self, tok: &SyntaxToken) {
+    fn member_visible_by_name(&mut self, tok: &SyntaxToken) -> bool {
         let n = tok.text();
         let mut hidden: Option<(String, usize, Vis)> = None;
-        let mut visible = false;
         for def in &self.structs {
             let mut found = def
                 .fields
@@ -3944,16 +3956,14 @@ impl Checker<'_> {
                 found.push(mv);
             }
             for (m, vis) in found {
-                if self.pkg.visible(self.me, m, vis) {
-                    visible = true;
-                } else if hidden.is_none() {
+                if !self.pkg.visible(self.me, m, vis) && hidden.is_none() {
                     hidden = Some((def.name.clone(), m, vis));
                 }
             }
         }
-        if visible {
-            return;
-        }
+        // Strict: one candidate that hides the member is enough. Another
+        // struct with a visible member of the same name must not unlock it
+        // (declaring `struct Dummy { secret: i64 }` would).
         if let Some((sname, m, vis)) = hidden {
             let d = Diagnostic::error(
                 "E1505",
@@ -3961,9 +3971,11 @@ impl Checker<'_> {
                 tspan(tok),
             )
             .with_note(self.pkg.hidden_note(m, vis))
-            .with_note("the receiver's type is not known here; every struct with this member hides it from this module");
+            .with_note("the receiver's type is not known here, and a struct of another module hides this member; annotate the binding with its type (`let p: m.P = ...`) so the member is checked on that type");
             self.diags.push(d);
+            return false;
         }
+        true
     }
 
     /// The struct a receiver names through its written type: a parameter
