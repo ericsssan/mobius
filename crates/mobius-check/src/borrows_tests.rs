@@ -276,6 +276,25 @@ fn owned_results_do_not_borrow() {
 }
 
 #[test]
+fn inferred_map_receiver_preserves_result_loans() {
+    let setup = "fn makeMap() Map<i64, i64> = todo()\nfn f() {\n var xs = makeMap()\n let keys = xs.keys()\n";
+    let mutation = "xs.insert(1, 2)";
+    assert_eq!(
+        codes(&format!("{setup} {mutation}\n print(keys)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!("{setup} print(keys)\n {mutation}\n}}\n")),
+        NONE
+    );
+    let owned = setup.replace("xs.keys()", "xs.containsKey(1)");
+    assert_eq!(
+        codes(&format!("{owned} {mutation}\n print(keys)\n}}\n")),
+        NONE
+    );
+}
+
+#[test]
 fn returned_borrow_ties_the_argument() {
     assert_eq!(
         codes(

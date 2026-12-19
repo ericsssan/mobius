@@ -1651,6 +1651,31 @@ fn declared_string_cannot_be_assigned_to_std_string_in_another_module() {
 }
 
 #[test]
+fn map_receivers_from_function_results_use_standard_move_rules() {
+    let factory = "pub fn make() Map<i64, i64> = todo()\n";
+    for (method, expected) in [
+        ("containsKey(1)", NONE.as_slice()),
+        ("drain()", &["E0701"][..]),
+        ("unknownMethod()", &["E0701"][..]),
+    ] {
+        let main = format!(
+            "import app.factory\nstruct Map {{ n: i64 }}\nfn f() {{\n let xs = factory.make()\n let result = xs.{method}\n print(xs)\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{method}"
+        );
+    }
+    let user = "pub struct Map { n: i64 }\nimpl Map { pub fn containsKey(self: Map, key: i64) bool = true }\npub fn make() Map = Map { n: 0 }\n";
+    let main = "import app.factory\nfn f() {\n let xs = factory.make()\n let result = xs.containsKey(1)\n print(xs)\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", user)]),
+        ["E0701"]
+    );
+}
+
+#[test]
 fn inferred_std_reads_ignore_unrelated_shadows_and_module_aliases() {
     let shadow = "pub struct String {\n    pub n: i64\n}\npub struct List {\n    pub n: i64\n}\n";
     let factory = "pub fn make() String = \"hello\".toString()\n";

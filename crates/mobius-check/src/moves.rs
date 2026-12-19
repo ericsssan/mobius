@@ -1845,7 +1845,7 @@ impl Mover<'_> {
         if let Some((t, p)) = self.written_ty(recv) {
             return std_collection_type(&t, self.shadow(p.as_deref()));
         }
-        // The type checker gives `Std` only for `String`, `str` and lists.
+        // The type checker gives `Std` only for strings, lists and maps.
         matches!(self.facts.expr_owner.get(&span(recv)), Some(Owner::Std))
     }
 
