@@ -316,3 +316,27 @@ fn unknown_options_and_json_are_usage_errors() {
         assert_eq!(r.code, Some(2), "{args:?}: {}", r.stderr);
     }
 }
+
+#[test]
+fn a_run_removes_directories_left_by_dead_runs_only() {
+    let src = "test \"t\" {\n    assert(true)\n}\n";
+    let dir = package("stale", src);
+    let runs = dir.join("target/test");
+    std::fs::create_dir_all(&runs).unwrap();
+    // A pid far above any real one is not alive; our own is.
+    let dead = runs.join("run-99999999-1");
+    let live = runs.join(format!("run-{}-1", std::process::id()));
+    std::fs::create_dir_all(&dead).unwrap();
+    std::fs::create_dir_all(&live).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
+        .current_dir(&dir)
+        .arg("test")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!dead.exists());
+    assert!(live.exists());
+    // The run's own directory is gone too.
+    let left: Vec<_> = std::fs::read_dir(&runs).unwrap().flatten().collect();
+    assert_eq!(left.len(), 1);
+}

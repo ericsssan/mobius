@@ -102,7 +102,8 @@ fn duplicate_tests(sources: &[ModuleSource], roots: &[SyntaxNode]) -> Vec<(usize
             else {
                 continue;
             };
-            let name = tok.text().to_string();
+            // Compare decoded names: `"a"` and `"\u{61}"` are one name.
+            let name = format!("{:?}", mobius_syntax::test_name(&t));
             let r = tok.text_range();
             let span = usize::from(r.start())..usize::from(r.end());
             match seen.get(&name) {

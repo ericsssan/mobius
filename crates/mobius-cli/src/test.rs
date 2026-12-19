@@ -162,6 +162,7 @@ fn run_tests(
         }
     }
     // A fresh directory per run: a stale or concurrent build never runs.
+    remove_stale_runs(&target.join("test"));
     let run_dir = RunDir::new(&target.join("test"))?;
     let mut exes: Vec<PathBuf> = Vec::new();
     for &i in &selected {
@@ -197,6 +198,69 @@ fn run_tests(
         filtered_out: tests.len() - selected.len(),
         results,
     })
+}
+
+/// Remove `run-<pid>-*` directories left by an interrupted run (Ctrl-C
+/// skips [`RunDir`]'s cleanup), but only when that process is gone.
+fn remove_stale_runs(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("run-"))
+            .and_then(|n| n.split('-').next())
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && pid != std::process::id() && !alive(pid) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Whether process `pid` exists. Anything unclear counts as alive, so a
+/// live run's directory is never removed.
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    match Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => true,
+        // `kill -0` fails for a missing process with "No such process"; a
+        // process of another user fails with "Operation not permitted".
+        Ok(o) => !String::from_utf8_lossy(&o.stderr)
+            .to_ascii_lowercase()
+            .contains("no such process"),
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn alive(_pid: u32) -> bool {
+    true
+}
+
+/// Kill a timed-out test and everything it started: on Unix each test is
+/// its own process group.
+fn kill_test(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
 }
 
 /// `target/test/run-<pid>-<nanos>`, removed when the run ends.
@@ -265,7 +329,13 @@ fn run_one(dir: &str, exe: &Path, name: String, location: String, limit: Duratio
         reason,
         output,
     };
-    let mut child = match Command::new(exe)
+    let mut cmd = Command::new(exe);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -282,7 +352,7 @@ fn run_one(dir: &str, exe: &Path, name: String, location: String, limit: Duratio
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) if start.elapsed() >= limit => {
-                let _ = child.kill();
+                kill_test(&mut child);
                 let _ = child.wait();
                 break None;
             }

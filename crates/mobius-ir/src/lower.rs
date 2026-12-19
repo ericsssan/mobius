@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mobius_diagnostics::Diagnostic;
-use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
+use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, test_name, unescape};
 
 use crate::*;
 
@@ -37,24 +37,6 @@ fn test_nodes(roots: &[SyntaxNode]) -> Vec<(usize, SyntaxNode)> {
                 .map(move |c| (m, c))
         })
         .collect()
-}
-
-fn test_name(n: &SyntaxNode) -> String {
-    if let Some(t) = token(n, K::STRING) {
-        let text = t.text();
-        return unescape(text.get(1..text.len().saturating_sub(1)).unwrap_or(""));
-    }
-    if let Some(t) = token(n, K::RAW_STRING) {
-        let text = t.text().trim_start_matches('r');
-        let hashes = text.len() - text.trim_start_matches('#').len();
-        let inner = &text[hashes..text.len().saturating_sub(hashes)];
-        return inner
-            .strip_prefix('"')
-            .and_then(|i| i.strip_suffix('"'))
-            .unwrap_or(inner)
-            .to_string();
-    }
-    String::new()
 }
 
 /// The package's tests, in module order and then source order. `modules`
@@ -377,42 +359,6 @@ fn parse_int(text: &str) -> Option<i128> {
     u128::from_str_radix(&digits, radix)
         .ok()
         .and_then(|v| i128::try_from(v).ok())
-}
-
-/// The text of a string literal piece, escapes decoded.
-fn unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('0') => out.push('\0'),
-            Some('u') => {
-                let mut hex = String::new();
-                if it.peek() == Some(&'{') {
-                    it.next();
-                    for h in it.by_ref() {
-                        if h == '}' {
-                            break;
-                        }
-                        hex.push(h);
-                    }
-                }
-                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(ch);
-                }
-            }
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
 }
 
 /// A literal whose integer type comes from context.

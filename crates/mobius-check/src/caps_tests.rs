@@ -1133,3 +1133,23 @@ fn skip_is_only_in_scope_in_a_test() {
     assert_eq!(codes("test \"t\" {\n    skip(1)\n}\n"), ["E0401"]);
     assert_eq!(codes("test \"t\" {\n    skip()\n}\n"), ["E0309"]);
 }
+
+#[test]
+fn duplicate_test_names_compare_decoded() {
+    assert_eq!(
+        pkg_codes(&[(
+            "p",
+            "main",
+            "test \"a\" {\n    assert(true)\n}\ntest \"\\u{61}\" {\n    assert(true)\n}\n"
+        )]),
+        ["E1807"]
+    );
+    assert_eq!(
+        pkg_codes(&[(
+            "p",
+            "main",
+            "test \"a\" {\n    assert(true)\n}\ntest \"b\" {\n    assert(true)\n}\n"
+        )]),
+        NONE
+    );
+}
