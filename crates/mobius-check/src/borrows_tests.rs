@@ -141,6 +141,20 @@ fn index_projections_overlap() {
     );
 }
 
+#[test]
+fn indexing_through_shared_list_alias_keeps_the_loan() {
+    let setup =
+        "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n    let item = &alias[0]\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n    useRef(item)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    useRef(item)\n    xs.push(3)")),
+        NONE
+    );
+}
+
 // ---- moving or assigning the owner while borrowed ----
 
 #[test]
