@@ -2154,3 +2154,15 @@ fn calls_through_function_fields_are_checked() {
     assert_eq!(f("let b: bool = s.f(true)"), ["E0401"]);
     assert_eq!(f("let n: i32 = s.f(1)"), ["E0401"]);
 }
+
+#[test]
+fn calling_a_non_function_field_is_e0401() {
+    let f = |ty: &str| {
+        codes(&format!(
+            "struct S {{ f: {ty} }}\nfn g(s: S) {{\n    let b = s.f(1)\n}}\n"
+        ))
+    };
+    assert_eq!(f("Option<fn(i32) bool>"), ["E0401"]);
+    assert_eq!(f("i32"), ["E0401"]);
+    assert!(f("fn(i32) bool").is_empty());
+}

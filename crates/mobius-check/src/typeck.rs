@@ -3259,11 +3259,23 @@ impl Checker {
         // `s.f(x)` calls a fn-typed field (§3); any other call through a
         // field is a method call, which is not typed yet.
         if callee {
-            return def
-                .fields
-                .iter()
-                .find(|f| f.name == tok.text() && matches!(f.ty, Ty::Func(_)))
-                .map_or(Ty::Unknown, |f| f.ty);
+            let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) else {
+                return Ty::Unknown;
+            };
+            let ty = f.ty;
+            if matches!(ty, Ty::Func(_) | Ty::Unknown | Ty::List(_)) {
+                return ty;
+            }
+            // Any other field, `Option<fn>` included, is not callable.
+            self.diags.push(Diagnostic::error(
+                "E0401",
+                format!(
+                    "mismatched types: expected a function, found {}",
+                    self.tn(ty)
+                ),
+                tspan(&tok),
+            ));
+            return Ty::Unknown;
         }
         if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
             return f.ty;
