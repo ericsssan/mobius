@@ -5158,6 +5158,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(self.list_of(payload))
                     }
                     "find" => self.option_of(el),
+                    "contains" if has_matching_positional_arg(e, &args, el) => Some(Ty::Bool),
                     "any" | "all" | "position"
                         if el != Ty::Unknown && has_single_positional_arg(e) =>
                     {
@@ -5216,10 +5217,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 match m.as_str() {
                     "values" if v != Ty::Unknown => Some(self.list_of(v)),
                     "keys" if k != Ty::Unknown => Some(self.list_of(k)),
-                    "containsKey" if k != Ty::Unknown && has_single_positional_arg(e) => {
-                        let [key] = args.as_slice() else { return None };
-                        (key.defaulted() == k).then_some(Ty::Bool)
-                    }
+                    "containsKey" if has_matching_positional_arg(e, &args, k) => Some(Ty::Bool),
                     _ => None,
                 }
             }
@@ -7867,6 +7865,12 @@ fn has_single_positional_arg(call: &SyntaxNode) -> bool {
             .is_some_and(|arg| arg.kind() == K::ARG && first_token(&arg, K::COLON).is_none())
             && slots.next().is_none()
     })
+}
+
+fn has_matching_positional_arg(call: &SyntaxNode, args: &[Ty], want: Ty) -> bool {
+    want != Ty::Unknown
+        && matches!(args, [arg] if arg.defaulted() == want)
+        && has_single_positional_arg(call)
 }
 
 fn single_ident(e: &SyntaxNode) -> Option<SyntaxToken> {
