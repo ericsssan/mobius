@@ -3457,7 +3457,7 @@ impl Checker<'_> {
                 .map_or(Ty::Unknown, |e| self.shared_pointee(e))
             {
                 Ty::Struct(id) => SharedPointee::StructFields(id),
-                t @ (Ty::List(_) | Ty::Map(_)) => SharedPointee::Resolved(t),
+                t @ (Ty::List(_) | Ty::Map(_) | Ty::String) => SharedPointee::Resolved(t),
                 _ => SharedPointee::Unknown,
             }
         } else {

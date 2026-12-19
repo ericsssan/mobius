@@ -610,6 +610,35 @@ fn string_len_preserves_the_view_loan_until_the_call() {
 }
 
 #[test]
+fn inferred_shared_string_alias_preserves_owned_and_borrowed_result_loans() {
+    let setup = "fn f(input: String) {\n var s = input\n let r = &s\n let alias = r\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} s.push(\"x\")\n let n = alias.len()\n use(n)\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} let n = alias.len()\n s.push(\"x\")\n use(n)\n}}\n"
+        )),
+        NONE
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} let text = alias.asStr()\n s.push(\"x\")\n print(text)\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} let text = alias.asStr()\n print(text)\n s.push(\"x\")\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
 fn to_string_retains_the_view_loan_until_the_call() {
     let head = "fn view(s: &String) &str = todo()\nfn save(s: String) {}\nfn f(input: String) {\n var s = input\n let r = view(&s)\n";
     let call = " let text = r.toString()\n";
