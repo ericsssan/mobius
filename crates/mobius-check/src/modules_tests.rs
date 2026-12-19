@@ -1175,3 +1175,53 @@ fn inferred_list_recursive_shape_compatibility() {
         assert_eq!(all(&[("app", "main", &main)]), NONE, "{literal}");
     }
 }
+
+#[test]
+fn resolved_values_bindings_keep_lambda_and_payload_identity() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, expected) in [("P", false), ("Hidden", true)] {
+        for body in [
+            "let selected = mapped.find(x => x.n == 1)",
+            "let selected = mapped.find(x => true)\n let payload = selected!\n let n = payload.n",
+        ] {
+            let main = format!(
+                "import app.m\nfn f(xs: Map<String, m.{ty}>) {{\n let values = xs.values()\n let mapped = values.map(x => x)\n {body}\n}}\n"
+            );
+            let got = all(&[("app", "main", &main), ("app", "m", defs)]);
+            assert_eq!(got.contains(&"E1505"), expected, "{ty}: {body}: {got:?}");
+            if !expected {
+                assert_eq!(got, NONE);
+            }
+        }
+    }
+}
+
+#[test]
+fn resolved_get_mut_keeps_list_element_identity() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"])] {
+        let main = format!(
+            "import app.m\nfn f(input: List<m.{ty}>) {{\n var xs: List<m.{ty}> = input\n let n = xs.getMut(0)!.n\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{ty}"
+        );
+    }
+}
+
+#[test]
+fn resolved_get_mut_keeps_map_value_identity() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"])] {
+        let main = format!(
+            "import app.m\nfn f(input: Map<String, m.{ty}>, key: String) {{\n var xs: Map<String, m.{ty}> = input\n let value = xs.getMut(key)!\n let n = value.n\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{ty}"
+        );
+    }
+}
