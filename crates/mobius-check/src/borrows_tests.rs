@@ -285,6 +285,25 @@ fn copied_borrow_keeps_the_loan() {
     );
 }
 
+#[test]
+fn collection_extrema_keep_the_shared_alias_loan() {
+    for method in ["min", "max"] {
+        let setup = format!(
+            "    var xs = [1, 2]\n    let shared = &xs\n    let alias = shared\n    let item = alias.iter().{method}()\n"
+        );
+        assert_eq!(
+            body(&format!("{setup}    xs.push(3)\n    print(item!)")),
+            ["E0709"],
+            "{method}"
+        );
+        assert_eq!(
+            body(&format!("{setup}    print(item!)\n    xs.push(3)")),
+            NONE,
+            "{method}"
+        );
+    }
+}
+
 // ---- branches and loops ----
 
 #[test]

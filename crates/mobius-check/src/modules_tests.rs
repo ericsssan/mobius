@@ -1266,3 +1266,36 @@ fn resolved_get_mut_keeps_map_value_identity() {
         );
     }
 }
+
+#[test]
+fn collection_extrema_keep_resolved_payload_types() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for method in ["min", "max"] {
+        for (ty, field_type, expected) in [
+            ("P", "i64", NONE.as_slice()),
+            ("P", "bool", &["E0401"]),
+            ("Hidden", "i64", &["E1505"]),
+        ] {
+            let main = format!(
+                "import app.m\nfn f(xs: List<m.{ty}>) {field_type} {{\n let shared = &xs\n let alias = shared\n let result = alias.iter().{method}()\n result!.n\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn collection_extrema_leave_unresolved_receivers_conservative() {
+    for method in ["min", "max"] {
+        let main = format!("fn f() i64 {{\n let xs = []\n xs.{method}()!.y\n}}\n");
+        assert_eq!(with_p(&main), ["E1505"]);
+        let main = format!(
+            "import app.m\nstruct Bag {{ n: i64 }}\nimpl Bag {{\n fn {method}(self: &Bag) Option<m.P> = todo()\n}}\nfn f(b: Bag) i64 = b.{method}()!.y\n"
+        );
+        assert_eq!(with_p(&main), ["E1505"]);
+    }
+}
