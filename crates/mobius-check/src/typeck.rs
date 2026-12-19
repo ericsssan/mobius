@@ -926,6 +926,9 @@ struct Checker<'a> {
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     expr_owner: HashMap<Span, Owner>,
+    /// Whether to record `types` (only `mobius query type-at` needs them).
+    record_types: bool,
+    types: Vec<(Span, String)>,
 }
 
 /// Whose methods a receiver has: a type declared in the file (its `impl`s)
@@ -949,11 +952,13 @@ pub struct Facts {
     pub union_exprs: std::collections::HashSet<Span>,
     /// Member accesses reported as E1505 (the whole `x.f` span).
     pub hidden_exprs: std::collections::HashSet<Span>,
+    /// The type of each typed expression and binding, when asked for.
+    pub types: Vec<(Span, String)>,
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
 /// Check module `me` of `pkg`. Run only on modules without syntax errors.
-pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
+pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Diagnostic>, Facts) {
     let root = &pkg.mods[me].root;
     let mut c = Checker {
         diags: Vec::new(),
@@ -1011,6 +1016,8 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         expr_copy: HashMap::new(),
         bind_copy: HashMap::new(),
         expr_owner: HashMap::new(),
+        record_types,
+        types: Vec::new(),
     };
     c.collect_names(root);
     for m in 0..pkg.mods.len() {
@@ -1038,6 +1045,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         expr_owner: c.expr_owner,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
+        types: c.types,
     };
     (c.diags, facts)
 }
@@ -3420,6 +3428,9 @@ impl Checker<'_> {
         }
         for p in &pats {
             for t in idents_of_pat(p) {
+                if single {
+                    self.record_type(tspan(&t), ty);
+                }
                 self.declare(
                     t.text(),
                     Local {
@@ -3661,6 +3672,7 @@ impl Checker<'_> {
     /// enum case such as `None`.
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
+        self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
         t
@@ -3668,9 +3680,17 @@ impl Checker<'_> {
 
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
+        self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
         t
+    }
+
+    fn record_type(&mut self, at: Span, t: Ty) {
+        if self.record_types && t != Ty::Unknown {
+            let name = self.tn(t);
+            self.types.push((at, name));
+        }
     }
 
     /// E0307 for a value that holds a capability inside a default
@@ -6169,6 +6189,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 let copy = self.copy_of(ty);
                 self.bind_copy.insert(tspan(&tok), copy);
+                self.record_type(tspan(&tok), ty);
                 self.bind(tok.text(), ty);
             }
             K::CASE_PAT => {
@@ -6210,6 +6231,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     if let Some(tok) = first_token(pat, K::IDENT) {
                         let copy = self.copy_of(ty);
                         self.bind_copy.insert(tspan(&tok), copy);
+                        self.record_type(tspan(&tok), ty);
                         self.bind(tok.text(), ty);
                     }
                 }

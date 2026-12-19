@@ -310,8 +310,8 @@ fn unsupported_test_kinds_fail_the_build() {
 }
 
 #[test]
-fn unknown_options_and_json_are_usage_errors() {
-    for args in [&["--json"][..], &["--seeds", "3"], &["a", "b"]] {
+fn unknown_options_are_usage_errors() {
+    for args in [&["--seeds", "3"][..], &["a", "b"]] {
         let r = mobius_test("usage", "test \"t\" {\n    assert(true)\n}\n", args);
         assert_eq!(r.code, Some(2), "{args:?}: {}", r.stderr);
     }

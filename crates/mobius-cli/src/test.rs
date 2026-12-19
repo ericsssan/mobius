@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use mobius_diagnostics::json_string;
+
+use crate::report::{self, Reporter};
 use crate::{check_for_build, emit, lower, shown};
 
 /// How one test ended.
@@ -20,13 +23,18 @@ pub enum Outcome {
 /// The result of one test, independent of how it is reported.
 pub struct TestResult {
     pub name: String,
-    /// `path:line:col` of the `test` keyword.
-    pub location: String,
+    /// Where the `test` keyword is: path, 1-based line and column.
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
     pub outcome: Outcome,
     /// Why it failed (`panicked`, `returned an error`, ...); empty on a pass.
     pub reason: String,
     /// What the test wrote to stdout, then stderr.
     pub output: String,
+    /// Whether stdout or stderr went over the 1 MiB cap.
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 /// A whole run: the results of the selected tests, in source order.
@@ -35,7 +43,54 @@ pub struct Summary {
     pub filtered_out: usize,
 }
 
+impl TestResult {
+    /// `path:line:col` of the `test` keyword.
+    pub fn location(&self) -> String {
+        format!("{}:{}:{}", self.file, self.line, self.col)
+    }
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::Skipped => "skipped",
+        }
+    }
+}
+
 impl Summary {
+    /// The `tests` and `totals` fields of `mobius test --json` (§20.3).
+    fn json_fields(&self) -> String {
+        let tests: Vec<String> = self
+            .results
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"name\":{},\"file\":{},\"line\":{},\"col\":{},\"outcome\":\"{}\",\"reason\":{},\"output\":{},\"stdoutTruncated\":{},\"stderrTruncated\":{}}}",
+                    json_string(&r.name),
+                    json_string(&r.file),
+                    r.line,
+                    r.col,
+                    r.outcome.as_str(),
+                    json_string(&r.reason),
+                    json_string(&r.output),
+                    r.stdout_truncated,
+                    r.stderr_truncated
+                )
+            })
+            .collect();
+        format!(
+            ",\"tests\":[{}],\"totals\":{{\"passed\":{},\"failed\":{},\"skipped\":{},\"filteredOut\":{}}}",
+            tests.join(","),
+            self.count(Outcome::Passed),
+            self.count(Outcome::Failed),
+            self.count(Outcome::Skipped),
+            self.filtered_out
+        )
+    }
+
     fn count(&self, o: Outcome) -> usize {
         self.results.iter().filter(|r| r.outcome == o).count()
     }
@@ -59,15 +114,23 @@ const DEFAULT_TIMEOUT: u64 = 60;
 /// Each of a test's stdout and stderr is kept up to this size.
 const OUTPUT_CAP: usize = 1 << 20;
 
-fn usage(msg: &str) -> ExitCode {
-    eprintln!(
-        "mobius: {}\n\nUsage: mobius test [--release] [--timeout <seconds>] [<filter>]",
-        shown(msg)
-    );
+const NO_TESTS: &str =
+    ",\"tests\":[],\"totals\":{\"passed\":0,\"failed\":0,\"skipped\":0,\"filteredOut\":0}";
+
+fn usage(msg: &str, rep: &mut Reporter) -> ExitCode {
+    if rep.json {
+        rep.error(report::USAGE, msg);
+        rep.finish("test", false, NO_TESTS);
+    } else {
+        eprintln!(
+            "mobius: {}\n\nUsage: mobius test [--release] [--timeout <seconds>] [--json] [<filter>]",
+            shown(msg)
+        );
+    }
     ExitCode::from(2)
 }
 
-fn parse(args: &[String]) -> Result<TestArgs, ExitCode> {
+fn parse(args: &[String], rep: &mut Reporter) -> Result<TestArgs, ExitCode> {
     let mut t = TestArgs {
         release: false,
         filter: None,
@@ -80,20 +143,23 @@ fn parse(args: &[String]) -> Result<TestArgs, ExitCode> {
             "--release" => t.release = true,
             "--timeout" => match it.next().and_then(|v| v.parse::<u64>().ok()) {
                 Some(n) if n > 0 => t.timeout = Duration::from_secs(n),
-                _ => return Err(usage("`--timeout` needs a whole number of seconds above 0")),
+                _ => {
+                    return Err(usage(
+                        "`--timeout` needs a whole number of seconds above 0",
+                        rep,
+                    ));
+                }
             },
             // Nothing is sandboxed before M2 (spec §10), so there is
             // nothing to turn off yet.
             "--no-sandbox" => {}
-            "--json" => {
-                return Err(usage("`mobius test --json` is not implemented yet"));
-            }
+            "--json" => {}
             s if s.starts_with('-') && s != "-" => {
-                return Err(usage(&format!("unknown option `{s}`")));
+                return Err(usage(&format!("unknown option `{s}`"), rep));
             }
             s => {
                 if filter.is_some() {
-                    return Err(usage("`test` takes one filter"));
+                    return Err(usage("`test` takes one filter", rep));
                 }
                 filter = Some(s.to_string());
             }
@@ -104,37 +170,51 @@ fn parse(args: &[String]) -> Result<TestArgs, ExitCode> {
 }
 
 pub fn test(args: &[String]) -> ExitCode {
-    let t = match parse(args) {
+    let mut rep = Reporter::new(report::wants_json(args));
+    let t = match parse(args, &mut rep) {
         Ok(t) => t,
         Err(code) => return code,
     };
-    let summary = match run_tests(".", &t, &mut print_line) {
+    let json = rep.json;
+    let mut quiet = |_: &TestResult| {};
+    let done: &mut dyn FnMut(&TestResult) = if json { &mut quiet } else { &mut print_line };
+    let summary = match run_tests(".", &t, done, &mut rep) {
         Ok(s) => s,
-        Err(code) => return code,
+        Err(code) => {
+            rep.finish("test", false, NO_TESTS);
+            return code;
+        }
     };
-    report_human(&summary);
-    if summary.results.is_empty() {
-        return match &t.filter {
+    if !json {
+        report_human(&summary);
+    }
+    let code = if summary.results.is_empty() {
+        match &t.filter {
             // A filter that selects nothing is most likely a typo.
             Some(f) => {
-                eprintln!(
-                    "mobius: no test name contains `{}` ({} filtered out)",
-                    shown(f),
-                    summary.filtered_out
+                rep.error(
+                    report::NOT_FOUND,
+                    &format!(
+                        "no test name contains `{f}` ({} filtered out)",
+                        summary.filtered_out
+                    ),
                 );
-                ExitCode::from(1)
+                1
             }
             None => {
-                eprintln!("mobius: warning: the package has no tests");
-                ExitCode::SUCCESS
+                if !json {
+                    eprintln!("mobius: warning: the package has no tests");
+                }
+                0
             }
-        };
-    }
-    if summary.ok() {
-        ExitCode::SUCCESS
+        }
+    } else if summary.ok() {
+        0
     } else {
-        ExitCode::from(1)
-    }
+        1
+    };
+    rep.finish("test", code == 0, &summary.json_fields());
+    ExitCode::from(code)
 }
 
 /// Check the package, build the selected tests and run them, calling
@@ -144,8 +224,9 @@ fn run_tests(
     dir: &str,
     t: &TestArgs,
     done: &mut dyn FnMut(&TestResult),
+    rep: &mut Reporter,
 ) -> Result<Summary, ExitCode> {
-    let c = check_for_build(dir)?;
+    let c = check_for_build(dir, rep)?;
     let tests = mobius_ir::discover_tests(&c.modules);
     let filter = t.filter.as_deref().unwrap_or("");
     let selected: Vec<usize> = (0..tests.len())
@@ -154,26 +235,26 @@ fn run_tests(
     let target = Path::new(dir).join("target");
     for p in [target.clone(), target.join("test")] {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-            eprintln!(
-                "mobius: refusing to build: {} is a symbolic link",
-                shown(&p.display().to_string())
+            rep.error(
+                report::IO,
+                &format!("refusing to build: {} is a symbolic link", p.display()),
             );
             return Err(ExitCode::from(1));
         }
     }
     // A fresh directory per run: a stale or concurrent build never runs.
     remove_stale_runs(&target.join("test"));
-    let run_dir = RunDir::new(&target.join("test"))?;
+    let run_dir = RunDir::new(&target.join("test"), rep)?;
     let mut exes: Vec<PathBuf> = Vec::new();
     for &i in &selected {
         let opts = mobius_ir::BuildOptions {
             release: t.release,
             test: Some(i),
         };
-        let prog = lower(dir, &c, opts)?;
-        exes.push(emit(&prog, &run_dir.0, &format!("{}-{i}", c.name))?);
+        let prog = lower(dir, &c, opts, rep)?;
+        exes.push(emit(&prog, &run_dir.0, &format!("{}-{i}", c.name), rep)?);
     }
-    if !selected.is_empty() {
+    if !selected.is_empty() && !rep.json {
         println!(
             "running {} test{}",
             selected.len(),
@@ -184,13 +265,9 @@ fn run_tests(
     for (&i, exe) in selected.iter().zip(&exes) {
         let decl = &tests[i];
         let src = &c.sources[decl.module];
-        let location = {
-            let before = &src.src[..decl.span.start];
-            let line = before.matches('\n').count() + 1;
-            let col = decl.span.start - before.rfind('\n').map_or(0, |n| n + 1) + 1;
-            format!("{}:{line}:{col}", src.path)
-        };
-        let r = run_one(dir, exe, decl.name.clone(), location, t.timeout);
+        let (line, col) = mobius_diagnostics::LineIndex::new(&src.src).line_col(decl.span.start);
+        let at = (src.path.clone(), line, col);
+        let r = run_one(dir, exe, decl.name.clone(), at, t.timeout);
         done(&r);
         results.push(r);
     }
@@ -267,7 +344,7 @@ fn kill_test(child: &mut std::process::Child) {
 struct RunDir(PathBuf);
 
 impl RunDir {
-    fn new(parent: &Path) -> Result<RunDir, ExitCode> {
+    fn new(parent: &Path, rep: &mut Reporter) -> Result<RunDir, ExitCode> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -275,11 +352,7 @@ impl RunDir {
         // `create_dir` (not `_all`) on the leaf fails if it already exists.
         let made = std::fs::create_dir_all(parent).and_then(|()| std::fs::create_dir(&p));
         if let Err(e) = made {
-            eprintln!(
-                "mobius: cannot create {}: {}",
-                shown(&p.display().to_string()),
-                shown(&e.to_string())
-            );
+            rep.error(report::IO, &format!("cannot create {}: {e}", p.display()));
             return Err(ExitCode::from(1));
         }
         Ok(RunDir(p))
@@ -293,7 +366,8 @@ impl Drop for RunDir {
 }
 
 /// Read a stream to its end, keeping at most [`OUTPUT_CAP`] bytes.
-fn capped(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+/// Also says whether anything was cut off.
+pub fn capped(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<(String, bool)> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
@@ -317,14 +391,24 @@ fn capped(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> 
             }
             s.push_str("[output truncated at 1 MiB]\n");
         }
-        s
+        (s, truncated)
     })
 }
 
-fn run_one(dir: &str, exe: &Path, name: String, location: String, limit: Duration) -> TestResult {
-    let fail = |reason: String, output: String| TestResult {
+fn run_one(
+    dir: &str,
+    exe: &Path,
+    name: String,
+    (file, line, col): (String, usize, usize),
+    limit: Duration,
+) -> TestResult {
+    let fail = |reason: String, output: String, (so, se): (bool, bool)| TestResult {
+        stdout_truncated: so,
+        stderr_truncated: se,
         name: name.clone(),
-        location: location.clone(),
+        file: file.clone(),
+        line,
+        col,
         outcome: Outcome::Failed,
         reason,
         output,
@@ -343,7 +427,13 @@ fn run_one(dir: &str, exe: &Path, name: String, location: String, limit: Duratio
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return fail(format!("could not be started: {e}"), String::new()),
+        Err(e) => {
+            return fail(
+                format!("could not be started: {e}"),
+                String::new(),
+                (false, false),
+            );
+        }
     };
     let out = capped(child.stdout.take().expect("piped stdout"));
     let err = capped(child.stderr.take().expect("piped stderr"));
@@ -363,10 +453,16 @@ fn run_one(dir: &str, exe: &Path, name: String, location: String, limit: Duratio
             }
         }
     };
-    let mut output = out.join().unwrap_or_default();
-    output.push_str(&err.join().unwrap_or_default());
+    let (mut output, stdout_truncated) = out.join().unwrap_or_default();
+    let (err_text, stderr_truncated) = err.join().unwrap_or_default();
+    output.push_str(&err_text);
+    let truncated = (stdout_truncated, stderr_truncated);
     let Some(status) = status else {
-        return fail(format!("timed out after {} s", limit.as_secs()), output);
+        return fail(
+            format!("timed out after {} s", limit.as_secs()),
+            output,
+            truncated,
+        );
     };
     let (outcome, reason) = match status.code() {
         Some(0) => (Outcome::Passed, String::new()),
@@ -380,8 +476,12 @@ fn run_one(dir: &str, exe: &Path, name: String, location: String, limit: Duratio
         None => (Outcome::Failed, "was killed by a signal".to_string()),
     };
     TestResult {
+        stdout_truncated: truncated.0,
+        stderr_truncated: truncated.1,
         name,
-        location,
+        file,
+        line,
+        col,
         outcome,
         reason,
         output,
@@ -415,7 +515,7 @@ fn report_human(s: &Summary) {
             println!(
                 "---- {:?} at {} {} ----",
                 shown(&r.name),
-                shown(&r.location),
+                shown(&r.location()),
                 r.reason
             );
             print!("{}", shown(&r.output));

@@ -947,7 +947,8 @@ test "reads config" {
   - `caps.fs` path methods fail the build with E1805, as in `mobius build` (§19): the confined test root above is enforced only from M2. `caps.env` and `caps.stdio` are the process's own, as for `main`.
   - `assertEq` compiles for integers, `bool` and strings; on other types it fails the build with E1805. The checker does not yet reject floats as `assertEq` arguments (floats are outside its typed subset); the code generator rejects them (E1805).
   - Deterministic (M2) and property (M3) tests fail the build with E1805 naming the feature when selected; `--seeds`, `--seed`, `--cases` and `--update-snapshots` are usage errors.
-  - Nothing is sandboxed before M2 (§10); `--no-sandbox` is accepted and changes nothing. `--json` is a usage error until it lands with `mobius query`.
+  - Nothing is sandboxed before M2 (§10); `--no-sandbox` is accepted and changes nothing.
+- `mobius test --json` writes one JSON document with every result instead of the human report (§20.3).
 - [M3] Contracts: `requires expr` / `ensures expr` (with `result` bound in `ensures`) checked in debug builds; they may call only `pure` functions (§3.1).
 - [M2] Deterministic simulation: `test "election" deterministic { ... }` swaps in a single-threaded scheduler that picks the next runnable process from a seeded PRNG, a fake `caps.clock` whose time advances only when every process is blocked or sleeping (so `recv(timeout:)` and sleeps cost no real time), and `caps.random` seeded from the same seed. `Net` and `Exec` are unavailable in such a test (E1004). `Fs` and `Env` stay real (confined as above), so a replay is exact only while the files the test reads are unchanged; the failure report includes a hash of every file the test read, and a replay with different contents warns (W1801). `mobius test --seeds N` runs each deterministic test with N seeds. A failure prints its seed and the command that replays it exactly (`mobius test "election" --seed 0x5eed1234`).
 - [M3] Property tests: `test "sort is idempotent" for (xs: List<i32>, n: Percent) { ... }` runs the body on generated inputs (256 cases by default, `--cases N`); every type that is `Sendable` and owned has a built-in generator, refined types generate in range (§4.10). On failure the runner shrinks the input to a minimal counterexample and prints it (with `Secret`s redacted, §18) with the seed that replays it.
@@ -981,13 +982,13 @@ test "reads config" {
 One binary, `mobius`:
 | Command | Purpose |
 |---|---|
-| `mobius build [--release]` | compile to a native executable via Cranelift into `target/` |
-| `mobius run [--no-sandbox] [--watch] [-- args]` | build and run, in the OS sandbox (§10) [M2]; opting out needs the trust file. `--watch` [M2]: dev hot reload (below) |
-| `mobius test [--release] [--timeout <seconds>] [--no-sandbox] [filter]` | build and run the tests of the package in the current directory (no directory argument), each in its own process with a time limit (§17); in the OS sandbox (§10) [M2] |
+| `mobius build [--release] [--json]` | compile to a native executable via Cranelift into `target/` |
+| `mobius run [--no-sandbox] [--watch] [--json] [-- args]` | build and run, in the OS sandbox (§10) [M2]; opting out needs the trust file. `--watch` [M2]: dev hot reload (below) |
+| `mobius test [--release] [--timeout <seconds>] [--no-sandbox] [--json] [filter]` | build and run the tests of the package in the current directory (no directory argument), each in its own process with a time limit (§17); in the OS sandbox (§10) [M2] |
 | `mobius check [<file|dir>] [--json] [--release]` | type/borrow check without codegen; a directory is a package (§15), and a lone file resolves only std imports; also lists approved crates containing `unsafe` (§16) |
 | `mobius audit` [M2] | check locked packages and crates against OSV advisories |
 | `mobius check --explain E0701` | long-form explanation of an error code (case-insensitive) |
-| `mobius query type-at FILE:LINE:COL` / `defs NAME` / `callers NAME` | semantic queries (M1: `type-at`; rest M2) |
+| `mobius query type-at FILE:LINE:COL [--json]` / `defs NAME` / `callers NAME` | semantic queries (M1: `type-at`; rest M2) |
 | `mobius rename FILE:LINE:COL NEW` [M2] | safe rename |
 | `mobius fmt [--check]` [M3] | the one official formatter; it has no options and no config file, and its output is the only accepted layout: `mobius check` reports any file that differs as E1802 (fix-it: the formatted text). `mobius fmt` re-parses its output and refuses to write it unless the AST is identical to the input's |
 | `mobius doc` [M2] | generate docs from `///` |
@@ -995,6 +996,8 @@ One binary, `mobius`:
 | `mobius publish` [Later] | tag a release; compares the public API (items, signatures, effects, error sets, refined ranges, `Sendable`/copy status) with the last release and refuses a breaking change without a major version bump (E1801), listing each break; the baseline is the highest semver tag signed by a key listed in the trust file (dependencies are git URLs; there is no registry), never the local tree; with no key configured or no such tag it refuses, the first release needs an explicit `--first-release`, which refuses when the remote, or the local repo after fetching, has any semver tag, signed or not, so it cannot skip the API check, and there is no `--force` |
 | `mobius mcp` [M3] | MCP server exposing check/query/rename |
 | `mobius --version` | print version |
+
+M1 `mobius query type-at FILE:LINE:COL` prints the type of the innermost expression or `let`/pattern binding whose span contains the position (1-based line and column, the column in Unicode scalar values, as in §20.2). A file under the `src/` of a directory with `mobius.toml` is checked as a module of that package, so its imports resolve; any other file is checked alone, resolving only std imports. The answer comes even when the module has type errors (they are listed in the JSON `diagnostics`); a module with syntax errors is not type checked, so the query lists them and fails with E1810, as it does for a position with no typed expression. Without `--json` the output is the type alone on stdout. `defs` and `callers` fail with E1811 until M2. Known gaps: an unsuffixed integer literal whose type comes only from context (a call argument) shows as `integer`; a method name in a call (`len` in `s.len()`) and operator tokens (`+`) have no type of their own, so a position on one answers with the smallest enclosing expression the checker typed, or fails with E1810 when there is none; function parameters, items and type names have no type of their own yet, and types the checker does not cover (§19 check gaps) are not reported.
 
 Exit codes: 0 success, 1 diagnostics with errors, 2 usage error, 101 program panic, or the root process killed by a resource limit (the total memory cap or its own `Limits`, §12.1). A compiled program exits 0 when `main` returns normally; when `main` returns an error it prints the error's `Debug` form to stderr and exits 1.
 
@@ -1100,6 +1103,11 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E1805 | construct not supported by the M1 code generator yet (§19); the build stops instead of compiling it | |
 | E1806 | `mobius build`/`mobius run` on a package without `main` (§19) | |
 | E1807 | two `test` blocks of one package with the same name (§17) | |
+| E1808 | command-line usage error, as a `--json` diagnostic (§20.3) | |
+| E1809 | package or file that cannot be read, or a build that cannot create, link or move its output (§19, §20.3) | |
+| E1810 | nothing matched: no typed expression at a `query type-at` position, or no test name containing the `mobius test` filter (§17, §19) | |
+| E1811 | query not implemented yet (`defs`, `callers` before M2) (§19) | |
+| E1812 | internal compiler error: the compiler panicked; under `--json` reported as a diagnostic with exit code 101 (§20.3) | |
 | W0801 | error set listed twice in a union (§8.1) | remove the repeat |
 | W1801 | deterministic replay read files that changed since the failure (§17) | |
 
@@ -1167,6 +1175,31 @@ Syntax and literal codes (§1–§2):
 - `counts` reports panic sites (`panic`, `!` unwraps, `todo`/`unimplemented`), `catch` sites and native-package calls in the checked package, so a harness can block changes that increase them.
 - Name resolution and type checking run only on a file that parses without errors, so a syntax error hides type errors until it is fixed.
 - Without `--json`, the same diagnostics are rendered for humans (ariadne/codespan style).
+
+### 20.3 JSON output of build, run, test and query
+`mobius build`, `run`, `test` and `query` take `--json` (before any `--` of `run`). Every run then writes exactly one JSON object and a newline to stdout, and nothing to stderr, whether it succeeds or fails, including usage errors; exit codes are as without `--json` (§19). The object starts with the fields every command shares:
+```json
+{
+  "version": 1,
+  "command": "build",
+  "ok": true,
+  "diagnostics": [],
+  "truncated": 0,
+  "summary": { "errors": 0, "warnings": 0 }
+}
+```
+- `version` is 1 and changes only when a field is removed or changes meaning; new fields may be added.
+- `command` is `build`, `run`, `test` or `query`; `ok` is true exactly when the command exits 0. So `run` of a program that exits non-zero has `ok` false with no diagnostics; its `exitCode` says why.
+- An internal compiler panic still writes one document: the common fields only, with an E1812 diagnostic, `ok` false and exit code 101.
+- `diagnostics`, `truncated` and `summary` are as in §20.2: check and code generator diagnostics (E1805, E1806) carry `file` and `span`. An error that belongs to no source position has `file` and `span` set to `null`: a usage error (E1808), a package that cannot be read or a build that cannot write or link (E1809), nothing matched (E1810), or a query that is not implemented (E1811).
+- Text is escaped as in §20.2, program output included.
+- Under `--json` the output of a program (`run`) or test is captured and written into the document when it ends, never streamed.
+
+Then per command:
+- `build`: `"executable"`: the path of the built executable, or `null` when the build failed.
+- `run`: `"executable"` as for `build`; `"exitCode"`: the program's exit code (101 when it was killed by a signal, §19), or `null` when it did not run; `"stdout"` and `"stderr"`: what the program wrote, each kept up to 1 MiB as for tests (§17), empty when it did not run; `"stdoutTruncated"` and `"stderrTruncated"`: whether that stream went over 1 MiB and was cut (false when it did not run). The program's stdin is the command's own.
+- `test`: `"tests"`: one object per selected test, in source order, with `name`, `file`, `line` and `col` of the `test` keyword, `outcome` (`passed | failed | skipped`), `reason` (empty on a pass; `panicked`, `returned an error`, `timed out after N s`, `skipped`, ...) `output` (the test's stdout, then its stderr, capped as in §17), and `stdoutTruncated` and `stderrTruncated` as for `run`; `"totals"`: `{ "passed", "failed", "skipped", "filteredOut" }`. A run that stops before any test runs (a check or build error) has an empty `tests` and zero totals.
+- `query`: `"query"`: the query asked for (`type-at`, or `null` when none was understood); `"result"`: for `type-at`, `{ "file": "src/main.mob", "span": { ... }, "type": "i32" }` with `file` as given on the command line and `span` as in §20.2, or `null` when the query failed. `type` is the type as written in source (`i32`, `List<String>`, `fn(i32, i32) i32`), or `integer` for an unsuffixed integer literal whose type is not fixed (§19).
 
 ---
 

@@ -504,6 +504,44 @@ selects and reports tests by name, so a repeated name would make its results amb
 one of them (spec §17).",
     },
     CodeInfo {
+        code: "E1808",
+        title: "command-line usage error",
+        explain: "The command line is not valid: an unknown option, a missing or extra argument, \
+or a malformed query position. With `--json` it is reported as this diagnostic (with `file` and \
+`span` null) and the exit code is 2; without it, the message and usage go to stderr (spec §19, \
+§20.3).",
+    },
+    CodeInfo {
+        code: "E1809",
+        title: "cannot read the package or write the build",
+        explain: "A file or the package could not be read (a missing `mobius.toml`, an unreadable \
+file), or the build could not create, link or move its output (a missing linker, a symbolic link \
+under `target/`). The message names the file and the reason. Such errors belong to no source \
+position, so with `--json` their `file` and `span` are null (spec §19, §20.3).",
+    },
+    CodeInfo {
+        code: "E1810",
+        title: "nothing matched",
+        explain: "`mobius query type-at` found no typed expression or binding at the position \
+(or the position is past the end of the file, or the file has syntax errors and so was not type \
+checked), or `mobius test <filter>` matched no test name. Check the position or the filter \
+(spec §17, §19).",
+    },
+    CodeInfo {
+        code: "E1811",
+        title: "query not implemented yet",
+        explain: "The query exists in the design but not in this compiler yet: M1 has \
+`mobius query type-at`; `defs` and `callers` arrive in M2 (spec §19). The command fails rather \
+than give a partial answer.",
+    },
+    CodeInfo {
+        code: "E1812",
+        title: "internal compiler error",
+        explain: "The compiler panicked: this is a bug in Mobius, not in your code. With `--json` \
+it is reported as this diagnostic (with `file` and `span` null) and the exit code is 101 \
+(spec §20.3). Please report it with the input that triggers it.",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \
