@@ -1,5 +1,5 @@
 fn invoiceTotal(items: &List<Item>, taxRate: f64) f64 {
-    let subtotal = items.iter()
+    let subtotal: f64 = items.iter()
         .map(i => i.price * (i.qty as f64))
         .sum()
     let tax = subtotal *

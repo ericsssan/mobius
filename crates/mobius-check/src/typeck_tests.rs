@@ -238,7 +238,7 @@ fn f(name: String) i32 {{
     let p = Pair {{ a: v, b: User {{ name: \"x\".toString() }} }}
     let n: String = p.a.name
     let m = User.new(name: \"y\".toString())
-    age(p.b) + v.age
+    age(p.b) + p.a.age
 }}
 "
     );

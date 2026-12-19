@@ -1,0 +1,1560 @@
+//! Move checking (spec §7.1, §4.9): use after move (E0701) and moves out of
+//! a borrow (E0702), flow-sensitive within each function body.
+//!
+//! The pass runs after type checking and reads, per expression, whether its
+//! type is copy (`typeck::Facts`). When the type is not known the value is
+//! treated as moved: the checker reports rather than accepts, and the
+//! diagnostic says so.
+
+use std::collections::{HashMap, HashSet};
+
+use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
+use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
+
+use crate::typeck::Facts;
+
+const PRIMS: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "int", "isize", "usize",
+    "f32", "f64", "bool", "char", "void", "never",
+];
+
+fn span(n: &SyntaxNode) -> Span {
+    let r = n.text_range();
+    r.start().into()..r.end().into()
+}
+
+fn tspan(t: &SyntaxToken) -> Span {
+    let r = t.text_range();
+    r.start().into()..r.end().into()
+}
+
+fn first_token(n: &SyntaxNode, kind: K) -> Option<SyntaxToken> {
+    n.children_with_tokens()
+        .filter_map(|x| x.into_token())
+        .find(|t| t.kind() == kind)
+}
+
+fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
+    n.children().find(|c| c.kind() == kind)
+}
+
+fn is_type(k: K) -> bool {
+    matches!(
+        k,
+        K::PATH_TYPE
+            | K::REF_TYPE
+            | K::SLICE_TYPE
+            | K::ARRAY_TYPE
+            | K::TUPLE_TYPE
+            | K::FN_TYPE
+            | K::ERROR_UNION_TYPE
+    )
+}
+
+fn is_expr(k: K) -> bool {
+    matches!(
+        k,
+        K::LITERAL
+            | K::TEMPLATE
+            | K::PATH_EXPR
+            | K::PAREN_EXPR
+            | K::TUPLE_EXPR
+            | K::LIST_EXPR
+            | K::STRUCT_LIT
+            | K::IF_EXPR
+            | K::MATCH_EXPR
+            | K::FOR_EXPR
+            | K::WHILE_EXPR
+            | K::LOOP_EXPR
+            | K::RETURN_EXPR
+            | K::BREAK_EXPR
+            | K::CONTINUE_EXPR
+            | K::COMPTIME_EXPR
+            | K::ERROR_EXPR
+            | K::OK_EXPR
+            | K::BUILTIN_EXPR
+            | K::LAMBDA
+            | K::BIN_EXPR
+            | K::RANGE_EXPR
+            | K::PREFIX_EXPR
+            | K::CAST_EXPR
+            | K::FIELD_EXPR
+            | K::CALL_EXPR
+            | K::INDEX_EXPR
+            | K::UNWRAP_EXPR
+            | K::CATCH_EXPR
+            | K::BLOCK
+    )
+}
+
+fn exprs(n: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
+    n.children().filter(|c| is_expr(c.kind()))
+}
+
+/// Whether a written type is copy (§4.9), when that can be told from the
+/// syntax alone: primitives, borrows and slices copy; a fixed array copies
+/// if its element does; a named type that is not primitive moves.
+fn syn_copy(t: &SyntaxNode) -> Option<bool> {
+    match t.kind() {
+        K::REF_TYPE | K::SLICE_TYPE => Some(true),
+        K::FN_TYPE => Some(first_token(t, K::ESCAPING_KW).is_none()),
+        K::ARRAY_TYPE | K::TUPLE_TYPE => {
+            let mut all = true;
+            for c in t.children().filter(|c| is_type(c.kind())) {
+                match syn_copy(&c) {
+                    Some(true) => {}
+                    Some(false) => return Some(false),
+                    None => all = false,
+                }
+            }
+            if all { Some(true) } else { None }
+        }
+        K::PATH_TYPE => {
+            if child(t, K::GENERIC_ARGS).is_some() {
+                return Some(false);
+            }
+            let text = t.text().to_string();
+            let text = text.trim();
+            Some(PRIMS.contains(&text))
+        }
+        _ => None,
+    }
+}
+
+/// The struct name a written type refers to, through one borrow.
+fn type_name(t: &SyntaxNode) -> Option<String> {
+    match t.kind() {
+        K::PATH_TYPE if child(t, K::GENERIC_ARGS).is_none() => {
+            Some(t.text().to_string().trim().to_string())
+        }
+        K::REF_TYPE => t
+            .children()
+            .find(|c| is_type(c.kind()))
+            .and_then(|i| type_name(&i)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Mv {
+    at: Span,
+    /// The type was not known, so the move is assumed.
+    unsure: bool,
+    /// Moved into a lambda's captures.
+    capture: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Slot {
+    Moved(Mv),
+    /// Fields moved out (each a field path from the binding).
+    Partial(Vec<(Vec<String>, Mv)>),
+}
+
+#[derive(Clone, Default)]
+struct State {
+    /// Bindings that are not fully live; every other binding is live.
+    slots: HashMap<usize, Slot>,
+    /// No path reaches here (after `return`, `break`, `continue`).
+    dead: bool,
+}
+
+fn join(a: State, b: State) -> State {
+    if a.dead {
+        return b;
+    }
+    if b.dead {
+        return a;
+    }
+    let mut out = a;
+    for (k, v) in b.slots {
+        let merged = match (out.slots.remove(&k), v) {
+            (None, v) => v,
+            (Some(Slot::Moved(m)), _) | (Some(Slot::Partial(_)), Slot::Moved(m)) => Slot::Moved(m),
+            (Some(Slot::Partial(mut x)), Slot::Partial(y)) => {
+                for (p, m) in y {
+                    if !x.iter().any(|(q, _)| *q == p) {
+                        x.push((p, m));
+                    }
+                }
+                Slot::Partial(x)
+            }
+        };
+        out.slots.insert(k, merged);
+    }
+    out
+}
+
+struct Var {
+    name: String,
+    /// Declared as a borrow (`&T`, `[]T`, `&x`): it copies, and nothing
+    /// may be moved out of it.
+    borrow: bool,
+    /// Copyness from the written type, when the checker's type is unknown.
+    copy: Option<bool>,
+    /// The struct it holds (through a borrow), for field copyness.
+    ty_name: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Move,
+    Read,
+}
+
+struct LoopCtx {
+    breaks: Vec<State>,
+    conts: Vec<State>,
+    /// Defer frames open outside the loop.
+    frames: usize,
+}
+
+struct LambdaCtx {
+    /// Bindings with a smaller id belong outside the lambda.
+    var_base: usize,
+    escaping: bool,
+    outer: State,
+    captures: Vec<(usize, Mv)>,
+}
+
+/// The per-function context a lambda body replaces.
+#[derive(Default)]
+struct FnCtx {
+    loops: Vec<LoopCtx>,
+    frames: Vec<Vec<SyntaxNode>>,
+    errdefers: Vec<SyntaxNode>,
+}
+
+struct Mover<'a> {
+    facts: &'a Facts,
+    src: String,
+    diags: Vec<Diagnostic>,
+    seen: HashSet<(&'static str, Span)>,
+    vars: Vec<Var>,
+    scopes: Vec<Vec<(String, usize)>>,
+    state: State,
+    cx: FnCtx,
+    lambdas: Vec<LambdaCtx>,
+    /// Inside a defer body run at an exit.
+    in_defer: usize,
+    /// Top-level functions: per parameter, its name and whether it is a
+    /// non-escaping function type.
+    fns: HashMap<String, Vec<(Option<String>, bool)>>,
+    /// Method names some `impl` declares with a by-value `self`.
+    consuming: HashSet<String>,
+    /// Struct name -> field name -> written field type copies.
+    fields: HashMap<String, HashMap<String, Option<bool>>>,
+    /// The `impl` target while checking its methods.
+    impl_self: Option<String>,
+    /// Enum case name -> per payload field, whether its written type copies
+    /// (`None` for the whole case when enums disagree).
+    cases: HashMap<String, Option<Vec<Option<bool>>>>,
+}
+
+pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
+    let mut m = Mover {
+        facts,
+        src: root.text().to_string(),
+        diags: Vec::new(),
+        seen: HashSet::new(),
+        vars: Vec::new(),
+        scopes: Vec::new(),
+        state: State::default(),
+        cx: FnCtx::default(),
+        lambdas: Vec::new(),
+        in_defer: 0,
+        fns: HashMap::new(),
+        consuming: HashSet::new(),
+        fields: HashMap::new(),
+        impl_self: None,
+        cases: HashMap::new(),
+    };
+    m.collect(root);
+    for item in root.children() {
+        m.item(&item);
+    }
+    m.diags
+}
+
+fn param_type(p: &SyntaxNode) -> Option<SyntaxNode> {
+    p.children().find(|c| is_type(c.kind()))
+}
+
+impl Mover<'_> {
+    fn collect(&mut self, root: &SyntaxNode) {
+        for item in root.children() {
+            match item.kind() {
+                K::FN_DECL => {
+                    let Some(name) = first_token(&item, K::IDENT) else {
+                        continue;
+                    };
+                    let params = child(&item, K::PARAM_LIST)
+                        .map(|l| {
+                            l.children()
+                                .filter(|p| p.kind() == K::PARAM)
+                                .map(|p| {
+                                    let pname = child(&p, K::IDENT_PAT)
+                                        .and_then(|i| first_token(&i, K::IDENT))
+                                        .map(|t| t.text().to_string());
+                                    let nonesc = param_type(&p).is_some_and(|t| {
+                                        t.kind() == K::FN_TYPE
+                                            && first_token(&t, K::ESCAPING_KW).is_none()
+                                    });
+                                    (pname, nonesc)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.fns.insert(name.text().to_string(), params);
+                }
+                K::IMPL_DECL | K::TRAIT_DECL => {
+                    for f in item.descendants().filter(|d| d.kind() == K::FN_DECL) {
+                        let by_value = child(&f, K::PARAM_LIST)
+                            .and_then(|l| child(&l, K::SELF_PARAM))
+                            .is_some_and(|s| {
+                                !s.children().any(|c| c.kind() == K::REF_TYPE)
+                                    && first_token(&s, K::AMP).is_none()
+                                    && first_token(&s, K::AMP_MUT).is_none()
+                            });
+                        if by_value {
+                            if let Some(n) = first_token(&f, K::IDENT) {
+                                self.consuming.insert(n.text().to_string());
+                            }
+                        }
+                    }
+                }
+                _ if child(&item, K::CASE_LIST).is_some() => {
+                    for case in child(&item, K::CASE_LIST)
+                        .into_iter()
+                        .flat_map(|l| l.children())
+                        .filter(|c| c.kind() == K::CASE)
+                    {
+                        let Some(n) = first_token(&case, K::IDENT) else {
+                            continue;
+                        };
+                        let payload: Vec<Option<bool>> = child(&case, K::FIELD_LIST)
+                            .into_iter()
+                            .flat_map(|l| l.children())
+                            .filter(|f| f.kind() == K::FIELD)
+                            .map(|f| param_type(&f).and_then(|t| syn_copy(&t)))
+                            .collect();
+                        let entry = self
+                            .cases
+                            .entry(n.text().to_string())
+                            .or_insert_with(|| Some(payload.clone()));
+                        if entry.as_ref() != Some(&payload) {
+                            *entry = None;
+                        }
+                    }
+                }
+                K::STRUCT_DECL => {
+                    let Some(name) = first_token(&item, K::IDENT) else {
+                        continue;
+                    };
+                    let mut map = HashMap::new();
+                    if let Some(list) = child(&item, K::FIELD_LIST) {
+                        for f in list.children().filter(|c| c.kind() == K::FIELD) {
+                            if let Some(n) = first_token(&f, K::IDENT) {
+                                map.insert(
+                                    n.text().to_string(),
+                                    param_type(&f).and_then(|t| syn_copy(&t)),
+                                );
+                            }
+                        }
+                    }
+                    self.fields.insert(name.text().to_string(), map);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn item(&mut self, item: &SyntaxNode) {
+        match item.kind() {
+            K::FN_DECL => self.function(item),
+            K::IMPL_DECL | K::TRAIT_DECL => {
+                self.impl_self =
+                    child(item, K::PATH_TYPE).map(|t| t.text().to_string().trim().to_string());
+                for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
+                    for f in list.children() {
+                        self.item(&f);
+                    }
+                }
+                self.impl_self = None;
+            }
+            K::CONST_DECL | K::TEST_DECL => {
+                self.begin_fn();
+                for c in exprs(item) {
+                    self.expr(&c, Mode::Move);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn begin_fn(&mut self) {
+        self.vars.clear();
+        self.scopes = vec![Vec::new()];
+        self.state = State::default();
+        self.cx = FnCtx::default();
+        self.lambdas.clear();
+    }
+
+    fn function(&mut self, f: &SyntaxNode) {
+        self.begin_fn();
+        if let Some(list) = child(f, K::PARAM_LIST) {
+            for p in list.children() {
+                match p.kind() {
+                    K::SELF_PARAM => {
+                        let borrow = p.children().any(|c| c.kind() == K::REF_TYPE)
+                            || first_token(&p, K::AMP).is_some()
+                            || first_token(&p, K::AMP_MUT).is_some();
+                        let ty_name = self.impl_self.clone();
+                        self.declare("self", borrow, Some(borrow), ty_name);
+                    }
+                    K::PARAM => {
+                        let t = param_type(&p);
+                        self.declare_pattern_vars(&p, t.as_ref());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(body) = child(f, K::BLOCK) {
+            let tail = self.block(&body);
+            self.fn_exit(tail);
+        } else if let Some(body) = child(f, K::FN_BODY) {
+            if let Some(e) = exprs(&body).next() {
+                self.expr(&e, Mode::Move);
+                self.fn_exit(Some(e));
+            }
+        }
+    }
+
+    /// Function end: an `errdefer` runs if the value returned may be an
+    /// error, which is so when the tail is an error union.
+    fn fn_exit(&mut self, tail: Option<SyntaxNode>) {
+        if self.state.dead {
+            return;
+        }
+        if tail.is_some_and(|t| self.facts.union_exprs.contains(&span(&t))) {
+            let saved = self.state.clone();
+            self.run_errdefers();
+            self.state = saved;
+        }
+    }
+
+    fn declare(
+        &mut self,
+        name: &str,
+        borrow: bool,
+        copy: Option<bool>,
+        ty_name: Option<String>,
+    ) -> usize {
+        let id = self.vars.len();
+        self.vars.push(Var {
+            name: name.to_string(),
+            borrow,
+            copy: if borrow { Some(true) } else { copy },
+            ty_name,
+        });
+        self.state.slots.remove(&id);
+        if let Some(s) = self.scopes.last_mut() {
+            s.push((name.to_string(), id));
+        }
+        id
+    }
+
+    /// Declare every name a parameter or `let` pattern binds. A single
+    /// name takes the written type's copyness and borrow-ness.
+    fn declare_pattern_vars(&mut self, pat_holder: &SyntaxNode, ty: Option<&SyntaxNode>) {
+        let borrow = ty.is_some_and(|t| matches!(t.kind(), K::REF_TYPE | K::SLICE_TYPE));
+        let copy = ty.and_then(syn_copy);
+        let ty_name = ty.and_then(type_name);
+        let pats: Vec<_> = pat_holder
+            .children()
+            .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
+            .collect();
+        let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        for p in &pats {
+            for t in binders(p) {
+                if single {
+                    self.declare(t.text(), borrow, copy, ty_name.clone());
+                } else {
+                    let c = self.binder_copy(&t);
+                    self.declare(t.text(), false, c, None);
+                }
+            }
+        }
+    }
+
+    /// Whether a pattern binding copies: from the type checker, or else
+    /// from the written payload type of the enum case it binds.
+    fn binder_copy(&self, t: &SyntaxToken) -> Option<bool> {
+        if let Some(c) = self.facts.bind_copy.get(&tspan(t)).copied().flatten() {
+            return Some(c);
+        }
+        let pat = t.parent()?;
+        let case = pat.parent().filter(|c| c.kind() == K::CASE_PAT)?;
+        let name = child(&case, K::PATH)?
+            .descendants_with_tokens()
+            .filter_map(|x| x.into_token())
+            .filter(|x| x.kind() == K::IDENT)
+            .last()?;
+        let idx = case
+            .children()
+            .filter(|c| c.kind() != K::PATH)
+            .position(|c| c == pat)?;
+        self.cases
+            .get(name.text())?
+            .as_ref()?
+            .get(idx)
+            .copied()
+            .flatten()
+    }
+
+    fn lookup(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.iter().rev().find(|(n, _)| n == name).map(|&(_, id)| id))
+    }
+
+    fn line(&self, at: usize) -> usize {
+        self.src[..at.min(self.src.len())].matches('\n').count() + 1
+    }
+
+    fn push(&mut self, d: Diagnostic) {
+        if self.state.dead {
+            return;
+        }
+        if self.seen.insert((d.code, d.span.clone())) {
+            self.diags.push(d);
+        }
+    }
+
+    // ---- blocks and statements ----
+
+    /// Walk a block; returns its tail expression.
+    fn block(&mut self, b: &SyntaxNode) -> Option<SyntaxNode> {
+        self.scopes.push(Vec::new());
+        self.cx.frames.push(Vec::new());
+        let stmts: Vec<_> = b.children().collect();
+        let mut tail = None;
+        for (i, s) in stmts.iter().enumerate() {
+            let last = i + 1 == stmts.len();
+            match s.kind() {
+                K::LET_STMT | K::VAR_STMT => self.binding(s),
+                K::ASSIGN_STMT => self.assign(s),
+                K::DEFER_STMT => {
+                    let err = first_token(s, K::ERRDEFER_KW).is_some();
+                    if err {
+                        if !self.cx.errdefers.contains(s) {
+                            self.cx.errdefers.push(s.clone());
+                        }
+                    } else if let Some(f) = self.cx.frames.last_mut() {
+                        f.push(s.clone());
+                    }
+                }
+                K::EXPR_STMT => {
+                    for e in exprs(s) {
+                        self.expr(&e, Mode::Move);
+                        if last {
+                            tail = Some(e);
+                        }
+                    }
+                }
+                k if is_expr(k) => {
+                    self.expr(s, Mode::Move);
+                    if last {
+                        tail = Some(s.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let frame = self.cx.frames.pop().unwrap_or_default();
+        if !self.state.dead {
+            self.run_frame(&frame);
+        }
+        self.scopes.pop();
+        tail
+    }
+
+    /// Run a frame's `defer`s, last registered first, on the current state.
+    fn run_frame(&mut self, frame: &[SyntaxNode]) {
+        for d in frame.iter().rev() {
+            self.defer_body(d);
+        }
+    }
+
+    fn defer_body(&mut self, d: &SyntaxNode) {
+        self.in_defer += 1;
+        self.scopes.push(Vec::new());
+        // `errdefer |e|` binds the error.
+        if first_token(d, K::ERRDEFER_KW).is_some() {
+            if let Some(b) = first_token(d, K::IDENT) {
+                self.declare(b.text(), false, None, None);
+            }
+        }
+        // The body runs in its own context: it cannot leave itself (E0809).
+        let loops = std::mem::take(&mut self.cx.loops);
+        let frames = std::mem::take(&mut self.cx.frames);
+        let errdefers = std::mem::take(&mut self.cx.errdefers);
+        for c in d.children() {
+            match c.kind() {
+                K::BLOCK => {
+                    self.block(&c);
+                }
+                K::EXPR_STMT => {
+                    for e in exprs(&c) {
+                        self.expr(&e, Mode::Move);
+                    }
+                }
+                K::ASSIGN_STMT => self.assign(&c),
+                k if is_expr(k) => self.expr(&c, Mode::Move),
+                _ => {}
+            }
+        }
+        self.cx = FnCtx {
+            loops,
+            frames,
+            errdefers,
+        };
+        self.scopes.pop();
+        self.in_defer -= 1;
+    }
+
+    /// Every `defer` from frame `from` outwards, then optionally the
+    /// `errdefer`s, run on the current state (an exit path).
+    fn run_exits(&mut self, from: usize, errdefers: bool) {
+        let frames: Vec<Vec<SyntaxNode>> =
+            self.cx.frames[from.min(self.cx.frames.len())..].to_vec();
+        for f in frames.iter().rev() {
+            self.run_frame(f);
+        }
+        if errdefers {
+            self.run_errdefers();
+        }
+    }
+
+    fn run_errdefers(&mut self) {
+        let errs = self.cx.errdefers.clone();
+        for d in errs.iter().rev() {
+            self.defer_body(d);
+        }
+    }
+
+    fn binding(&mut self, s: &SyntaxNode) {
+        let ty = s.children().find(|c| is_type(c.kind()));
+        let init = exprs(s).next();
+        let pat = s
+            .children()
+            .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
+        let mut borrow_init = false;
+        let mut ty_name = ty.as_ref().and_then(type_name);
+        if let Some(e) = &init {
+            let e = strip_parens(e);
+            if e.kind() == K::PREFIX_EXPR
+                && (first_token(&e, K::AMP).is_some() || first_token(&e, K::AMP_MUT).is_some())
+            {
+                borrow_init = true;
+                if let Some(inner) = exprs(&e).next() {
+                    if let Some((v, f)) = self.place(&inner) {
+                        if f.is_empty() {
+                            ty_name = ty_name.or_else(|| self.vars[v].ty_name.clone());
+                        }
+                    }
+                }
+            } else if e.kind() == K::STRUCT_LIT {
+                ty_name = ty_name.or_else(|| {
+                    child(&e, K::PATH_EXPR).map(|p| p.text().to_string().trim().to_string())
+                });
+            } else if let Some((v, f)) = self.place(&e) {
+                if f.is_empty() {
+                    ty_name = ty_name.or_else(|| self.vars[v].ty_name.clone());
+                    borrow_init = self.vars[v].borrow;
+                }
+            }
+            match &pat {
+                Some(p) if p.kind() == K::STRUCT_PAT && self.place(&e).is_some() => {
+                    self.destructure(&e, p);
+                }
+                _ => self.expr(&e, Mode::Move),
+            }
+        }
+        if let Some(p) = &pat {
+            let single = p.kind() == K::IDENT_PAT;
+            for t in binders(p) {
+                if single {
+                    let borrow = borrow_init
+                        || ty
+                            .as_ref()
+                            .is_some_and(|t| matches!(t.kind(), K::REF_TYPE | K::SLICE_TYPE));
+                    let copy = ty.as_ref().and_then(syn_copy);
+                    self.declare(t.text(), borrow, copy, ty_name.clone());
+                } else {
+                    let c = self.binder_copy(&t);
+                    self.declare(t.text(), false, c, None);
+                }
+            }
+        }
+    }
+
+    /// `let { name, .. } = place`: each field bound by a non-copy value is
+    /// moved out of the place (a partial move, §4.5).
+    fn destructure(&mut self, e: &SyntaxNode, p: &SyntaxNode) {
+        let Some((v, base)) = self.place(e) else {
+            return;
+        };
+        self.check_use(v, &base, e);
+        for fp in p.children().filter(|c| c.kind() == K::FIELD_PAT) {
+            let Some(fname) = first_token(&fp, K::IDENT) else {
+                continue;
+            };
+            let toks = match fp.children().next() {
+                Some(sub) => binders(&sub),
+                None => vec![fname.clone()],
+            };
+            if toks.is_empty() {
+                continue;
+            }
+            let mut copy = Some(true);
+            for t in &toks {
+                match self.binder_copy(t) {
+                    Some(true) => {}
+                    Some(false) => copy = Some(false),
+                    None => {
+                        if copy == Some(true) {
+                            copy = None;
+                        }
+                    }
+                }
+            }
+            let mut path = base.clone();
+            path.push(fname.text().to_string());
+            self.check_use(v, &path, &fp);
+            if copy != Some(true) {
+                self.move_place(v, path, &fp, copy.is_none(), span(&fp));
+            }
+        }
+    }
+
+    fn assign(&mut self, s: &SyntaxNode) {
+        let mut es = exprs(s);
+        let (Some(target), value) = (es.next(), es.next()) else {
+            return;
+        };
+        if let Some(v) = &value {
+            self.expr(v, Mode::Move);
+        }
+        let plain = first_token(s, K::EQ).is_some();
+        let target = strip_parens(&target);
+        match self.place(&target) {
+            Some((v, fields)) if plain => {
+                if fields.is_empty() {
+                    self.state.slots.remove(&v);
+                } else {
+                    // Assigning a field restores it; the rest of the binding
+                    // must still be there.
+                    if let Some(Slot::Moved(_)) = self.state.slots.get(&v) {
+                        self.check_use(v, &[], &target);
+                        return;
+                    }
+                    if let Some(Slot::Partial(list)) = self.state.slots.get_mut(&v) {
+                        list.retain(|(p, _)| !p.starts_with(&fields));
+                        if list.is_empty() {
+                            self.state.slots.remove(&v);
+                        }
+                    }
+                    // A use of a moved parent field is still an error.
+                    let parent = &fields[..fields.len() - 1];
+                    self.check_use(v, parent, &target);
+                }
+            }
+            _ => self.expr(&target, Mode::Read),
+        }
+    }
+
+    // ---- places ----
+
+    /// A binding and a field path, for `x`, `self`, `x.a.b`.
+    fn place(&self, e: &SyntaxNode) -> Option<(usize, Vec<String>)> {
+        let e = strip_parens(e);
+        match e.kind() {
+            K::PATH_EXPR => {
+                let toks: Vec<_> = e
+                    .descendants_with_tokens()
+                    .filter_map(|x| x.into_token())
+                    .filter(|t| !t.kind().is_trivia())
+                    .collect();
+                match toks.as_slice() {
+                    [t] if matches!(t.kind(), K::IDENT | K::SELF_KW) => {
+                        self.lookup(t.text()).map(|v| (v, Vec::new()))
+                    }
+                    _ => None,
+                }
+            }
+            K::FIELD_EXPR => {
+                let base = exprs(&e).next()?;
+                let name = e
+                    .children_with_tokens()
+                    .filter_map(|x| x.into_token())
+                    .filter(|t| t.kind() == K::IDENT || t.kind() == K::INT)
+                    .last()?;
+                let (v, mut f) = self.place(&base)?;
+                f.push(name.text().to_string());
+                Some((v, f))
+            }
+            _ => None,
+        }
+    }
+
+    fn render(&self, v: usize, fields: &[String]) -> String {
+        let mut s = self.vars[v].name.clone();
+        for f in fields {
+            s.push('.');
+            s.push_str(f);
+        }
+        s
+    }
+
+    /// The binding belongs outside the lambda being checked.
+    fn captured(&self, v: usize) -> bool {
+        self.lambdas.last().is_some_and(|l| v < l.var_base)
+    }
+
+    /// E0701 if `v.fields` (or a part of it) was moved.
+    fn check_use(&mut self, v: usize, fields: &[String], at: &SyntaxNode) {
+        let slot = if self.captured(v) {
+            self.lambdas
+                .last()
+                .and_then(|l| l.outer.slots.get(&v).cloned())
+        } else {
+            self.state.slots.get(&v).cloned()
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        let hit = match &slot {
+            Slot::Moved(m) => Some((Vec::new(), m.clone())),
+            Slot::Partial(list) => list
+                .iter()
+                .find(|(p, _)| p.starts_with(fields) || fields.starts_with(p))
+                .map(|(p, m)| (p.clone(), m.clone())),
+        };
+        let Some((moved, mv)) = hit else {
+            return;
+        };
+        let whole = self.render(v, &[]);
+        let used = self.render(v, fields);
+        let what = if moved.is_empty() {
+            format!("use of moved value `{used}`")
+        } else if moved.len() > fields.len() {
+            format!(
+                "use of partially moved value `{used}`: `{}` was moved",
+                self.render(v, &moved)
+            )
+        } else {
+            format!("use of moved value `{used}`")
+        };
+        let line = self.line(mv.at.start);
+        let label = if mv.capture {
+            format!("`{whole}` moved into this lambda's captures")
+        } else {
+            format!("value moved here (line {line})")
+        };
+        let mut d = Diagnostic::error("E0701", format!("{what} (moved on line {line})"), span(at))
+            .with_label(mv.at.clone(), label);
+        if mv.at.start >= span(at).start && self.in_defer == 0 && !self.cx.loops.is_empty() {
+            d = d.with_note("the move happens later in the loop body, so it reaches this use on the next iteration");
+        }
+        if self.in_defer > 0 {
+            d = d.with_note("a `defer` or `errdefer` body runs when its block or function exits, after the move (spec §8.5)");
+        }
+        if mv.unsure {
+            d = d.with_note("the checker does not know this value's type, so it treats it as moved; a copy type (§4.9) would not move");
+        }
+        d = d.with_note("a value moved on any path is moved after the paths join (spec §7.1)");
+        if !mv.capture {
+            d = d.with_fix(
+                "clone the value where it moves",
+                Applicability::MaybeIncorrect,
+                vec![Edit {
+                    span: mv.at.end..mv.at.end,
+                    replacement: ".clone()".into(),
+                }],
+            );
+        }
+        self.push(d);
+    }
+
+    /// Record a move of `v.fields` at `at` (E0702 when it is out of a
+    /// borrow).
+    fn move_place(
+        &mut self,
+        v: usize,
+        fields: Vec<String>,
+        node: &SyntaxNode,
+        unsure: bool,
+        at: Span,
+    ) {
+        if self.captured(v) {
+            self.move_capture_in_body(v, &fields, node);
+            return;
+        }
+        let mv = Mv {
+            at,
+            unsure,
+            capture: false,
+        };
+        if fields.is_empty() {
+            self.state.slots.insert(v, Slot::Moved(mv));
+            return;
+        }
+        if self.vars[v].borrow {
+            let name = self.render(v, &fields);
+            let base = self.vars[v].name.clone();
+            let d = Diagnostic::error(
+                "E0702",
+                format!("cannot move `{name}` out of `{base}`, which is a borrow"),
+                span(node),
+            )
+            .with_note(
+                "a borrow does not own its value; moving out of one is not allowed (spec §7.1)",
+            )
+            .with_fix(
+                "clone the field",
+                Applicability::MaybeIncorrect,
+                vec![Edit {
+                    span: span(node).end..span(node).end,
+                    replacement: ".clone()".into(),
+                }],
+            );
+            self.push(d);
+            return;
+        }
+        match self.state.slots.entry(v) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if let Slot::Partial(list) = o.get_mut() {
+                    list.push((fields, mv));
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(Slot::Partial(vec![(fields, mv)]));
+            }
+        }
+    }
+
+    /// A move inside a lambda body of a binding the lambda captured: the
+    /// lambda may run more than once, and a non-escaping one only borrows
+    /// its captures (§7.6), so it is E0702.
+    fn move_capture_in_body(&mut self, v: usize, fields: &[String], node: &SyntaxNode) {
+        let name = self.render(v, fields);
+        let escaping = self.lambdas.last().is_some_and(|l| l.escaping);
+        let why = if escaping {
+            "the lambda owns its captures but may run more than once, so it cannot give one away"
+        } else {
+            "a lambda passed straight to a function parameter only borrows what it captures (spec §7.6)"
+        };
+        let d = Diagnostic::error(
+            "E0702",
+            format!("cannot move captured `{name}` out of the lambda"),
+            span(node),
+        )
+        .with_note(why)
+        .with_fix(
+            "clone it",
+            Applicability::MaybeIncorrect,
+            vec![Edit {
+                span: span(node).end..span(node).end,
+                replacement: ".clone()".into(),
+            }],
+        );
+        self.push(d);
+    }
+
+    /// Whether the value at `e` (a place) copies.
+    fn place_copy(&self, e: &SyntaxNode, v: usize, fields: &[String]) -> Option<bool> {
+        if let Some(c) = self.facts.expr_copy.get(&span(e)).copied().flatten() {
+            return Some(c);
+        }
+        let var = &self.vars[v];
+        match fields {
+            [] => var.copy,
+            [f] => var
+                .ty_name
+                .as_ref()
+                .and_then(|t| self.fields.get(t))
+                .and_then(|m| m.get(f).copied().flatten()),
+            _ => None,
+        }
+    }
+
+    /// A use of a place: E0701 if moved; in move position, the move.
+    fn use_place(&mut self, e: &SyntaxNode, v: usize, fields: Vec<String>, mode: Mode) {
+        self.check_use(v, &fields, e);
+        if mode == Mode::Read {
+            return;
+        }
+        let copy = self.place_copy(e, v, &fields);
+        if copy == Some(true) {
+            return;
+        }
+        let unsure = copy.is_none();
+        self.move_place(v, fields, e, unsure, span(e));
+    }
+
+    // ---- expressions ----
+
+    fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
+        if let Some((v, fields)) = self.place(e) {
+            if self.captured(v) {
+                self.note_capture(e, v);
+            }
+            self.use_place(e, v, fields, mode);
+            return;
+        }
+        match e.kind() {
+            K::LITERAL => {}
+            K::PAREN_EXPR => {
+                if let Some(i) = exprs(e).next() {
+                    self.expr(&i, mode);
+                }
+            }
+            K::TEMPLATE => {
+                for i in e.descendants().filter(|d| d.kind() == K::INTERPOLATION) {
+                    for x in exprs(&i) {
+                        self.expr(&x, Mode::Read);
+                    }
+                }
+            }
+            K::PATH_EXPR => {}
+            K::FIELD_EXPR => {
+                // A field of a temporary or of something that is not a place.
+                if let Some(b) = exprs(e).next() {
+                    self.expr(&b, Mode::Move);
+                }
+            }
+            K::BLOCK => {
+                self.block(e);
+            }
+            K::PREFIX_EXPR => {
+                let borrow =
+                    first_token(e, K::AMP).is_some() || first_token(e, K::AMP_MUT).is_some();
+                let inner = exprs(e).next();
+                if let Some(i) = &inner {
+                    self.expr(i, if borrow { Mode::Read } else { Mode::Move });
+                }
+                if first_token(e, K::TRY_KW).is_some() {
+                    // The error path runs every open defer and errdefer.
+                    let saved = self.state.clone();
+                    self.run_exits(0, true);
+                    self.state = saved;
+                }
+            }
+            K::BIN_EXPR => self.binary(e),
+            K::CALL_EXPR => self.call(e),
+            K::IF_EXPR => self.if_expr(e),
+            K::MATCH_EXPR => self.match_expr(e),
+            K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR => self.loop_expr(e),
+            K::RETURN_EXPR => {
+                for x in exprs(e) {
+                    self.expr(&x, Mode::Move);
+                }
+                let saved = self.state.clone();
+                self.run_exits(0, true);
+                self.state = saved;
+                self.state.dead = true;
+            }
+            K::BREAK_EXPR | K::CONTINUE_EXPR => {
+                for x in exprs(e) {
+                    self.expr(&x, Mode::Move);
+                }
+                let from = self.cx.loops.last().map_or(0, |l| l.frames);
+                let saved = self.state.clone();
+                self.run_exits(from, false);
+                let exit = std::mem::replace(&mut self.state, saved);
+                if let Some(l) = self.cx.loops.last_mut() {
+                    if e.kind() == K::BREAK_EXPR {
+                        l.breaks.push(exit);
+                    } else {
+                        l.conts.push(exit);
+                    }
+                }
+                self.state.dead = true;
+            }
+            K::CATCH_EXPR => {
+                let mut it = e.children();
+                if let Some(l) = it.find(|c| is_expr(c.kind())) {
+                    self.expr(&l, Mode::Move);
+                }
+                if let Some(h) = child(e, K::CATCH_HANDLER) {
+                    let before = self.state.clone();
+                    self.scopes.push(Vec::new());
+                    if let Some(b) = first_token(&h, K::IDENT) {
+                        self.declare(b.text(), false, None, None);
+                    }
+                    for c in h.children() {
+                        if is_expr(c.kind()) {
+                            self.expr(&c, Mode::Move);
+                        } else {
+                            for b in binders(&c) {
+                                self.declare(b.text(), false, None, None);
+                            }
+                        }
+                    }
+                    self.scopes.pop();
+                    let after = std::mem::take(&mut self.state);
+                    self.state = join(before, after);
+                }
+            }
+            K::LAMBDA => self.lambda(e, false),
+            K::STRUCT_LIT => {
+                for c in e.children() {
+                    match c.kind() {
+                        K::FIELD_INIT => {
+                            match exprs(&c).next() {
+                                Some(x) => self.expr(&x, Mode::Move),
+                                None => {
+                                    // Shorthand `User { name }`.
+                                    if let Some(t) = first_token(&c, K::IDENT) {
+                                        if let Some(v) = self.lookup(t.text()) {
+                                            self.shorthand(&c, v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        K::SPREAD => {
+                            for x in exprs(&c) {
+                                self.expr(&x, Mode::Move);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            K::INDEX_EXPR => {
+                let mut it = exprs(e);
+                if let Some(b) = it.next() {
+                    self.expr(&b, Mode::Read);
+                }
+                for x in it {
+                    self.expr(&x, Mode::Move);
+                }
+            }
+            _ => {
+                for c in e.children() {
+                    if is_expr(c.kind()) {
+                        self.expr(&c, Mode::Move);
+                    } else {
+                        for x in exprs(&c) {
+                            self.expr(&x, Mode::Move);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn shorthand(&mut self, c: &SyntaxNode, v: usize) {
+        self.check_use(v, &[], c);
+        let copy = self.vars[v].copy;
+        if copy != Some(true) {
+            if self.captured(v) {
+                self.move_capture_in_body(v, &[], c);
+            } else {
+                self.move_place(v, Vec::new(), c, copy.is_none(), span(c));
+            }
+        }
+    }
+
+    /// A use inside a lambda of a binding from outside it: E0701 if it was
+    /// moved before the lambda; an escaping lambda moves a non-copy
+    /// capture in.
+    fn note_capture(&mut self, e: &SyntaxNode, v: usize) {
+        let copy = self.vars[v]
+            .copy
+            .or_else(|| self.facts.expr_copy.get(&span(e)).copied().flatten());
+        let Some(l) = self.lambdas.last_mut() else {
+            return;
+        };
+        if l.escaping && copy != Some(true) && !l.captures.iter().any(|(c, _)| *c == v) {
+            l.captures.push((
+                v,
+                Mv {
+                    at: 0..0,
+                    unsure: copy.is_none(),
+                    capture: true,
+                },
+            ));
+        }
+    }
+
+    fn binary(&mut self, e: &SyntaxNode) {
+        let op = e
+            .children_with_tokens()
+            .filter_map(|x| x.into_token())
+            .find(|t| !t.kind().is_trivia());
+        let ops: Vec<_> = exprs(e).collect();
+        let kind = op.map(|t| t.kind());
+        let compare = matches!(
+            kind,
+            Some(K::EQ2 | K::NEQ | K::LT | K::LTEQ | K::GT | K::GTEQ)
+        );
+        let mode = if compare { Mode::Read } else { Mode::Move };
+        let short = matches!(kind, Some(K::AMP2 | K::PIPE2));
+        if let Some(l) = ops.first() {
+            self.expr(l, mode);
+        }
+        if let Some(r) = ops.get(1) {
+            if short {
+                let before = self.state.clone();
+                self.expr(r, mode);
+                let after = std::mem::take(&mut self.state);
+                self.state = join(before, after);
+            } else {
+                self.expr(r, mode);
+            }
+        }
+    }
+
+    fn call(&mut self, e: &SyntaxNode) {
+        let callee = exprs(e).next();
+        let mut fn_name = None;
+        if let Some(c) = &callee {
+            let c = strip_parens(c);
+            match c.kind() {
+                K::PATH_EXPR => {
+                    if let Some((v, f)) = self.place(&c) {
+                        self.check_use(v, &f, &c);
+                    } else {
+                        fn_name = Some(c.text().to_string().trim().to_string());
+                    }
+                }
+                K::FIELD_EXPR => {
+                    let method = c
+                        .children_with_tokens()
+                        .filter_map(|x| x.into_token())
+                        .filter(|t| t.kind() == K::IDENT)
+                        .last()
+                        .map(|t| t.text().to_string());
+                    if let Some(recv) = exprs(&c).next() {
+                        let consuming = method.as_ref().is_some_and(|m| self.consuming.contains(m));
+                        self.expr(&recv, if consuming { Mode::Move } else { Mode::Read });
+                    }
+                }
+                _ => self.expr(&c, Mode::Move),
+            }
+        }
+        let params = fn_name.and_then(|n| self.fns.get(&n).cloned());
+        let Some(args) = child(e, K::ARG_LIST) else {
+            return;
+        };
+        for (i, a) in args.children().filter(|c| c.kind() == K::ARG).enumerate() {
+            let Some(x) = exprs(&a).next() else {
+                continue;
+            };
+            let x = strip_parens(&x);
+            if x.kind() == K::LAMBDA {
+                let named = first_token(&a, K::IDENT).filter(|t| {
+                    a.children_with_tokens().any(|y| y.kind() == K::COLON)
+                        && t.text_range().start() < x.text_range().start()
+                });
+                let nonesc = params.as_ref().is_some_and(|ps| match &named {
+                    Some(n) => ps
+                        .iter()
+                        .any(|(pn, ne)| *ne && pn.as_deref() == Some(n.text())),
+                    None => ps.get(i).is_some_and(|(_, ne)| *ne),
+                });
+                self.lambda(&x, nonesc);
+            } else {
+                self.expr(&x, Mode::Move);
+            }
+        }
+    }
+
+    /// A lambda body is its own function. `nonescaping`: passed straight to
+    /// a non-escaping function parameter, so it borrows its captures;
+    /// otherwise non-copy captures move in at the lambda (§7.6).
+    fn lambda(&mut self, e: &SyntaxNode, nonescaping: bool) {
+        let outer = std::mem::take(&mut self.state);
+        let cx = std::mem::take(&mut self.cx);
+        self.lambdas.push(LambdaCtx {
+            var_base: self.vars.len(),
+            escaping: !nonescaping,
+            outer: outer.clone(),
+            captures: Vec::new(),
+        });
+        self.scopes.push(Vec::new());
+        let params = child(e, K::PARAM_LIST).map_or_else(
+            || e.children().collect::<Vec<_>>(),
+            |l| l.children().collect(),
+        );
+        for p in params.iter().filter(|c| c.kind() == K::LAMBDA_PARAM) {
+            let t = param_type(p);
+            self.declare_pattern_vars(p, t.as_ref());
+        }
+        for b in exprs(e) {
+            self.expr(&b, Mode::Move);
+        }
+        self.scopes.pop();
+        let l = self.lambdas.pop().expect("lambda context");
+        self.cx = cx;
+        self.state = outer;
+        for (v, mut mv) in l.captures {
+            mv.at = span(e);
+            if self.captured(v) {
+                // Captured from an enclosing lambda's scope.
+                continue;
+            }
+            self.state.slots.insert(v, Slot::Moved(mv));
+        }
+    }
+
+    fn if_expr(&mut self, e: &SyntaxNode) {
+        self.scopes.push(Vec::new());
+        let mut branches = Vec::new();
+        for c in e.children() {
+            match c.kind() {
+                K::LET_COND => self.let_cond(&c),
+                K::BLOCK => {
+                    let before = self.state.clone();
+                    self.block(&c);
+                    branches.push((before, std::mem::take(&mut self.state)));
+                    // The else branch starts from the condition's state.
+                    self.state = branches.last().map(|b| b.0.clone()).unwrap_or_default();
+                }
+                K::IF_EXPR => {
+                    // `else if`
+                    let before = self.state.clone();
+                    self.if_expr(&c);
+                    branches.push((before, std::mem::take(&mut self.state)));
+                }
+                k if is_expr(k) => self.expr(&c, Mode::Move),
+                _ => {}
+            }
+        }
+        self.scopes.pop();
+        let has_else = first_token(e, K::ELSE_KW).is_some();
+        let mut out: Option<State> = None;
+        let mut start = None;
+        for (before, after) in branches {
+            start.get_or_insert(before);
+            out = Some(match out {
+                None => after,
+                Some(o) => join(o, after),
+            });
+        }
+        let mut out = out.unwrap_or_else(|| self.state.clone());
+        if !has_else {
+            if let Some(s) = start {
+                out = join(out, s);
+            }
+        }
+        self.state = out;
+    }
+
+    /// `if let pat = scrutinee`: the scrutinee moves when the pattern binds
+    /// a value that does not copy.
+    fn let_cond(&mut self, c: &SyntaxNode) {
+        let pat = c
+            .children()
+            .find(|x| !is_expr(x.kind()) && !is_type(x.kind()));
+        if let Some(s) = exprs(c).next() {
+            let pats: Vec<_> = pat.iter().cloned().collect();
+            self.scrutinee(&s, &pats);
+        }
+        if let Some(p) = pat {
+            self.declare_binders(&p);
+        }
+    }
+
+    fn declare_binders(&mut self, p: &SyntaxNode) {
+        for t in binders(p) {
+            let c = self.binder_copy(&t);
+            self.declare(t.text(), false, c, None);
+        }
+    }
+
+    fn scrutinee(&mut self, s: &SyntaxNode, pats: &[SyntaxNode]) {
+        let mut moves = false;
+        let mut unsure = false;
+        for p in pats {
+            for t in binders(p) {
+                match self.binder_copy(&t) {
+                    Some(true) => {}
+                    Some(false) => moves = true,
+                    None => {
+                        moves = true;
+                        unsure = true;
+                    }
+                }
+            }
+        }
+        match self.place(s) {
+            Some((v, f)) if moves => {
+                if self.captured(v) {
+                    self.note_capture(s, v);
+                }
+                self.check_use(v, &f, s);
+                if self.captured(v) {
+                    self.move_capture_in_body(v, &f, s);
+                } else {
+                    let copy = self.place_copy(s, v, &f);
+                    if copy != Some(true) {
+                        self.move_place(v, f, s, unsure || copy.is_none(), span(s));
+                    }
+                }
+            }
+            Some(_) => self.expr(s, Mode::Read),
+            None => self.expr(s, Mode::Move),
+        }
+    }
+
+    fn match_expr(&mut self, e: &SyntaxNode) {
+        let arms: Vec<_> = e.children().filter(|c| c.kind() == K::MATCH_ARM).collect();
+        let pats: Vec<_> = arms
+            .iter()
+            .filter_map(|a| {
+                a.children()
+                    .find(|c| !is_expr(c.kind()) && c.kind() != K::MATCH_GUARD)
+            })
+            .collect();
+        if let Some(s) = exprs(e).next() {
+            self.scrutinee(&s, &pats);
+        }
+        let start = self.state.clone();
+        let mut out: Option<State> = None;
+        for arm in &arms {
+            self.state = start.clone();
+            self.scopes.push(Vec::new());
+            for c in arm.children() {
+                if c.kind() == K::MATCH_GUARD {
+                    for x in exprs(&c) {
+                        self.expr(&x, Mode::Read);
+                    }
+                } else if is_expr(c.kind()) {
+                    self.expr(&c, Mode::Move);
+                } else {
+                    self.declare_binders(&c);
+                }
+            }
+            self.scopes.pop();
+            let after = std::mem::take(&mut self.state);
+            out = Some(match out {
+                None => after,
+                Some(o) => join(o, after),
+            });
+        }
+        self.state = out.unwrap_or(start);
+    }
+
+    /// Loops run their body twice: the second pass sees what the first
+    /// moved, which is what the next iteration would see.
+    fn loop_expr(&mut self, e: &SyntaxNode) {
+        let is_loop = e.kind() == K::LOOP_EXPR;
+        let body = child(e, K::BLOCK);
+        let head: Vec<_> = exprs(e).filter(|c| Some(c) != body.as_ref()).collect();
+        let pat = if e.kind() == K::FOR_EXPR {
+            e.children()
+                .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+        } else {
+            None
+        };
+        // `for`: the iterable is evaluated once, by move.
+        if e.kind() == K::FOR_EXPR {
+            for h in &head {
+                self.expr(h, Mode::Move);
+            }
+        }
+        let entry = self.state.clone();
+        self.cx.loops.push(LoopCtx {
+            breaks: Vec::new(),
+            conts: Vec::new(),
+            frames: self.cx.frames.len(),
+        });
+        let mut exit = if is_loop { None } else { Some(entry.clone()) };
+        for _ in 0..2 {
+            if e.kind() == K::WHILE_EXPR {
+                for h in &head {
+                    self.expr(h, Mode::Move);
+                }
+                exit = Some(match exit {
+                    None => self.state.clone(),
+                    Some(x) => join(x, self.state.clone()),
+                });
+            }
+            self.scopes.push(Vec::new());
+            if let Some(p) = &pat {
+                self.declare_binders(p);
+            }
+            if let Some(b) = &body {
+                self.block(b);
+            }
+            self.scopes.pop();
+            let conts = std::mem::take(&mut self.cx.loops.last_mut().expect("loop").conts);
+            let mut end = std::mem::take(&mut self.state);
+            for c in conts {
+                end = join(end, c);
+            }
+            if e.kind() == K::FOR_EXPR {
+                exit = Some(match exit {
+                    None => end.clone(),
+                    Some(x) => join(x, end.clone()),
+                });
+            }
+            self.state = join(entry.clone(), end);
+        }
+        let l = self.cx.loops.pop().expect("loop");
+        let mut out = exit;
+        for b in l.breaks {
+            out = Some(match out {
+                None => b,
+                Some(x) => join(x, b),
+            });
+        }
+        self.state = out.unwrap_or(State {
+            slots: HashMap::new(),
+            dead: true,
+        });
+    }
+}
+
+fn strip_parens(e: &SyntaxNode) -> SyntaxNode {
+    let mut e = e.clone();
+    while e.kind() == K::PAREN_EXPR {
+        match exprs(&e).next() {
+            Some(i) => e = i,
+            None => break,
+        }
+    }
+    e
+}
+
+/// Every name a pattern binds: `x`, and shorthand fields `{ name }`.
+fn binders(p: &SyntaxNode) -> Vec<SyntaxToken> {
+    let mut out = Vec::new();
+    for d in std::iter::once(p.clone()).chain(p.descendants().skip(1)) {
+        match d.kind() {
+            K::IDENT_PAT => {
+                if let Some(t) = first_token(&d, K::IDENT) {
+                    out.push(t);
+                }
+            }
+            K::FIELD_PAT if d.children().next().is_none() => {
+                if let Some(t) = first_token(&d, K::IDENT) {
+                    out.push(t);
+                }
+            }
+            K::ERROR_BIND_PAT => {
+                if let Some(t) = first_token(&d, K::IDENT) {
+                    out.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}

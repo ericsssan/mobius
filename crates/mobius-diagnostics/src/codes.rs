@@ -216,6 +216,28 @@ match the enum: an unknown case name, a payload with the wrong number of fields,
 tuple or slice pattern.",
     },
     CodeInfo {
+        code: "E0701",
+        title: "use of moved value",
+        explain: "Assignment, argument passing, returning and capturing move a value that is not copy \
+(spec §4.9: primitives, `&T`, capabilities and a few std handles copy; every struct, enum, `String` \
+and list moves). After the move the old binding cannot be used, not even borrowed. A value moved \
+on one branch of an `if` or `match` is moved after the branches join, and a value moved inside a \
+loop body is moved on the next iteration. A `defer` or `errdefer` body runs at exit, so it cannot \
+use a value moved before then. A partial move (`let n = u.name`) leaves the other fields usable but \
+not `u` as a whole. Assigning a new value makes the binding usable again. Fix: clone at the move \
+(`let b = a.clone()`), or borrow instead (`f(&a)`). When the checker does not know a value's type \
+it treats the value as moved and says so (spec §7.1).",
+    },
+    CodeInfo {
+        code: "E0702",
+        title: "move out of a borrow",
+        explain: "A borrow (`&T`, `&mut T`, `self: &Self`) does not own its value, so a non-copy field \
+cannot be moved out of it: `let n = r.name` where `r: &User` is rejected. The same holds for a \
+lambda's captures: a lambda passed straight to a function parameter only borrows them, and any \
+lambda may run more than once, so its body cannot give a captured value away. Fix: clone \
+(`r.name.clone()`) or borrow (`&r.name`) (spec §7.1, §7.6).",
+    },
+    CodeInfo {
         code: "E0703",
         title: "borrow in a field",
         explain: "A struct field owns its value, so its type cannot be or contain a borrow (`&T`, \

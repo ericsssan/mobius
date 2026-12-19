@@ -3,8 +3,10 @@
 //! M1 slices 1 and 2: a file is parsed (lexical and syntax diagnostics plus
 //! the counts of spec §20.2); a file without syntax errors then gets name
 //! resolution and type checking for functions, `let`/`var` and
-//! ints/bools/strings (`typeck`). Borrow checking comes in a later slice.
+//! ints/bools/strings (`typeck`), then move checking (`moves`, spec §7.1).
+//! Borrow checking comes in a later slice.
 
+mod moves;
 mod typeck;
 
 use mobius_diagnostics::{Counts, Diagnostic};
@@ -27,7 +29,9 @@ pub fn check_source(src: &str) -> CheckResult {
     let counts = count(&root);
     let mut diagnostics = parse.diagnostics;
     if diagnostics.is_empty() && parse.dropped == 0 {
-        diagnostics = typeck::check(&root);
+        let (mut d, facts) = typeck::check(&root);
+        d.extend(moves::check(&root, &facts));
+        diagnostics = d;
         diagnostics.sort_by_key(|d| (d.span.start, d.span.end));
     }
     CheckResult {
@@ -60,6 +64,8 @@ fn count(root: &SyntaxNode) -> Counts {
     c
 }
 
+#[cfg(test)]
+mod moves_tests;
 #[cfg(test)]
 mod typeck_tests;
 
