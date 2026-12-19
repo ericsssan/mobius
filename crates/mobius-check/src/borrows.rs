@@ -1,0 +1,1137 @@
+//! Borrow checking (spec §7.2–§7.5), on top of the move pass's flow walk.
+//!
+//! A borrow is a *loan* of a place (a binding and a field path) held by
+//! one or more bindings. The move pass's state carries, per binding, the
+//! loans it holds; branches join by union. Every access to a place is
+//! recorded with the loans active at that point, and every use of a
+//! holder with its position. At the end of a function each access is
+//! judged against the loans that are still live there: a loan is live
+//! while some holder of it is used later on a path from the access
+//! (later in the text and not in another branch of the same `if` or
+//! `match`, or anywhere in an enclosing loop the holder was declared
+//! outside of). When the checker cannot tell, it reports.
+
+use std::collections::HashMap;
+
+use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
+use mobius_syntax::{SyntaxKind as K, SyntaxNode};
+
+use super::{Mover, Owner, child, exprs, first_token, is_expr, is_type, span, strip_parens};
+
+/// Std methods whose result borrows the receiver (spec §7.7, issue #41).
+const BORROW_RESULT: &[&str] = &[
+    "iter", "iterMut", "get", "getMut", "first", "last", "keys", "values", "chars", "bytes",
+    "trim", "asStr", "split", "lines", "windows", "chunks",
+];
+
+/// Std methods whose result carries whatever its receiver (and arguments)
+/// borrow: lazy adapters and unwrapping.
+const PASS_THROUGH: &[&str] = &[
+    "map",
+    "filter",
+    "enumerate",
+    "zip",
+    "skip",
+    "take",
+    "rev",
+    "copied",
+    "cloned",
+    "chain",
+    "flatMap",
+    "peekable",
+    "stepBy",
+    "takeWhile",
+    "skipWhile",
+    "inspect",
+    "find",
+    "max",
+    "min",
+    "unwrap",
+    "expect",
+    "unwrapOr",
+    "ok",
+    "orElse",
+    "next",
+];
+
+/// Std methods whose result is owned.
+const OWNED_RESULT: &[&str] = &[
+    "clone",
+    "len",
+    "isEmpty",
+    "contains",
+    "toString",
+    "sum",
+    "count",
+    "parse",
+    "join",
+    "collect",
+    "toList",
+    "forEach",
+    "fold",
+    "any",
+    "all",
+    "position",
+    "push",
+    "pop",
+    "insert",
+    "remove",
+    "toUpper",
+    "toLower",
+    "startsWith",
+    "endsWith",
+    "eq",
+    "cmp",
+    "abs",
+    "sqrt",
+    "isSome",
+    "isNone",
+    "isOk",
+    "isErr",
+    "containsKey",
+    "clear",
+    "sort",
+    "reverse",
+];
+
+/// Std methods that mutate their receiver.
+pub(super) const STD_MUTATING: &[&str] = &[
+    "push", "pop", "insert", "remove", "iterMut", "getMut", "clear", "sort", "reverse", "append",
+    "extend", "truncate", "set", "swap", "retain",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LoanKind {
+    Shared,
+    Mut,
+    /// A borrow of a temporary, valid until the end of its statement.
+    Temp,
+}
+
+pub(super) struct Loan {
+    /// The borrowed binding (`None` for a temporary).
+    owner: Option<usize>,
+    path: Vec<String>,
+    kind: LoanKind,
+    at: Span,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Acc {
+    Read,
+    Write,
+    Move,
+    Shared,
+    Mut,
+}
+
+pub(super) struct Access {
+    v: usize,
+    path: Vec<String>,
+    kind: Acc,
+    node: SyntaxNode,
+    /// Loans active here and the bindings holding them.
+    active: Vec<(usize, Vec<usize>)>,
+}
+
+/// Where a value's borrows come from.
+#[derive(Clone, Debug)]
+pub(super) enum Src {
+    /// A new loan of a local place.
+    Place(usize, Vec<String>, bool),
+    /// A loan held already.
+    Loan(usize),
+    /// A temporary borrowed by `&` or as a method receiver.
+    Temp(Span),
+    /// A borrow from outside the function (a borrow parameter).
+    Ext,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SelfMode {
+    Value,
+    Shared,
+    Mut,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MethodInfo {
+    pub(super) mode: SelfMode,
+    pub(super) ret_carry: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct FnSig {
+    /// Per parameter: name, `Some(mutable)` for a `&T`/`&mut T` type,
+    /// and whether it is an `escaping fn`.
+    pub(super) params: Vec<(Option<String>, Option<bool>, bool)>,
+    pub(super) ret_carry: bool,
+}
+
+/// The per-function borrow records.
+#[derive(Default)]
+pub(super) struct Borrows {
+    pub(super) loans: Vec<Loan>,
+    /// Holder uses: binding, position, node.
+    pub(super) uses: Vec<(usize, Span, SyntaxNode)>,
+    pub(super) accesses: Vec<Access>,
+    /// A holder outliving the owner of a loan it holds: holder, loan,
+    /// end of the owner's scope.
+    pub(super) escapes: Vec<(usize, usize, usize)>,
+    /// The access kind for the next place use (`&x`, `x.push()`, `x = ..`).
+    pub(super) next_acc: Option<Acc>,
+    /// Expressions whose value the function returns.
+    pub(super) returned: Vec<Span>,
+    /// The function returns a borrow-carrying type.
+    pub(super) ret_carry: bool,
+    /// Lambdas that escape the function (returned, stored in a struct,
+    /// passed to an `escaping fn` parameter).
+    pub(super) escaping_lambdas: Vec<Span>,
+}
+
+/// Whether a written type is borrow-carrying (§7.2): a borrow, a slice,
+/// `str`, a std iterator, a non-escaping function type, or a type
+/// containing one (not counting an `escaping fn`'s own signature).
+pub(super) fn carrying(t: &SyntaxNode) -> bool {
+    match t.kind() {
+        K::REF_TYPE | K::SLICE_TYPE => true,
+        K::FN_TYPE => first_token(t, K::ESCAPING_KW).is_none(),
+        K::PATH_TYPE => {
+            let head = super::path_head(t);
+            head == "str"
+                || head == "Iter"
+                || child(t, K::GENERIC_ARGS)
+                    .is_some_and(|g| g.children().any(|c| is_type(c.kind()) && carrying(&c)))
+        }
+        _ => t.children().any(|c| is_type(c.kind()) && carrying(&c)),
+    }
+}
+
+/// A function's written return type.
+pub(super) fn ret_type(f: &SyntaxNode) -> Option<SyntaxNode> {
+    child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())))
+}
+
+pub(super) fn self_mode(f: &SyntaxNode) -> Option<SelfMode> {
+    let s = child(f, K::PARAM_LIST).and_then(|l| child(&l, K::SELF_PARAM))?;
+    let toks: Vec<K> = s
+        .descendants_with_tokens()
+        .filter_map(|x| x.into_token())
+        .map(|t| t.kind())
+        .collect();
+    Some(if toks.contains(&K::AMP_MUT) {
+        SelfMode::Mut
+    } else if toks.contains(&K::AMP) {
+        SelfMode::Shared
+    } else {
+        SelfMode::Value
+    })
+}
+
+pub(super) fn fn_sig(f: &SyntaxNode) -> FnSig {
+    let params = child(f, K::PARAM_LIST)
+        .map(|l| {
+            l.children()
+                .filter(|p| p.kind() == K::PARAM)
+                .map(|p| {
+                    let name = child(&p, K::IDENT_PAT)
+                        .and_then(|i| first_token(&i, K::IDENT))
+                        .map(|t| t.text().to_string());
+                    let t = super::param_type(&p);
+                    let r = t
+                        .as_ref()
+                        .filter(|t| t.kind() == K::REF_TYPE)
+                        .map(|t| first_token(t, K::AMP_MUT).is_some());
+                    let esc = t.as_ref().is_some_and(|t| {
+                        t.kind() == K::FN_TYPE && first_token(t, K::ESCAPING_KW).is_some()
+                    });
+                    (name, r, esc)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    FnSig {
+        params,
+        ret_carry: ret_type(f).is_some_and(|t| carrying(&t)),
+    }
+}
+
+/// The expressions whose value a block or branch yields.
+pub(super) fn tails(e: &SyntaxNode, out: &mut Vec<SyntaxNode>) {
+    let e = strip_parens(e);
+    match e.kind() {
+        K::BLOCK => {
+            if let Some(last) = e.children().last() {
+                if last.kind() == K::EXPR_STMT {
+                    if let Some(x) = exprs(&last).next() {
+                        tails(&x, out);
+                    }
+                } else if is_expr(last.kind()) {
+                    tails(&last, out);
+                }
+            }
+        }
+        K::IF_EXPR => {
+            for c in e.children() {
+                if matches!(c.kind(), K::BLOCK | K::IF_EXPR) {
+                    tails(&c, out);
+                }
+            }
+        }
+        K::MATCH_EXPR => {
+            for arm in e.children().filter(|c| c.kind() == K::MATCH_ARM) {
+                if let Some(x) = arm.children().filter(|c| is_expr(c.kind())).last() {
+                    tails(&x, out);
+                }
+            }
+        }
+        K::RETURN_EXPR => {}
+        _ => out.push(e),
+    }
+}
+
+fn overlap(a: &[String], b: &[String]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn is_loop(k: K) -> bool {
+    matches!(k, K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR)
+}
+
+fn contains(n: &SyntaxNode, s: &Span) -> bool {
+    let r = n.text_range();
+    usize::from(r.start()) <= s.start && s.end <= usize::from(r.end())
+}
+
+/// `p` and `u` lie in different branches of one `if` or `match`.
+fn exclusive(p: &SyntaxNode, u: &SyntaxNode) -> bool {
+    let us = span(u);
+    let Some(lca) = p.ancestors().find(|a| contains(a, &us)) else {
+        return false;
+    };
+    let ps = span(p);
+    let side = |s: &Span| lca.children().find(|c| contains(c, s));
+    let (Some(cp), Some(cu)) = (side(&ps), side(&us)) else {
+        return false;
+    };
+    if cp == cu {
+        return false;
+    }
+    match lca.kind() {
+        K::IF_EXPR => {
+            matches!(cp.kind(), K::BLOCK | K::IF_EXPR) && matches!(cu.kind(), K::BLOCK | K::IF_EXPR)
+        }
+        K::MATCH_EXPR => cp.kind() == K::MATCH_ARM && cu.kind() == K::MATCH_ARM,
+        _ => false,
+    }
+}
+
+/// A use at `u` can follow the point `p`: later on some path, or on the
+/// next iteration of a loop entered after `decl`.
+fn reaches(p: &SyntaxNode, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
+    let ps = span(p);
+    if u.start >= ps.end && !exclusive(p, unode) {
+        return true;
+    }
+    p.ancestors()
+        .filter(|a| a.kind() == K::BLOCK && a.parent().is_some_and(|l| is_loop(l.kind())))
+        .any(|body| contains(&body, u) && !contains(&body, decl))
+}
+
+impl Mover<'_> {
+    /// The loans `v` holds, from the current state or, inside a lambda,
+    /// the state around it.
+    pub(super) fn holds_of(&self, v: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = self.state.holds.get(&v).cloned().unwrap_or_default();
+        for l in &self.lambdas {
+            if let Some(h) = l.outer.holds.get(&v) {
+                for x in h {
+                    if !out.contains(x) {
+                        out.push(*x);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `v` is a borrow: declared as one, or holding loans.
+    pub(super) fn borrowish(&self, v: usize) -> bool {
+        self.vars[v].borrow || self.vars[v].carry || !self.holds_of(v).is_empty()
+    }
+
+    /// Every loan active now, with its holders.
+    fn active(&self) -> Vec<(usize, Vec<usize>)> {
+        let mut map: HashMap<usize, Vec<usize>> = HashMap::new();
+        let states = std::iter::once(&self.state).chain(self.lambdas.iter().map(|l| &l.outer));
+        for s in states {
+            for (h, ls) in &s.holds {
+                for l in ls {
+                    let e = map.entry(*l).or_default();
+                    if !e.contains(h) {
+                        e.push(*h);
+                    }
+                }
+            }
+        }
+        let mut v: Vec<_> = map.into_iter().collect();
+        v.sort_by_key(|x| x.0);
+        v
+    }
+
+    /// Record an access to a place.
+    pub(super) fn access(&mut self, v: usize, path: Vec<String>, kind: Acc, node: &SyntaxNode) {
+        if self.state.dead {
+            return;
+        }
+        let active = self.active();
+        self.bw.accesses.push(Access {
+            v,
+            path,
+            kind,
+            node: node.clone(),
+            active,
+        });
+    }
+
+    /// A use of binding `v` at `at`: recorded for liveness; E0713 if it
+    /// holds a borrow of a temporary from an earlier statement.
+    pub(super) fn holder_use(&mut self, v: usize, at: &SyntaxNode) {
+        self.bw.uses.push((v, span(at), at.clone()));
+        let temp = self
+            .holds_of(v)
+            .into_iter()
+            .find(|l| self.bw.loans[*l].kind == LoanKind::Temp);
+        if let Some(l) = temp {
+            let name = self.vars[v].name.clone();
+            let d = Diagnostic::error(
+                "E0713",
+                format!("`{name}` borrows a temporary that was dropped at the end of its statement"),
+                span(at),
+            )
+            .with_label(self.bw.loans[l].at.clone(), "temporary borrowed here")
+            .with_note("a borrow of a temporary lasts until the end of the enclosing statement; there is no lifetime extension (spec §7.2)")
+            .with_note("fix: bind the temporary to a local first, then borrow the local");
+            self.push(d);
+        }
+    }
+
+    /// The place `&e` borrows: a binding and field path, cut at the first
+    /// index (an index borrows its whole collection, §7.4).
+    pub(super) fn borrow_place(&self, e: &SyntaxNode) -> Option<(usize, Vec<String>)> {
+        let e = strip_parens(e);
+        if let Some(p) = self.place(&e) {
+            return Some(p);
+        }
+        match e.kind() {
+            K::FIELD_EXPR | K::INDEX_EXPR => self.borrow_place(&exprs(&e).next()?),
+            _ => None,
+        }
+    }
+
+    /// Borrowing `e` (explicitly or as a method receiver).
+    fn borrow_of(&self, e: &SyntaxNode, mutable: bool) -> Vec<Src> {
+        let e = strip_parens(e);
+        if let Some((v, f)) = self.borrow_place(&e) {
+            let held = self.holds_of(v);
+            if !held.is_empty() {
+                // A reborrow: it keeps the holder's loans and borrows the
+                // holder itself while it is live.
+                let mut out: Vec<Src> = held.into_iter().map(Src::Loan).collect();
+                out.push(Src::Place(v, f, mutable));
+                return out;
+            }
+            if self.vars[v].borrow || self.vars[v].carry {
+                return vec![Src::Ext];
+            }
+            return vec![Src::Place(v, f, mutable)];
+        }
+        if e.kind() == K::LITERAL && e.text().to_string().trim_start().starts_with('"') {
+            return vec![Src::Ext];
+        }
+        if e.kind() == K::PATH_EXPR {
+            // A constant or function: static.
+            return vec![Src::Ext];
+        }
+        let s = self.srcs(&e);
+        if s.is_empty() {
+            vec![Src::Temp(span(&e))]
+        } else {
+            s
+        }
+    }
+
+    /// What the value of `e` borrows.
+    pub(super) fn srcs(&self, e: &SyntaxNode) -> Vec<Src> {
+        let e = strip_parens(e);
+        if let Some((v, f)) = self.place(&e) {
+            // A field read through a borrow is owned (fields hold no
+            // borrows, §7.2); the binding itself carries its loans.
+            if !f.is_empty() {
+                return Vec::new();
+            }
+            let held = self.holds_of(v);
+            if !held.is_empty() {
+                return held.into_iter().map(Src::Loan).collect();
+            }
+            if self.vars[v].borrow || self.vars[v].carry {
+                return vec![Src::Ext];
+            }
+            return Vec::new();
+        }
+        match e.kind() {
+            K::PREFIX_EXPR => {
+                let inner = exprs(&e).next();
+                if let Some(i) = inner {
+                    if first_token(&e, K::AMP_MUT).is_some() {
+                        return self.borrow_of(&i, true);
+                    }
+                    if first_token(&e, K::AMP).is_some() {
+                        return self.borrow_of(&i, false);
+                    }
+                    if first_token(&e, K::TRY_KW).is_some() {
+                        return self.srcs(&i);
+                    }
+                }
+                Vec::new()
+            }
+            K::CALL_EXPR => self.call_srcs(&e),
+            K::UNWRAP_EXPR | K::CAST_EXPR | K::TUPLE_EXPR | K::STRUCT_LIT | K::LIST_EXPR => {
+                let mut out = Vec::new();
+                for c in e.descendants().filter(|d| {
+                    d.parent().as_ref() == Some(&e)
+                        || d.parent().is_some_and(|p| {
+                            matches!(p.kind(), K::FIELD_INIT | K::SPREAD)
+                                && p.parent().as_ref() == Some(&e)
+                        })
+                }) {
+                    if is_expr(c.kind()) {
+                        out.extend(self.srcs(&c));
+                    }
+                }
+                out
+            }
+            K::CATCH_EXPR => {
+                let mut out = Vec::new();
+                for c in exprs(&e) {
+                    out.extend(self.srcs(&c));
+                }
+                if let Some(h) = child(&e, K::CATCH_HANDLER) {
+                    for c in exprs(&h) {
+                        out.extend(self.srcs(&c));
+                    }
+                }
+                out
+            }
+            K::LAMBDA => self.lambda_srcs(&e),
+            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK => {
+                let mut ts = Vec::new();
+                tails(&e, &mut ts);
+                ts.iter().flat_map(|t| self.srcs(t)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn args_srcs(&self, call: &SyntaxNode) -> Vec<Src> {
+        let mut out = Vec::new();
+        if let Some(args) = child(call, K::ARG_LIST) {
+            for a in args.children().filter(|c| c.kind() == K::ARG) {
+                if let Some(x) = exprs(&a).next() {
+                    out.extend(self.srcs(&x));
+                }
+            }
+        }
+        out
+    }
+
+    fn call_srcs(&self, e: &SyntaxNode) -> Vec<Src> {
+        let Some(callee) = exprs(e).next().map(|c| strip_parens(&c)) else {
+            return Vec::new();
+        };
+        match callee.kind() {
+            K::FIELD_EXPR => {
+                let Some(recv) = exprs(&callee).next() else {
+                    return Vec::new();
+                };
+                let Some(m) = super::last_ident(&callee) else {
+                    return Vec::new();
+                };
+                if let Some(info) = self.method_info(&recv, &m) {
+                    if !info.ret_carry {
+                        return Vec::new();
+                    }
+                    let mut out = if info.mode == SelfMode::Value {
+                        self.srcs(&recv)
+                    } else {
+                        self.borrow_of(&recv, info.mode == SelfMode::Mut)
+                    };
+                    out.extend(self.args_srcs(e));
+                    return out;
+                }
+                if BORROW_RESULT.contains(&m.as_str()) {
+                    let mutable = matches!(m.as_str(), "iterMut" | "getMut");
+                    return self.borrow_of(&recv, mutable);
+                }
+                if PASS_THROUGH.contains(&m.as_str()) {
+                    let mut out = self.srcs(&recv);
+                    out.extend(self.args_srcs(e));
+                    return out;
+                }
+                if OWNED_RESULT.contains(&m.as_str()) {
+                    return Vec::new();
+                }
+                // A method the checker does not know may return a borrow
+                // of its receiver: assume it does.
+                self.borrow_of(&recv, false)
+            }
+            K::PATH_EXPR if self.place(&callee).is_none() => {
+                let name = callee.text().to_string().trim().to_string();
+                match self.sigs.get(&name) {
+                    Some(sig) if !sig.ret_carry => Vec::new(),
+                    // A function returning a borrow is tied to its borrow
+                    // argument (§7.3); a constructor such as `Some(&x)`
+                    // holds what its arguments borrow.
+                    Some(sig) => {
+                        let mut out = Vec::new();
+                        if let Some(args) = child(e, K::ARG_LIST) {
+                            for (i, a) in args.children().filter(|c| c.kind() == K::ARG).enumerate()
+                            {
+                                let Some(x) = exprs(&a).next() else { continue };
+                                let srcs = self.srcs(&x);
+                                // A holder passed on is reborrowed for as long
+                                // as the result is live.
+                                if let Some((v, f)) = self.place(&strip_parens(&x)) {
+                                    if f.is_empty() && !self.holds_of(v).is_empty() {
+                                        let m =
+                                            sig.params.get(i).and_then(|p| p.1).unwrap_or(false);
+                                        out.push(Src::Place(v, Vec::new(), m));
+                                    }
+                                }
+                                out.extend(srcs);
+                            }
+                        }
+                        out
+                    }
+                    None => self.args_srcs(e),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A lambda borrows the outer locals it refers to (§7.2): mutably the
+    /// ones it assigns to or calls a mutating method on.
+    fn lambda_srcs(&self, e: &SyntaxNode) -> Vec<Src> {
+        // An escaping lambda owns its captures (E0705 guards the rest).
+        if self.bw.escaping_lambdas.contains(&span(e)) {
+            return Vec::new();
+        }
+        let mut inner: Vec<String> = Vec::new();
+        for d in e.descendants() {
+            if matches!(
+                d.kind(),
+                K::LAMBDA_PARAM
+                    | K::LET_STMT
+                    | K::VAR_STMT
+                    | K::FOR_EXPR
+                    | K::MATCH_ARM
+                    | K::LET_COND
+            ) {
+                for t in super::binders(&d) {
+                    inner.push(t.text().to_string());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        for d in e.descendants().filter(|d| d.kind() == K::PATH_EXPR) {
+            let Some((v, _)) = self.place(&d) else {
+                continue;
+            };
+            if inner.contains(&self.vars[v].name) || seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            let mutable = e.descendants().any(|x| {
+                let target = match x.kind() {
+                    K::ASSIGN_STMT => exprs(&x).next(),
+                    K::CALL_EXPR => exprs(&x)
+                        .next()
+                        .filter(|c| c.kind() == K::FIELD_EXPR)
+                        .filter(|c| {
+                            super::last_ident(c).is_some_and(|m| {
+                                exprs(c).next().is_some_and(|r| self.mutates(&r, &m))
+                            })
+                        })
+                        .and_then(|c| exprs(&c).next()),
+                    _ => None,
+                };
+                target.is_some_and(|t| self.borrow_place(&t).is_some_and(|(w, _)| w == v))
+            });
+            out.extend(self.borrow_of(&d, mutable));
+        }
+        out
+    }
+
+    /// A user-declared method for this receiver: by its type, else by
+    /// name when every declaration agrees enough to be safe.
+    pub(super) fn method_info(&self, recv: &SyntaxNode, m: &str) -> Option<MethodInfo> {
+        match self.recv_owner(recv) {
+            Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).copied(),
+            Some(Owner::Std) => None,
+            None => {
+                let all = self.method_names.get(m)?;
+                Some(MethodInfo {
+                    mode: if all.iter().any(|i| i.mode == SelfMode::Mut) {
+                        SelfMode::Mut
+                    } else if all.iter().any(|i| i.mode == SelfMode::Shared) {
+                        SelfMode::Shared
+                    } else {
+                        SelfMode::Value
+                    },
+                    ret_carry: all.iter().any(|i| i.ret_carry),
+                })
+            }
+        }
+    }
+
+    /// Whether calling `m` on `recv` (not by value) mutates it.
+    pub(super) fn mutates(&self, recv: &SyntaxNode, m: &str) -> bool {
+        match self.method_info(recv, m) {
+            Some(i) => i.mode == SelfMode::Mut,
+            None => STD_MUTATING.contains(&m),
+        }
+    }
+
+    /// Give holder `h` the loans `srcs` describe.
+    pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
+        let mut ids = Vec::new();
+        for s in srcs {
+            match s {
+                Src::Place(v, f, m) => {
+                    ids.push(self.bw.loans.len());
+                    self.bw.loans.push(Loan {
+                        owner: Some(*v),
+                        path: f.clone(),
+                        kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
+                        at: at.clone(),
+                    });
+                }
+                Src::Loan(l) => {
+                    if temps || self.bw.loans[*l].kind != LoanKind::Temp {
+                        ids.push(*l);
+                    }
+                }
+                Src::Temp(sp) if temps => {
+                    ids.push(self.bw.loans.len());
+                    self.bw.loans.push(Loan {
+                        owner: None,
+                        path: Vec::new(),
+                        kind: LoanKind::Temp,
+                        at: sp.clone(),
+                    });
+                }
+                Src::Temp(_) => {}
+                Src::Ext => self.vars[h].carry = true,
+            }
+        }
+        if !srcs.is_empty() {
+            self.vars[h].carry = true;
+        }
+        ids.dedup();
+        if ids.is_empty() {
+            self.state.holds.remove(&h);
+        } else {
+            self.state.holds.insert(h, ids);
+        }
+    }
+
+    /// At the end of a scope: holders declared outside it that hold a loan
+    /// of a binding declared in it.
+    pub(super) fn scope_end(&mut self, inner: &[usize], end: usize) {
+        if self.state.dead {
+            return;
+        }
+        let mut found = Vec::new();
+        for (h, ls) in &self.state.holds {
+            if inner.contains(h) {
+                continue;
+            }
+            for l in ls {
+                if self.bw.loans[*l].owner.is_some_and(|o| inner.contains(&o)) {
+                    found.push((*h, *l, end));
+                }
+            }
+        }
+        self.bw.escapes.extend(found);
+    }
+
+    /// A returned value must not borrow a local or a temporary (E0707).
+    pub(super) fn check_return(&mut self, e: &SyntaxNode) {
+        if !self.bw.ret_carry || self.state.dead {
+            return;
+        }
+        for s in self.srcs(e) {
+            let (owner, at) = match s {
+                Src::Place(v, _, _) => (Some(v), span(e)),
+                Src::Loan(l) => (self.bw.loans[l].owner, self.bw.loans[l].at.clone()),
+                Src::Temp(sp) => (None, sp),
+                Src::Ext => continue,
+            };
+            let what = match owner {
+                Some(v) => format!(
+                    "borrow of local `{}` escapes the function",
+                    self.vars[v].name
+                ),
+                None => "borrow of a temporary escapes the function".to_string(),
+            };
+            let mut d = Diagnostic::error("E0707", what, span(e))
+                .with_note("the local is dropped when the function returns; return an owned value instead, or borrow from a parameter (spec §7.3)");
+            if at != span(e) {
+                d = d.with_label(at, "borrowed here");
+            }
+            self.push(d);
+        }
+    }
+
+    /// Inside a lambda that escapes the function: a captured borrow, or a
+    /// borrow of a captured local, is E0705.
+    pub(super) fn escaping_capture(&mut self, v: usize, e: &SyntaxNode, borrowed: bool) {
+        let Some(l) = self.lambdas.last() else {
+            return;
+        };
+        if !l.strict || !self.captured(v) {
+            return;
+        }
+        let var = &self.vars[v];
+        let carries = !self.holds_of(v).is_empty()
+            || (var.carry && !var.param)
+            || (var.borrow && !var.param)
+            || var.fn_nonesc;
+        if !(carries || borrowed) {
+            return;
+        }
+        let name = var.name.clone();
+        let msg = if borrowed {
+            format!("escaping lambda borrows local `{name}`")
+        } else {
+            format!(
+                "escaping lambda captures `{name}`, which is a borrow of a local or a non-escaping function"
+            )
+        };
+        let d = Diagnostic::error("E0705", msg, span(e)).with_note(
+            "a lambda that is returned, stored or passed to an `escaping fn` owns its captures; it may carry only the borrow the result is tied to (spec §7.6)",
+        );
+        self.push(d);
+    }
+
+    /// E0712: an owned place passed to a `&T` / `&mut T` parameter.
+    pub(super) fn check_arg(&mut self, x: &SyntaxNode, mutable: bool) {
+        let x = strip_parens(x);
+        let Some((v, f)) = self.place(&x) else {
+            return;
+        };
+        if f.is_empty() && self.borrowish(v) {
+            return;
+        }
+        let amp = if mutable { "&mut " } else { "&" };
+        let d = Diagnostic::error(
+            "E0712",
+            format!(
+                "`{}` is an owned value but the parameter takes `{}T`",
+                x.text().to_string().trim(),
+                amp.trim_end()
+            ),
+            span(&x),
+        )
+        .with_note(
+            "a borrow parameter must be passed an explicit borrow at the call site (spec §7.2)",
+        )
+        .with_fix(
+            format!("borrow it with `{}`", amp.trim_end()),
+            Applicability::MachineApplicable,
+            vec![Edit {
+                span: span(&x).start..span(&x).start,
+                replacement: amp.into(),
+            }],
+        );
+        self.push(d);
+    }
+
+    /// `&mut x` needs `x` declared `var` (or itself `&mut`); so does a
+    /// method taking `&mut self` (`via` names it).
+    pub(super) fn check_mut_borrow(&mut self, v: usize, e: &SyntaxNode) {
+        self.check_mut_borrow_via(v, e, None);
+    }
+
+    pub(super) fn check_mut_borrow_via(&mut self, v: usize, e: &SyntaxNode, via: Option<&str>) {
+        let var = &self.vars[v];
+        if var.mutable {
+            return;
+        }
+        let held_mut = self
+            .holds_of(v)
+            .iter()
+            .any(|l| self.bw.loans[*l].kind == LoanKind::Mut);
+        if held_mut {
+            return;
+        }
+        let name = var.name.clone();
+        let msg = match via {
+            Some(m) => format!(
+                "cannot call `{m}` on `{name}`: it takes `&mut self` and `{name}` is not declared `var`"
+            ),
+            None => format!("cannot borrow `{name}` as `&mut`: it is not declared `var`"),
+        };
+        let d = Diagnostic::error("E0301", msg, span(e))
+            .with_note("`&mut x` requires `x` declared `var` (or itself `&mut`) (spec §7.2)");
+        self.push(d);
+    }
+
+    /// Judge the function's records (called at its end).
+    pub(super) fn finish_borrows(&mut self) {
+        let bw = std::mem::take(&mut self.bw);
+        let mut out = Vec::new();
+        for a in &bw.accesses {
+            for (l, holders) in &a.active {
+                let loan = &bw.loans[*l];
+                if loan.owner != Some(a.v) || !overlap(&loan.path, &a.path) {
+                    continue;
+                }
+                let code = match (loan.kind, a.kind) {
+                    (LoanKind::Mut, _) => "E0708",
+                    (LoanKind::Shared, Acc::Write | Acc::Move | Acc::Mut) => "E0709",
+                    _ => continue,
+                };
+                let later = holders.iter().find_map(|h| {
+                    let decl = self.vars[*h].decl.clone();
+                    bw.uses
+                        .iter()
+                        .find(|(u, at, node)| u == h && reaches(&a.node, at, node, &decl))
+                        .map(|(_, at, _)| at.clone())
+                });
+                let Some(later) = later else {
+                    continue;
+                };
+                let place = self.render(a.v, &a.path);
+                let owner = self.render(a.v, &loan.path);
+                let verb = match a.kind {
+                    Acc::Read => "use",
+                    Acc::Write => "assign to or mutate",
+                    Acc::Move => "move",
+                    Acc::Shared => "borrow",
+                    Acc::Mut => "mutably borrow",
+                };
+                let how = if loan.kind == LoanKind::Mut {
+                    "mutably borrowed"
+                } else {
+                    "borrowed"
+                };
+                let rule = if loan.kind == LoanKind::Mut {
+                    "while a `&mut` borrow is live, the place cannot be used in any other way (spec §7.4)"
+                } else {
+                    "while a `&` borrow is live, the place cannot be mutated or moved (spec §7.4)"
+                };
+                let d = Diagnostic::error(
+                    code,
+                    format!("cannot {verb} `{place}` while `{owner}` is {how}"),
+                    span(&a.node),
+                )
+                .with_label(loan.at.clone(), format!("`{owner}` {how} here"))
+                .with_label(later, "borrow used later here")
+                .with_note(rule)
+                .with_note("a borrow is live until its last use: finish using it first, or clone the value");
+                out.push(d);
+            }
+        }
+        for (h, l, end) in &bw.escapes {
+            let loan = &bw.loans[*l];
+            let Some(o) = loan.owner else { continue };
+            let later = bw.uses.iter().find(|(u, at, _)| u == h && at.start >= *end);
+            let Some((_, later, _)) = later else {
+                continue;
+            };
+            let d = Diagnostic::error(
+                "E0707",
+                format!(
+                    "`{}` does not live long enough: `{}` still borrows it after its scope ends",
+                    self.vars[o].name, self.vars[*h].name
+                ),
+                loan.at.clone(),
+            )
+            .with_label(end.saturating_sub(1)..*end, "dropped here")
+            .with_label(later.clone(), "borrow used later here")
+            .with_note("a borrow cannot outlive its owner (spec §7.5); declare the owner in the outer scope");
+            out.push(d);
+        }
+        for d in out {
+            if self.seen.insert((d.code, d.span.clone())) {
+                self.diags.push(d);
+            }
+        }
+    }
+
+    /// The written return type and returned expressions of a function,
+    /// for E0705 and E0707.
+    pub(super) fn begin_returns(&mut self, f: &SyntaxNode) {
+        let ret = ret_type(f);
+        self.bw.ret_carry = ret.as_ref().is_some_and(carrying);
+        let lambdas_escape = ret.as_ref().is_some_and(|t| {
+            carrying(t) || t.descendants().any(|d| d.kind() == K::FN_TYPE) || t.kind() == K::FN_TYPE
+        });
+        let mut rets = Vec::new();
+        if let Some(b) = child(f, K::BLOCK) {
+            tails(&b, &mut rets);
+        } else if let Some(e) = child(f, K::FN_BODY).and_then(|b| exprs(&b).next()) {
+            tails(&e, &mut rets);
+        }
+        for r in f.descendants().filter(|d| d.kind() == K::RETURN_EXPR) {
+            if let Some(x) = exprs(&r).next() {
+                tails(&x, &mut rets);
+            }
+        }
+        if lambdas_escape {
+            for r in &rets {
+                for l in std::iter::once(r.clone())
+                    .chain(r.descendants())
+                    .filter(|d| d.kind() == K::LAMBDA)
+                {
+                    self.bw.escaping_lambdas.push(span(&l));
+                }
+            }
+        }
+        self.bw.returned = rets.iter().map(span).collect();
+    }
+}
+
+/// E0706: a function returning a borrow-carrying type needs exactly one
+/// borrow-carrying parameter (§7.3); with none, it may return `&str`
+/// string literals only.
+pub(super) fn check_signature(f: &SyntaxNode) -> Option<Diagnostic> {
+    let ret = ret_type(f)?;
+    if !carrying(&ret) {
+        return None;
+    }
+    let mut names = Vec::new();
+    if let Some(l) = child(f, K::PARAM_LIST) {
+        for p in l.children() {
+            match p.kind() {
+                K::SELF_PARAM if self_mode(f) != Some(SelfMode::Value) => {
+                    names.push("self".to_string())
+                }
+                K::PARAM if super::param_type(&p).is_some_and(|t| carrying(&t)) => {
+                    names.push(
+                        child(&p, K::IDENT_PAT).map_or_else(
+                            || "_".into(),
+                            |i| i.text().to_string().trim().to_string(),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if names.len() == 1 {
+        return None;
+    }
+    if names.is_empty() {
+        let text = ret.text().to_string();
+        let is_str = matches!(text.trim(), "&str" | "str");
+        let mut rets = Vec::new();
+        if let Some(b) = child(f, K::BLOCK) {
+            tails(&b, &mut rets);
+        } else if let Some(e) = child(f, K::FN_BODY).and_then(|b| exprs(&b).next()) {
+            tails(&e, &mut rets);
+        }
+        for r in f.descendants().filter(|d| d.kind() == K::RETURN_EXPR) {
+            if let Some(x) = exprs(&r).next() {
+                tails(&x, &mut rets);
+            }
+        }
+        let literals = !rets.is_empty()
+            && rets.iter().all(|r| {
+                r.kind() == K::LITERAL && r.text().to_string().trim_start().starts_with('"')
+            });
+        if is_str && literals {
+            return None;
+        }
+    }
+    let msg = if names.is_empty() {
+        "function returns a borrow but has no borrow parameter to tie it to".to_string()
+    } else {
+        format!(
+            "function returns a borrow but has {} borrow-carrying parameters ({})",
+            names.len(),
+            names
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Some(
+        Diagnostic::error("E0706", msg, span(&ret))
+            .with_note("a returned borrow is tied to the one borrow-carrying parameter (counting `self`); with none, only string literals may be returned as `&str` (spec §7.3)")
+            .with_note("fix: return an owned type (such as `String` or `List<T>`)"),
+    )
+}
+
+/// E0703: a list, map or set element type that carries a borrow.
+pub(super) fn check_elem_types(root: &SyntaxNode) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for t in root.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
+        let head = super::path_head(&t);
+        if !matches!(head.as_str(), "List" | "Map" | "Set") {
+            continue;
+        }
+        // Struct fields with borrow types are reported by the type checker.
+        if t.ancestors().any(|a| a.kind() == K::FIELD) {
+            continue;
+        }
+        let bad = child(&t, K::GENERIC_ARGS)
+            .into_iter()
+            .flat_map(|g| g.children())
+            .find(|c| is_type(c.kind()) && carrying(c));
+        if let Some(b) = bad {
+            out.push(
+                Diagnostic::error(
+                    "E0703",
+                    format!("`{head}` element type `{}` carries a borrow", b.text().to_string().trim()),
+                    span(&b),
+                )
+                .with_note("collection elements own their values; store an owned type such as `String` instead (spec §7.2)"),
+            );
+        }
+    }
+    out
+}
+
+/// E0703: a `const` may hold a borrow only as a `&str` literal (§7.2).
+pub(super) fn check_consts(root: &SyntaxNode) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for c in root.descendants().filter(|d| d.kind() == K::CONST_DECL) {
+        let ty = c.children().find(|x| is_type(x.kind()));
+        let bad_ty = ty
+            .as_ref()
+            .filter(|t| carrying(t) && !matches!(t.text().to_string().trim(), "&str" | "str"));
+        let bad_init = exprs(&c).next().map(|e| strip_parens(&e)).filter(|e| {
+            e.descendants().any(|d| {
+                d.kind() == K::PREFIX_EXPR
+                    && (first_token(&d, K::AMP).is_some() || first_token(&d, K::AMP_MUT).is_some())
+                    && !exprs(&d).next().is_some_and(|i| {
+                        i.kind() == K::LITERAL && i.text().to_string().trim_start().starts_with('"')
+                    })
+            })
+        });
+        let at = bad_ty.cloned().or(bad_init);
+        if let Some(at) = at {
+            out.push(
+                Diagnostic::error("E0703", "`const` holds a borrow", span(&at)).with_note(
+                    "a `const` may hold a borrow only as a `&str` string literal, which is static (spec §7.2)",
+                ),
+            );
+        }
+    }
+    out
+}

@@ -470,11 +470,25 @@ Operands of arithmetic, comparison and logical operators are read, not moved: in
 
 Known gaps in the M1 checker:
 - A value whose type the checker does not know is treated as moved, and the E0701 note says so. This covers method results, tuples, and `for` bindings over anything but a range. It rejects some valid programs, such as a method result passed on twice (`let n = s.len()` then `g(n)` and `g(n)`); annotate the binding (`let n: usize = s.len()`) until those types are inferred. Operators only read their operands, so `n + n` is fine without the annotation.
-- A method call on a receiver whose type is known uses that type's `impl` (its `self` mode decides). For a std type (a slice, array, `List`, `Map`, `Set`, `String`, `&str`, `Option`, `Iter`) and for methods no `impl` of the receiver's type declares, these std methods borrow the receiver: `clone`, `push`, `iter`, `iterMut`, `get`, `getMut`, `len`, `isEmpty`, `contains`, `first`, `last`, `pop`, `insert`, `remove`, `keys`, `values`, `toString`, `sum`, `count`, `map`, `filter`, `bytes`, `chars`, `parse`, `join`. Any other method moves a receiver that is not copy. When the receiver's type is not known, a method matches by name: it moves the receiver if any `impl` in the file declares that name with a by-value `self`.
-- A lambda borrows its captures (§7.6) only when passed directly to a non-escaping `fn` parameter of a top-level function. A lambda passed to a method (including the std iterator adapters) counts as escaping and moves its non-copy captures in.
+- Std methods. A method call on a receiver whose type is known uses that type's `impl` (its `self` mode decides). For a std type (a slice, array, `List`, `Map`, `Set`, `String`, `&str`, `Option`, `Iter`) and for methods no `impl` of the receiver's type declares, the std methods below apply; this is the one list the checker uses (§7.2–§7.4 refer to it).
+  - Borrow the receiver (not moved): `clone`, `push`, `iter`, `iterMut`, `get`, `getMut`, `len`, `isEmpty`, `contains`, `first`, `last`, `pop`, `insert`, `remove`, `keys`, `values`, `toString`, `sum`, `count`, `map`, `filter`, `bytes`, `chars`, `parse`, `join`.
+  - Borrow it mutably (`&mut self`; the receiver must be declared `var`, E0301). This list refines the one above: these methods never move the receiver, they borrow it mutably: `push`, `pop`, `insert`, `remove`, `iterMut`, `getMut`, `clear`, `sort`, `reverse`, `append`, `extend`, `truncate`, `set`, `swap`, `retain`.
+  - Return a borrow of the receiver (the result keeps it borrowed, §7.4): `iter`, `iterMut`, `get`, `getMut`, `first`, `last`, `keys`, `values`, `chars`, `bytes`, `trim`, `asStr`, `split`, `lines`, `windows`, `chunks` (`iterMut` and `getMut` exclusively).
+  - Keep what the receiver and arguments borrow (adapters and unwrapping): `map`, `filter`, `enumerate`, `zip`, `skip`, `take`, `rev`, `copied`, `cloned`, `chain`, `flatMap`, `peekable`, `stepBy`, `takeWhile`, `skipWhile`, `inspect`, `find`, `max`, `min`, `unwrap`, `expect`, `unwrapOr`, `ok`, `orElse`, `next`.
+  - Return an owned value: `clone`, `len`, `isEmpty`, `contains`, `toString`, `sum`, `count`, `parse`, `join`, `collect`, `toList`, `forEach`, `fold`, `any`, `all`, `position`, `push`, `pop`, `insert`, `remove`, `toUpper`, `toLower`, `startsWith`, `endsWith`, `eq`, `cmp`, `abs`, `sqrt`, `isSome`, `isNone`, `isOk`, `isErr`, `containsKey`, `clear`, `sort`, `reverse`.
+  - Unknown methods. For moves, a method in none of these lists and declared by no `impl` moves a receiver that is not copy; when the receiver's type is not known, a method matches by name and moves the receiver if any `impl` in the file declares that name with a by-value `self`. For loans, such a method is assumed to return a borrow of its receiver.
+- A lambda borrows its captures (§7.6) when passed directly to a non-escaping `fn` parameter of a top-level function, or bound directly to a local (`let g = () => u.age`); the local then holds those borrows (§7.2). A lambda passed to a method (including the std iterator adapters) counts as escaping and moves its non-copy captures in.
 
 ### 7.2 Borrows
-`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)`. Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`). This includes a temporary auto-borrowed as a method receiver: `let it = makeList().iter()` then iterating `it` is E0713, as is `let n = makeUser().name()` when `name` returns `&str`; fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`).
+`&T` is a shared (read-only) borrow; `&mut T` is an exclusive borrow. Borrows are created explicitly with `&x` / `&mut x`. A borrow parameter must be passed an explicit borrow at the call site: `total(&prices)`, `addTax(&mut prices)`. Passing an owned value where `&T`/`&mut T` is expected is E0712, with a fix-it inserting `&` (or `&mut`). Method receivers stay implicit, as in Rust: `list.push(x)` borrows `list` mutably without `&mut`, and `u.greet()` borrows `u`. `&` or `&mut` applied to a temporary (`area(&Circle(1.0))`, `fill(&mut List<u8>.new())`) borrows it until the end of the enclosing statement; there is no lifetime extension. Using such a borrow after its statement is E0713 (`let r = &make()` then `use(r)`). This includes a temporary auto-borrowed as a method receiver: `let it = makeList().iter()` then iterating `it` is E0713, as is `let n = makeUser().name()` when `name` returns `&str`; fix: bind the temporary to a local first. A value already of type `&T` is passed as is (`f(s)` where `s: &T`). `&mut x` requires `x` declared `var` (or itself `&mut`), and so does calling a method that takes `&mut self` (E0301).
+
+A statement may not start with `&` (§1.3), so a borrow as a block, `if` or `match` tail is parenthesized:
+```
+let r = if useA { (&a) } else { (&b) }    // r borrows a or b
+fn bad() &User { let u = User.new(n); (&u) }   // ✗ E0707
+```
+
+A borrow taken through a binding that holds a borrow (a reborrow) also borrows that binding while it is live: after `let r = &mut v` and `let r2 = &mut r.x`, using `r` while `r2` is live is E0708 (E0709 for writing through `r` while `let r2 = &r.x` is live). The same holds when `r` is passed to a function whose result is tied to it.
 
 **Where borrows may live.** A borrow type (`&T`, `&mut T`, `[]T`, `&str`, `dyn` borrows, or any type containing one—"borrow-carrying" types such as iterators) may appear only as:
 1. a function parameter type;
@@ -485,6 +499,11 @@ Non-escaping function values (a `fn` parameter not typed `escaping`, and any lam
 
 It may **not** appear in struct/enum fields (E0703), list/map element types (E0703), process messages (E0704), captures of escaping closures (E0705), or `const`s (except `&str` literals, which are static).
 
+Known gaps in the M1 checker:
+- E0712 is checked only for arguments to top-level functions whose parameter is written `&T` or `&mut T`, when the argument is a binding (or a field) that does not hold a borrow. Method arguments and `[]T` parameters are not checked yet.
+- E0703 for element types covers written `List`, `Map` and `Set` types, and a `const` whose type or initializer holds a borrow other than a `&str` literal. A list literal of borrows (`[&a]`) or an enum payload (`Some(&a)`) is tracked like any borrowed value: returning it or keeping it past its owner is E0707. Messages (E0704) are not checked yet.
+- A borrow of a temporary (E0713) is tracked when the temporary is borrowed into a `let`, `var` or assignment. A temporary in a `for`, `if let` or `match` head lives for the whole statement.
+
 ### 7.3 Returning borrows (the only elision rule)
 A function may return a borrow-carrying type only if it has **exactly one** borrow-carrying parameter (counting `self`); the result is tied to that parameter. Otherwise E0706. Exception: a function with **zero** borrow-carrying parameters may return `&str` only if every returned value is a string literal (static).
 ```
@@ -492,14 +511,18 @@ fn first(xs: []i64) &i64 = &xs[0]                 // ✓ tied to xs
 fn longer(a: &str, b: &str) &str = a              // ✗ E0706 two borrowed params; return String instead
 fn name(self: &User) &str = self.name             // ✓ via self (&String → &str, §4.3)
 fn make() &str = "lit"                            // ✓ zero borrow params, static literal
-fn bad() &User { let u = User.new(n); &u }        // ✗ E0707 borrow of local `u` escapes
+fn bad() &User { let u = User.new(n); return &u } // ✗ E0707 borrow of local `u` escapes
 ```
+
+Known gaps in the M1 checker:
+- What a value borrows is read from its initializer: `&x`, a binding that holds borrows, a call of a function returning a borrow (tied to its borrow arguments), `if`/`match`/block tails, constructors such as `Some(&x)`, list and tuple literals (`[&a]`), lambdas bound to a local, and method calls by the std method list in §7.1 (with its unknown-method default). A binding with a written type that carries no borrow (`let n: usize = s.len()`) borrows nothing.
 
 ### 7.4 Aliasing rules (checked per function, flow-sensitive)
 - While a `&mut` borrow of a place is live, no other borrow of that place (or overlapping place) may be used, and the owner may not be read, written, or moved (E0708).
 - While any `&` borrow is live, the place may not be mutated or moved (E0709).
 - A borrow is live from creation to its last use (non-lexical). A returned borrow (7.3) keeps its source parameter's argument borrowed for as long as the result is live.
 - Disjoint fields of the same struct may be borrowed independently (`&mut a.x` and `&a.y`). Index projections never count as disjoint: `&mut v[i]` conflicts with `&v[j]` for any `i`, `j`.
+- A method receiver is borrowed for the call: mutably when the method takes `&mut self` (for std types: `push`, `pop`, `insert`, `remove`, `iterMut`, `getMut`, `clear`, `sort`, ...), shared otherwise. A `for` loop keeps what its iterable borrows borrowed through the whole loop, and `if let` / `match` bindings hold what the scrutinee borrows.
 
 ```
 var v = List<i64>.new()
@@ -518,8 +541,17 @@ let n2 = &u          // ✗ E0708 `u` is mutably borrowed
 m.rename(x)
 ```
 
+Known gaps in the M1 checker:
+- Liveness is judged on the source text: a borrow is live at a point if a binding holding it is used later in the text, except in another branch of the same `if` or `match`, or anywhere in an enclosing loop the holder was declared outside of. Paths that leave a branch early (`return`, `break`) are not taken into account, and a holder reassigned before its later use still counts as holding its old borrows: such programs are rejected though valid.
+- A lambda bound to a local borrows every outer binding it names, except names bound anywhere inside the lambda (its parameters, `let`s, patterns): such a name is excluded across the whole lambda, even where an outer binding of the same name is used before the inner one is declared, so that use is not counted as a borrow.
+- Two-phase borrows are not modelled: a mutating call whose argument uses a live borrow of the receiver (`v.push(r.len())` with `r = &v`) is rejected.
+
 ### 7.5 Drop and scope
 A value is dropped when its owner goes out of scope (reverse declaration order), after `defer`s registered later in that scope (§8.5). Moved-from bindings are not dropped. Values overwritten by assignment are dropped first. There is no unwinding (§11): on panic, destructors of the panicking process do not run; its arena is freed wholesale.
+
+A borrow may not outlive its owner: a binding from an outer scope that holds a borrow of a binding declared in an inner block, and is used after that block ends, is E0707 (`var r = &a` then `{ let b = 2; r = &b }` then `use(r)`).
+
+Known gaps in the M1 checker: drop order and destructors are not checked; only the scope rule above is.
 
 ### 7.6 Closures
 A lambda may capture locals. Captures are by **move** for non-copy types unless the lambda is non-escaping.
@@ -543,7 +575,7 @@ fn multiples(xs: &List<i64>) Iter<&i64> {
     xs.iter().filter(x => x % k == 0)                      // ✓ returned adapter; `k: i64` is copied in
 }
 fn bad(xs: &List<i64>, names: List<String>) Iter<&i64> {
-    let banned = names[0]                                  // banned: &String, borrows a local
+    let banned = &names[0]                                 // banned: &String, borrows a local
     xs.iter().filter(x => x.toString() != banned)          // ✗ E0705 returned lambda borrows local `names`
 }
 fn bad2(xs: &List<i64>) Iter<&i64> {
@@ -552,7 +584,7 @@ fn bad2(xs: &List<i64>) Iter<&i64> {
 }
 ```
 
-Known gaps in the M1 checker: captures are typed (a captured local keeps its type, and re-assigning a captured `let` is E0301), and move-or-borrow captures are checked for use after move (E0701, E0702; see the known gaps in §7.1 for how a lambda is judged escaping), but these capture rules are not checked yet: E0705, `escaping fn` versus `fn`, and the borrow-carrying rules for function values belong to the ownership and borrowing slices. `pure fn` types (E0307) belong to the effects work (§3.1).
+Known gaps in the M1 checker: captures are typed (a captured local keeps its type, and re-assigning a captured `let` is E0301), and move-or-borrow captures are checked for use after move (E0701, E0702; see the known gaps in §7.1 for how a lambda is judged escaping). E0705 is checked for a lambda that is returned (also inside a returned adapter chain, when the return type is borrow-carrying or a function type), stored in a struct literal field, or passed to an `escaping fn` parameter of a top-level function: it may not capture a binding holding a borrow of a local, a borrow-typed local, or a non-escaping `fn` parameter, nor borrow a captured local with `&`. Not checked yet: `escaping fn` versus `fn` coercion, sending, and the other borrow-carrying rules for function values. `pure fn` types (E0307) belong to the effects work (§3.1).
 
 ### 7.7 Non-escapable values
 Values of borrow-carrying types follow the same placement rules: they live in locals and parameters only.
@@ -1011,6 +1043,10 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0417 | generic refined type (§4.10) | use a concrete base type |
 | E0701 | use of a moved value, incl. after a conditional or loop move or in a `defer`/`errdefer` body (§7.1) | clone at the move (`.clone()`) |
 | E0702 | move out of a borrow, out of a collection by index, or out of a lambda's captures (§7.1, §7.6) | clone (`.clone()`) |
+| E0706 | function returns a borrow without exactly one borrow-carrying parameter (§7.3) | |
+| E0707 | borrow of a local or temporary escapes the function or outlives its owner's scope (§7.3, §7.5) | |
+| E0708 | place used, borrowed or moved while a `&mut` borrow of it is live (§7.4) | |
+| E0709 | place mutated, `&mut`-borrowed or moved while a `&` borrow of it is live (§7.4) | |
 | E0712 | owned value passed where `&T`/`&mut T` is expected (§7.2) | insert `&` / `&mut` |
 | E0713 | borrow of a temporary used after its statement (§7.2) | bind the temporary to a local |
 | E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` (when present) |

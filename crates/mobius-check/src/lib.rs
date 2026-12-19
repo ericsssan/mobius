@@ -3,8 +3,8 @@
 //! M1 slices 1 and 2: a file is parsed (lexical and syntax diagnostics plus
 //! the counts of spec §20.2); a file without syntax errors then gets name
 //! resolution and type checking for functions, `let`/`var` and
-//! ints/bools/strings (`typeck`), then move checking (`moves`, spec §7.1).
-//! Borrow checking comes in a later slice.
+//! ints/bools/strings (`typeck`), then move and borrow checking (`moves`,
+//! spec §7.1–§7.6).
 
 mod moves;
 mod typeck;
@@ -64,6 +64,8 @@ fn count(root: &SyntaxNode) -> Counts {
     c
 }
 
+#[cfg(test)]
+mod borrows_tests;
 #[cfg(test)]
 mod moves_tests;
 #[cfg(test)]

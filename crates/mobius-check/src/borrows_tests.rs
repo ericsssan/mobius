@@ -1,0 +1,705 @@
+//! Borrow checking (spec §7.2–§7.5): one failing and one passing program
+//! per case.
+
+use crate::check_source;
+
+fn codes(src: &str) -> Vec<&'static str> {
+    check_source(&format!("{PRELUDE}{src}"))
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect()
+}
+
+/// Codes for a function body.
+fn body(src: &str) -> Vec<&'static str> {
+    codes(&format!("fn f() {{\n{src}\n}}\n"))
+}
+
+const PRELUDE: &str = "struct User {
+    name: String
+    age: i64 = 0
+}
+impl User {
+    fn rename(self: &mut User, n: String) {}
+    fn greet(self: &User) {}
+    fn nameRef(self: &User) &str = self.name
+}
+fn mk() User = User { name: \"a\".toString() }
+fn take(u: User) {}
+fn show(u: &User) {}
+fn bump(u: &mut User) {}
+fn use(n: i64) {}
+fn ints() List<i64> = todo()
+fn users() List<User> = todo()
+fn useRef(n: &i64) {}
+";
+
+const NONE: [&str; 0] = [];
+
+// ---- §7.4 shared vs exclusive ----
+
+#[test]
+fn mutate_while_shared_borrow_live() {
+    assert_eq!(
+        body("    var v = ints()\n    let r = &v\n    v.push(1)\n    print(r.len())"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var v = ints()\n    let r = &v\n    print(r.len())\n    v.push(1)"),
+        NONE
+    );
+}
+
+#[test]
+fn borrow_ends_at_last_use() {
+    assert_eq!(
+        body("    var w = [1, 2, 3]\n    let first = &w[0]\n    print(first)\n    w.push(4)"),
+        NONE
+    );
+    assert_eq!(
+        body("    var w = [1, 2, 3]\n    let first = &w[0]\n    w.push(4)\n    print(first)"),
+        ["E0709"]
+    );
+}
+
+#[test]
+fn shared_borrow_while_mut_borrow_live() {
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let m = &mut u\n    let n2 = &u\n    m.rename(\"x\".toString())"
+        ),
+        ["E0708"]
+    );
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let m = &mut u\n    m.rename(\"x\".toString())\n    let n2 = &u\n    show(n2)"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn two_mut_borrows() {
+    assert_eq!(
+        body("    var u = mk()\n    let a = &mut u\n    let b = &mut u\n    bump(b)\n    bump(a)"),
+        ["E0708"]
+    );
+    assert_eq!(
+        body("    var u = mk()\n    let a = &mut u\n    bump(a)\n    let b = &mut u\n    bump(b)"),
+        NONE
+    );
+}
+
+#[test]
+fn mut_borrow_while_shared_live() {
+    assert_eq!(
+        body("    var u = mk()\n    let a = &u\n    bump(&mut u)\n    show(a)"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var u = mk()\n    let a = &u\n    let b = &u\n    show(a)\n    show(b)"),
+        NONE
+    );
+}
+
+#[test]
+fn read_while_mut_borrow_live() {
+    assert_eq!(
+        body("    var n = 1\n    let r = &mut n\n    use(n)\n    useRef(r)"),
+        ["E0708"]
+    );
+    assert_eq!(
+        body("    var n = 1\n    let r = &mut n\n    useRef(r)\n    use(n)"),
+        NONE
+    );
+}
+
+#[test]
+fn disjoint_fields() {
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let a = &mut u.name\n    let b = &u.age\n    print(a)\n    print(b)"
+        ),
+        NONE
+    );
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let a = &mut u.name\n    let b = &u\n    print(a)\n    print(b)"
+        ),
+        ["E0708"]
+    );
+}
+
+#[test]
+fn index_projections_overlap() {
+    assert_eq!(
+        body(
+            "    var v = [1, 2]\n    let a = &mut v[0]\n    let b = &v[1]\n    print(a)\n    print(b)"
+        ),
+        ["E0708"]
+    );
+}
+
+// ---- moving or assigning the owner while borrowed ----
+
+#[test]
+fn move_while_borrowed() {
+    assert_eq!(
+        body("    let u = mk()\n    let r = &u\n    take(u)\n    show(r)"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    let u = mk()\n    let r = &u\n    show(r)\n    take(u)"),
+        NONE
+    );
+}
+
+#[test]
+fn assign_while_borrowed() {
+    assert_eq!(
+        body("    var n = 1\n    let r = &n\n    n = 2\n    useRef(r)"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var n = 1\n    let r = &n\n    useRef(r)\n    n = 2"),
+        NONE
+    );
+    assert_eq!(
+        body("    var u = mk()\n    let r = &u\n    u.age = 3\n    show(r)"),
+        ["E0709"]
+    );
+}
+
+#[test]
+fn mutating_method_while_borrowed() {
+    assert_eq!(
+        body("    var u = mk()\n    let r = &u\n    u.rename(\"b\".toString())\n    show(r)"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var u = mk()\n    let r = &u\n    u.greet()\n    show(r)"),
+        NONE
+    );
+}
+
+// ---- issue #41: method results borrow their receiver ----
+
+#[test]
+fn get_result_borrows_receiver() {
+    assert_eq!(
+        body("    let xs = users()\n    let r = xs.get(0)\n    let ys = xs\n    print(r)"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    let xs = users()\n    let r = xs.get(0)\n    print(r)\n    let ys = xs"),
+        NONE
+    );
+}
+
+#[test]
+fn iter_result_borrows_receiver() {
+    assert_eq!(
+        body("    var xs = ints()\n    let it = xs.iter()\n    xs.push(1)\n    print(it.count())"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var xs = ints()\n    let it = xs.iter()\n    print(it.count())\n    xs.push(1)"),
+        NONE
+    );
+}
+
+#[test]
+fn get_mut_and_iter_mut_borrow_exclusively() {
+    assert_eq!(
+        body("    var xs = ints()\n    let r = xs.getMut(0)\n    print(xs.len())\n    print(r)"),
+        ["E0708"]
+    );
+    assert_eq!(
+        body(
+            "    var xs = ints()\n    let it = xs.iterMut()\n    let n = xs.len()\n    print(it.count())"
+        ),
+        ["E0708"]
+    );
+    assert_eq!(
+        body("    var xs = ints()\n    let r = xs.getMut(0)\n    print(r)\n    print(xs.len())"),
+        NONE
+    );
+}
+
+#[test]
+fn adapter_keeps_the_borrow() {
+    assert_eq!(
+        body(
+            "    var xs = ints()\n    let it = xs.iter().map(x => x + 1)\n    xs.push(1)\n    print(it.count())"
+        ),
+        ["E0709"]
+    );
+}
+
+#[test]
+fn user_method_returning_a_borrow() {
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let n = u.nameRef()\n    u.rename(\"b\".toString())\n    print(n)"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let n = u.nameRef()\n    print(n)\n    u.rename(\"b\".toString())"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn owned_results_do_not_borrow() {
+    assert_eq!(
+        body("    var xs = ints()\n    let n = xs.len()\n    xs.push(1)\n    print(n)"),
+        NONE
+    );
+}
+
+#[test]
+fn returned_borrow_ties_the_argument() {
+    assert_eq!(
+        codes(
+            "fn firstOf(xs: []i64) &i64 = &xs[0]\nfn f() {\n    var v = [1, 2]\n    let r = firstOf(&v)\n    v.push(3)\n    print(r)\n}\n"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(
+            "fn firstOf(xs: []i64) &i64 = &xs[0]\nfn f() {\n    var v = [1, 2]\n    let r = firstOf(&v)\n    print(r)\n    v.push(3)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn copied_borrow_keeps_the_loan() {
+    assert_eq!(
+        body("    var v = [1]\n    let r = &v\n    let r2 = r\n    v.push(1)\n    print(r2)"),
+        ["E0709"]
+    );
+}
+
+// ---- branches and loops ----
+
+#[test]
+fn borrow_in_branches() {
+    assert_eq!(
+        body(
+            "    var a = 1\n    var b = 2\n    let r = if true { (&a) } else { (&b) }\n    b = 3\n    useRef(r)"
+        ),
+        ["E0709"]
+    );
+    // A use in the other branch does not follow the mutation.
+    assert_eq!(
+        body(
+            "    var v = [1]\n    let r = &v\n    if true {\n        v.push(1)\n    } else {\n        print(r)\n    }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        body(
+            "    var v = [1]\n    let r = &v\n    if true {\n        v.push(1)\n    }\n    print(r)"
+        ),
+        ["E0709"]
+    );
+}
+
+#[test]
+fn borrow_in_match_arms() {
+    assert_eq!(
+        body(
+            "    var v = [1]\n    let r = &v\n    match 1 {\n        1 => v.push(1)\n        _ => print(r)\n    }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn borrow_used_on_next_iteration() {
+    assert_eq!(
+        body(
+            "    var v = [1]\n    let r = &v\n    loop {\n        print(r)\n        v.push(1)\n    }"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "    var v = [1]\n    loop {\n        let r = &v\n        print(r)\n        v.push(1)\n    }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn mutate_collection_while_iterating() {
+    assert_eq!(
+        body("    var xs = [1, 2]\n    for x in xs.iter() {\n        xs.push(1)\n    }"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var xs = [1, 2]\n    for x in &xs {\n        xs.push(1)\n    }"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "    var xs = [1, 2]\n    for x in xs.iter() {\n        print(x)\n    }\n    xs.push(1)"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn if_let_binding_borrows() {
+    assert_eq!(
+        body(
+            "    var xs = ints()\n    if let Some(n) = xs.get(0) {\n        xs.push(1)\n        print(n)\n    }"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "    var xs = ints()\n    if let Some(n) = xs.get(0) {\n        print(n)\n        xs.push(1)\n    }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn lambda_use_while_mut_borrowed() {
+    assert_eq!(
+        codes(
+            "fn apply(g: fn() i64) i64 = g()\nfn f() {\n    var n = 1\n    let r = &mut n\n    let k = apply(() => n)\n    useRef(r)\n}\n"
+        ),
+        ["E0708"]
+    );
+    assert_eq!(
+        codes(
+            "fn apply(g: fn() i64) i64 = g()\nfn f() {\n    var n = 1\n    let r = &mut n\n    useRef(r)\n    let k = apply(() => n)\n}\n"
+        ),
+        NONE
+    );
+}
+
+// ---- §7.3, §7.5: borrows outliving their owner ----
+
+#[test]
+fn return_borrow_of_local() {
+    assert_eq!(
+        codes("fn bad() &User {\n    let u = mk()\n    (&u)\n}\n"),
+        ["E0706", "E0707"]
+    );
+    assert_eq!(
+        codes("fn bad(x: &i64) &User {\n    let u = mk()\n    return &u\n}\n"),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes("fn bad(x: &i64) &i64 {\n    let v = [1]\n    v.get(0)!\n}\n"),
+        ["E0707"]
+    );
+    assert_eq!(codes("fn nameOf(u: &User) &str = u.nameRef()\n"), NONE);
+    assert_eq!(codes("fn firstOf(xs: []i64) &i64 = &xs[0]\n"), NONE);
+}
+
+#[test]
+fn return_borrow_of_owned_param() {
+    assert_eq!(
+        codes("fn bad(u: User, x: &i64) &String = &u.name\n"),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn borrow_stored_in_longer_lived_binding() {
+    assert_eq!(
+        body(
+            "    var a = 1\n    var r = &a\n    {\n        let b = 2\n        r = &b\n    }\n    useRef(r)"
+        ),
+        ["E0707"]
+    );
+    assert_eq!(
+        body(
+            "    var a = 1\n    var r = &a\n    {\n        let b = 2\n        r = &b\n        useRef(r)\n    }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn borrow_of_temporary() {
+    assert_eq!(body("    let r = &mk()\n    show(r)"), ["E0713"]);
+    assert_eq!(body("    show(&mk())"), NONE);
+    assert_eq!(body("    let n = mk().nameRef()\n    print(n)"), ["E0713"]);
+    assert_eq!(
+        body("    let u = mk()\n    let n = u.nameRef()\n    print(n)"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f() {\n    let it = ints().iter()\n    print(it.count())\n}\n"),
+        ["E0713"]
+    );
+    assert_eq!(
+        codes("fn f() {\n    for x in ints().iter() {\n        print(x)\n    }\n}\n"),
+        NONE
+    );
+}
+
+// ---- §7.3 E0706 ----
+
+#[test]
+fn returned_borrow_needs_one_borrow_param() {
+    assert_eq!(codes("fn longer(a: &str, b: &str) &str = a\n"), ["E0706"]);
+    assert_eq!(codes("fn t() []fn(i32) i32 = [x => x]\n"), ["E0706"]);
+    assert_eq!(codes("fn make() &str = \"lit\"\n"), NONE);
+    assert_eq!(
+        codes("fn make(n: i64) &str = if n > 0 { \"a\" } else { \"b\" }\n"),
+        NONE
+    );
+    assert_eq!(codes("fn first(self: &User) &str = self.name\n"), NONE);
+    assert_eq!(
+        codes("fn f(xs: &List<i64>, p: fn(&i64) bool) Iter<&i64> = xs.iter().filter(p)\n"),
+        ["E0706"]
+    );
+    assert_eq!(
+        codes("fn evens(xs: &List<i64>) Iter<&i64> = xs.iter().filter(x => x % 2 == 0)\n"),
+        NONE
+    );
+}
+
+// ---- §7.6 E0705 ----
+
+#[test]
+fn returned_lambda_may_not_borrow_locals() {
+    assert_eq!(
+        codes(
+            "fn bad2(xs: &List<i64>) Iter<&i64> {\n    let y = 5\n    xs.iter().map(z => &y)\n}\n"
+        ),
+        ["E0705"]
+    );
+    assert_eq!(
+        codes(
+            "fn bad(xs: &List<i64>, names: List<String>) Iter<&i64> {\n    let banned = &names\n    xs.iter().filter(x => banned.len() > 0)\n}\n"
+        ),
+        ["E0705"]
+    );
+    assert_eq!(
+        codes(
+            "fn multiples(xs: &List<i64>) Iter<&i64> {\n    let k = 2\n    xs.iter().filter(x => x % k == 0)\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn makeAdder(n: i64) escaping fn(i64) i64 = x => x + n\n"),
+        NONE
+    );
+}
+
+#[test]
+fn lambda_passed_to_escaping_param() {
+    assert_eq!(
+        codes(
+            "fn keep(g: escaping fn() i64) {}\nfn f() {\n    let n = 1\n    let r = &n\n    keep(() => r.abs())\n}\n"
+        ),
+        ["E0705"]
+    );
+    assert_eq!(
+        codes("fn keep(g: escaping fn() i64) {}\nfn f() {\n    let n = 1\n    keep(() => n)\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn local_lambda_may_borrow() {
+    assert_eq!(
+        body(
+            "    let limit = 18\n    let users = users()\n    let adults = users.iter().filter(u => u.age >= limit)\n    print(adults.count())"
+        ),
+        NONE
+    );
+}
+
+// ---- §7.2 E0712, `&mut` of a `let`, E0703 elements ----
+
+#[test]
+fn borrow_param_needs_explicit_borrow() {
+    assert_eq!(body("    let u = mk()\n    show(u)"), ["E0712"]);
+    assert_eq!(body("    let u = mk()\n    show(&u)"), NONE);
+    assert_eq!(body("    var u = mk()\n    bump(u)"), ["E0712"]);
+    assert_eq!(codes("fn g(u: &User) {\n    show(u)\n}\n"), NONE);
+}
+
+#[test]
+fn borrow_param_fix_inserts_amp() {
+    let src = format!("{PRELUDE}fn f() {{\n    var u = mk()\n    bump(u)\n}}\n");
+    let r = check_source(&src);
+    let d = &r.diagnostics[0];
+    let fixed = mobius_diagnostics::apply_fix(&src, &d.fixes[0]);
+    assert!(fixed.contains("bump(&mut u)"));
+    assert!(check_source(&fixed).diagnostics.is_empty());
+}
+
+#[test]
+fn mut_borrow_needs_var() {
+    assert_eq!(body("    let u = mk()\n    bump(&mut u)"), ["E0301"]);
+    assert_eq!(body("    var u = mk()\n    bump(&mut u)"), NONE);
+}
+
+#[test]
+fn borrow_in_collection_element() {
+    assert_eq!(body("    let xs: List<&User> = todo()"), ["E0703"]);
+    assert_eq!(codes("fn g(m: Map<String, &str>) {}\n"), ["E0703"]);
+    assert_eq!(body("    let xs = users()"), NONE);
+}
+
+#[test]
+fn messages_name_the_borrow() {
+    let src = format!(
+        "{PRELUDE}fn f() {{\n    var v = ints()\n    let r = &v\n    v.push(1)\n    print(r.len())\n}}\n"
+    );
+    let r = check_source(&src);
+    let d = &r.diagnostics[0];
+    assert_eq!(
+        d.message,
+        "cannot assign to or mutate `v` while `v` is borrowed"
+    );
+    assert_eq!(d.labels.len(), 2);
+}
+
+// ---- reborrows through a holder ----
+
+#[test]
+fn mut_reborrow_of_field_borrows_the_holder() {
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &mut r.age\n    bump(r)\n    print(r2)"
+        ),
+        ["E0708"]
+    );
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &mut r.age\n    print(r2)\n    bump(r)"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn shared_reborrow_through_mut_blocks_writes() {
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &r.age\n    r.age = 3\n    print(r2)"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "    var u = mk()\n    let r = &mut u\n    let r2 = &r.age\n    print(r2)\n    r.age = 3"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn reborrow_passed_to_a_call() {
+    let pick = "fn pick(u: &mut User) &mut User = u\n";
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f() {{\n    var u = mk()\n    let r = &mut u\n    let r2 = pick(r)\n    bump(r)\n    bump(r2)\n}}\n"
+        )),
+        ["E0708"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f() {{\n    var u = mk()\n    let r = &mut u\n    let r2 = pick(r)\n    bump(r2)\n    bump(r)\n}}\n"
+        )),
+        NONE
+    );
+}
+
+// ---- lambdas held in locals ----
+
+#[test]
+fn local_lambda_borrows_its_captures() {
+    assert_eq!(
+        body("    var u = mk()\n    let g = () => u.age\n    u.age = 2\n    use(g())"),
+        ["E0709"]
+    );
+    assert_eq!(
+        body("    var u = mk()\n    let g = () => u.age\n    use(g())\n    u.age = 2"),
+        NONE
+    );
+    assert_eq!(
+        body("    var n = 1\n    let g = () => { n += 1 }\n    use(n)\n    g()"),
+        ["E0708"]
+    );
+}
+
+// ---- borrows in list literals, payloads and consts ----
+
+#[test]
+fn list_literal_of_borrows() {
+    assert_eq!(
+        codes("fn g(x: &i64) []&i64 {\n    let a = 1\n    let xs = [&a]\n    xs\n}\n"),
+        ["E0707"]
+    );
+    assert_eq!(
+        body(
+            "    var xs = [&1]\n    {\n        let a = 1\n        xs = [&a]\n    }\n    print(xs)"
+        ),
+        ["E0707"]
+    );
+    assert_eq!(
+        body("    let a = 1\n    let xs = [&a]\n    print(xs)"),
+        NONE
+    );
+}
+
+#[test]
+fn payload_of_a_borrow() {
+    assert_eq!(
+        body(
+            "    let b = 2\n    var o = Some(&b)\n    {\n        let a = 1\n        o = Some(&a)\n    }\n    print(o)"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn const_may_not_hold_a_borrow() {
+    assert_eq!(codes("const N: i64 = 1\nconst R: &i64 = &N\n"), ["E0703"]);
+    assert_eq!(codes("const S: &str = \"x\"\n"), NONE);
+}
+
+#[test]
+fn mutating_method_needs_var() {
+    assert_eq!(body("    let xs = ints()\n    xs.push(1)"), ["E0301"]);
+    assert_eq!(body("    var xs = ints()\n    xs.push(1)"), NONE);
+    assert_eq!(
+        body("    let u = mk()\n    u.rename(\"b\".toString())"),
+        ["E0301"]
+    );
+    assert_eq!(body("    let u = mk()\n    u.greet()"), NONE);
+}
+
+#[test]
+fn mutating_std_methods_borrow_not_move() {
+    assert_eq!(body("    let ys = ints()\n    ys.sort()"), ["E0301"]);
+    assert_eq!(
+        body("    var ys = ints()\n    ys.sort()\n    ys.clear()\n    let n = ys.len()"),
+        NONE
+    );
+    assert_eq!(
+        body("    var ys = ints()\n    let r = &ys\n    ys.clear()\n    print(r.len())"),
+        ["E0709"]
+    );
+}
+
+#[test]
+fn escaping_fn_elements_are_owned() {
+    assert_eq!(codes("fn g(fs: List<escaping fn(i32) i32>) {}\n"), NONE);
+}
