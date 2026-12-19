@@ -1291,12 +1291,13 @@ fn reduce_result_retains_the_element_type() {
 
 #[test]
 fn reduce_result_requires_a_resolved_std_call() {
-    let defs = "fn add(a: i64, b: i64) i64 = a + b\nfn wrong(a: i64) i64 = a\n";
+    let defs = "fn add(a: i64, b: i64) i64 = a + b\nfn wrong(a: i64) i64 = a\nfn wrongReturn(a: i64, b: i64) bool = true\n";
     for (receiver, args, expected) in [
         ("List<i64>", "add", &["E0401"][..]),
         ("List<i64>", "(a, b) => 1", &["E0401"][..]),
         ("List<i64>", "(a, b) => s.len()", NONE.as_slice()),
         ("List<i64>", "wrong", NONE.as_slice()),
+        ("List<i64>", "wrongReturn", NONE.as_slice()),
         ("List<i64>", "add, ...[]", NONE.as_slice()),
         ("List<bool>", "add", NONE.as_slice()),
         ("Set<i64>", "add", NONE.as_slice()),
@@ -1312,6 +1313,43 @@ fn reduce_result_requires_a_resolved_std_call() {
         "{defs}struct Bag {{ n: i64 }}\nimpl Bag {{ fn reduce(self: &Bag, f: fn(i64, i64) i64) i64 = f(self.n, self.n) }}\nfn f(xs: Bag) bool = xs.reduce(add)\n"
     );
     assert_eq!(all(&[("app", "main", &custom)]), NONE);
+}
+
+#[test]
+fn grouped_callbacks_keep_contextual_result_inference_and_fallback() {
+    for (args, expected) in [
+        ("(((a, b) => a + b))", &["E0401"][..]),
+        ("((a, b) => s.len())", NONE.as_slice()),
+        ("callback: ((a, b) => true)", NONE.as_slice()),
+        ("((a, b) => true), ...[]", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(xs: List<i64>, s: String) bool = xs.reduce({args})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    for (callback, expected) in [
+        ("(() => None)", &["E0401"][..]),
+        ("(() => s.len())", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(o: Option<i64>, s: String) bool = o.orElse({callback})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
+fn grouped_callbacks_keep_resolved_and_hinted_visibility() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for collection in ["List", "Set"] {
+        for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+            let main = format!(
+                "import app.m\nfn f(xs: {collection}<m.{ty}>) {{\n let item = xs.reduce(((a, b) => if a.n == 0 {{ a }} else {{ b }}))\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
 }
 
 #[test]

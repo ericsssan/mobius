@@ -3235,9 +3235,8 @@ impl Checker<'_> {
         // A lambda passed straight to a method is left untyped until methods
         // are typed (§3); elsewhere every parameter needs a type.
         let method_arg = expected.is_none()
-            && e.parent().is_some_and(|a| a.kind() == K::ARG)
-            && e.ancestors()
-                .nth(3)
+            && lambda_argument(e)
+                .and_then(|arg| arg.parent()?.parent())
                 .filter(|c| c.kind() == K::CALL_EXPR)
                 .and_then(|c| c.children().find(|x| is_expr(x.kind())))
                 .is_some_and(|callee| callee.kind() == K::FIELD_EXPR);
@@ -5040,7 +5039,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     fn callback_return(&self, call: &SyntaxNode, signature: &FnTy) -> Ty {
         child(call, K::ARG_LIST)
             .and_then(|args| child(&args, K::ARG))
-            .and_then(|arg| child(&arg, K::LAMBDA))
+            .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))
+            .and_then(ungrouped_lambda)
             .and_then(|lambda| self.contextual_lambda_bodies.get(&span(&lambda)))
             .copied()
             .unwrap_or(signature.ret)
@@ -5057,7 +5057,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         arg: Option<&SyntaxNode>,
         prev: &[Ty],
     ) -> Option<Ty> {
-        let arg = arg.filter(|a| a.kind() == K::LAMBDA)?;
+        let arg = ungrouped_lambda(arg?.clone())?;
         let (rt, m) = self.std_callee(callee)?;
         let el = match rt {
             Ty::List(l) => self.lists[l as usize],
@@ -5095,7 +5095,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
             _ => return None,
         };
-        let n = child(arg, K::PARAM_LIST)
+        let n = child(&arg, K::PARAM_LIST)
             .map_or_else(
                 || arg.children().collect::<Vec<_>>(),
                 |l| l.children().collect(),
@@ -5856,7 +5856,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let elem = self.hint_elems[i as usize];
         let list = child(e, K::ARG_LIST);
         for l in e.descendants().filter(|d| d.kind() == K::LAMBDA) {
-            if l.parent().and_then(|a| a.parent()) != list {
+            if lambda_argument(&l).and_then(|a| a.parent()) != list {
                 continue;
             }
             let params: Vec<Option<SyntaxToken>> = l
@@ -7807,6 +7807,22 @@ fn plural(n: usize) -> String {
     } else {
         format!("{n} arguments")
     }
+}
+
+fn ungrouped_lambda(mut e: SyntaxNode) -> Option<SyntaxNode> {
+    while e.kind() == K::PAREN_EXPR {
+        e = e.children().find(|c| is_expr(c.kind()))?;
+    }
+    (e.kind() == K::LAMBDA).then_some(e)
+}
+
+/// The direct call argument containing a lambda, through grouping parentheses.
+fn lambda_argument(lambda: &SyntaxNode) -> Option<SyntaxNode> {
+    lambda
+        .ancestors()
+        .skip(1)
+        .find(|p| p.kind() != K::PAREN_EXPR)
+        .filter(|p| p.kind() == K::ARG)
 }
 
 fn has_single_positional_arg(call: &SyntaxNode) -> bool {

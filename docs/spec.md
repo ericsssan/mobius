@@ -365,6 +365,8 @@ Enums may take type parameters [M1; generic structs and functions are M2]: `enum
 ### 4.8 Type inference
 Resolved local bindings retain their type through supported typed method results, including `Map.values`, mapped lambda results, and `Option` payloads from list/map `get` and `getMut`. Unsupported methods still yield unknown types. Receiver identity for a resolved local comes from that type rather than a separate binding hint. Constructs still outside the typed subset retain the conservative unknown-receiver checks.
 
+Grouping parentheses around an inline method callback preserve its contextual parameter and result typing. Argument names, spreads, and additional arguments still follow the method's existing checks.
+
 An unannotated `let r = &collection` retains the resolved list or map type for method calls through `r`. Immutable aliases such as `let alias = r` retain the same pointee type. A supported method uses it to infer its lambda parameter types and result, so `alias.find(p => ...)` on a borrowed list of `P` yields `Option<P>`. Rebindable locals and unresolved pointees continue to use the existing receiver checks.
 
 A `for` binding over a shared borrow of a resolved list takes the list's element type. This applies to shared list parameters, direct borrows such as `for n in &xs`, and immutable aliases of those borrows. Nested loops retain inner list types. Written-type hints still support iterables without a resolved element type, such as `Set<T>` and `Iter<T>`.
