@@ -639,6 +639,29 @@ fn inferred_shared_string_alias_preserves_owned_and_borrowed_result_loans() {
 }
 
 #[test]
+fn inline_shared_string_methods_distinguish_owned_and_borrowed_results() {
+    let setup = "fn f(input: String) {\n var s = input\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} let len = (&s).len()\n s.push(\"x\")\n use(len)\n use(len)\n}}\n"
+        )),
+        NONE
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} let view = (&s).asStr()\n s.push(\"x\")\n print(view)\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} let view = (&s).asStr()\n print(view)\n s.push(\"x\")\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
 fn to_string_retains_the_view_loan_until_the_call() {
     let head = "fn view(s: &String) &str = todo()\nfn save(s: String) {}\nfn f(input: String) {\n var s = input\n let r = view(&s)\n";
     let call = " let text = r.toString()\n";

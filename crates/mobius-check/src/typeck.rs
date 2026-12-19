@@ -5045,7 +5045,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 }
                 _ => Ty::Unknown,
             },
-            _ => self.shared_collection(e),
+            K::PREFIX_EXPR => match self.shared_pointee(e) {
+                t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
+                _ => Ty::Unknown,
+            },
+            _ => Ty::Unknown,
         }
     }
 
