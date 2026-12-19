@@ -614,25 +614,25 @@ fn inferred_shared_string_alias_preserves_owned_and_borrowed_result_loans() {
     let setup = "fn f(input: String) {\n var s = input\n let r = &s\n let alias = r\n";
     assert_eq!(
         codes(&format!(
-            "{setup} s.push(\"x\")\n let n = alias.len()\n use(n)\n}}\n"
+            "{setup} s.push(\"x\")\n let n = (alias).len()\n use(n)\n}}\n"
         )),
         ["E0709"]
     );
     assert_eq!(
         codes(&format!(
-            "{setup} let n = alias.len()\n s.push(\"x\")\n use(n)\n}}\n"
+            "{setup} let n = (alias).len()\n s.push(\"x\")\n use(n)\n}}\n"
         )),
         NONE
     );
     assert_eq!(
         codes(&format!(
-            "{setup} let text = alias.asStr()\n s.push(\"x\")\n print(text)\n}}\n"
+            "{setup} let text = (alias).asStr()\n s.push(\"x\")\n print(text)\n}}\n"
         )),
         ["E0709"]
     );
     assert_eq!(
         codes(&format!(
-            "{setup} let text = alias.asStr()\n print(text)\n s.push(\"x\")\n}}\n"
+            "{setup} let text = (alias).asStr()\n print(text)\n s.push(\"x\")\n}}\n"
         )),
         NONE
     );
@@ -661,6 +661,26 @@ fn string_boundary_predicates_keep_input_loans_until_the_call() {
     let setup = "fn view(s: &String) &str = todo()\nfn f(input: String, prefix: String) {\n var s = input\n var p = prefix\n let r = view(&s)\n let needle = view(&p)\n";
     for method in ["startsWith", "endsWith"] {
         let call = format!(" let hit = r.{method}(needle)\n");
+        for mutation in [" s.push(\"x\")\n", " p.push(\"x\")\n"] {
+            assert_eq!(
+                codes(&format!("{setup}{mutation}{call} print(hit)\n}}\n")),
+                ["E0709"]
+            );
+        }
+        assert_eq!(
+            codes(&format!(
+                "{setup}{call} s.push(\"x\")\n p.push(\"x\")\n print(hit)\n print(hit)\n}}\n"
+            )),
+            NONE
+        );
+    }
+}
+
+#[test]
+fn grouped_shared_string_predicates_keep_both_loans_until_the_call() {
+    let setup = "fn f(input: String, pattern: String) {\n var s = input\n var p = pattern\n let r = &s\n let needle = &p\n";
+    for method in ["startsWith", "endsWith"] {
+        let call = format!(" let hit: bool = (r).{method}((needle))\n");
         for mutation in [" s.push(\"x\")\n", " p.push(\"x\")\n"] {
             assert_eq!(
                 codes(&format!("{setup}{mutation}{call} print(hit)\n}}\n")),
