@@ -955,7 +955,7 @@ struct Checker<'a> {
 pub enum Owner {
     Named(String),
     Std,
-    /// A standard iterator resolved from a written function result.
+    /// A standard iterator known through a written result or its adapters.
     StdIter,
     /// A std capability or `Caps` (§10): its methods neither move nor
     /// mutate the receiver.
@@ -3301,12 +3301,13 @@ impl Checker<'_> {
         }
         // A lambda passed straight to a method is left untyped until methods
         // are typed (§3); elsewhere every parameter needs a type.
-        let method_arg = expected.is_none()
-            && lambda_argument(e)
-                .and_then(|arg| arg.parent()?.parent())
-                .filter(|c| c.kind() == K::CALL_EXPR)
-                .and_then(|c| c.children().find(|x| is_expr(x.kind())))
-                .is_some_and(|callee| callee.kind() == K::FIELD_EXPR);
+        let untyped_method = lambda_argument(e)
+            .filter(|_| expected.is_none())
+            .and_then(|arg| arg.parent()?.parent())
+            .filter(|c| c.kind() == K::CALL_EXPR)
+            .and_then(|c| c.children().find(|x| is_expr(x.kind())))
+            .filter(|callee| callee.kind() == K::FIELD_EXPR);
+        let method_arg = untyped_method.is_some();
         let bare: Vec<&SyntaxNode> = lparams
             .iter()
             .filter(|lp| !lp.children().any(|c| is_type(c.kind())))
@@ -3361,7 +3362,11 @@ impl Checker<'_> {
         self.ret = saved;
         self.infer_ret = saved_infer;
         self.scopes.pop();
-        if ret_want != Ty::Unknown {
+        if ret_want != Ty::Unknown
+            || untyped_method
+                .as_ref()
+                .is_some_and(|c| self.has_std_iter_receiver(c))
+        {
             self.contextual_lambda_bodies.insert(span(e), found);
         }
         let ret = match ret_want {
@@ -7788,7 +7793,65 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if let Some(&r) = self.cap_rets.get(&span(&c)) {
             return r;
         }
+        if self.std_iter_adapter(e, &c) {
+            self.expr_owner.insert(span(e), Owner::StdIter);
+        }
         self.lambda_method_ret(e, &c).unwrap_or(t)
+    }
+
+    /// A supported adapter keeps its receiver's iterator identity for
+    /// ownership checks. Its callback and item types still use normal inference.
+    fn std_iter_adapter(&self, call: &SyntaxNode, callee: &SyntaxNode) -> bool {
+        if !self.has_std_iter_receiver(callee) || !has_single_positional_arg(call) {
+            return false;
+        }
+        let Some(method) = first_token(callee, K::IDENT) else {
+            return false;
+        };
+        let (arity, result) = match self.call_args.get(&span(call)).map(Vec::as_slice) {
+            Some([Ty::Func(f)]) => {
+                let callback = &self.fn_tys[*f as usize];
+                (callback.params.len(), callback.ret)
+            }
+            _ => {
+                // An inline lambda on an untyped method still has a known
+                // arity and may have a known body type.
+                let Some(lambda) = child(call, K::ARG_LIST)
+                    .and_then(|args| child(&args, K::ARG))
+                    .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))
+                    .and_then(ungrouped_lambda)
+                else {
+                    return false;
+                };
+                let params = child(&lambda, K::PARAM_LIST).unwrap_or_else(|| lambda.clone());
+                let arity = params
+                    .children()
+                    .filter(|p| p.kind() == K::LAMBDA_PARAM)
+                    .count();
+                let result = self
+                    .contextual_lambda_bodies
+                    .get(&span(&lambda))
+                    .copied()
+                    .unwrap_or(Ty::Unknown);
+                (arity, result)
+            }
+        };
+        arity == 1
+            && match method.text() {
+                "map" => true,
+                "filter" => matches!(result, Ty::Bool | Ty::Never),
+                _ => false,
+            }
+    }
+
+    fn has_std_iter_receiver(&self, callee: &SyntaxNode) -> bool {
+        callee.kind() == K::FIELD_EXPR
+            && callee
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|receiver| {
+                    self.expr_owner.get(&span(&receiver)) == Some(&Owner::StdIter)
+                })
     }
 
     /// A contextual prelude option can fix a deferred fold initializer

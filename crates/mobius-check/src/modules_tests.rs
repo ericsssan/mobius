@@ -1718,6 +1718,39 @@ fn written_iterator_results_keep_receiver_identity_in_immutable_aliases() {
 }
 
 #[test]
+fn written_iterator_adapter_results_keep_identity_only_for_supported_forms() {
+    let setup = "fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\nfn f(xs: &List<i64>) {\n let it = make(xs)\n";
+    for (binding, adapter, next, expected) in [
+        ("let", "map((x => x))", "filter(x => true)", NONE.as_slice()),
+        ("let", "filter(x => true)", "map(x => x)", NONE.as_slice()),
+        ("let", "map(x => x)", "drain()", &["E0701"][..]),
+        ("var", "map(x => x)", "map(x => x)", &["E0701"][..]),
+        (
+            "let",
+            "filter(pred: x => true)",
+            "map(x => x)",
+            &["E0701"][..],
+        ),
+        ("let", "map((a, b) => a)", "map(x => x)", &["E0701"][..]),
+        ("let", "map(1)", "map(x => x)", &["E0701"][..]),
+        ("let", "map(...xs)", "map(x => x)", &["E0701"][..]),
+        ("let", "filter(x => 1)", "map(x => x)", &["E0701"][..]),
+        ("let", "filter(x => x)", "map(x => x)", &["E0701"][..]),
+    ] {
+        let main = format!(
+            "{setup} {binding} result = it.{adapter}\n let alias = (result)\n let next = alias.{next}\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let factory = "pub struct Iter<T> { value: T }\npub fn make(xs: &List<i64>) Iter<i64> = Iter { value: 1 }\n";
+    let main = "import app.factory\nfn f(xs: &List<i64>) {\n let result = factory.make(xs).map(x => x)\n let alias = result\n let next = alias.filter(x => true)\n print(alias.count())\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", factory)]),
+        ["E0701"]
+    );
+}
+
+#[test]
 fn inferred_std_reads_ignore_unrelated_shadows_and_module_aliases() {
     let shadow = "pub struct String {\n    pub n: i64\n}\npub struct List {\n    pub n: i64\n}\n";
     let factory = "pub fn make() String = \"hello\".toString()\n";

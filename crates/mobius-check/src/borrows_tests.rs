@@ -311,6 +311,18 @@ fn written_iterator_return_keeps_source_loan_through_adapter_aliases() {
             NONE,
             "{adapter}"
         );
+        let chained =
+            format!("{setup} let next = saved.filter(n => true)\n print(saved.count())\n");
+        assert_eq!(
+            codes(&format!("{chained} xs.push(3)\n print(next.count())\n}}\n")),
+            ["E0709"],
+            "{adapter}"
+        );
+        assert_eq!(
+            codes(&format!("{chained} print(next.count())\n xs.push(3)\n}}\n")),
+            NONE,
+            "{adapter}"
+        );
     }
 }
 
