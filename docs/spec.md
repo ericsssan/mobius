@@ -381,6 +381,8 @@ On the same receivers, `filterMap(f)` produces an iterator of `U` when the singl
 
 On a resolved prelude `Option<T>`, `orElse(f)` retains `Option<T>` when the single positional callback takes no arguments and returns `Option<T>` or diverges. An inline callback gets `Option<T>` as its expected result, so `o.orElse(() => None)` takes its payload type from `o`. The result keeps the receiver's and callback's loans.
 
+The zero-argument `isSome()` and `isNone()` predicates on a resolved prelude `Option<T>` produce an owned `bool`. User-defined predicates and calls with unresolved receiver types or unsupported argument forms keep the existing checks.
+
 Local, bidirectional, within a function body (unification; no inference across function signatures). A nonempty list literal checks ordinary and deferred elements against its first known element type (E0401 on incompatible elements), then retains that type in an inferred local binding; loops, method lambdas and element results use that type. Read methods such as `any` preserve the list for reuse. List compatibility is recursive: a known list element cannot fit a scalar element, including at deeper nesting levels. An empty literal without an expected type remains unknown (it does not establish a list shape); with an expected list type it uses that type. Thus `[[], [1]]` and `[[1], []]` remain compatible. This tightens previously untyped heterogeneous lists and makes inferred copy elements copy on indexing; non-copy payloads still move. Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions.
 
 ### 4.9 Copy vs move

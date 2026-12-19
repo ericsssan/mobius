@@ -412,6 +412,21 @@ fn option_or_else_retains_the_receiver_loan() {
     );
 }
 
+#[test]
+fn option_predicate_does_not_carry_the_or_else_callback_loan() {
+    let setup = "    var n = 1\n    let fallback = () => Some(n)\n    let empty: Option<i64> = None\n    let item = empty.orElse(fallback)\n";
+    assert_eq!(
+        body(&format!("{setup}    n = 2\n    print(item.isSome())")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!(
+            "{setup}    let present = item.isSome()\n    n = 2\n    print(present)"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
