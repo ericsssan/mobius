@@ -471,6 +471,8 @@ struct Field {
     ty: Ty,
     has_default: bool,
     vis: Vis,
+    /// The written type's hint, for members of values held in the field.
+    hint: Hint,
 }
 
 struct StructDef {
@@ -546,8 +548,6 @@ struct Local {
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
-    /// For a collection binding: the hint of its elements.
-    elem: Hint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,7 +556,81 @@ enum Hint {
     Struct(u32),
     /// A known type that is not a struct of the package (std, primitives).
     Std,
+    /// A std collection or iterator whose elements have hint
+    /// `hint_elems[i]`.
+    Coll(u32),
 }
+
+/// Std methods that keep a collection's elements (`xs.iter()`).
+const SAME_ELEMS: &[&str] = &[
+    "iter",
+    "iterMut",
+    "intoIter",
+    "rev",
+    "reversed",
+    "filter",
+    "take",
+    "skip",
+    "takeWhile",
+    "skipWhile",
+    "sorted",
+    "sortedBy",
+    "toList",
+    "collect",
+    "clone",
+    "values",
+    "keys",
+];
+/// Std methods on strings that yield strings or chars (`text.lines()`).
+const STR_ELEMS: &[&str] = &["lines", "split", "splitWhitespace", "chars", "bytes"];
+/// Std methods whose result is a std value (§7.1, §18).
+const STD_RESULT: &[&str] = &[
+    "toString",
+    "len",
+    "count",
+    "isEmpty",
+    "contains",
+    "startsWith",
+    "endsWith",
+    "trim",
+    "toUpper",
+    "toLower",
+    "sum",
+    "join",
+    "indexOf",
+    "any",
+    "all",
+    "get",
+    "getMut",
+    "first",
+    "last",
+    "find",
+    "min",
+    "max",
+    "position",
+    "parse",
+    "replace",
+    "repeat",
+    "abs",
+];
+/// Std methods that pass each element to their lambda argument.
+const ELEM_LAMBDA: &[&str] = &[
+    "map",
+    "filter",
+    "forEach",
+    "any",
+    "all",
+    "find",
+    "position",
+    "flatMap",
+    "takeWhile",
+    "skipWhile",
+    "sortedBy",
+    "minBy",
+    "maxBy",
+    "count",
+    "filterMap",
+];
 
 struct Checker<'a> {
     diags: Vec<Diagnostic>,
@@ -569,6 +643,11 @@ struct Checker<'a> {
     /// (resolved type name, method) -> declaring module and visibility.
     method_vis: HashMap<(String, String), (usize, Vis)>,
     hidden_exprs: std::collections::HashSet<Span>,
+    /// Element hints of `Hint::Coll`; index 0 is a collection of std values.
+    hint_elems: Vec<Hint>,
+    /// Lambda parameters (their name token) that take a collection's
+    /// elements, with the element hint.
+    lambda_hints: HashMap<Span, Hint>,
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
@@ -653,6 +732,8 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         cur: None,
         method_vis: HashMap::new(),
         hidden_exprs: std::collections::HashSet::new(),
+        hint_elems: vec![Hint::Std],
+        lambda_hints: HashMap::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
         structs: Vec::new(),
@@ -1146,8 +1227,10 @@ impl Checker<'_> {
                     );
                 }
             }
-            let ty = tnode.map_or(Ty::Unknown, |t| self.lower(&t));
+            let ty = tnode.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
+            let hint = tnode.as_ref().map_or(Hint::None, |t| self.type_hints(t));
             fields.push(Field {
+                hint,
                 name: text,
                 ty,
                 has_default: first_token(&f, K::EQ).is_some(),
@@ -2181,9 +2264,9 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                let (hint, elem) = match &written {
+                let hint = match &written {
                     Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
-                    _ => (Hint::None, Hint::None),
+                    _ => Hint::None,
                 };
                 for t in idents_of_pat(&p) {
                     scope.insert(
@@ -2194,7 +2277,6 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             hint,
-                            elem,
                         },
                     );
                 }
@@ -2371,7 +2453,6 @@ impl Checker<'_> {
                         let_kw: None,
                         untyped_err,
                         hint: Hint::None,
-                        elem: Hint::None,
                     },
                 );
             }
@@ -2501,6 +2582,14 @@ impl Checker<'_> {
                 let single = pat.kind() == K::IDENT_PAT;
                 let mutable = first_token(&pat, K::VAR_KW).is_some();
                 for t in idents_of_pat(&pat) {
+                    let hint = if single {
+                        self.lambda_hints
+                            .get(&tspan(&t))
+                            .copied()
+                            .unwrap_or(Hint::None)
+                    } else {
+                        Hint::None
+                    };
                     self.declare(
                         t.text(),
                         Local {
@@ -2508,8 +2597,7 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
-                            hint: Hint::None,
-                            elem: Hint::None,
+                            hint,
                         },
                     );
                 }
@@ -2727,21 +2815,18 @@ impl Checker<'_> {
             }
             self.scopes.pop();
         }
-        let (mut hint, mut elem) = (Hint::None, Hint::None);
+        let mut hint = Hint::None;
         if single {
             let written = s.children().find(|c| is_type(c.kind()));
             if let Some(w) = &written {
-                (hint, elem) = self.type_hints(w);
+                hint = self.type_hints(w);
             }
             if let Some(e) = &init {
                 if hint == Hint::None {
-                    hint = self.hint_of_ty(ty);
-                }
-                if hint == Hint::None {
                     hint = self.expr_hint(e);
                 }
-                if elem == Hint::None {
-                    elem = self.expr_elem(e);
+                if hint == Hint::None {
+                    hint = self.hint_of_ty(ty);
                 }
             }
         }
@@ -2755,7 +2840,6 @@ impl Checker<'_> {
                         let_kw: let_kw.clone(),
                         untyped_err: false,
                         hint,
-                        elem,
                     },
                 );
             }
@@ -3223,7 +3307,6 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             hint: Hint::None,
-                            elem: Hint::None,
                         },
                     );
                 }
@@ -3239,7 +3322,6 @@ impl Checker<'_> {
                                 let_kw: None,
                                 untyped_err: false,
                                 hint: Hint::None,
-                                elem: Hint::None,
                             },
                         );
                     }
@@ -3889,7 +3971,7 @@ impl Checker<'_> {
                 Hint::Struct(id) => Some(id),
                 _ => recv.as_ref().and_then(|r| self.written_struct(r)),
             };
-            if hint == Hint::Std {
+            if matches!(hint, Hint::Std | Hint::Coll(_)) {
                 // A std or primitive receiver: no struct's members apply.
                 return Ty::Unknown;
             }
@@ -4112,27 +4194,36 @@ impl Checker<'_> {
     fn hint_of_ty(&self, t: Ty) -> Hint {
         match t {
             Ty::Struct(id) => Hint::Struct(id),
-            Ty::Unknown => Hint::None,
+            Ty::Unknown | Ty::Never => Hint::None,
             _ => Hint::Std,
         }
     }
 
-    /// The value and element hints of a written type, through `&`/`&mut`.
-    fn type_hints(&mut self, t: &SyntaxNode) -> (Hint, Hint) {
+    fn coll(&mut self, elem: Hint) -> Hint {
+        let i = match self.hint_elems.iter().position(|&h| h == elem) {
+            Some(i) => i,
+            None => {
+                self.hint_elems.push(elem);
+                self.hint_elems.len() - 1
+            }
+        };
+        Hint::Coll(i as u32)
+    }
+
+    /// The hint of a written type, through `&`/`&mut`.
+    fn type_hints(&mut self, t: &SyntaxNode) -> Hint {
         let mut t = t.clone();
         while t.kind() == K::REF_TYPE {
             match t.children().find(|c| is_type(c.kind())) {
                 Some(i) => t = i,
-                None => return (Hint::None, Hint::None),
+                None => return Hint::None,
             }
         }
-        let ty = self.lower(&t);
-        let hint = self.hint_of_ty(ty);
         let elem = match t.kind() {
             K::SLICE_TYPE | K::ARRAY_TYPE => t
                 .children()
                 .find(|c| is_type(c.kind()))
-                .map_or(Hint::None, |i| self.type_hints(&i).0),
+                .map(|i| self.type_hints(&i)),
             K::PATH_TYPE => {
                 let base = child(&t, K::PATH).map(|p| p.text().to_string());
                 let args = t
@@ -4148,20 +4239,21 @@ impl Checker<'_> {
                     .as_deref()
                     .map(|b| b.split('<').next().unwrap_or("").trim())
                 {
-                    Some("List" | "Set" | "Iter") if args.len() == 1 => self.type_hints(&args[0]).0,
+                    Some("List" | "Set" | "Iter") if args.len() == 1 => {
+                        Some(self.type_hints(&args[0]))
+                    }
                     // Map iteration yields pairs.
-                    Some("Map") => Hint::Std,
-                    _ => Hint::None,
+                    Some("Map") => Some(Hint::Std),
+                    _ => None,
                 }
             }
-            _ => Hint::None,
+            _ => None,
         };
-        let hint = if hint == Hint::None && elem != Hint::None {
-            Hint::Std
-        } else {
-            hint
-        };
-        (hint, elem)
+        if let Some(e) = elem {
+            return self.coll(e);
+        }
+        let ty = self.lower(&t);
+        self.hint_of_ty(ty)
     }
 
     /// What an expression holds or borrows, for receivers of unknown type.
@@ -4188,6 +4280,31 @@ impl Checker<'_> {
                 return self.expr_hint(&i);
             }
         }
+        // `w.names`: the field's written type on a known struct.
+        if e.kind() == K::FIELD_EXPR {
+            if let (Some(r), Some(tok)) = (
+                e.children().find(|c| is_expr(c.kind())),
+                first_token(&e, K::IDENT),
+            ) {
+                if let Hint::Struct(id) = self.expr_hint(&r) {
+                    if let Some(f) = self.structs[id as usize]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == tok.text())
+                    {
+                        if f.hint != Hint::None {
+                            return f.hint;
+                        }
+                    }
+                }
+            }
+        }
+        // `xs.iter()`, `text.lines()`, `s.toString()`: std method results.
+        if e.kind() == K::CALL_EXPR {
+            if let Some(h) = self.method_result_hint(&e) {
+                return h;
+            }
+        }
         match self.expr_owner.get(&span(&e)) {
             Some(Owner::Named(n)) => self
                 .struct_ids
@@ -4195,6 +4312,72 @@ impl Checker<'_> {
                 .map_or(Hint::Std, |&id| Hint::Struct(id)),
             Some(Owner::Std) => Hint::Std,
             None => Hint::None,
+        }
+    }
+
+    /// `xs.map(x => ...)` on a collection of known elements: the lambda's
+    /// parameter takes the element hint.
+    fn elem_lambdas(&mut self, e: &SyntaxNode, callee: Option<&SyntaxNode>) {
+        let Some(c) = callee.filter(|c| c.kind() == K::FIELD_EXPR) else {
+            return;
+        };
+        let Some(m) = first_token(c, K::IDENT) else {
+            return;
+        };
+        if !ELEM_LAMBDA.contains(&m.text()) {
+            return;
+        }
+        let Some(recv) = c.children().find(|x| is_expr(x.kind())) else {
+            return;
+        };
+        let Hint::Coll(i) = self.expr_hint(&recv) else {
+            return;
+        };
+        let elem = self.hint_elems[i as usize];
+        let list = child(e, K::ARG_LIST);
+        for l in e.descendants().filter(|d| d.kind() == K::LAMBDA) {
+            if l.parent().and_then(|a| a.parent()) != list {
+                continue;
+            }
+            let param = l
+                .descendants()
+                .find(|d| d.kind() == K::LAMBDA_PARAM)
+                .and_then(|p| child(&p, K::IDENT_PAT))
+                .and_then(|p| first_token(&p, K::IDENT));
+            if let Some(t) = param {
+                self.lambda_hints.insert(tspan(&t), elem);
+            }
+        }
+    }
+
+    /// The hint of a std method call's result, from its receiver.
+    fn method_result_hint(&self, e: &SyntaxNode) -> Option<Hint> {
+        let callee = e.children().find(|c| is_expr(c.kind()))?;
+        if callee.kind() != K::FIELD_EXPR {
+            return None;
+        }
+        let recv = callee.children().find(|c| is_expr(c.kind()))?;
+        if single_ident(&recv).is_some_and(|h| self.module_alias(h.text()).is_some()) {
+            return None;
+        }
+        let m = first_token(&callee, K::IDENT)?;
+        let m = m.text();
+        let rh = self.expr_hint(&recv);
+        if m == "clone" {
+            return Some(rh);
+        }
+        match rh {
+            // A struct of the package may declare a method of any name.
+            Hint::Struct(_) => None,
+            // Only results whose type does not depend on the receiver.
+            // Only results whose type does not depend on the receiver, and
+            // only when no struct of the package declares such a method.
+            Hint::None => (matches!(m, "toString" | "len" | "count" | "isEmpty")
+                && !self.method_vis.keys().any(|(_, x)| x == m))
+            .then_some(Hint::Std),
+            _ if SAME_ELEMS.contains(&m) => matches!(rh, Hint::Coll(_)).then_some(rh),
+            _ if STR_ELEMS.contains(&m) => Some(Hint::Coll(0)),
+            _ => STD_RESULT.contains(&m).then_some(Hint::Std),
         }
     }
 
@@ -4214,9 +4397,9 @@ impl Checker<'_> {
                 .children()
                 .find(|c| is_expr(c.kind()))
                 .map_or(Hint::None, |i| self.expr_hint(&i)),
-            _ => match single_ident(e).and_then(|t| self.lookup(t.text())) {
-                Some(l) => l.elem,
-                None => Hint::None,
+            _ => match self.expr_hint(e) {
+                Hint::Coll(i) => self.hint_elems[i as usize],
+                _ => Hint::None,
             },
         }
     }
@@ -4657,7 +4840,6 @@ impl Checker<'_> {
                 let_kw: None,
                 untyped_err: false,
                 hint: Hint::None,
-                elem: Hint::None,
             },
         );
     }
@@ -5620,6 +5802,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.elem_lambdas(e, callee.as_ref());
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
         let mut arg_tys = Vec::new();

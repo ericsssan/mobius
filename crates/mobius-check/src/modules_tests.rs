@@ -782,3 +782,52 @@ fn generic_params_are_not_leaks() {
     let m = "struct P { a: i64 }\npub fn id(v: P) P = v\n";
     assert_eq!(all(&[("app", "m", m)]), ["E1508", "E1508"]);
 }
+
+// ---- receivers typed through lambdas, method results and fields ----
+
+/// Another module with private members named like common ones.
+const PRIV: &str = "pub struct H {\n    price: f64\n    qty: i64\n    len: i64\n    name: String\n    names: List<String>\n}\n";
+
+fn with_priv(main: &str) -> Vec<&'static str> {
+    all(&[("app", "main", main), ("app", "h", PRIV)])
+}
+
+#[test]
+fn lambda_param_takes_element_type() {
+    let main = "struct Item {\n    price: f64\n    qty: i64\n}\nfn total(items: List<Item>) f64 = items.iter().map(i => i.price * (i.qty as f64)).sum()\n";
+    assert_eq!(with_priv(main), NONE);
+    let main = "struct Item { price: f64 }\nfn f(items: List<Item>) bool = items.iter().any(i => i.price > 1.0)\n";
+    assert_eq!(with_priv(main), NONE);
+    // Without a typed iterable, the strict fallback still refuses.
+    let main = "fn f() f64 = todo().map(i => i.price).sum()\n";
+    assert_eq!(with_priv(main), ["E1505"]);
+}
+
+#[test]
+fn for_over_method_result_takes_element_type() {
+    let main = "struct Item { price: f64 }\nfn f(xs: List<Item>) {\n    for i in xs.iter() {\n        let p = i.price\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+    let main = "fn f(text: &str) {\n    for line in text.lines() {\n        let n = line.len()\n    }\n    for w in text.split(\",\") {\n        let n = w.len()\n    }\n    for c in text.chars() {\n        let n = c.len\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+}
+
+#[test]
+fn nested_for_takes_inner_element_type() {
+    let main = "struct Item { price: f64 }\nfn f(grid: List<List<Item>>) {\n    for row in grid {\n        for i in row {\n            let p = i.price\n        }\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+}
+
+#[test]
+fn field_of_known_struct_takes_its_written_type() {
+    let main = "struct W {\n    name: String\n    names: List<String>\n}\nfn f(w: &W) {\n    let a = w.name.len()\n    let r = &w.names\n    let n = r.len()\n    for s in &w.names {\n        let k = s.len()\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+}
+
+#[test]
+fn std_method_result_types_local() {
+    let main = "fn f(text: String) {\n    let s = \"a\".toString()\n    let n = s.len()\n    let c = text.clone()\n    let k = c.len()\n}\n";
+    assert_eq!(with_priv(main), NONE);
+    // The by-name fallback still applies to a truly unknown local.
+    let main = "fn f() {\n    let s = todo()\n    let n = s.len\n}\n";
+    assert_eq!(with_priv(main), ["E1505"]);
+}
