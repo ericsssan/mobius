@@ -1,0 +1,549 @@
+//! Move checking (spec §7.1, §4.9): one failing and one passing program per
+//! case.
+
+use crate::check_source;
+
+fn codes(src: &str) -> Vec<&'static str> {
+    check_source(&format!("{PRELUDE}{src}"))
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect()
+}
+
+fn notes(src: &str) -> Vec<String> {
+    check_source(&format!("{PRELUDE}{src}"))
+        .diagnostics
+        .iter()
+        .flat_map(|d| d.notes.clone())
+        .collect()
+}
+
+const PRELUDE: &str = "struct User {
+    name: String
+    age: i64 = 0
+}
+fn mk() User = User { name: \"a\".toString() }
+fn take(u: User) {}
+fn show(u: &User) {}
+";
+
+const NONE: [&str; 0] = [];
+
+#[test]
+fn use_after_move() {
+    assert_eq!(
+        codes("fn f() {\n    let a = mk()\n    let b = a\n    print(&a.name)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f() {\n    let a = mk()\n    let b = a.clone()\n    print(&a.name)\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn message_names_the_line_and_fix_clones() {
+    let src = format!("{PRELUDE}fn f() {{\n    let a = mk()\n    let b = a\n    show(&a)\n}}\n");
+    let r = check_source(&src);
+    let d = &r.diagnostics[0];
+    assert_eq!(d.message, "use of moved value `a` (moved on line 10)");
+    let fixed = mobius_diagnostics::apply_fix(&src, &d.fixes[0]);
+    assert!(fixed.contains("let b = a.clone()"));
+    assert!(check_source(&fixed).diagnostics.is_empty());
+}
+
+#[test]
+fn move_through_argument() {
+    assert_eq!(
+        codes("fn f(u: User) {\n    take(u)\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) {\n    show(&u)\n    take(u)\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn move_in_loop() {
+    assert_eq!(
+        codes("fn f(u: User) {\n    for i in 0..3 {\n        take(u)\n    }\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User, c: bool) {\n    while c {\n        take(u)\n    }\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) {\n    loop {\n        take(u)\n        break\n    }\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(u: User) {\n    for i in 0..3 {\n        take(u.clone())\n    }\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn move_in_loop_reassigned_each_iteration() {
+    assert_eq!(
+        codes(
+            "fn f() {\n    var u = mk()\n    for i in 0..3 {\n        take(u)\n        u = mk()\n    }\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn move_in_one_branch() {
+    assert_eq!(
+        codes("fn f(u: User, c: bool) {\n    if c {\n        take(u)\n    }\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(u: User, c: bool) {\n    if c {\n        take(u)\n    } else {\n        show(&u)\n    }\n    show(&u)\n}\n"
+        ),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(u: User, c: bool) {\n    if c {\n        take(u)\n    } else {\n        take(u)\n    }\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(u: User, c: bool) {\n    if c {\n        take(u)\n        return\n    }\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn move_in_one_match_arm() {
+    let e = "enum E {\n    A\n    B\n}\n";
+    assert_eq!(
+        codes(&format!(
+            "{e}fn f(u: User, e: E) {{\n    match e {{\n        A => take(u)\n        B => {{}}\n    }}\n    take(u)\n}}\n"
+        )),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{e}fn f(u: User, e: E) {{\n    match e {{\n        A => take(u)\n        B => show(&u)\n    }}\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn match_binding_moves_scrutinee() {
+    let e = "enum Box {\n    Full(u: User)\n    Num(n: i64)\n    Empty\n}\n";
+    assert_eq!(
+        codes(&format!(
+            "{e}fn f(b: Box) {{\n    match b {{\n        Full(u) => take(u)\n        _ => {{}}\n    }}\n    match b {{\n        _ => {{}}\n    }}\n}}\n"
+        )),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{e}fn f(b: Box) {{\n    match b {{\n        Num(n) => {{}}\n        _ => {{}}\n    }}\n    match b {{\n        _ => {{}}\n    }}\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn move_into_lambda_capture() {
+    assert_eq!(
+        codes("fn f(u: User) {\n    let g = (x: i64) => u.age > x\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    // A lambda passed straight to a non-escaping parameter borrows.
+    assert_eq!(
+        codes(
+            "fn each(g: fn(i64) bool) {}\nfn f(u: User) {\n    each(x => u.age > x)\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+    // Copy captures never move.
+    assert_eq!(
+        codes("fn f(n: i64) {\n    let g = (x: i64) => x + n\n    let m = n\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn move_out_of_capture_is_e0702() {
+    assert_eq!(
+        codes("fn each(g: fn(i64) void) {}\nfn f(u: User) {\n    each(x => take(u))\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("fn each(g: fn(i64) void) {}\nfn f(u: User) {\n    each(x => take(u.clone()))\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn partial_move() {
+    assert_eq!(
+        codes("fn f(u: User) {\n    let n = u.name\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) {\n    let n = u.name\n    let m = u.name\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) i64 {\n    let n = u.name\n    let a = u.age\n    a + u.age\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn partial_move_by_destructuring() {
+    assert_eq!(
+        codes("fn f(u: User) {\n    let { name, .. } = u\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) i64 {\n    let { name, .. } = u\n    u.age\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn reassigned_field_restores_whole() {
+    assert_eq!(
+        codes(
+            "fn f(var u: User) {\n    let n = u.name\n    u.name = \"b\".toString()\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn move_out_of_borrow_is_e0702() {
+    assert_eq!(codes("fn f(r: &User) String = r.name\n"), ["E0702"]);
+    assert_eq!(codes("fn f(r: &User) String = r.name.clone()\n"), NONE);
+    assert_eq!(codes("fn f(r: &User) i64 = r.age\n"), NONE);
+    assert_eq!(
+        codes("impl User {\n    fn n(self: &Self) String = self.name\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("impl User {\n    fn n(self) String = self.name\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn copy_types_never_move() {
+    assert_eq!(
+        codes(
+            "fn f(r: &User, s: &str) {\n    let a = 1\n    let b = a\n    let c = a\n    let t = true\n    let t2 = t\n    let t3 = t\n    let s2 = s\n    let s3 = s\n    show(r)\n    show(r)\n    let x: f64 = 1.5\n    let y = x\n    let z = x\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(s: String) {\n    let a = s\n    let b = s\n}\n"),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn reassign_after_move() {
+    assert_eq!(
+        codes("fn f() {\n    var u = mk()\n    take(u)\n    u = mk()\n    take(u)\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f() {\n    var u = mk()\n    take(u)\n    take(u)\n    u = mk()\n}\n"),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn moved_value_in_defer() {
+    assert_eq!(
+        codes("fn f(u: User) {\n    defer show(&u)\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) {\n    defer show(&u)\n    show(&u)\n}\n"),
+        NONE
+    );
+    assert!(
+        notes("fn f(u: User) {\n    defer show(&u)\n    take(u)\n}\n")
+            .iter()
+            .any(|n| n.contains("defer"))
+    );
+}
+
+#[test]
+fn moved_value_in_errdefer() {
+    let set = "error E {\n    Bad\n}\nfn g() E!i64 = 1\n";
+    assert_eq!(
+        codes(&format!(
+            "{set}fn f(u: User) E!i64 {{\n    errdefer show(&u)\n    take(u)\n    let x = try g()\n    x\n}}\n"
+        )),
+        ["E0701"]
+    );
+    // The success return does not run the errdefer.
+    assert_eq!(
+        codes(&format!(
+            "{set}fn f(u: User) E!User {{\n    errdefer show(&u)\n    let x = try g()\n    u\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn defer_in_loop_consumes_each_iteration() {
+    assert_eq!(
+        codes("fn f(u: User) {\n    for i in 0..2 {\n        defer take(u)\n    }\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) {\n    for i in 0..2 {\n        defer show(&u)\n    }\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn unknown_type_is_treated_as_moved() {
+    // Strict: a value whose type the checker does not know is moved, and the
+    // diagnostic says why.
+    let src = "fn f(s: String) {\n    let n = s.len()\n    let a = n\n    let b = n\n}\n";
+    assert_eq!(codes(src), ["E0701"]);
+    assert!(notes(src).iter().any(|n| n.contains("does not know")));
+    assert_eq!(
+        codes("fn f(s: String) {\n    let n: usize = s.len()\n    let a = n\n    let b = n\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn struct_literal_moves_fields_and_spread() {
+    assert_eq!(
+        codes("fn f(n: String) {\n    let u = User { name: n }\n    let v = User { name: n }\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) {\n    let v = User { age: 1, ...u }\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(u: User) {\n    let v = User { age: 1, ...u }\n    take(v)\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn for_range_binding_is_copy() {
+    assert_eq!(
+        codes(
+            "fn f() i64 {\n    var s = 0\n    for i in 0..3 {\n        s = s + i * i\n    }\n    s\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f() {\n    for i in 0..3 {\n        let a = i\n        let b = i\n    }\n}\n"),
+        NONE
+    );
+    // A non-range iterable is not typed yet: its items are treated as moved.
+    assert_eq!(
+        codes(
+            "fn f(xs: List<User>) {\n    for u in xs {\n        take(u)\n        take(u)\n    }\n}\n"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn if_let_payload_takes_scrutinee_type() {
+    assert_eq!(
+        codes(
+            "fn f(o: Option<i64>) i64 {\n    let r = if let Some(x) = o {\n        let y = x\n        x + y\n    } else {\n        0\n    }\n    r\n}\n"
+        ),
+        NONE
+    );
+    // Binding a copy payload leaves the scrutinee usable.
+    assert_eq!(
+        codes(
+            "fn f(o: Option<i64>) Option<i64> {\n    if let Some(x) = o {\n        print(\"${x}\")\n    }\n    o\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(o: Option<User>) Option<User> {\n    if let Some(u) = o {\n        take(u)\n    }\n    o\n}\n"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn operator_operands_are_read() {
+    assert_eq!(
+        codes(
+            "fn f(s: String) {\n    let n = s.len()\n    let m = n + n\n    let b = n > 1 && n < 5\n    var t = 0\n    t += n\n    t += n\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: &List<i64>) {\n    let t = xs.iter().sum()\n    let u = t + t\n    let v = -t\n}\n"
+        ),
+        NONE
+    );
+    // Passing the same unknown value on twice still moves it.
+    assert_eq!(
+        codes("fn g(x: i64) {}\nfn f(s: String) {\n    let n = s.len()\n    g(n)\n    g(n)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(s: String) {\n    let n = s.len()\n    let a = n\n    let b = n\n}\n"),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn join_note_only_after_a_join() {
+    let straight = "fn f(u: User) {\n    take(u)\n    take(u)\n}\n";
+    assert!(!notes(straight).iter().any(|n| n.contains("paths join")));
+    let branch = "fn f(u: User, c: bool) {\n    if c {\n        take(u)\n    }\n    take(u)\n}\n";
+    assert!(notes(branch).iter().any(|n| n.contains("paths join")));
+}
+
+#[test]
+fn unknown_method_moves_receiver() {
+    // `frob` is declared in no `impl`: the receiver moves.
+    assert_eq!(
+        codes("fn f(u: User) {\n    u.frob()\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes("fn f(s: String) {\n    let n = s.frob()\n    print(s)\n}\n"),
+        ["E0701"]
+    );
+    // A copy receiver never moves; a borrow is copy.
+    assert_eq!(
+        codes(
+            "fn f(n: i64, r: &User) {\n    n.frob()\n    let m = n\n    r.frob()\n    show(r)\n}\n"
+        ),
+        NONE
+    );
+    // Declared methods use their `self` mode.
+    assert_eq!(
+        codes(
+            "impl User {\n    fn greet(self: &Self) i64 = 1\n    fn into(self) String = self.name\n}\nfn f(u: User) {\n    u.greet()\n    take(u)\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "impl User {\n    fn into(self) String = self.name\n}\nfn f(u: User) {\n    u.into()\n    take(u)\n}\n"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn index_move_is_e0702() {
+    assert_eq!(
+        codes("fn f(xs: []User) {\n    let u = xs[0]\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("fn f(xs: List<User>) {\n    take(xs[0])\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: []User) {\n    let u = xs[0].clone()\n    show(&xs[1])\n    let a = xs[0].age\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(xs: []i64) i64 {\n    let a = xs[0]\n    a + xs[1]\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn std_methods_borrow() {
+    assert_eq!(
+        codes("fn f(s: String) {\n    let n = s.len()\n    print(s)\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: List<i64>) List<i64> {\n    let a = xs.contains(1)\n    let b = xs.isEmpty()\n    xs\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(xs: List<i64>) List<i64> {\n    let a = xs.frob()\n    xs\n}\n"),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn method_lookup_uses_receiver_type() {
+    // A by-value `get` on `Bag` does not make `List.get` move.
+    let bag = "struct Bag {\n    n: i64\n}\nimpl Bag {\n    fn get(self) i64 = self.n\n}\n";
+    assert_eq!(
+        codes(&format!(
+            "{bag}fn f(xs: List<User>) List<User> {{\n    let a = xs.get(0)\n    xs\n}}\n"
+        )),
+        NONE
+    );
+    assert_eq!(
+        codes(&format!(
+            "{bag}fn f(b: Bag) {{\n    let a = b.get()\n    let c = b\n}}\n"
+        )),
+        ["E0701"]
+    );
+    // `User` declares no `get`, so its std-named `clone` still borrows.
+    assert_eq!(
+        codes(&format!(
+            "{bag}fn f(u: User) {{\n    let a = u.clone()\n    take(u)\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn list_and_map_index_element_type() {
+    assert_eq!(
+        codes("fn f(xs: List<i64>) i64 {\n    let a = xs[0]\n    a + xs[1]\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(m: Map<String, i64>) i64 {\n    let a = m[\"k\"]\n    a\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(xs: List<User>) {\n    let u = xs[0]\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("fn f(m: Map<String, User>) {\n    let u = m[\"k\"]\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(codes("fn f(xs: List<User>) i64 = xs[0].age\n"), NONE);
+}
+
+#[test]
+fn not_on_bool_param_reads() {
+    assert_eq!(
+        codes("fn f(b: bool) bool {\n    let c = !b\n    !b && c\n}\n"),
+        NONE
+    );
+}

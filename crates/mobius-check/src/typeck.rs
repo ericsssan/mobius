@@ -583,10 +583,34 @@ struct Checker {
     /// The lambda being checked has no expected type, so its return type
     /// is inferred from the body and `try` cannot know its error set.
     infer_ret: bool,
+    /// Per expression span: whether its type is copy (§4.9); `None` when the
+    /// type is not known. Read by the move checker.
+    expr_copy: HashMap<Span, Option<bool>>,
+    /// Per pattern binding (its name token): whether the bound type is copy.
+    bind_copy: HashMap<Span, Option<bool>>,
+    expr_owner: HashMap<Span, Owner>,
+}
+
+/// Whose methods a receiver has: a type declared in the file (its `impl`s)
+/// or a std type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Named(String),
+    Std,
+}
+
+/// What the move checker needs from type checking.
+pub struct Facts {
+    pub expr_copy: HashMap<Span, Option<bool>>,
+    pub bind_copy: HashMap<Span, Option<bool>>,
+    /// Per expression span of a known type: whose methods it has.
+    pub expr_owner: HashMap<Span, Owner>,
+    /// Expressions whose type is an error union.
+    pub union_exprs: std::collections::HashSet<Span>,
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
-pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
+pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
     let mut c = Checker {
         diags: Vec::new(),
         items: HashMap::new(),
@@ -617,6 +641,9 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         clashes: std::collections::HashSet::new(),
         lambdas: 0,
         infer_ret: false,
+        expr_copy: HashMap::new(),
+        bind_copy: HashMap::new(),
+        expr_owner: HashMap::new(),
     };
     c.collect(root);
     c.type_names(root);
@@ -624,7 +651,13 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
     for item in root.children() {
         c.item(&item);
     }
-    c.diags
+    let facts = Facts {
+        expr_copy: c.expr_copy,
+        bind_copy: c.bind_copy,
+        expr_owner: c.expr_owner,
+        union_exprs: c.union_exprs,
+    };
+    (c.diags, facts)
 }
 
 impl Checker {
@@ -2313,6 +2346,14 @@ impl Checker {
                 self.discarded(e);
             }
         }
+        if !single {
+            // Destructuring: record the bound types for the move checker.
+            self.scopes.push(HashMap::new());
+            for p in &pats {
+                self.declare_pattern(p, ty);
+            }
+            self.scopes.pop();
+        }
         for p in &pats {
             for t in idents_of_pat(p) {
                 self.declare(
@@ -2561,7 +2602,33 @@ impl Checker {
         t
     }
 
+    /// Whether values of `t` are copied rather than moved (§4.9), or `None`
+    /// when the type is not known. A non-escaping function value is
+    /// borrow-carrying (§7.6) and so copies like `&T`.
+    fn copy_of(&self, t: Ty) -> Option<bool> {
+        match t {
+            Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Str | Ty::Void | Ty::Never => Some(true),
+            Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
+            Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
+            Ty::List(_) | Ty::Unknown => None,
+        }
+    }
+
     fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
+        let copy = self.copy_of(t);
+        self.expr_copy.insert(span(e), copy);
+        let owner = match t {
+            Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
+            Ty::Enum(id) => Some(Owner::Named(match &self.enums[id as usize].generic {
+                Some((g, _)) => self.generics[*g as usize].name.clone(),
+                None => self.enums[id as usize].name.clone(),
+            })),
+            Ty::String | Ty::Str | Ty::List(_) => Some(Owner::Std),
+            _ => None,
+        };
+        if let Some(o) = owner {
+            self.expr_owner.insert(span(e), o);
+        }
         if matches!(t, Ty::Union(_)) {
             self.union_exprs.insert(span(e));
         }
@@ -2703,6 +2770,17 @@ impl Checker {
                 Ty::Unknown
             }
             K::MATCH_EXPR => self.match_expr(e, Ty::Unknown),
+            K::INDEX_EXPR => {
+                let mut it = e.children().filter(|c| is_expr(c.kind()));
+                let base = it.next().map_or(Ty::Unknown, |b| self.expr(&b));
+                for i in it {
+                    self.expr(&i);
+                }
+                match base {
+                    Ty::List(i) => self.lists[i as usize],
+                    _ => Ty::Unknown,
+                }
+            }
             K::LIST_EXPR => {
                 // `List<T>` is typed by a later slice. A bare `None` element
                 // expects the first known element type, or stays untyped.
@@ -2768,7 +2846,37 @@ impl Checker {
             }
         }
         self.loose += 1;
-        self.walk(e);
+        for c in e.children() {
+            if c.kind() == K::LET_COND {
+                // `if let pat = s`: the pattern takes the scrutinee's type.
+                let ty = c
+                    .children()
+                    .find(|x| is_expr(x.kind()))
+                    .map_or(Ty::Unknown, |x| self.expr(&x));
+                if let Some(p) = c
+                    .children()
+                    .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
+                {
+                    self.declare_pattern(&p, ty);
+                }
+            } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
+                // A range yields integers (copy); other iterables are not
+                // typed yet.
+                let range = e
+                    .children()
+                    .find(|x| is_expr(x.kind()))
+                    .is_some_and(|x| x.kind() == K::RANGE_EXPR);
+                if range {
+                    if let Some(t) = first_token(&c, K::IDENT) {
+                        self.bind_copy.insert(tspan(&t), Some(true));
+                    }
+                }
+            } else if is_expr(c.kind()) {
+                self.expr(&c);
+            } else {
+                self.walk(&c);
+            }
+        }
         self.loose -= 1;
         self.scopes.pop();
     }
@@ -3697,6 +3805,8 @@ impl Checker {
                         return;
                     }
                 }
+                let copy = self.copy_of(ty);
+                self.bind_copy.insert(tspan(&tok), copy);
                 self.bind(tok.text(), ty);
             }
             K::CASE_PAT => {
@@ -3733,13 +3843,32 @@ impl Checker {
                 }
             }
             K::FIELD_PAT => match pat.children().next() {
-                Some(sub) => self.declare_pattern(&sub, Ty::Unknown),
+                Some(sub) => self.declare_pattern(&sub, ty),
                 None => {
                     if let Some(tok) = first_token(pat, K::IDENT) {
-                        self.bind(tok.text(), Ty::Unknown);
+                        let copy = self.copy_of(ty);
+                        self.bind_copy.insert(tspan(&tok), copy);
+                        self.bind(tok.text(), ty);
                     }
                 }
             },
+            K::STRUCT_PAT => {
+                for c in pat.children() {
+                    let fty = match (ty, c.kind()) {
+                        (Ty::Struct(id), K::FIELD_PAT) => first_token(&c, K::IDENT)
+                            .and_then(|t| {
+                                self.structs[id as usize]
+                                    .fields
+                                    .iter()
+                                    .find(|f| f.name == t.text())
+                                    .map(|f| f.ty)
+                            })
+                            .unwrap_or(Ty::Unknown),
+                        _ => Ty::Unknown,
+                    };
+                    self.declare_pattern(&c, fty);
+                }
+            }
             _ => {
                 for c in pat.children() {
                     self.declare_pattern(&c, Ty::Unknown);
