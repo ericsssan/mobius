@@ -527,6 +527,22 @@ fn collection_is_empty_keeps_the_receiver_loan_until_the_call() {
     }
 }
 
+#[test]
+fn collection_is_empty_keeps_an_aliased_iterator_loan_until_the_call() {
+    let setup = "    var xs = [1, 2]\n    let it = xs.iter()\n    let alias = it\n";
+    let call = "    let empty = alias.isEmpty()\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n{call}    print(empty)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!(
+            "{setup}{call}    xs.push(3)\n    print(empty)\n    print(empty)"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

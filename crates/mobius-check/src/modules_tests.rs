@@ -1704,6 +1704,22 @@ fn collection_is_empty_infers_bool_only_for_resolved_zero_argument_calls() {
 }
 
 #[test]
+fn collection_is_empty_types_list_backed_iterators_and_aliases() {
+    for method in ["iter", "intoIter"] {
+        for (ret, expected) in [("bool", NONE.as_slice()), ("i64", &["E0401"][..])] {
+            let direct = format!("fn f(xs: List<i64>) {ret} = xs.{method}().isEmpty()\n");
+            let alias = format!(
+                "fn f(xs: List<i64>) {ret} {{\n let it = xs.{method}()\n let alias = it\n alias.isEmpty()\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &direct)]), expected, "{direct}");
+            assert_eq!(all(&[("app", "main", &alias)]), expected, "{alias}");
+        }
+    }
+    let unresolved = "fn f(it: Iter<i64>) i64 = it.isEmpty()\n";
+    assert_eq!(all(&[("app", "main", unresolved)]), NONE);
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
