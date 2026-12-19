@@ -5051,13 +5051,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return None;
         }
         let is_list = matches!(rt, Ty::List(_));
-        // `unwrapOrElse` and `fold` give back their lambda's value as the
-        // element or accumulator: the body must have that type.
+        // An element or accumulator returned by a callback must match
+        // the type expected by its adapter.
         let mut ret = Ty::Unknown;
         let params = match m.as_str() {
             "filter" | "find" | "map" | "flatMap" | "any" | "all" | "position" | "takeWhile"
             | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
             "filterMap" if is_list && has_single_positional_arg(call) => vec![el],
+            "reduce" if is_list && has_single_positional_arg(call) => {
+                ret = el;
+                vec![el, el]
+            }
             "andThen" if !is_list => vec![el],
             "orElse"
                 if self.prelude_option_payload(rt).is_some() && has_single_positional_arg(call) =>

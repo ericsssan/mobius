@@ -364,6 +364,19 @@ fn flat_map_result_keeps_the_shared_alias_loan() {
 }
 
 #[test]
+fn reduce_callback_preserves_the_shared_iterator_loan() {
+    let setup = "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n    let total = alias.iter().reduce((a, b) => a + b)\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n    print(total)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    print(total)\n    xs.push(3)")),
+        NONE
+    );
+}
+
+#[test]
 fn filter_map_result_preserves_iterator_loans() {
     let setup = "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n    let items = alias.iter().filterMap(n => Some(n))\n";
     assert_eq!(
