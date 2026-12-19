@@ -2548,6 +2548,62 @@ fn list_loop_breaks_keep_target_and_expected_type_rules() {
 }
 
 #[test]
+fn loop_bare_breaks_join_as_void_in_both_orders() {
+    for (first, last) in [("break", "break [1]"), ("break [1]", "break")] {
+        let main = format!(
+            "fn f(b: bool) {{\n let value = loop {{ if b {{ {first} }}\n {last}\n }}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+    }
+}
+
+#[test]
+fn unrelated_breaks_do_not_make_an_outer_loop_return() {
+    for nested in [
+        "let inner = loop { break }",
+        "while true { break }",
+        "for i in 0..1 { break }",
+        "let closure = () => loop { break }",
+    ] {
+        let main = format!("fn f() bool = loop {{\n {nested}\n continue\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+    for expected in ["bool", "E!List<i64>"] {
+        let main = format!("error E {{ Bad }}\nfn f() {expected} = loop {{ break todo() }}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+}
+
+#[test]
+fn explicit_union_checks_loop_exits_even_when_the_join_is_unknown() {
+    for unknown in ["[]", "opaque.value()"] {
+        for [a, b, c] in [
+            ["[1]", unknown, "[false]"],
+            ["[false]", unknown, "[1]"],
+            [unknown, "[false]", "[1]"],
+            [unknown, "[1]", "[false]"],
+        ] {
+            let main = format!(
+                "error E {{ Bad }}\nfn f(first: bool, second: bool, opaque: Set<i64>) E!List<i64> = loop {{\n if first {{ break {a} }}\n if second {{ break {b} }}\n break {c}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+        }
+        for (a, b) in [("[false]", unknown), (unknown, "[false]")] {
+            let main = format!(
+                "error E {{ Bad }}\nfn f(b: bool, opaque: Set<i64>) E!List<i64> = loop {{\n if b {{ break {a} }}\n break {b}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+        }
+        let positive = format!(
+            "error E {{ Bad }}\nfn f(first: bool, second: bool, opaque: Set<i64>, fallible: E!List<i64>) E!List<i64> = loop {{\n if first {{ break {unknown} }}\n if second {{ break fallible }}\n break [1]\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &positive)]), NONE, "{positive}");
+    }
+    let empty = "error E { Bad }\nfn f() E!void = loop { break }\n";
+    assert_eq!(all(&[("app", "main", empty)]), NONE);
+}
+
+#[test]
 fn agreeing_list_branches_preserve_element_visibility() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {

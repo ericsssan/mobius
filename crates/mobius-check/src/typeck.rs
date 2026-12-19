@@ -3978,7 +3978,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             }
             K::BREAK_EXPR | K::CONTINUE_EXPR => {
                 let v = e.children().find(|c| is_expr(c.kind()));
-                // `break v` in a `loop` gives the loop its value.
+                // Only breaks targeting this kind of loop contribute an exit.
                 let in_loop = e
                     .ancestors()
                     .skip(1)
@@ -3989,14 +3989,16 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         )
                     })
                     .is_some_and(|a| a.kind() == K::LOOP_EXPR);
-                match v {
-                    Some(v) if e.kind() == K::BREAK_EXPR && in_loop && !self.breaks.is_empty() => {
-                        let t = self.expr(&v);
-                        if let Some(b) = self.breaks.last_mut() {
-                            b.push((t, v));
-                        }
+                if e.kind() == K::BREAK_EXPR && in_loop && !self.breaks.is_empty() {
+                    let (t, site) = match v {
+                        Some(v) => (self.expr(&v), v),
+                        None => (Ty::Void, e.clone()),
+                    };
+                    if let Some(b) = self.breaks.last_mut() {
+                        b.push((t, site));
                     }
-                    _ => self.walk(e),
+                } else {
+                    self.walk(e);
                 }
                 Ty::Never
             }
@@ -6341,23 +6343,22 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.breaks.push(Vec::new());
         self.walk(e);
         let vals = self.breaks.pop().unwrap_or_default();
+        if matches!(want, Ty::Union(_)) {
+            let mut result = Ty::Never;
+            for (exit, site) in &vals {
+                if *exit != Ty::Never {
+                    self.expect(want, *exit, site);
+                    result = want;
+                }
+            }
+            return result;
+        }
         let mut ty = Ty::Never;
         let mut known = Ty::Never;
         for (t, v) in &vals {
             match self.join_branch_value(&mut known, ty, *t) {
                 Ok(joined) => ty = joined,
                 Err(earlier) => {
-                    // Preserve contextual union fitting for list exits without
-                    // using that coercion to infer a union for an untyped loop.
-                    if matches!(want, Ty::Union(_))
-                        && (matches!(earlier, Ty::List(_)) || matches!(t, Ty::List(_)))
-                        && vals.iter().all(|(exit, _)| self.fits(want, *exit))
-                    {
-                        for (exit, value) in &vals {
-                            self.expect(want, *exit, value);
-                        }
-                        return want;
-                    }
                     let msg = format!(
                         "mismatched types: `break` values are {} and {}",
                         self.tn(earlier),
@@ -6368,11 +6369,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
         }
-        if ty == Ty::Never && e.descendants().any(|d| d.kind() == K::BREAK_EXPR) {
-            Ty::Void
-        } else {
-            ty
-        }
+        ty
     }
 
     fn if_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
