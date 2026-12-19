@@ -543,6 +543,19 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
+    /// For a binding of unknown type: the struct or std type it holds or
+    /// borrows, for member visibility and copy facts.
+    hint: Hint,
+    /// For a collection binding: the hint of its elements.
+    elem: Hint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hint {
+    None,
+    Struct(u32),
+    /// A known type that is not a struct of the package (std, primitives).
+    Std,
 }
 
 struct Checker<'a> {
@@ -834,7 +847,15 @@ impl Checker<'_> {
         }
         let min = |a: Vis, b: Vis| if rank(a) <= rank(b) { a } else { b };
         // (item visibility, type nodes of its signature)
-        let mut sigs: Vec<(Vis, Vec<SyntaxNode>)> = Vec::new();
+        let mut sigs: Vec<(Vis, Vec<SyntaxNode>, Vec<String>)> = Vec::new();
+        // Names bound by an item's own generic parameter list.
+        let generics = |n: &SyntaxNode| -> Vec<String> {
+            child(n, K::GENERIC_PARAMS)
+                .into_iter()
+                .flat_map(|g| g.children().filter(|c| c.kind() == K::GENERIC_PARAM))
+                .filter_map(|p| first_token(&p, K::IDENT).map(|t| t.text().to_string()))
+                .collect()
+        };
         let types_of = |n: &SyntaxNode| -> Vec<SyntaxNode> {
             n.children().filter(|c| is_type(c.kind())).collect()
         };
@@ -853,11 +874,13 @@ impl Checker<'_> {
         for item in root.children() {
             let vis = vis_of(&item);
             match item.kind() {
-                K::FN_DECL => sigs.push((vis, fn_types(&item))),
+                K::FN_DECL => sigs.push((vis, fn_types(&item), generics(&item))),
                 K::IMPL_DECL => {
                     for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
                         for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
-                            sigs.push((vis_of(&f), fn_types(&f)));
+                            let mut g = generics(&item);
+                            g.extend(generics(&f));
+                            sigs.push((vis_of(&f), fn_types(&f), g));
                         }
                     }
                 }
@@ -866,19 +889,19 @@ impl Checker<'_> {
                         .into_iter()
                         .flat_map(|l| l.children().filter(|c| c.kind() == K::FIELD))
                     {
-                        sigs.push((min(vis, vis_of(&f)), types_of(&f)));
+                        sigs.push((min(vis, vis_of(&f)), types_of(&f), generics(&item)));
                     }
                 }
                 K::ENUM_DECL | K::ERROR_DECL => {
                     for f in item.descendants().filter(|c| c.kind() == K::FIELD) {
-                        sigs.push((vis, types_of(&f)));
+                        sigs.push((vis, types_of(&f), generics(&item)));
                     }
                 }
-                K::TYPE_ALIAS | K::CONST_DECL => sigs.push((vis, types_of(&item))),
+                K::TYPE_ALIAS | K::CONST_DECL => sigs.push((vis, types_of(&item), generics(&item))),
                 _ => {}
             }
         }
-        for (vis, tys) in sigs {
+        for (vis, tys, bound) in sigs {
             if vis == Vis::Private {
                 continue;
             }
@@ -889,6 +912,9 @@ impl Checker<'_> {
                     };
                     let text = path.text().to_string();
                     let text = text.split('<').next().unwrap_or("").trim().to_string();
+                    if bound.contains(&text) {
+                        continue;
+                    }
                     let Some((m, tvis)) = self.type_vis(&text) else {
                         continue;
                     };
@@ -2154,6 +2180,11 @@ impl Checker<'_> {
         if let Some(list) = child(f, K::PARAM_LIST) {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
+                let written = p.children().find(|c| is_type(c.kind()));
+                let (hint, elem) = match &written {
+                    Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
+                    _ => (Hint::None, Hint::None),
+                };
                 for t in idents_of_pat(&p) {
                     scope.insert(
                         t.text().to_string(),
@@ -2162,6 +2193,8 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
+                            hint,
+                            elem,
                         },
                     );
                 }
@@ -2337,6 +2370,8 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
+                        hint: Hint::None,
+                        elem: Hint::None,
                     },
                 );
             }
@@ -2473,6 +2508,8 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
+                            hint: Hint::None,
+                            elem: Hint::None,
                         },
                     );
                 }
@@ -2690,6 +2727,24 @@ impl Checker<'_> {
             }
             self.scopes.pop();
         }
+        let (mut hint, mut elem) = (Hint::None, Hint::None);
+        if single {
+            let written = s.children().find(|c| is_type(c.kind()));
+            if let Some(w) = &written {
+                (hint, elem) = self.type_hints(w);
+            }
+            if let Some(e) = &init {
+                if hint == Hint::None {
+                    hint = self.hint_of_ty(ty);
+                }
+                if hint == Hint::None {
+                    hint = self.expr_hint(e);
+                }
+                if elem == Hint::None {
+                    elem = self.expr_elem(e);
+                }
+            }
+        }
         for p in &pats {
             for t in idents_of_pat(p) {
                 self.declare(
@@ -2699,6 +2754,8 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
+                        hint,
+                        elem,
                     },
                 );
             }
@@ -3165,6 +3222,8 @@ impl Checker<'_> {
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
+                            hint: Hint::None,
+                            elem: Hint::None,
                         },
                     );
                 }
@@ -3179,6 +3238,8 @@ impl Checker<'_> {
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
+                                hint: Hint::None,
+                                elem: Hint::None,
                             },
                         );
                     }
@@ -3213,6 +3274,18 @@ impl Checker<'_> {
                 }
             } else if is_expr(c.kind()) {
                 self.expr(&c);
+                // `for p in xs`: `p` holds an element of `xs`.
+                let iterable = e.kind() == K::FOR_EXPR
+                    && e.children().find(|x| is_expr(x.kind())).as_ref() == Some(&c);
+                if iterable {
+                    let h = self.expr_elem(&c);
+                    let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
+                    if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
+                        if let Some(l) = scope.get_mut(n.text()) {
+                            l.hint = h;
+                        }
+                    }
+                }
             } else {
                 self.walk(&c);
             }
@@ -3811,7 +3884,16 @@ impl Checker<'_> {
         let Ty::Struct(id) = rt else {
             // The type is not known (a borrow, a loop element): check
             // visibility through the written type, else by name.
-            let tys: Vec<Ty> = match recv.as_ref().and_then(|r| self.written_struct(r)) {
+            let hint = recv.as_ref().map_or(Hint::None, |r| self.expr_hint(r));
+            let known = match hint {
+                Hint::Struct(id) => Some(id),
+                _ => recv.as_ref().and_then(|r| self.written_struct(r)),
+            };
+            if hint == Hint::Std {
+                // A std or primitive receiver: no struct's members apply.
+                return Ty::Unknown;
+            }
+            let tys: Vec<Ty> = match known {
                 Some(id) => {
                     if !self.member_visible(id, &tok, callee) {
                         self.hidden_exprs.insert(span(e));
@@ -3945,6 +4027,7 @@ impl Checker<'_> {
     fn member_visible_by_name(&mut self, tok: &SyntaxToken) -> bool {
         let n = tok.text();
         let mut hidden: Option<(String, usize, Vis)> = None;
+        let mut names: Vec<String> = Vec::new();
         for def in &self.structs {
             let mut found = def
                 .fields
@@ -3956,18 +4039,30 @@ impl Checker<'_> {
                 found.push(mv);
             }
             for (m, vis) in found {
-                if !self.pkg.visible(self.me, m, vis) && hidden.is_none() {
-                    hidden = Some((def.name.clone(), m, vis));
+                if !self.pkg.visible(self.me, m, vis) {
+                    if hidden.is_none() {
+                        hidden = Some((def.name.clone(), m, vis));
+                    }
+                    if !names.contains(&def.name) {
+                        names.push(def.name.clone());
+                    }
                 }
             }
         }
         // Strict: one candidate that hides the member is enough. Another
         // struct with a visible member of the same name must not unlock it
         // (declaring `struct Dummy { secret: i64 }` would).
-        if let Some((sname, m, vis)) = hidden {
+        if let Some((_, m, vis)) = hidden {
             let d = Diagnostic::error(
                 "E1505",
-                format!("`{n}` of `{sname}` is not visible here"),
+                format!(
+                    "`{n}` is not visible here: it is hidden on {}",
+                    names
+                        .iter()
+                        .map(|x| format!("`{x}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 tspan(tok),
             )
             .with_note(self.pkg.hidden_note(m, vis))
@@ -4011,6 +4106,118 @@ impl Checker<'_> {
         match self.lower(&t) {
             Ty::Struct(id) => Some(id),
             _ => None,
+        }
+    }
+
+    fn hint_of_ty(&self, t: Ty) -> Hint {
+        match t {
+            Ty::Struct(id) => Hint::Struct(id),
+            Ty::Unknown => Hint::None,
+            _ => Hint::Std,
+        }
+    }
+
+    /// The value and element hints of a written type, through `&`/`&mut`.
+    fn type_hints(&mut self, t: &SyntaxNode) -> (Hint, Hint) {
+        let mut t = t.clone();
+        while t.kind() == K::REF_TYPE {
+            match t.children().find(|c| is_type(c.kind())) {
+                Some(i) => t = i,
+                None => return (Hint::None, Hint::None),
+            }
+        }
+        let ty = self.lower(&t);
+        let hint = self.hint_of_ty(ty);
+        let elem = match t.kind() {
+            K::SLICE_TYPE | K::ARRAY_TYPE => t
+                .children()
+                .find(|c| is_type(c.kind()))
+                .map_or(Hint::None, |i| self.type_hints(&i).0),
+            K::PATH_TYPE => {
+                let base = child(&t, K::PATH).map(|p| p.text().to_string());
+                let args = t
+                    .descendants()
+                    .find(|d| d.kind() == K::GENERIC_ARGS)
+                    .map(|g| {
+                        g.children()
+                            .filter(|c| is_type(c.kind()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                match base
+                    .as_deref()
+                    .map(|b| b.split('<').next().unwrap_or("").trim())
+                {
+                    Some("List" | "Set" | "Iter") if args.len() == 1 => self.type_hints(&args[0]).0,
+                    // Map iteration yields pairs.
+                    Some("Map") => Hint::Std,
+                    _ => Hint::None,
+                }
+            }
+            _ => Hint::None,
+        };
+        let hint = if hint == Hint::None && elem != Hint::None {
+            Hint::Std
+        } else {
+            hint
+        };
+        (hint, elem)
+    }
+
+    /// What an expression holds or borrows, for receivers of unknown type.
+    fn expr_hint(&self, e: &SyntaxNode) -> Hint {
+        let e = match e.kind() {
+            K::PAREN_EXPR => match e.children().find(|c| is_expr(c.kind())) {
+                Some(i) => i,
+                None => return Hint::None,
+            },
+            _ => e.clone(),
+        };
+        if let Some(t) = single_ident(&e) {
+            if let Some(l) = self.lookup(t.text()) {
+                return match l.hint {
+                    Hint::None => self.hint_of_ty(l.ty),
+                    h => h,
+                };
+            }
+        }
+        if e.kind() == K::PREFIX_EXPR
+            && (first_token(&e, K::AMP).is_some() || first_token(&e, K::AMP_MUT).is_some())
+        {
+            if let Some(i) = e.children().find(|c| is_expr(c.kind())) {
+                return self.expr_hint(&i);
+            }
+        }
+        match self.expr_owner.get(&span(&e)) {
+            Some(Owner::Named(n)) => self
+                .struct_ids
+                .get(n)
+                .map_or(Hint::Std, |&id| Hint::Struct(id)),
+            Some(Owner::Std) => Hint::Std,
+            None => Hint::None,
+        }
+    }
+
+    /// The hint of the elements an expression iterates over.
+    fn expr_elem(&self, e: &SyntaxNode) -> Hint {
+        match e.kind() {
+            K::RANGE_EXPR => Hint::Std,
+            K::PAREN_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Hint::None, |i| self.expr_elem(&i)),
+            K::PREFIX_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Hint::None, |i| self.expr_elem(&i)),
+            K::LIST_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Hint::None, |i| self.expr_hint(&i)),
+            _ => match single_ident(e).and_then(|t| self.lookup(t.text())) {
+                Some(l) => l.elem,
+                None => Hint::None,
+            },
         }
     }
 
@@ -4449,6 +4656,8 @@ impl Checker<'_> {
                 ty,
                 let_kw: None,
                 untyped_err: false,
+                hint: Hint::None,
+                elem: Hint::None,
             },
         );
     }

@@ -643,14 +643,21 @@ fn own_struct_with_same_method_does_not_unlock_it() {
 }
 
 #[test]
-fn copy_fact_comes_from_package_structs() {
-    // Through `&p` the type is unknown; the only struct with `x` is `m.P`,
-    // whose `x` is an `i64`, so reading it twice is two copies.
-    let main = "import app.m\nfn f() {\n    let p = m.mk()\n    let r = &p\n    let a = r.x\n    let b = r.x\n}\n";
+fn copy_fact_comes_from_the_known_struct() {
+    // `r` borrows `p`, a `m.P`: `x` is its `i64`, read twice as two copies,
+    // even though another struct has a `String` field `x`.
+    let main = "import app.m\nstruct S { x: String }\nfn f() {\n    let p = m.mk()\n    let r = &p\n    let a = r.x\n    let b = r.x\n}\n";
     assert_eq!(with_p(main), NONE);
-    // When candidates disagree (an `i64` and a `String`), nothing is
-    // assumed and moving the field out of a borrow is reported.
-    let main = "import app.m\nstruct S { x: String }\nfn f() {\n    let p = m.mk()\n    let r = &p\n    let a = r.x\n}\n";
+}
+
+#[test]
+fn copy_fact_of_unknown_receiver_needs_agreement() {
+    // Truly unknown receiver: the candidates are the package's structs
+    // only. With one candidate (`m.P.x: i64`) the read copies.
+    let main = "import app.m\nfn f() {\n    for p in todo() {\n        let a = p.x\n        let b = p.x\n    }\n}\n";
+    assert_eq!(with_p(main), NONE);
+    // Candidates disagree (`i64` and `String`): nothing is assumed.
+    let main = "import app.m\nstruct S { x: String }\nfn f(r: &S) {}\nfn g() {\n    for p in todo() {\n        let r = &p\n        let a = r.x\n    }\n}\n";
     assert_eq!(with_p(main), ["E0702"]);
 }
 
@@ -705,4 +712,73 @@ fn pkg_type_in_pub_signature_is_e1508() {
 fn invalid_directory_name_is_e1506() {
     assert_eq!(all(&[("app.my-net", "http", "fn f() {}\n")]), ["E1506"]);
     assert_eq!(all(&[("app.net", "http", "fn f() {}\n")]), NONE);
+}
+
+// ---- known receivers skip the by-name fallback ----
+
+const LEN: &str = "pub struct P {\n    len: i64\n}\nimpl P {\n    fn count(self: &P) i64 = 1\n}\n";
+
+#[test]
+fn std_element_method_is_not_flagged() {
+    // `app.a.P` has a private `len`; a `String` element's `len()` is std.
+    let main = "import app.a\nfn f(xs: List<String>) {\n    for s in xs {\n        let n = s.len()\n    }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+    let main =
+        "import app.a\nfn f(xs: []String) {\n    for s in xs {\n        let n = s.len\n    }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+    let main = "import app.a\nfn f() {\n    for i in 0..3 {\n        let n = i.len\n    }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+}
+
+#[test]
+fn borrow_of_std_local_is_not_flagged() {
+    let main = "import app.a\nfn f() {\n    let s: String = \"a\".toString()\n    let r = &s\n    let n = r.len()\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+}
+
+#[test]
+fn element_of_known_struct_list_is_checked_on_it() {
+    let main =
+        "import app.m\nfn f(xs: List<m.P>) {\n    for p in xs {\n        let v = p.y\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main =
+        "import app.m\nfn f(xs: List<m.P>) {\n    for p in xs {\n        let v = p.x\n    }\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn dummy_struct_does_not_unlock_known_receiver() {
+    // The Security bypass: a same-named visible field elsewhere.
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f(p: &m.P) i64 = p.y\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f() i64 {\n    let p = m.mk()\n    let r = &p\n    r.y\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+}
+
+#[test]
+fn all_hiding_candidates_are_named() {
+    let a = "pub struct A {\n    k: i64\n}\n";
+    let b = "pub struct B {\n    k: i64\n}\n";
+    let main = "import app.a\nimport app.b\nfn f(xs: List<i64>) {\n    for p in todo() {\n        let v = p.k\n    }\n}\n";
+    let r = crate::check_package(&pkg(&[
+        ("app", "main", main),
+        ("app", "a", a),
+        ("app", "b", b),
+    ]));
+    let d = &r[0].diagnostics;
+    assert_eq!(
+        d.len(),
+        1,
+        "{:?}",
+        d.iter().map(|x| &x.message).collect::<Vec<_>>()
+    );
+    assert!(d[0].message.contains("`app.a.A`") && d[0].message.contains("`app.b.B`"));
+}
+
+#[test]
+fn generic_params_are_not_leaks() {
+    let m = "struct P { a: i64 }\npub fn id<P>(v: P) P = v\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+    let m = "struct P { a: i64 }\npub fn id(v: P) P = v\n";
+    assert_eq!(all(&[("app", "m", m)]), ["E1508", "E1508"]);
 }
