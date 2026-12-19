@@ -3964,6 +3964,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         let t = self.expr(&c);
                         if first == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
                             first = t;
+                        } else {
+                            self.expect(first.defaulted(), t, &c);
                         }
                     } else {
                         self.walk(&c);
@@ -3973,7 +3975,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     let t = self.deferred(&c, first);
                     self.expect(first.defaulted(), t, &c);
                 }
-                self.list_of(first.defaulted())
+                if first == Ty::Unknown {
+                    Ty::Unknown
+                } else {
+                    self.list_of(first.defaulted())
+                }
             }
             _ => {
                 self.walk(e);

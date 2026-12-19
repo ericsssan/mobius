@@ -1116,3 +1116,34 @@ fn inferred_list_binding_keeps_loop_and_find_payload() {
         assert_eq!(with_o(&main), ["E1505"], "{body}");
     }
 }
+
+#[test]
+fn inferred_list_rejects_incompatible_elements() {
+    let defs = "pub struct A { pub n: i64 }\npub struct B { n: i64 }\n";
+    for elems in ["a, b", "b, a", "a, true", "true, a"] {
+        let main = format!("import app.m\nfn f(a: m.A, b: m.B) {{ let xs = [{elems}] }}\n");
+        assert!(
+            all(&[("app", "main", &main), ("app", "m", defs)]).contains(&"E0401"),
+            "{elems}"
+        );
+    }
+}
+
+#[test]
+fn inferred_list_loop_predicates_preserve_reuse() {
+    let main = "import app.om\nfn f(o: om.O) {\n let xs = [o]\n for i in 0..2 {\n let a = xs.any(x => x.id == i)\n let b = xs.find(x => x.id == i)\n }\n let c = xs.any(x => x.id == 0)\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn inferred_list_noncopy_payload_still_moves() {
+    let main =
+        "import app.om\nfn consume(o: om.O) {}\nfn f(o: om.O) { let xs = [o]\n consume(xs[0])\n}\n";
+    assert!(with_o(main).contains(&"E0702"));
+}
+
+#[test]
+fn inferred_user_list_consuming_impl_stays_strict() {
+    let main = "struct List { n: i64 }\nimpl List { fn any(self: List) bool = true }\nfn f() { let xs = List { n: 1 }\n let a = xs.any()\n let b = xs.any()\n}\n";
+    assert!(all(&[("app", "main", main)]).contains(&"E0701"));
+}

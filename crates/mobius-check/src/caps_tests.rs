@@ -649,8 +649,8 @@ fn generic_result_not_from_expected_type() {
         codes(
             "fn forge<T>() T {\n    let xs = [1]\n    xs[0]\n}\nfn f() {\n    let fs: Fs = forge()\n}\n"
         ),
-        // `xs[0]` also moves out of a list of unknown elements (E0702).
-        ["E0401", "E0702", "E0401"]
+        // The inferred integer element copies; generic return mismatches remain.
+        ["E0401", "E0401"]
     );
     assert_eq!(
         codes("fn id<T>(x: T) T = x\nfn f(xs: List<i64>) {\n    let fs2: Fs = id(xs[0])\n}\n"),
