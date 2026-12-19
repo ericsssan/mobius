@@ -5070,7 +5070,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         // Some adapters also constrain the callback's return type.
         let mut ret = Ty::Unknown;
         let params = match m.as_str() {
-            "any" | "all" if is_list && has_single_positional_arg(call) => {
+            "any" | "all" | "position" if is_list && has_single_positional_arg(call) => {
                 ret = Ty::Bool;
                 vec![el]
             }
@@ -5150,14 +5150,24 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(self.list_of(payload))
                     }
                     "find" => self.option_of(el),
-                    "any" | "all" if el != Ty::Unknown && has_single_positional_arg(e) => {
+                    "any" | "all" | "position"
+                        if el != Ty::Unknown && has_single_positional_arg(e) =>
+                    {
                         let [Ty::Func(f)] = args.as_slice() else {
                             return None;
                         };
                         let f = &self.fn_tys[*f as usize];
-                        (f.params.as_slice() == [el]
-                            && matches!(self.callback_return(e, f), Ty::Bool | Ty::Never))
-                        .then_some(Ty::Bool)
+                        if f.params.as_slice() != [el]
+                            || !matches!(self.callback_return(e, f), Ty::Bool | Ty::Never)
+                        {
+                            return None;
+                        }
+                        if m == "position" {
+                            let g = self.prelude_option_id()?;
+                            self.instantiate(g, vec![Ty::Int(Int::Usize)]).map(Ty::Enum)
+                        } else {
+                            Some(Ty::Bool)
+                        }
                     }
                     "reduce" if el != Ty::Unknown && has_single_positional_arg(e) => {
                         let [Ty::Func(f)] = args.as_slice() else {

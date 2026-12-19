@@ -485,6 +485,24 @@ fn list_predicate_result_ends_receiver_and_callback_loans() {
     }
 }
 
+#[test]
+fn list_position_preserves_loans_until_the_call() {
+    let setup = "    var xs = [1, 2]\n    var bound = 0\n    let r = &xs\n    let pick = (n: i64) => n > bound\n";
+    let call = "    let hit = r.iter().position(pick)\n";
+    for mutation in ["    xs.push(3)\n", "    bound = 3\n"] {
+        assert_eq!(
+            body(&format!("{setup}{mutation}{call}    print(hit!)")),
+            ["E0709"]
+        );
+    }
+    assert_eq!(
+        body(&format!(
+            "{setup}{call}    xs.push(3)\n    bound = 3\n    let index = hit!\n    print(index)\n    print(index)"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
