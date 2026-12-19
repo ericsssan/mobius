@@ -1676,6 +1676,48 @@ fn map_receivers_from_function_results_use_standard_move_rules() {
 }
 
 #[test]
+fn written_iterator_results_keep_receiver_identity_in_immutable_aliases() {
+    let factory = "pub fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\n";
+    for (prefix, call) in [
+        (factory, "make(xs)"),
+        ("import app.factory\n", "factory.make(xs)"),
+    ] {
+        for (binding, method, expected) in [
+            ("let", "map(x => x)", NONE.as_slice()),
+            ("let", "filter(x => true)", NONE.as_slice()),
+            ("var", "map(x => x)", &["E0701"][..]),
+            ("let", "drain()", &["E0701"][..]),
+        ] {
+            let main = format!(
+                "{prefix}fn f(xs: &List<i64>) {{\n {binding} it = ({call})\n let alias = (it)\n let result = alias.{method}\n print(alias.count())\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "factory", factory)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+    let shadow = "pub struct Iter<T> { value: T }\npub fn make(xs: &List<i64>) Iter<i64> = Iter { value: 1 }\n";
+    let main = "import app.factory\nfn f(xs: &List<i64>) {\n let it = factory.make(xs)\n let mapped = it.map(x => x)\n print(it.count())\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", shadow)]),
+        ["E0701"]
+    );
+    let private =
+        "pub struct Hidden { n: i64 }\nimpl Hidden { fn map(self: &Hidden) bool = true }\n";
+    let main = "import app.factory\nimport app.other\nfn f(xs: &List<i64>) {\n let it = factory.make(xs)\n let mapped = it.map(x => x)\n print(it.count())\n}\n";
+    assert_eq!(
+        all(&[
+            ("app", "main", main),
+            ("app", "factory", factory),
+            ("app", "other", private)
+        ]),
+        NONE
+    );
+}
+
+#[test]
 fn inferred_std_reads_ignore_unrelated_shadows_and_module_aliases() {
     let shadow = "pub struct String {\n    pub n: i64\n}\npub struct List {\n    pub n: i64\n}\n";
     let factory = "pub fn make() String = \"hello\".toString()\n";
