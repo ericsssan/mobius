@@ -1689,6 +1689,20 @@ fn primary(p: &mut Parser) -> Option<(CompletedMarker, bool)> {
             p.bump(UNDERSCORE);
             ERROR
         }
+        PIPE | PIPE2 => {
+            // `|x| body` and `|| body` are not lambda syntax (§3).
+            m.abandon(p);
+            let found = p.found();
+            p.push_diag(
+                Diagnostic::error(
+                    "E0001",
+                    format!("expected an expression, found {found}"),
+                    p.cur_span(),
+                )
+                .with_note("lambdas are written `x => body`, `(a, b) => body` or `() => body`"),
+            );
+            return None;
+        }
         _ => {
             m.abandon(p);
             p.error_expected("an expression");

@@ -90,7 +90,7 @@ fn names_resolve_in_other_constructs() {
     let src = r#"import std.io
 struct User { name: String }
 fn f(xs: i32) {
-    let g = x => x
+    let g = (x: i32) => x
     for i in xs { log(i) }
     match xs { n => n }
     io.print("a")
@@ -1769,12 +1769,14 @@ fn defer_rules_stop_at_lambdas() {
     // the outer defer (E0810), and its `errdefer` is not checked against
     // the outer function's return type (E0808).
     assert!(
-        with_load("fn f() {\n    defer {\n        let g = x => {\n            defer eprint(\"x\")\n        }\n    }\n}\n")
+        with_load("fn f() {\n    defer {\n        let g = (x: i32) => {\n            defer eprint(\"x\")\n        }\n    }\n}\n")
             .is_empty()
     );
     assert!(
-        with_load("fn f() {\n    let g = x => {\n        errdefer eprint(\"x\")\n    }\n}\n")
-            .is_empty()
+        with_load(
+            "fn f() {\n    let g = (x: i32) => {\n        errdefer eprint(\"x\")\n    }\n}\n"
+        )
+        .is_empty()
     );
 }
 
@@ -1816,4 +1818,375 @@ fn defer_rules_through_branches() {
     assert_eq!(f("defer if c { defer eprint(\"x\") }"), ["E0810"]);
     // `x!` panics rather than leaving the body, so it is allowed.
     assert!(f("defer {\n        let v = load(1)!\n    }").is_empty());
+}
+
+// Slice 8: named and default arguments, lambdas, function values (§3).
+
+fn greet(call: &str) -> Vec<&'static str> {
+    codes(&format!("{GREET}fn main() {{\n    let s = {call}\n}}\n"))
+}
+
+#[test]
+fn named_and_default_arguments() {
+    assert!(greet("greet(\"Ada\")").is_empty());
+    assert!(greet("greet(\"Ada\", greeting: \"Hi\")").is_empty());
+    assert!(greet("greet(greeting: \"Hi\", name: \"Ada\")").is_empty());
+    assert_eq!(greet("greet(greeting: \"Hi\", \"Ada\")"), ["E0303"]);
+    assert_eq!(greet("greet(\"Ada\", gretting: \"Hi\")"), ["E0308"]);
+    assert_eq!(greet("greet(\"Ada\", name: \"Bo\")"), ["E0310"]);
+    assert_eq!(
+        greet("greet(greeting: \"Hi\", greeting: \"Yo\", name: \"A\")"),
+        ["E0310"]
+    );
+    assert_eq!(greet("greet(greeting: \"Hi\")"), ["E0309"]);
+    assert_eq!(greet("greet(\"a\", \"b\", \"c\")"), ["E0309"]);
+    assert_eq!(greet("greet(name: 1)"), ["E0401"]);
+}
+
+#[test]
+fn unknown_argument_name_suggests_parameter() {
+    let r = check_source(&format!(
+        "{GREET}fn main() {{\n    let s = greet(\"Ada\", greting: \"Hi\")\n}}\n"
+    ));
+    assert_eq!(r.diagnostics[0].code, "E0308");
+    let fixed = apply_fix(
+        &format!("{GREET}fn main() {{\n    let s = greet(\"Ada\", greting: \"Hi\")\n}}\n"),
+        &r.diagnostics[0].fixes[0],
+    );
+    assert!(fixed.contains("greeting: \"Hi\""));
+}
+
+#[test]
+fn default_must_match_its_parameter() {
+    assert_eq!(codes("fn f(n: i64 = \"x\") i64 = n\n"), ["E0401"]);
+    assert_eq!(codes("fn f(n: u8 = 300) u8 = n\n"), ["E0101"]);
+    assert!(codes("fn f(n: i64 = 1 + 2, s: &str = \"a\") i64 = n\n").is_empty());
+    // A default does not see the other parameters (strict reading).
+    assert_eq!(codes("fn f(a: i64, b: i64 = a) i64 = b\n"), ["E0308"]);
+    // It may call items.
+    assert!(codes("fn one() i64 = 1\nfn f(b: i64 = one()) i64 = b\n").is_empty());
+}
+
+#[test]
+fn function_types_and_values() {
+    let src = "fn inc(x: i64) i64 = x + 1\nfn apply(f: fn(i64) i64, x: i64) i64 = f(x)\nfn main() {\n    let a = apply(inc, 1)\n    let g: fn(i64) i64 = inc\n    let b: i64 = g(2)\n    let h = inc\n    let c = h(3) + a + b\n}\n";
+    assert!(codes(src).is_empty());
+    let f = |body: &str| {
+        codes(&format!(
+            "fn inc(x: i64) i64 = x + 1\nfn neg(b: bool) bool = !b\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    assert_eq!(f("let g: fn(i64) bool = inc"), ["E0401"]);
+    assert_eq!(f("let g: fn(bool) i64 = inc"), ["E0401"]);
+    assert_eq!(f("let g: fn(i64, i64) i64 = inc"), ["E0401"]);
+    assert_eq!(f("let g: i64 = inc"), ["E0401"]);
+    assert_eq!(f("let g = inc\n    let x: bool = g(1)"), ["E0401"]);
+    assert_eq!(f("let g = inc\n    let x = g(true)"), ["E0401"]);
+    assert_eq!(f("let g = inc\n    let x = g(1, 2)"), ["E0309"]);
+    assert_eq!(f("let g = inc\n    let x = g()"), ["E0309"]);
+    // A function value's type has no parameter names.
+    assert_eq!(f("let g = inc\n    let x = g(x: 1)"), ["E0308"]);
+    // Calling a value that is not a function.
+    assert_eq!(f("let n = 1\n    let x = n(2)"), ["E0401"]);
+    // `never` coerces in the result.
+    assert!(
+        codes(
+            "fn stop(x: i64) never = panic(\"x\")\nfn main() {\n    let g: fn(i64) i64 = stop\n}\n"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn function_type_message_names_the_types() {
+    let r = check_source(
+        "fn inc(x: i64) i64 = x + 1\nfn main() {\n    let g: escaping fn(i64) bool = inc\n}\n",
+    );
+    assert_eq!(r.diagnostics.len(), 1);
+    assert_eq!(
+        r.diagnostics[0].message,
+        "mismatched types: expected escaping fn(i64) bool, found fn(i64) i64"
+    );
+}
+
+#[test]
+fn lambdas_take_types_from_the_expected_function() {
+    let ok = "fn apply(f: fn(i64) i64, x: i64) i64 = f(x)\nfn main() {\n    let a = apply(x => x + 1, 1)\n    let b = apply((x) => { x * 2 }, 1)\n    let c = apply((x: i64) => x, 1)\n    let d: fn(i64, bool) i64 = (n, b) => if b { n } else { 0 }\n    let e: fn() i64 = () => 7\n    let f = (x: i64) => x > 0\n    let t: bool = f(1)\n}\n";
+    assert!(codes(ok).is_empty());
+    let f = |body: &str| {
+        codes(&format!(
+            "fn apply(f: fn(i64) i64, x: i64) i64 = f(x)\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    // The parameter's type comes from the function type.
+    assert_eq!(
+        f("let a = apply(x => if x == true { 1 } else { 2 }, 1)"),
+        ["E0401"]
+    );
+    // The body must produce the result type.
+    assert_eq!(f("let a = apply(x => true, 1)"), ["E0401"]);
+    assert_eq!(f("let a = apply(x => { let y = x }, 1)"), ["E0401"]);
+    // An annotation must agree with the function type.
+    assert_eq!(f("let a = apply((x: bool) => 1, 1)"), ["E0401"]);
+    // Wrong number of parameters.
+    assert_eq!(f("let a = apply((x, y) => x, 1)"), ["E0401"]);
+    assert_eq!(f("let a = apply(() => 1, 1)"), ["E0401"]);
+    // A lambda without an expected type is typed from its annotations.
+    assert_eq!(
+        f("let g = (x: i64) => x\n    let b: bool = g(1)"),
+        ["E0401"]
+    );
+    assert_eq!(f("let g = (x: i64) => x\n    let b = g(true)"), ["E0401"]);
+}
+
+#[test]
+fn lambdas_capture_locals_with_their_types() {
+    let f = |body: &str| {
+        codes(&format!(
+            "fn apply(f: fn(i64) i64, x: i64) i64 = f(x)\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    assert!(f("let k = 3\n    let a = apply(x => x * k, 1)").is_empty());
+    assert_eq!(
+        f("let k = true\n    let a = apply(x => x * k, 1)"),
+        ["E0401"]
+    );
+    assert_eq!(f("let a = apply(x => x * nope, 1)"), ["E0308"]);
+    // Re-assigning a captured `let` is still E0301.
+    assert_eq!(
+        f("let k = 3\n    let a = apply(x => {\n        k = 4\n        x\n    }, 1)"),
+        ["E0301"]
+    );
+}
+
+#[test]
+fn return_and_try_in_a_lambda_refer_to_the_lambda() {
+    let f = |body: &str| {
+        with_load(&format!(
+            "fn run(f: fn(i32) LoadError!i32) i32 = 0\nfn each(f: fn(i32) i32) i32 = 0\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    // `try` against the lambda's own error union, inside a void function.
+    assert!(f("let a = run(x => try load(x))").is_empty());
+    assert!(f("let a = run(x => {\n        let v = try load(x)\n        v + 1\n    })").is_empty());
+    // `try` in a lambda returning i32 is E0804, even in a fallible function.
+    assert_eq!(f("let a = each(x => try load(x))"), ["E0804"]);
+    let r = check_source(&format!(
+        "{LOAD}fn each(f: fn(i32) i32) i32 = 0\nfn g() LoadError!i32 {{\n    each(x => try load(x))\n}}\n"
+    ));
+    let c: Vec<_> = r.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(c, ["E0804"]);
+    assert!(r.diagnostics[0].message.contains("a lambda"));
+    // `try` with a set the lambda does not return is E0803.
+    assert_eq!(f("let a = run(x => try io())"), ["E0803"]);
+    // `return` returns from the lambda.
+    assert!(f("let a = each(x => {\n        if x > 0 { return 1 }\n        2\n    })").is_empty());
+    assert_eq!(
+        f("let a = each(x => {\n        if x > 0 { return true }\n        2\n    })"),
+        ["E0401"]
+    );
+    // A `return` in the lambda is not checked against `main`.
+    assert!(f("let a = each(x => {\n        return 1\n    })").is_empty());
+}
+
+#[test]
+fn discarded_union_in_a_lambda_body_is_e0807() {
+    let f = |body: &str| {
+        with_load(&format!(
+            "fn each(f: fn(i32) i32) i32 = 0\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    assert_eq!(
+        f("let a = each(x => {\n        load(x)\n        x\n    })"),
+        ["E0807"]
+    );
+    assert_eq!(
+        f("let g = (x: i32) => {\n        let _ = load(x)\n    }"),
+        ["E0807"]
+    );
+    assert!(
+        f("let a = each(x => {\n        load(x) catch e => return 0\n        x\n    })").is_empty()
+    );
+}
+
+#[test]
+fn errdefer_in_a_lambda_follows_the_lambda() {
+    let f = |body: &str| {
+        with_load(&format!(
+            "fn run(f: fn(i32) LoadError!i32) i32 = 0\nfn each(f: fn(i32) i32) i32 = 0\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    assert!(f("let a = run(x => {\n        errdefer |e| eprint(\"${e:?}\")\n        try load(x)\n    })").is_empty());
+    assert_eq!(
+        f("let a = each(x => {\n        errdefer eprint(\"x\")\n        x\n    })"),
+        ["E0808"]
+    );
+    // The binding has the lambda's error set.
+    assert_eq!(
+        f(
+            "let a = run(x => {\n        errdefer |e| {\n            let n: i32 = e\n        }\n        try load(x)\n    })"
+        ),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn untyped_lambda_needs_a_type() {
+    let f = |body: &str| {
+        with_load(&format!(
+            "struct S {{ f: fn(i32) bool }}\nfn main() {{\n    {body}\n}}\n"
+        ))
+    };
+    assert_eq!(f("let f = x => x + 1\n    let y: i32 = f(true)"), ["E0401"]);
+    assert_eq!(f("let f = x => x + 1\n    let a: String = f(1)"), ["E0401"]);
+    assert_eq!(f("let f = x => x\n    let s = S { f: f }"), ["E0401"]);
+    assert_eq!(f("let f = () => try load(1)"), ["E0401"]);
+    assert_eq!(
+        with_load("fn g() fn(i32) bool {\n    let f = x => x\n    f\n}\n"),
+        ["E0401"]
+    );
+    // Typed parameters: the result comes from the body.
+    assert_eq!(
+        f("let f = (x: i32) => x + 1\n    let a: String = f(1)"),
+        ["E0401"]
+    );
+    // A lambda passed straight to a method stays untyped for now, and its
+    // type does not flow anywhere.
+    assert!(f("let xs = 1\n    let v = xs.filter(x => x > 0)").is_empty());
+    // The fix annotates each untyped parameter.
+    let src = "fn main() {\n    let f = (a, b: i32) => b\n    let g = x => x\n}\n";
+    let r = check_source(src);
+    assert_eq!(r.diagnostics.len(), 2);
+    assert_eq!(
+        apply_fix(src, &r.diagnostics[0].fixes[0]),
+        "fn main() {\n    let f = (a: Type, b: i32) => b\n    let g = x => x\n}\n"
+    );
+    assert_eq!(
+        apply_fix(src, &r.diagnostics[1].fixes[0]),
+        "fn main() {\n    let f = (a, b: i32) => b\n    let g = (x: Type) => x\n}\n"
+    );
+}
+
+#[test]
+fn default_cannot_return_or_try() {
+    assert_eq!(
+        with_load("fn f(n: i32 = return 1) LoadError!i32 = n\n"),
+        ["E0809"]
+    );
+    assert_eq!(
+        with_load("fn f(n: i32 = try load(1)) LoadError!i32 = n\n"),
+        ["E0809"]
+    );
+}
+
+#[test]
+fn function_value_call_notes_dropped_defaults() {
+    let r = check_source(
+        "fn greet(n: i64, g: i64 = 1) i64 = n\nfn main() {\n    let h = greet\n    let x = h(1)\n}\n",
+    );
+    assert_eq!(r.diagnostics.len(), 1);
+    assert_eq!(r.diagnostics[0].code, "E0309");
+    assert!(r.diagnostics[0].message.starts_with("`h` takes"));
+    assert!(r.diagnostics[0].notes[0].contains("defaults"));
+}
+
+#[test]
+fn list_literals_take_the_expected_element_type() {
+    let f = |body: &str| codes(&format!("fn main() {{\n    {body}\n}}\n"));
+    assert!(f("let fs: []fn(i32) i32 = [x => x]").is_empty());
+    assert!(f("let fs: []fn(i32) i32 = [x => x, (y: i32) => y + 1]").is_empty());
+    assert_eq!(f("let fs: []fn(i32) i32 = [x => true]"), ["E0401"]);
+    assert_eq!(f("let xs: []i32 = [1, true]"), ["E0401"]);
+}
+
+#[test]
+fn list_literal_argument_takes_the_parameter_element_type() {
+    let src = "fn t(fs: []fn(i32) i32) i32 = 0\nfn main() {\n    let n = t([x => x])\n}\n";
+    assert!(codes(src).is_empty());
+}
+
+#[test]
+fn list_literal_result_takes_the_return_element_type() {
+    assert!(codes("fn t() []fn(i32) i32 = [x => x]\n").is_empty());
+}
+
+#[test]
+fn list_literal_assignment_takes_the_variable_element_type() {
+    let src = "fn main() {\n    var fs: []fn(i32) i32 = []\n    fs = [x => x]\n}\n";
+    assert!(codes(src).is_empty());
+}
+
+#[test]
+fn nested_list_literals_take_the_inner_element_type() {
+    let f = |body: &str| codes(&format!("fn main() {{\n    {body}\n}}\n"));
+    assert!(f("let fs: [][]fn(i32) i32 = [[x => x]]").is_empty());
+    assert_eq!(f("let fs: [][]i32 = [[true]]"), ["E0401"]);
+}
+
+#[test]
+fn method_named_like_a_field_is_e0302() {
+    let src = "struct S { f: fn(i32) i32 }\nimpl S {\n    fn f(self) bool = true\n}\n";
+    assert_eq!(codes(src), ["E0302"]);
+    let ok = "struct S { f: fn(i32) i32 }\nimpl S {\n    fn g(self) bool = true\n}\n";
+    assert!(codes(ok).is_empty());
+}
+
+#[test]
+fn lambda_struct_field_default_owns_its_return() {
+    let src = "struct S { f: fn() i32 = () => { return 1 } }\nfn main() {\n    let s = S {}\n}\n";
+    assert!(codes(src).is_empty());
+}
+
+#[test]
+fn lambda_in_a_default_owns_its_return_and_try() {
+    assert!(codes("fn g(a: fn() i32 = () => { return 1 }) i32 = 0\n").is_empty());
+    assert!(with_load("fn g(a: fn() LoadError!i32 = () => { try load(1) }) i32 = 0\n").is_empty());
+}
+
+#[test]
+fn calls_through_function_fields_are_checked() {
+    let f = |body: &str| {
+        codes(&format!(
+            "struct S {{ f: fn(i32) bool }}\nfn main() {{\n    let s = S {{ f: (x: i32) => x > 0 }}\n    {body}\n}}\n"
+        ))
+    };
+    assert!(f("let b: bool = s.f(1)").is_empty());
+    assert_eq!(f("let b: bool = s.f(true)"), ["E0401"]);
+    assert_eq!(f("let n: i32 = s.f(1)"), ["E0401"]);
+}
+
+#[test]
+fn calling_a_non_function_field_is_e0401() {
+    let f = |ty: &str| {
+        codes(&format!(
+            "struct S {{ f: {ty} }}\nfn g(s: S) {{\n    let b = s.f(1)\n}}\n"
+        ))
+    };
+    assert_eq!(f("Option<fn(i32) bool>"), ["E0401"]);
+    assert_eq!(f("i32"), ["E0401"]);
+    assert!(f("fn(i32) bool").is_empty());
+}
+
+#[test]
+fn trait_impl_method_named_like_a_field_is_e0302() {
+    let src = "struct S { f: i32 }\ntrait T { fn f(self) i32 }\nimpl T for S {\n    fn f(self) i32 = 1\n}\nfn g(s: S) {\n    let n = s.f()\n}\n";
+    assert_eq!(codes(src), ["E0302"]);
+}
+
+#[test]
+fn generic_impl_method_named_like_a_field_is_e0302() {
+    let src = "struct S<A> { f: i32 }\nimpl<A> S<A> {\n    fn f(self) i32 = 1\n}\n";
+    assert_eq!(codes(src), ["E0302"]);
+}
+
+#[test]
+fn repeated_impl_clash_is_reported_once() {
+    let src = "struct S { f: i32 }\nimpl S {\n    fn f(self) i32 = 1\n}\nimpl S {\n    fn f(self) i32 = 2\n}\n";
+    assert_eq!(codes(src).iter().filter(|c| **c == "E0302").count(), 1);
+}
+
+#[test]
+fn trait_impl_for_a_reference_checks_the_struct() {
+    let src = "struct S { f: i32 }\ntrait T { fn f(self) i32 }\nimpl T for &S {\n    fn f(self) i32 = 1\n}\nfn g(s: S) {\n    let n = s.f()\n}\n";
+    assert_eq!(codes(src), ["E0302"]);
 }
