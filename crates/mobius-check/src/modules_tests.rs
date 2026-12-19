@@ -662,7 +662,8 @@ fn shared_struct_copy_fields_use_the_resolved_type() {
             assert_eq!(with_p(&main), expected, "{main}");
         }
     }
-    let rebindable = "import app.m\nfn f(var p: &m.P) i64 = p.x\n";
+    // The same return type is a mismatch on the immutable parameter above.
+    let rebindable = "import app.m\nfn f(var p: &m.P) bool = (p).x\n";
     assert_eq!(with_p(rebindable), NONE);
 }
 
