@@ -1762,6 +1762,43 @@ fn string_len_infers_i64_only_for_resolved_zero_argument_calls() {
 }
 
 #[test]
+fn to_string_infers_owned_results_only_for_resolved_primitive_receivers() {
+    for receiver in ["String", "&str", "&String", "i64", "bool"] {
+        for (args, ret, expected) in [
+            ("", "String", NONE.as_slice()),
+            ("", "i64", &["E0401"][..]),
+            ("1", "i64", NONE.as_slice()),
+            ("...[]", "i64", NONE.as_slice()),
+        ] {
+            let main = format!("fn f(s: {receiver}) {ret} = s.toString({args})\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+    let literal = "fn f() i64 = 42.toString()\n";
+    assert_eq!(all(&[("app", "main", literal)]), ["E0401"]);
+    let unresolved = "fn f(s: Set<i64>) i64 = s.toString()\n";
+    assert_eq!(all(&[("app", "main", unresolved)]), NONE);
+}
+
+#[test]
+fn to_string_distinguishes_string_literals_from_a_shadowing_type() {
+    let local =
+        "struct String { n: i64 }\nimpl String { fn toString(self: &String) i64 = self.n }\n";
+    let custom = format!("{local}fn f(s: String) i64 = s.toString()\n");
+    assert_eq!(all(&[("app", "main", &custom)]), NONE);
+    let literal = format!("{local}fn f() i64 = \"hi\".toString()\n");
+    assert_eq!(all(&[("app", "main", &literal)]), ["E0401"]);
+    let defs = "pub struct String { pub n: i64 }\nimpl String { fn toString(self: &String) i64 = self.n }\n";
+    let std = "import app.m\nfn f(s: String) String = s.toString()\n";
+    assert_eq!(all(&[("app", "main", std), ("app", "m", defs)]), NONE);
+    let custom = "import app.m\nfn f(s: m.String) i64 = s.toString()\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",

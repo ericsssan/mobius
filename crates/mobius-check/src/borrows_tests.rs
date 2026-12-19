@@ -575,6 +575,24 @@ fn string_len_preserves_the_view_loan_until_the_call() {
     );
 }
 
+#[test]
+fn to_string_retains_the_view_loan_until_the_call() {
+    let head = "fn view(s: &String) &str = todo()\nfn save(s: String) {}\nfn f(input: String) {\n var s = input\n let r = view(&s)\n";
+    let call = " let text = r.toString()\n";
+    assert_eq!(
+        codes(&format!("{head} s.push(\"x\")\n{call} save(text)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!("{head}{call} s.push(\"x\")\n save(text)\n}}\n")),
+        NONE
+    );
+    assert_eq!(
+        codes(&format!("{head}{call} save(text)\n save(text)\n}}\n")),
+        ["E0701"]
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

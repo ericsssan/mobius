@@ -314,6 +314,7 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Borrow conversion: `&String` coerces to `&str` wherever `&str` is expected. At call sites the `&` is explicit: `greet(&name)` with `name: String`; passing `name` is E0712. A returned place is borrowed by the result type (`fn name(self: &User) &str = self.name`, §7.3).
 - Byte-range slicing `s[a..b]` yields `&str` and traps on endpoints that fall between character boundaries. On a resolved standard `String` or `&str`, zero-argument `s.len()` returns the byte length as an owned `i64` in both the checker and native lowering (§19).
 - Iteration: `for c in s.chars()` (chars), `s.bytes()` (u8). `s[i]` is E0402 (no char indexing; fix suggests `s.chars().nth(i)` or `s.bytes()[i]`).
+- Zero-argument `toString()` on a resolved standard string, integer, or boolean produces an owned `String`. Native lowering supports the string and boolean forms and integers supported by the backend (§19). Other receiver types and argument forms keep the existing checker fallback.
 - `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (`&str` is canonical; `str` is only an alias).
 - Concatenation uses templates or `String.push(&str)`; `+` is not defined on strings.
 
