@@ -4821,18 +4821,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         };
         let through_shared = matches!(shared_struct, Ty::Struct(_));
         let rt = if rt == Ty::Unknown && callee {
-            recv.as_ref().map_or(rt, |r| {
-                if r.kind() == K::PATH_EXPR {
-                    single_ident(r)
-                        .and_then(|n| self.lookup(n.text()))
-                        .map_or(rt, |l| match l.pointee {
-                            SharedPointee::Resolved(t) => t,
-                            _ => Ty::Unknown,
-                        })
-                } else {
-                    self.shared_collection(r)
-                }
-            })
+            recv.as_ref().map_or(rt, |r| self.shared_method_receiver(r))
         } else if through_shared {
             shared_struct
         } else {
@@ -4988,6 +4977,28 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         match self.shared_pointee(e) {
             t @ (Ty::List(_) | Ty::Map(_)) => t,
             _ => Ty::Unknown,
+        }
+    }
+
+    fn shared_method_receiver(&self, e: &SyntaxNode) -> Ty {
+        match e.kind() {
+            K::PATH_EXPR => {
+                single_ident(e)
+                    .and_then(|n| self.lookup(n.text()))
+                    .map_or(Ty::Unknown, |l| match l.pointee {
+                        SharedPointee::Resolved(t) => t,
+                        _ => Ty::Unknown,
+                    })
+            }
+            K::PAREN_EXPR => match e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Ty::Unknown, |inner| self.shared_method_receiver(&inner))
+            {
+                t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
+                _ => Ty::Unknown,
+            },
+            _ => self.shared_collection(e),
         }
     }
 

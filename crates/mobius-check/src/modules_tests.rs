@@ -1827,6 +1827,13 @@ fn immutable_shared_string_aliases_retain_the_pointee() {
     for (param, setup, call, ret, expected) in [
         ("String", "let r = &s", "r.len()", "i64", NONE.as_slice()),
         ("String", "let r = &s", "r.len()", "bool", &["E0401"][..]),
+        (
+            "String",
+            "let r = &s\n let alias = r",
+            "((alias)).len()",
+            "bool",
+            &["E0401"][..],
+        ),
         ("&String", "let r = s", "r.len()", "bool", &["E0401"][..]),
         (
             "String",
@@ -1844,16 +1851,30 @@ fn immutable_shared_string_aliases_retain_the_pointee() {
         ),
         ("String", "let r = &s", "r.len(1)", "bool", NONE.as_slice()),
         ("String", "var r = &s", "r.len()", "bool", NONE.as_slice()),
+        ("String", "var r = &s", "(r).len()", "bool", NONE.as_slice()),
         ("Set<i64>", "let r = &s", "r.len()", "bool", NONE.as_slice()),
     ] {
         let main = format!("fn f(s: {param}) {ret} {{\n {setup}\n {call}\n}}\n");
         assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
     }
+    for method in ["startsWith", "endsWith"] {
+        for (recv, arg, ret, expected) in [
+            ("\"abc\"", "alias", "bool", NONE.as_slice()),
+            ("(alias)", "(alias)", "bool", NONE.as_slice()),
+            ("(alias)", "(alias)", "i64", &["E0401"][..]),
+            ("(alias)", "pattern: alias", "i64", NONE.as_slice()),
+        ] {
+            let main = format!(
+                "fn f(s: String) {ret} {{\n let r = &s\n let alias = r\n {recv}.{method}({arg})\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
     let defs =
         "pub struct String { pub n: i64 }\nimpl String { fn len(self: &String) i64 = self.n }\n";
-    let std = "import app.m\nfn f(s: String) bool {\n let r = &s\n r.len()\n}\n";
+    let std = "import app.m\nfn f(s: String) bool {\n let r = &s\n (r).len()\n}\n";
     assert_eq!(all(&[("app", "main", std), ("app", "m", defs)]), ["E0401"]);
-    let custom = "import app.m\nfn f(s: m.String) i64 {\n let r = &s\n r.len()\n}\n";
+    let custom = "import app.m\nfn f(s: m.String) i64 {\n let r = &s\n (r).len()\n}\n";
     assert_eq!(
         all(&[("app", "main", custom), ("app", "m", defs)]),
         ["E1505"]
