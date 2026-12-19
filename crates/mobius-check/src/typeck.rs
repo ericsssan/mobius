@@ -896,8 +896,8 @@ struct Checker<'a> {
     /// argument types of each call, for results that depend on a lambda.
     method_recv: HashMap<Span, Ty>,
     call_args: HashMap<Span, Vec<Ty>>,
-    /// Checked body types before the expected Option return type is applied.
-    option_lambda_bodies: HashMap<Span, Ty>,
+    /// Checked body types before a contextual return type is applied.
+    contextual_lambda_bodies: HashMap<Span, Ty>,
     /// `xs.enumerate()` calls on a list: the element type, for `for (i, v)`.
     enumerated: HashMap<Span, Ty>,
     /// Break values of the enclosing `loop`s.
@@ -1011,7 +1011,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         breaks: Vec::new(),
         method_recv: HashMap::new(),
         call_args: HashMap::new(),
-        option_lambda_bodies: HashMap::new(),
+        contextual_lambda_bodies: HashMap::new(),
         enumerated: HashMap::new(),
         cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
@@ -3295,8 +3295,8 @@ impl Checker<'_> {
         self.ret = saved;
         self.infer_ret = saved_infer;
         self.scopes.pop();
-        if self.prelude_option_payload(ret_want).is_some() {
-            self.option_lambda_bodies.insert(span(e), found);
+        if ret_want != Ty::Unknown {
+            self.contextual_lambda_bodies.insert(span(e), found);
         }
         let ret = match ret_want {
             Ty::Unknown => found.defaulted(),
@@ -5019,15 +5019,31 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         (self.generics[*g as usize].name == "Option" && args.len() == 1).then(|| args[0])
     }
 
-    /// The resolved payload of the prelude's Option, which has no declaration span or module.
+    fn prelude_option_id(&self) -> Option<u32> {
+        let g = *self.generic_ids.get("Option")?;
+        let def = &self.generics[g as usize];
+        (def.name_span.is_none() && def.module.is_none()).then_some(g)
+    }
+
+    /// The resolved payload of the prelude's Option.
     fn prelude_option_payload(&self, t: Ty) -> Option<Ty> {
         let Ty::Enum(id) = t else { return None };
         let (g, _) = self.enums[id as usize].generic.as_ref()?;
-        let def = &self.generics[*g as usize];
-        if def.name_span.is_some() || def.module.is_some() {
+        if *g != self.prelude_option_id()? {
             return None;
         }
         self.option_payload(t).filter(|&p| p != Ty::Unknown)
+    }
+
+    /// Use the checked body of an inline callback instead of the return
+    /// type imposed by its context. Named callbacks use their signature.
+    fn callback_return(&self, call: &SyntaxNode, signature: &FnTy) -> Ty {
+        child(call, K::ARG_LIST)
+            .and_then(|args| child(&args, K::ARG))
+            .and_then(|arg| child(&arg, K::LAMBDA))
+            .and_then(|lambda| self.contextual_lambda_bodies.get(&span(&lambda)))
+            .copied()
+            .unwrap_or(signature.ret)
     }
 
     /// The function type a lambda passed to a std method takes: its
@@ -5131,6 +5147,21 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(self.list_of(payload))
                     }
                     "find" => self.option_of(el),
+                    "reduce" if el != Ty::Unknown && has_single_positional_arg(e) => {
+                        let [Ty::Func(f)] = args.as_slice() else {
+                            return None;
+                        };
+                        let f = &self.fn_tys[*f as usize];
+                        let ret = self.callback_return(e, f);
+                        if f.params.as_slice() != [el, el]
+                            || ret == Ty::Unknown
+                            || !self.fits(el, ret)
+                        {
+                            return None;
+                        }
+                        let g = self.prelude_option_id()?;
+                        self.instantiate(g, vec![el]).map(Ty::Enum)
+                    }
                     "min" | "max"
                         if args.is_empty()
                             && child(e, K::ARG_LIST)
@@ -5174,12 +5205,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             return None;
                         };
                         let f = &self.fn_tys[*f as usize];
-                        let ret = child(e, K::ARG_LIST)
-                            .and_then(|args| child(&args, K::ARG))
-                            .and_then(|arg| arg.children().find(|c| c.kind() == K::LAMBDA))
-                            .and_then(|lambda| self.option_lambda_bodies.get(&span(&lambda)))
-                            .copied()
-                            .unwrap_or(f.ret);
+                        let ret = self.callback_return(e, f);
                         (f.params.is_empty() && (ret == t || ret == Ty::Never)).then_some(t)
                     }
                     "unwrapOrElse" => Some(p),

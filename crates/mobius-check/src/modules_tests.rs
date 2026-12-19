@@ -1271,6 +1271,50 @@ fn reduce_callback_uses_receiver_visibility_and_retains_fallback() {
 }
 
 #[test]
+fn reduce_result_retains_the_element_type() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, ret, tail, expected) in [
+        ("P", "i64", "item!.n", NONE.as_slice()),
+        ("P", "bool", "item!.n", &["E0401"][..]),
+        ("Hidden", "bool", "item!.n == 0", &["E1505"][..]),
+    ] {
+        let main = format!(
+            "import app.m\nfn f(xs: &List<m.{ty}>) {ret} {{\n let alias = xs\n let item = alias.iter().reduce((a, b) => a)\n {tail}\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn reduce_result_requires_a_resolved_std_call() {
+    let defs = "fn add(a: i64, b: i64) i64 = a + b\nfn wrong(a: i64) i64 = a\n";
+    for (receiver, args, expected) in [
+        ("List<i64>", "add", &["E0401"][..]),
+        ("List<i64>", "(a, b) => 1", &["E0401"][..]),
+        ("List<i64>", "(a, b) => s.len()", NONE.as_slice()),
+        ("List<i64>", "wrong", NONE.as_slice()),
+        ("List<i64>", "add, ...[]", NONE.as_slice()),
+        ("List<bool>", "add", NONE.as_slice()),
+        ("Set<i64>", "add", NONE.as_slice()),
+    ] {
+        let main = format!("{defs}fn f(xs: {receiver}, s: String) bool = xs.reduce({args})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let shadowed = format!(
+        "{defs}enum Option<T> {{ Value(v: T) }}\nfn f(xs: List<i64>) bool = xs.reduce(add)\n"
+    );
+    assert_eq!(all(&[("app", "main", &shadowed)]), NONE);
+    let custom = format!(
+        "{defs}struct Bag {{ n: i64 }}\nimpl Bag {{ fn reduce(self: &Bag, f: fn(i64, i64) i64) i64 = f(self.n, self.n) }}\nfn f(xs: Bag) bool = xs.reduce(add)\n"
+    );
+    assert_eq!(all(&[("app", "main", &custom)]), NONE);
+}
+
+#[test]
 fn lambda_to_user_fn_takes_written_param_type() {
     let main = "import app.om\nfn apply(f: fn(om.O) i64, o: om.O) i64 = f(o)\nfn g(o: om.O) i64 = apply(x => x.qty, o)\n";
     assert_eq!(with_o(main), ["E1505"]);
