@@ -363,6 +363,28 @@ fn flat_map_result_keeps_the_shared_alias_loan() {
     );
 }
 
+#[test]
+fn filter_map_result_preserves_iterator_loans() {
+    let setup = "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n    let items = alias.iter().filterMap(n => Some(n))\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n    print(items)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    print(items)\n    xs.push(3)")),
+        NONE
+    );
+    let setup = "    var offset = 1\n    let pick = (n: i64) => Some(n + offset)\n    let items = [1, 2].filterMap(pick)\n";
+    assert_eq!(
+        body(&format!("{setup}    offset = 2\n    print(items)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    print(items)\n    offset = 2")),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

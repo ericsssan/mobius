@@ -934,6 +934,7 @@ struct Checker<'a> {
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     expr_owner: HashMap<Span, Owner>,
+    pass_through_calls: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
     types: Vec<(Span, String)>,
@@ -956,6 +957,8 @@ pub struct Facts {
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Per expression span of a known type: whose methods it has.
     pub expr_owner: HashMap<Span, Owner>,
+    /// Resolved std calls whose result carries receiver and argument loans.
+    pub pass_through_calls: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
     pub union_exprs: std::collections::HashSet<Span>,
     /// Member accesses reported as E1505 (the whole `x.f` span).
@@ -1025,6 +1028,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         expr_copy: HashMap::new(),
         bind_copy: HashMap::new(),
         expr_owner: HashMap::new(),
+        pass_through_calls: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
     };
@@ -1052,6 +1056,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         expr_copy: c.expr_copy,
         bind_copy: c.bind_copy,
         expr_owner: c.expr_owner,
+        pass_through_calls: c.pass_through_calls,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
         types: c.types,
@@ -5024,6 +5029,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let params = match m.as_str() {
             "filter" | "find" | "map" | "flatMap" | "any" | "all" | "position" | "takeWhile"
             | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
+            "filterMap" if is_list => vec![el],
             "andThen" if !is_list => vec![el],
             "unwrapOrElse" if !is_list => {
                 ret = el;
@@ -5068,7 +5074,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
                         Some(self.list_of(r))
                     }
-                    "flatMap" => {
+                    "flatMap" | "filterMap" => {
                         let [Ty::Func(f)] = args.as_slice() else {
                             return None;
                         };
@@ -5076,13 +5082,27 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         let mut slots = arg_list.children();
                         let arg = slots.next()?;
                         let f = &self.fn_tys[*f as usize];
-                        (arg.kind() == K::ARG
-                            && first_token(&arg, K::COLON).is_none()
-                            && slots.next().is_none()
-                            && el != Ty::Unknown
-                            && f.params.as_slice() == [el]
-                            && matches!(f.ret, Ty::List(_)))
-                        .then_some(f.ret)
+                        if arg.kind() != K::ARG
+                            || first_token(&arg, K::COLON).is_some()
+                            || slots.next().is_some()
+                            || el == Ty::Unknown
+                            || f.params.as_slice() != [el]
+                        {
+                            return None;
+                        }
+                        if m == "flatMap" {
+                            return matches!(f.ret, Ty::List(_)).then_some(f.ret);
+                        }
+                        let Ty::Enum(id) = f.ret else { return None };
+                        let (g, _) = self.enums[id as usize].generic.as_ref()?;
+                        let def = &self.generics[*g as usize];
+                        // The prelude's Option has no declaration span or module.
+                        if def.name_span.is_some() || def.module.is_some() {
+                            return None;
+                        }
+                        let payload = self.option_payload(f.ret).filter(|&p| p != Ty::Unknown)?;
+                        self.pass_through_calls.insert(span(e));
+                        Some(self.list_of(payload))
                     }
                     "find" => self.option_of(el),
                     "min" | "max"
