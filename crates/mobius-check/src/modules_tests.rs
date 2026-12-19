@@ -1835,6 +1835,63 @@ fn named_iterator_factories_require_complete_proven_arguments() {
 }
 
 #[test]
+fn named_iterator_factories_require_independent_initializer_evidence() {
+    let factory = "pub fn make(xs: &List<i64>, tag: i64) Iter<&i64> = xs.iter()\n";
+    for (setup, args, expected) in [
+        (
+            "let owned: List<i64> = array",
+            "tag: 0, xs: &owned",
+            &["E0701"][..],
+        ),
+        (
+            "let owned: List<i64> = xs.opaque()",
+            "tag: 0, xs: &owned",
+            &["E0701"][..],
+        ),
+        (
+            "let tag: i64 = xs.opaque()",
+            "tag: tag, xs: xs",
+            &["E0701"][..],
+        ),
+        (
+            "let tag: i64 = xs.opaque()\n let alias = tag",
+            "tag: alias, xs: xs",
+            &["E0701"][..],
+        ),
+        (
+            "var tag = 0\n (tag) = xs.opaque()",
+            "tag: tag, xs: xs",
+            &["E0701"][..],
+        ),
+        (
+            "let owned: List<i64> = [1, 2]\n let tag: i64 = 0",
+            "tag: tag, xs: &owned",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!(
+            "import app.factory\nfn f(xs: &List<i64>, array: [2]i64) {{\n {setup}\n let alias = factory.make({args})\n let result = alias.map(x => x)\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{main}"
+        );
+    }
+    let main = "import app.factory\nfn f() {\n let owned = [1, 2]\n let alias = factory.make(tag: 0, xs: &owned)\n let result = alias.map(x => x)\n print(alias.count())\n}\n";
+    let user_factory = format!("pub struct List<T> {{ item: T }}\n{factory}");
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", &user_factory)]),
+        ["E0701"]
+    );
+    let caller_shadow = format!("struct List<T> {{ item: T }}\n{main}");
+    assert_eq!(
+        all(&[("app", "main", &caller_shadow), ("app", "factory", factory)]),
+        NONE
+    );
+}
+
+#[test]
 fn written_iterator_results_keep_receiver_identity_in_immutable_aliases() {
     let factory = "pub fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\n";
     for (prefix, call) in [
