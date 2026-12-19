@@ -723,8 +723,8 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
-    /// For a `&T` binding (borrows are not typed yet): `T`, so std methods
-    /// called through it are typed.
+    /// Pointee type of a shared borrow, used for supported method calls
+    /// and list iteration.
     deref: Ty,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
@@ -2862,7 +2862,9 @@ impl Checker<'_> {
                     self.deref_of(written.as_ref())
                 };
                 let hint = match &written {
-                    Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
+                    Some(w) if *ty == Ty::Unknown && idents_of_pat(&p).len() == 1 => {
+                        self.type_hints(w)
+                    }
                     _ => Hint::None,
                 };
                 for t in idents_of_pat(&p) {
@@ -3424,8 +3426,7 @@ impl Checker<'_> {
             }
             self.scopes.pop();
         }
-        // Keep the pointee separate from the value type: `r` is a borrow,
-        // but method calls through it can use the collection's type.
+        // Keep the pointee separate from the borrow's value type.
         let deref = if single && !mutable && declared.is_none() {
             init.as_ref()
                 .map_or(Ty::Unknown, |e| self.shared_collection(e))
@@ -4062,8 +4063,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     self.hint_pattern(&p, scrut);
                 }
             } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
-                // A range yields integers (copy); other iterables are not
-                // typed yet.
+                // A range yields integers (copy).
                 let range = e
                     .children()
                     .find(|x| is_expr(x.kind()))
@@ -4079,10 +4079,19 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 let iterable = e.kind() == K::FOR_EXPR
                     && e.children().find(|x| is_expr(x.kind())).as_ref() == Some(&c);
                 if iterable {
-                    let h = self.expr_elem(&c);
+                    let it = if it == Ty::Unknown {
+                        self.shared_collection(&c)
+                    } else {
+                        it
+                    };
                     let el = match it {
                         Ty::List(l) => self.lists[l as usize],
                         _ => Ty::Unknown,
+                    };
+                    let h = if el == Ty::Unknown {
+                        self.expr_elem(&c)
+                    } else {
+                        Hint::None
                     };
                     // `for (i, v) in xs.enumerate()`: an index and an element.
                     if let Some(&et) = self.enumerated.get(&span(&c)) {
