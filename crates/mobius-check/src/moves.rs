@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
+use crate::modules::Pkg;
 use crate::typeck::{Facts, Owner};
 
 #[path = "borrows.rs"]
@@ -299,6 +300,10 @@ struct FnCtx {
 }
 
 struct Mover<'a> {
+    pkg: &'a Pkg,
+    me: usize,
+    /// While collecting another module: its resolved-name prefix.
+    prefix: Option<String>,
     facts: &'a Facts,
     src: String,
     diags: Vec<Diagnostic>,
@@ -335,8 +340,12 @@ struct Mover<'a> {
     method_names: HashMap<String, Vec<MethodInfo>>,
 }
 
-pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
+pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
+    let root = &pkg.mods[me].root;
     let mut m = Mover {
+        pkg,
+        me,
+        prefix: None,
         facts,
         src: root.text().to_string(),
         diags: Vec::new(),
@@ -359,6 +368,15 @@ pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
         method_names: HashMap::new(),
     };
     m.collect(root);
+    // Other modules' functions, methods and fields, under their resolved
+    // names (`package.module.name`), for calls and receivers of their types.
+    for (i, info) in pkg.mods.iter().enumerate() {
+        if i != me {
+            m.prefix = Some(info.id.clone());
+            m.collect(&info.root);
+        }
+    }
+    m.prefix = None;
     for item in root.children() {
         m.item(&item);
     }
@@ -377,6 +395,45 @@ fn param_type(p: &SyntaxNode) -> Option<SyntaxNode> {
 }
 
 impl Mover<'_> {
+    /// The table key of a name declared in the module being collected.
+    fn key(&self, name: &str) -> String {
+        match &self.prefix {
+            Some(p) => format!("{p}.{name}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// A written type or path name resolved through the checked module's
+    /// imports: `u.User` becomes `package.module.User`.
+    fn canon(&self, name: &str) -> String {
+        if let Some((head, rest)) = name.split_once('.') {
+            if let Some(&t) = self.pkg.mods[self.me].aliases.get(head) {
+                return format!("{}.{rest}", self.pkg.mods[t].id);
+            }
+        }
+        name.to_string()
+    }
+
+    fn tname(&self, t: &SyntaxNode) -> Option<String> {
+        type_name(t).map(|n| self.canon(&n))
+    }
+
+    /// `alias.f` naming a function of an imported module (no local of the
+    /// alias's name in scope): its resolved name.
+    pub(super) fn module_fn(&self, callee: &SyntaxNode) -> Option<String> {
+        if callee.kind() != K::FIELD_EXPR {
+            return None;
+        }
+        let recv = exprs(callee).next()?;
+        if recv.kind() != K::PATH_EXPR || self.place(&recv).is_some() {
+            return None;
+        }
+        let head = recv.text().to_string();
+        let &t = self.pkg.mods[self.me].aliases.get(head.trim())?;
+        let m = last_ident(callee)?;
+        Some(format!("{}.{m}", self.pkg.mods[t].id))
+    }
+
     fn collect(&mut self, root: &SyntaxNode) {
         for item in root.children() {
             match item.kind() {
@@ -401,9 +458,9 @@ impl Mover<'_> {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    self.fns.insert(name.text().to_string(), params);
+                    self.fns.insert(self.key(name.text()), params);
                     self.sigs
-                        .insert(name.text().to_string(), borrows::fn_sig(&item));
+                        .insert(self.key(name.text()), borrows::fn_sig(&item));
                 }
                 K::IMPL_DECL | K::TRAIT_DECL => {
                     for f in item.descendants().filter(|d| d.kind() == K::FN_DECL) {
@@ -425,7 +482,7 @@ impl Mover<'_> {
                                 .entry(n.text().to_string())
                                 .or_default()
                                 .push(info);
-                            if let Some(target) = impl_target(&item) {
+                            if let Some(target) = impl_target(&item).map(|t| self.key(&t)) {
                                 self.method_infos
                                     .insert((target.clone(), n.text().to_string()), info);
                                 self.typed_methods
@@ -473,7 +530,7 @@ impl Mover<'_> {
                             }
                         }
                     }
-                    self.fields.insert(name.text().to_string(), map);
+                    self.fields.insert(self.key(name.text()), map);
                 }
                 _ => {}
             }
@@ -613,7 +670,7 @@ impl Mover<'_> {
             return;
         };
         self.vars[id].std = std_type(ty);
-        self.vars[id].elem = elem_type(ty).map(|t| (syn_copy(&t), type_name(&t)));
+        self.vars[id].elem = elem_type(ty).map(|t| (syn_copy(&t), self.tname(&t)));
     }
 
     /// Declare every name a parameter or `let` pattern binds. A single
@@ -621,7 +678,7 @@ impl Mover<'_> {
     fn declare_pattern_vars(&mut self, pat_holder: &SyntaxNode, ty: Option<&SyntaxNode>) {
         let borrow = ty.is_some_and(|t| matches!(t.kind(), K::REF_TYPE | K::SLICE_TYPE));
         let copy = ty.and_then(syn_copy);
-        let ty_name = ty.and_then(type_name);
+        let ty_name = ty.and_then(|t| self.tname(t));
         let pats: Vec<_> = pat_holder
             .children()
             .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
@@ -809,7 +866,7 @@ impl Mover<'_> {
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
         let mut borrow_init = false;
-        let mut ty_name = ty.as_ref().and_then(type_name);
+        let mut ty_name = ty.as_ref().and_then(|t| self.tname(t));
         let srcs = init.as_ref().map(|e| self.srcs(e)).unwrap_or_default();
         if let Some(e) = &init {
             let e = strip_parens(e);
@@ -1540,6 +1597,9 @@ impl Mover<'_> {
                     } else {
                         fn_name = Some(c.text().to_string().trim().to_string());
                     }
+                }
+                K::FIELD_EXPR if self.module_fn(&c).is_some() => {
+                    fn_name = self.module_fn(&c);
                 }
                 K::FIELD_EXPR => {
                     let method = c

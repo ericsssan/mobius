@@ -353,3 +353,60 @@ fn struct_errors_json() {
     assert_eq!(out.status.code(), Some(1));
     assert_snapshot("structs.json", &String::from_utf8(out.stdout).unwrap());
 }
+
+/// A fresh package directory under the target dir with the given files.
+fn package(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, src) in files {
+        let p = dir.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn package_directory_is_checked() {
+    let ok = package(
+        "pkg-ok",
+        &[
+            ("mobius.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/main.mob",
+                "import app.util\npub fn main() {\n    let n: i64 = util.two()\n}\n",
+            ),
+            ("src/util.mob", "pub fn two() i64 = 2\n"),
+        ],
+    );
+    let out = mobius(&ok, &["check", "--json", "."]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let bad = package(
+        "pkg-bad",
+        &[
+            ("mobius.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/main.mob",
+                "import app.util\npub fn main() {\n    let n: i64 = util.hidden()\n}\n",
+            ),
+            ("src/util.mob", "fn hidden() i64 = 2\n"),
+        ],
+    );
+    let out = mobius(&bad, &["check", "--json", "."]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("\"E1505\""), "{stdout}");
+    assert!(stdout.contains("main.mob"), "{stdout}");
+}
+
+#[test]
+fn package_without_manifest_exits_two() {
+    let dir = package("pkg-none", &[("src/main.mob", "pub fn main() {}\n")]);
+    let out = mobius(&dir, &["check", "."]);
+    assert_eq!(out.status.code(), Some(2));
+}

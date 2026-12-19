@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
+use crate::modules::{Pkg, Vis, vis_of};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
     I8,
@@ -468,11 +470,14 @@ struct Field {
     name: String,
     ty: Ty,
     has_default: bool,
+    vis: Vis,
 }
 
 struct StructDef {
     name: String,
     fields: Vec<Field>,
+    /// The module that declares the struct.
+    module: usize,
 }
 
 /// A single case (variant) of an enum.
@@ -498,6 +503,8 @@ struct EnumDef {
     generic: Option<(u32, Vec<Ty>)>,
     /// Declared with `error` (an error set, §8.1).
     error_set: bool,
+    /// Declared in another module: its cases are not in scope bare.
+    foreign: bool,
 }
 
 /// An error union `E!T` (§8.2). `set` lists the error sets of `E` (sorted
@@ -524,6 +531,8 @@ struct GenericEnum {
     /// it is when its type is a bare parameter (`Some(value: T)`), for
     /// inferring the arguments from a construction.
     cases: Vec<(String, Vec<CaseField>)>,
+    /// The declaring module when it is another module of the package.
+    module: Option<usize>,
 }
 
 struct Local {
@@ -536,8 +545,16 @@ struct Local {
     untyped_err: bool,
 }
 
-struct Checker {
+struct Checker<'a> {
     diags: Vec<Diagnostic>,
+    pkg: &'a Pkg,
+    /// The module being checked.
+    me: usize,
+    /// While collecting another module's items: that module, whose names
+    /// resolve in its own scope.
+    cur: Option<usize>,
+    /// (resolved type name, method) -> declaring module and visibility.
+    method_vis: HashMap<(String, String), (usize, Vis)>,
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
@@ -610,9 +627,15 @@ pub struct Facts {
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
-pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
+/// Check module `me` of `pkg`. Run only on modules without syntax errors.
+pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
+    let root = &pkg.mods[me].root;
     let mut c = Checker {
         diags: Vec::new(),
+        pkg,
+        me,
+        cur: None,
+        method_vis: HashMap::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
         structs: Vec::new(),
@@ -645,7 +668,20 @@ pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
         bind_copy: HashMap::new(),
         expr_owner: HashMap::new(),
     };
-    c.collect(root);
+    c.collect_names(root);
+    for m in 0..pkg.mods.len() {
+        if m != me {
+            c.foreign(m, |c, r| c.collect_names(r));
+        }
+    }
+    c.prelude();
+    for m in 0..pkg.mods.len() {
+        if m != me {
+            c.foreign(m, |c, r| c.collect_types(r));
+        }
+    }
+    c.reported.clear();
+    c.collect_types(root);
     c.type_names(root);
     c.inferred_sets(root);
     for item in root.children() {
@@ -660,8 +696,163 @@ pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
     (c.diags, facts)
 }
 
-impl Checker {
-    fn collect(&mut self, root: &SyntaxNode) {
+impl Checker<'_> {
+    /// Run `f` over module `m`'s tree with names resolving in its scope and
+    /// its diagnostics dropped (they are reported when `m` is checked).
+    fn foreign(&mut self, m: usize, f: impl FnOnce(&mut Self, &SyntaxNode)) {
+        let saved = self.cur.replace(m);
+        let n = self.diags.len();
+        let root = self.pkg.mods[m].root.clone();
+        f(self, &root);
+        self.diags.truncate(n);
+        self.cur = saved;
+    }
+
+    /// The table key of an item named `name` declared in the module being
+    /// read: the bare name in the checked module, `package.module.name` in
+    /// another.
+    fn key(&self, name: &str) -> String {
+        match self.cur {
+            Some(m) => format!("{}.{name}", self.pkg.mods[m].id),
+            None => name.to_string(),
+        }
+    }
+
+    /// A span in the module being read, kept only for the checked module.
+    fn here(&self, s: Span) -> Option<Span> {
+        self.cur.is_none().then_some(s)
+    }
+
+    /// The module whose scope names resolve in.
+    fn scope_mod(&self) -> usize {
+        self.cur.unwrap_or(self.me)
+    }
+
+    /// Resolve a written path (`User`, `u.User`, `u.Color.Red`) to its table
+    /// key: an import alias of the scope module becomes the target module's
+    /// prefix, and in another module's tree a bare name it declares gets
+    /// its prefix. Anything else is returned as written.
+    fn canon(&self, text: &str) -> String {
+        let m = self.scope_mod();
+        if let Some((head, rest)) = text.split_once('.') {
+            if let Some(&t) = self.pkg.mods[m].aliases.get(head) {
+                if self.cur.is_some() || self.lookup(head).is_none() {
+                    return self.qualify(t, rest);
+                }
+            }
+            return text.to_string();
+        }
+        if m != self.me && self.pkg.item(m, text).is_some() {
+            return self.qualify(m, text);
+        }
+        text.to_string()
+    }
+
+    fn qualify(&self, t: usize, rest: &str) -> String {
+        if t == self.me {
+            rest.to_string()
+        } else {
+            format!("{}.{rest}", self.pkg.mods[t].id)
+        }
+    }
+
+    /// The module an alias names in the checked module, when no local
+    /// binding shadows it.
+    fn module_alias(&self, name: &str) -> Option<usize> {
+        if self.cur.is_some() || self.lookup(name).is_some() {
+            return None;
+        }
+        self.pkg.mods[self.me].aliases.get(name).copied()
+    }
+
+    /// `alias.member` in the checked module: the member must be an item of
+    /// the module (E0308) visible here (E1505). Returns the member's key.
+    fn module_member(&mut self, t: usize, tok: &SyntaxToken) -> Option<String> {
+        let name = tok.text();
+        let Some(item) = self.pkg.item(t, name) else {
+            let candidates: Vec<String> = self.pkg.mods[t]
+                .root
+                .children()
+                .filter(|i| self.pkg.visible(self.me, t, vis_of(i)))
+                .filter_map(|i| crate::modules::item_name(&i))
+                .map(|t| t.text().to_string())
+                .collect();
+            let best = closest(name, candidates.iter().map(String::as_str));
+            let d = Diagnostic::error(
+                "E0308",
+                format!("module `{}` has no item `{name}`", self.pkg.mods[t].id),
+                tspan(tok),
+            );
+            let d = with_suggestion(d, tok, best);
+            if self.reported.insert(("E0308", tspan(tok))) {
+                self.diags.push(d);
+            }
+            return None;
+        };
+        let vis = vis_of(&item);
+        if !self.pkg.visible(self.me, t, vis) {
+            let d = Diagnostic::error("E1505", format!("`{name}` is not visible here"), tspan(tok))
+                .with_note(self.pkg.hidden_note(t, vis));
+            if self.reported.insert(("E1505", tspan(tok))) {
+                self.diags.push(d);
+            }
+        }
+        Some(self.qualify(t, name))
+    }
+
+    /// Check a written multi-segment path whose head is a module alias
+    /// (types and patterns). Returns false when the path is not resolved.
+    fn check_qualified(&mut self, path: &SyntaxNode) -> bool {
+        let toks: Vec<SyntaxToken> = path
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| t.kind() == K::IDENT)
+            .collect();
+        let [head, member, ..] = toks.as_slice() else {
+            return true;
+        };
+        let Some(t) = self.module_alias(head.text()) else {
+            return true;
+        };
+        self.module_member(t, member).is_some()
+    }
+
+    /// Whether `name` is an import's name in the checked module.
+    fn is_module_name(&self, name: &str) -> bool {
+        let m = &self.pkg.mods[self.me];
+        m.aliases.contains_key(name) || m.std_aliases.iter().any(|a| a == name)
+    }
+
+    /// `alias.f` as a callee: the resolved name of the imported function.
+    fn module_callee(&self, c: &SyntaxNode) -> Option<String> {
+        if c.kind() != K::FIELD_EXPR {
+            return None;
+        }
+        let head = c.children().find(|x| is_expr(x.kind()))?;
+        let t = self.module_alias(single_ident(&head)?.text())?;
+        let name = first_token(c, K::IDENT)?;
+        let item = self.pkg.item(t, name.text())?;
+        if !self.pkg.visible(self.me, t, vis_of(&item)) {
+            return None;
+        }
+        let key = self.qualify(t, name.text());
+        self.fns.contains_key(&key).then_some(key)
+    }
+
+    fn prelude(&mut self) {
+        // The prelude, unless the file declares a name of its own.
+        let prelude = self.prelude_root.clone();
+        for item in prelude.children().filter(|c| c.kind() == K::ENUM_DECL) {
+            let Some(name) = first_token(&item, K::IDENT) else {
+                continue;
+            };
+            if !self.items.contains_key(name.text()) {
+                self.add_generic(name.text().to_string(), None, &item);
+            }
+        }
+    }
+
+    fn collect_names(&mut self, root: &SyntaxNode) {
         for item in root.children() {
             let name = match item.kind() {
                 K::FN_DECL
@@ -671,16 +862,14 @@ impl Checker {
                 | K::TRAIT_DECL
                 | K::CONST_DECL
                 | K::TYPE_ALIAS => first_token(&item, K::IDENT),
-                K::IMPORT => child(&item, K::PATH).and_then(|p| {
-                    p.descendants_with_tokens()
-                        .filter_map(|e| e.into_token())
-                        .filter(|t| t.kind() == K::IDENT)
-                        .last()
-                }),
+                K::IMPORT => crate::modules::import_parts(&item).map(|(_, alias)| alias),
                 _ => None,
             };
             let Some(name) = name else { continue };
-            let text = name.text().to_string();
+            if item.kind() == K::IMPORT && self.cur.is_some() {
+                continue;
+            }
+            let text = self.key(name.text());
             if let Some(prev) = self.items.get(&text) {
                 self.diags.push(
                     Diagnostic::error(
@@ -700,34 +889,29 @@ impl Checker {
                 self.structs.push(StructDef {
                     name: text.clone(),
                     fields: Vec::new(),
+                    module: self.scope_mod(),
                 });
             }
             if matches!(item.kind(), K::ENUM_DECL | K::ERROR_DECL) {
                 if item.kind() == K::ENUM_DECL && child(&item, K::GENERIC_PARAMS).is_some() {
-                    self.add_generic(text, Some(tspan(&name)), &item);
+                    self.add_generic(text, self.here(tspan(&name)), &item);
                 } else if child(&item, K::GENERIC_PARAMS).is_none() {
                     self.enum_ids.insert(text.clone(), self.enums.len() as u32);
                     self.enums.push(EnumDef {
                         display: text.clone(),
                         name: text,
-                        name_span: Some(tspan(&name)),
+                        name_span: self.here(tspan(&name)),
                         cases: Vec::new(),
                         generic: None,
                         error_set: item.kind() == K::ERROR_DECL,
+                        foreign: self.cur.is_some(),
                     });
                 }
             }
         }
-        // The prelude, unless the file declares a name of its own.
-        let prelude = self.prelude_root.clone();
-        for item in prelude.children().filter(|c| c.kind() == K::ENUM_DECL) {
-            let Some(name) = first_token(&item, K::IDENT) else {
-                continue;
-            };
-            if !self.items.contains_key(name.text()) {
-                self.add_generic(name.text().to_string(), None, &item);
-            }
-        }
+    }
+
+    fn collect_types(&mut self, root: &SyntaxNode) {
         // Signatures and field types may name any struct of the file. Enum
         // and error cases come first: an error union's sets need them.
         let items: Vec<SyntaxNode> = root
@@ -745,25 +929,26 @@ impl Checker {
             let Some(name) = first_token(&item, K::IDENT) else {
                 continue;
             };
+            let key = self.key(name.text());
             match item.kind() {
-                K::FN_DECL if !self.fns.contains_key(name.text()) => {
+                K::FN_DECL if !self.fns.contains_key(&key) => {
                     let sig = self.signature(&item);
-                    self.fns.insert(name.text().to_string(), sig);
+                    self.fns.insert(key, sig);
                 }
                 K::STRUCT_DECL => {
-                    if let Some(&id) = self.struct_ids.get(name.text()) {
-                        if self.items.get(name.text()) == Some(&tspan(&name)) {
+                    if let Some(&id) = self.struct_ids.get(&key) {
+                        if self.items.get(&key) == Some(&tspan(&name)) {
                             self.struct_fields(&item, id);
                         }
                     }
                 }
                 K::ENUM_DECL | K::ERROR_DECL => {
-                    if self.items.get(name.text()) != Some(&tspan(&name)) {
+                    if self.items.get(&key) != Some(&tspan(&name)) {
                         continue;
                     }
-                    if let Some(&id) = self.enum_ids.get(name.text()) {
+                    if let Some(&id) = self.enum_ids.get(&key) {
                         self.enums[id as usize].cases = self.enum_cases(&item, true);
-                    } else if let Some(&g) = self.generic_ids.get(name.text()) {
+                    } else if let Some(&g) = self.generic_ids.get(&key) {
                         // Report repeated cases once, on the declaration.
                         let params = self.generics[g as usize].params.clone();
                         let saved = std::mem::replace(
@@ -828,6 +1013,7 @@ impl Checker {
                 name: text,
                 ty,
                 has_default: first_token(&f, K::EQ).is_some(),
+                vis: vis_of(&f),
             });
         }
         self.structs[id as usize].fields = fields;
@@ -871,6 +1057,7 @@ impl Checker {
             params,
             decl: decl.clone(),
             cases,
+            module: self.cur,
         });
     }
 
@@ -887,6 +1074,7 @@ impl Checker {
         let id = self.enums.len() as u32;
         let def = &self.generics[g as usize];
         let (name, name_span, decl) = (def.name.clone(), def.name_span.clone(), def.decl.clone());
+        let module = def.module;
         let env: Vec<(String, Ty)> = def
             .params
             .iter()
@@ -905,11 +1093,22 @@ impl Checker {
             cases: Vec::new(),
             generic: Some((g, args.clone())),
             error_set: false,
+            foreign: module.is_some(),
         });
         self.instances.insert((g, args), id);
         let saved = std::mem::replace(&mut self.env, env);
         self.depth += 1;
-        let cases = self.enum_cases(&decl, false);
+        let cases = match module {
+            Some(m) => {
+                let saved_cur = self.cur.replace(m);
+                let n = self.diags.len();
+                let cases = self.enum_cases(&decl, false);
+                self.diags.truncate(n);
+                self.cur = saved_cur;
+                cases
+            }
+            None => self.enum_cases(&decl, false),
+        };
         self.depth -= 1;
         self.env = saved;
         self.enums[id as usize].cases = cases;
@@ -927,6 +1126,14 @@ impl Checker {
                 if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
                     return t;
                 }
+                if self.cur.is_none() {
+                    if let Some(p) = child(n, K::PATH) {
+                        if !self.check_qualified(&p) {
+                            return Ty::Unknown;
+                        }
+                    }
+                }
+                let text = &*self.canon(text);
                 if let Some(ga) = child(n, K::GENERIC_ARGS) {
                     let Some(&g) = self.generic_ids.get(text) else {
                         return Ty::Unknown;
@@ -1313,6 +1520,7 @@ impl Checker {
             cases,
             generic: None,
             error_set: false,
+            foreign: false,
         });
         self.union_enums.insert(u, id);
         id
@@ -1389,7 +1597,8 @@ impl Checker {
             return cases;
         };
         // The prelude is not part of the file: its spans mean nothing there.
-        let has_spans = decl.ancestors().last() != Some(self.prelude_root.clone());
+        let has_spans =
+            self.cur.is_none() && decl.ancestors().last() != Some(self.prelude_root.clone());
         for case_node in list.children().filter(|c| c.kind() == K::CASE) {
             let Some(name_tok) = first_token(&case_node, K::IDENT) else {
                 continue;
@@ -1557,7 +1766,12 @@ impl Checker {
                 .iter()
                 .copied()
                 .chain(STD_TYPES.iter().copied())
-                .chain(self.items.keys().map(String::as_str))
+                .chain(
+                    self.items
+                        .keys()
+                        .filter(|k| !k.contains('.'))
+                        .map(String::as_str),
+                )
                 .map(|c| (edit_distance(name, c), c))
                 .filter(|&(d, _)| d <= limit)
                 .min()
@@ -1702,10 +1916,20 @@ impl Checker {
         let Some(sname) = child(&target, K::PATH).and_then(|p| first_token(&p, K::IDENT)) else {
             return;
         };
-        let sname = sname.text().to_string();
+        let bare = sname.text().to_string();
+        let sname = self.key(&bare);
+        for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
+            for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
+                if let Some(name) = first_token(&f, K::IDENT) {
+                    self.method_vis.insert(
+                        (sname.clone(), name.text().to_string()),
+                        (self.scope_mod(), vis_of(&f)),
+                    );
+                }
+            }
+        }
         let Some(decl) = root.children().find(|d| {
-            d.kind() == K::STRUCT_DECL
-                && first_token(d, K::IDENT).is_some_and(|t| t.text() == sname)
+            d.kind() == K::STRUCT_DECL && first_token(d, K::IDENT).is_some_and(|t| t.text() == bare)
         }) else {
             return;
         };
@@ -3217,6 +3441,23 @@ impl Checker {
         }
         let name = first.text();
         let simple = single_ident(e).is_some();
+        if self.lookup(name).is_none() && self.is_module_name(name) {
+            let receiver = e.parent().is_some_and(|p| {
+                p.kind() == K::FIELD_EXPR
+                    && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
+            });
+            if !receiver {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0308",
+                        format!("`{name}` is a module, not a value"),
+                        tspan(&first),
+                    )
+                    .with_note("use one of its items: `module.item` (spec §15)"),
+                );
+            }
+            return Ty::Unknown;
+        }
         if let Some(l) = self.lookup(name) {
             if l.untyped_err {
                 self.diags.push(
@@ -3294,7 +3535,39 @@ impl Checker {
             .as_ref()
             .and_then(single_ident)
             .filter(|t| self.lookup(t.text()).is_none())
-            .and_then(|t| self.struct_ids.get(t.text()).copied());
+            .and_then(|t| self.struct_ids.get(t.text()).copied())
+            .or_else(|| {
+                // `alias.S { ... }`: a struct of an imported module.
+                let p = path.as_ref().filter(|p| p.kind() == K::FIELD_EXPR)?;
+                let head = p.children().find(|c| is_expr(c.kind()))?;
+                let t = self.module_alias(single_ident(&head)?.text())?;
+                let name = first_token(p, K::IDENT)?;
+                self.struct_ids.get(&self.qualify(t, name.text())).copied()
+            });
+        if let (Some(id), Some(p)) = (id, &path) {
+            let def = &self.structs[id as usize];
+            if let Some(f) = def
+                .fields
+                .iter()
+                .find(|f| !self.pkg.visible(self.me, def.module, f.vis))
+            {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!(
+                        "cannot build `{}` here: field `{}` is not visible",
+                        def.name, f.name
+                    ),
+                    span(p),
+                )
+                .with_note(self.pkg.hidden_note(def.module, f.vis))
+                .with_note("a struct literal needs every field visible; call a constructor function of its module instead (spec §15)");
+                self.diags.push(d);
+                for c in e.children().filter(|c| c.kind() != K::FIELD_EXPR) {
+                    self.walk(&c);
+                }
+                return Ty::Struct(id);
+            }
+        }
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut spread = false;
         for c in e.children() {
@@ -3393,6 +3666,22 @@ impl Checker {
     /// method resolution, a later slice.
     fn field(&mut self, e: &SyntaxNode) -> Ty {
         let recv = e.children().find(|c| is_expr(c.kind()));
+        if let Some(t) = recv
+            .as_ref()
+            .and_then(single_ident)
+            .and_then(|h| self.module_alias(h.text()))
+        {
+            let Some(tok) = first_token(e, K::IDENT) else {
+                return Ty::Unknown;
+            };
+            let Some(key) = self.module_member(t, &tok) else {
+                return Ty::Unknown;
+            };
+            if self.fns.contains_key(&key) {
+                return self.fn_value(&key);
+            }
+            return Ty::Unknown;
+        }
         let rt = recv.as_ref().map_or(Ty::Unknown, |r| self.expr(r));
         let callee = e.parent().is_some_and(|p| {
             p.kind() == K::CALL_EXPR && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
@@ -3406,6 +3695,38 @@ impl Checker {
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        let def = &self.structs[id as usize];
+        if let Some(&(m, vis)) = self
+            .method_vis
+            .get(&(def.name.clone(), tok.text().to_string()))
+        {
+            if callee && !self.pkg.visible(self.me, m, vis) {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!(
+                        "method `{}` of `{}` is not visible here",
+                        tok.text(),
+                        def.name
+                    ),
+                    tspan(&tok),
+                )
+                .with_note(self.pkg.hidden_note(m, vis));
+                self.diags.push(d);
+                return Ty::Unknown;
+            }
+        }
+        if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
+            if !self.pkg.visible(self.me, def.module, f.vis) {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!("field `{}` of `{}` is not visible here", f.name, def.name),
+                    tspan(&tok),
+                )
+                .with_note(self.pkg.hidden_note(def.module, f.vis));
+                self.diags.push(d);
+                return Ty::Unknown;
+            }
+        }
         let def = &self.structs[id as usize];
         // `s.f(x)` calls a fn-typed field (§3); any other call through a
         // field is a method call, which is not typed yet.
@@ -3473,7 +3794,7 @@ impl Checker {
             .scopes
             .iter()
             .flat_map(|s| s.keys())
-            .chain(self.items.keys())
+            .chain(self.items.keys().filter(|k| !k.contains('.')))
             .map(String::as_str)
             .chain(BUILTIN_FNS.iter().copied())
             .chain(AMBIENT_FNS.iter().copied());
@@ -3896,7 +4217,7 @@ impl Checker {
             .enums
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.generic.is_none())
+            .filter(|(_, d)| d.generic.is_none() && !d.foreign)
             .filter_map(|(i, d)| Some((i, d.cases.iter().find(|c| c.name == name)?)));
         let (i, case) = owners.next()?;
         if owners.next().is_some() || !case.payload.is_empty() {
@@ -3910,14 +4231,16 @@ impl Checker {
     fn generic_case(&self, name: &str) -> Option<(u32, usize)> {
         if self.lookup(name).is_some()
             || self.fns.contains_key(name)
-            || self
-                .enums
-                .iter()
-                .any(|d| d.generic.is_none() && d.cases.iter().any(|c| c.name == name))
+            || self.enums.iter().any(|d| {
+                d.generic.is_none() && !d.foreign && d.cases.iter().any(|c| c.name == name)
+            })
         {
             return None;
         }
         self.generics.iter().enumerate().find_map(|(g, d)| {
+            if d.module.is_some() {
+                return None;
+            }
             let c = d.cases.iter().position(|(n, _)| n == name)?;
             Some((g as u32, c))
         })
@@ -4256,6 +4579,11 @@ impl Checker {
                 }
             }
             K::CASE_PAT => {
+                if let Some(p) = child(pat, K::PATH) {
+                    if !self.check_qualified(&p) {
+                        return None;
+                    }
+                }
                 let fields = case_fields(pat);
                 let Some(id) = on_enum else {
                     if ty != Ty::Unknown {
@@ -4273,7 +4601,18 @@ impl Checker {
                 let tok = case_name(pat)?;
                 if let Some(q) = case_qualifier(pat) {
                     let name = self.enums[id as usize].name.clone();
-                    if q.text() != name {
+                    let ids = path_idents(pat);
+                    let written = ids[..ids.len() - 1]
+                        .iter()
+                        .map(|t| t.text())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let generic_name = self.enums[id as usize]
+                        .generic
+                        .as_ref()
+                        .map(|(g, _)| self.generics[*g as usize].name.clone());
+                    let resolved = self.canon(&written);
+                    if resolved != name && Some(&resolved) != generic_name.as_ref() {
                         self.diags.push(Diagnostic::error(
                             "E0501",
                             format!(
@@ -4777,10 +5116,12 @@ impl Checker {
         let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
             .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
             .unwrap_or_default();
+        let module_fn = callee.as_ref().and_then(|c| self.module_callee(c));
         let name = callee
             .as_ref()
             .and_then(single_ident)
-            .map(|t| t.text().to_string());
+            .map(|t| t.text().to_string())
+            .or(module_fn);
         let callee_ty = callee.as_ref().map_or(Ty::Unknown, |c| self.expr(c));
         let local_shadows = name.as_deref().is_some_and(|n| self.lookup(n).is_some());
         let mut sig = name
