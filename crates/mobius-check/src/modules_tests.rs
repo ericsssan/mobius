@@ -2386,6 +2386,59 @@ fn inferred_list_branch_results_preserve_known_shapes() {
 }
 
 #[test]
+fn inferred_union_and_list_arms_require_a_join_in_both_orders() {
+    let defs = "error E { Bad }\nenum Side { Left, Right }\n";
+    for (left, right) in [("fallible", "[1]"), ("[1]", "fallible")] {
+        for expr in [
+            format!("if b {{ {left} }} else {{ {right} }}"),
+            format!("match side {{ Left => {left}, Right => {right} }}"),
+        ] {
+            let head = format!("{defs}fn f(b: bool, side: Side, fallible: E!List<i64>)");
+            let inferred = format!("{head} {{ let items = {expr} }}\n");
+            assert_eq!(all(&[("app", "main", &inferred)]), ["E0401"], "{inferred}");
+            let explicit = format!("{head} E!List<i64> = {expr}\n");
+            assert_eq!(all(&[("app", "main", &explicit)]), NONE, "{explicit}");
+        }
+    }
+}
+
+#[test]
+fn unknown_match_arms_do_not_hide_known_list_conflicts() {
+    for (left, right) in [("[1]", "false"), ("[[1]]", "[[false]]")] {
+        for middle in ["opaque.value()", "[]"] {
+            for arms in [
+                [left, middle, right],
+                [right, middle, left],
+                [middle, left, right],
+                [middle, right, left],
+                [left, right, middle],
+                [right, left, middle],
+            ] {
+                let [a, b, c] = arms;
+                let main = format!(
+                    "enum Side {{ A, B, C }}\nfn f(side: Side, opaque: Set<i64>) {{\n let items = match side {{ A => {a}, B => {b}, C => {c} }}\n}}\n"
+                );
+                assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+            }
+        }
+    }
+    let nested_unknown = "enum Side { A, B, C }\nfn f(side: Side, unknown: List<List<Set<i64>>>) {\n let items = match side { A => [[1]], B => unknown, C => [[false]] }\n}\n";
+    assert_eq!(all(&[("app", "main", nested_unknown)]), ["E0401"]);
+    for (middle, tail) in [
+        ("opaque.value()", "let n: bool = items"),
+        ("[]", "let n: bool = items"),
+        ("todo()", "let n: i64 = items[0][0]"),
+    ] {
+        let main = format!(
+            "enum Side {{ A, B, C }}\nfn f(side: Side, opaque: Set<i64>) {{\n let items = match side {{ A => [[1]], B => {middle}, C => [[2]] }}\n {tail}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+    let scalar_fallback = "enum Side { A, B, C }\nfn f(side: Side, opaque: Set<i64>) {\n let item = match side { A => 1, B => opaque.value(), C => false }\n let n: String = item\n}\n";
+    assert_eq!(all(&[("app", "main", scalar_fallback)]), NONE);
+}
+
+#[test]
 fn agreeing_list_branches_preserve_element_visibility() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
