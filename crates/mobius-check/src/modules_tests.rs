@@ -878,3 +878,69 @@ fn package_enum_method_is_not_std() {
         ["E1505"]
     );
 }
+
+// ---- round 4: maps, options, string-only methods, lambdas ----
+
+/// A module whose `O` has a private `qty`.
+const OM: &str = "pub struct O {\n    pub id: i64\n    qty: i64\n}\n";
+
+fn with_o(main: &str) -> Vec<&'static str> {
+    all(&[("app", "main", main), ("app", "om", OM)])
+}
+
+#[test]
+fn map_values_carry_the_value_type() {
+    let main = "import app.om\nfn f(m: Map<String, om.O>) {\n    for o in m.values() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(m: Map<String, om.O>) i64 = m.values().map(o => o.qty).sum()\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(m: Map<String, om.O>) i64 = m.values().map(o => o.id).sum()\n";
+    assert_eq!(with_o(main), NONE);
+    let main = "import app.om\nfn f(m: Map<om.O, i64>) {\n    for k in m.keys() {\n        let q = k.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn string_methods_need_a_string_receiver() {
+    // `xs` is a list, not a string: `lines()` is not a std string method.
+    let main = "import app.om\nfn f(xs: List<om.O>) {\n    for p in xs.lines() {\n        let q = p.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn element_results_are_options_of_the_element() {
+    let main = "import app.om\nfn f(xs: List<om.O>) i64 = xs.first()!.qty\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(xs: List<om.O>) i64 = xs.get(0)!.id\n";
+    assert_eq!(with_o(main), NONE);
+    let main = "import app.om\nfn f(xs: List<om.O>) i64 = match xs.first() {\n    Some(o) => o.qty,\n    None => 0,\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(xs: List<om.O>) {\n    if let Some(o) = xs.last() {\n        let i = o.id\n    }\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn map_result_carries_the_lambda_body() {
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let i = o.id\n    }\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn fold_and_reduce_lambdas_are_typed() {
+    let main =
+        "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main =
+        "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.id)\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn lambda_to_user_fn_takes_written_param_type() {
+    let main = "import app.om\nfn apply(f: fn(om.O) i64, o: om.O) i64 = f(o)\nfn g(o: om.O) i64 = apply(x => x.qty, o)\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn apply(f: fn(om.O) i64, o: om.O) i64 = f(o)\nfn g(o: om.O) i64 = apply(x => x.id, o)\n";
+    assert_eq!(with_o(main), NONE);
+}

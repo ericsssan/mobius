@@ -559,6 +559,23 @@ enum Hint {
     /// A std collection or iterator whose elements have hint
     /// `hint_elems[i]`.
     Coll(u32),
+    /// `String` or `&str`.
+    Str,
+    /// `Option` of `hint_elems[i]`.
+    Opt(u32),
+    /// `Map<K, V>`: `map_colls[i]` holds the hints of its keys and values
+    /// as collections.
+    Map(u32),
+}
+
+impl Hint {
+    /// A known std value: no struct of the package applies.
+    fn is_std(self) -> bool {
+        matches!(
+            self,
+            Hint::Std | Hint::Coll(_) | Hint::Str | Hint::Opt(_) | Hint::Map(_)
+        )
+    }
 }
 
 /// Std methods that keep a collection's elements (`xs.iter()`).
@@ -578,11 +595,13 @@ const SAME_ELEMS: &[&str] = &[
     "toList",
     "collect",
     "clone",
-    "values",
-    "keys",
 ];
-/// Std methods on strings that yield strings or chars (`text.lines()`).
-const STR_ELEMS: &[&str] = &["lines", "split", "splitWhitespace", "chars", "bytes"];
+/// Std methods that return one element of a collection, as an `Option`.
+const ELEM_RESULT: &[&str] = &["get", "getMut", "first", "last", "find", "min", "max"];
+/// Std string methods that return a string.
+const STR_RESULT: &[&str] = &[
+    "toString", "trim", "toUpper", "toLower", "replace", "repeat",
+];
 /// Std methods whose result is a std value (§7.1, §18).
 const STD_RESULT: &[&str] = &[
     "toString",
@@ -590,6 +609,7 @@ const STD_RESULT: &[&str] = &[
     "count",
     "isEmpty",
     "contains",
+    "containsKey",
     "startsWith",
     "endsWith",
     "trim",
@@ -600,13 +620,6 @@ const STD_RESULT: &[&str] = &[
     "indexOf",
     "any",
     "all",
-    "get",
-    "getMut",
-    "first",
-    "last",
-    "find",
-    "min",
-    "max",
     "position",
     "parse",
     "replace",
@@ -630,6 +643,8 @@ const ELEM_LAMBDA: &[&str] = &[
     "maxBy",
     "count",
     "filterMap",
+    "fold",
+    "reduce",
 ];
 
 struct Checker<'a> {
@@ -648,6 +663,10 @@ struct Checker<'a> {
     /// Lambda parameters (their name token) that take a collection's
     /// elements, with the element hint.
     lambda_hints: HashMap<Span, Hint>,
+    /// Key and value collection hints of `Hint::Map`.
+    map_colls: Vec<(Hint, Hint)>,
+    /// Result hints of `xs.map(f)` calls, from the lambda body.
+    call_hints: HashMap<Span, Hint>,
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
@@ -732,8 +751,10 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         cur: None,
         method_vis: HashMap::new(),
         hidden_exprs: std::collections::HashSet::new(),
-        hint_elems: vec![Hint::Std],
+        hint_elems: vec![Hint::Std, Hint::Str],
         lambda_hints: HashMap::new(),
+        map_colls: Vec::new(),
+        call_hints: HashMap::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
         structs: Vec::new(),
@@ -2586,7 +2607,7 @@ impl Checker<'_> {
                         self.lambda_hints
                             .get(&tspan(&t))
                             .copied()
-                            .unwrap_or(Hint::None)
+                            .unwrap_or_else(|| self.hint_of_ty(ty))
                     } else {
                         Hint::None
                     };
@@ -3341,6 +3362,11 @@ impl Checker<'_> {
                     .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
                 {
                     self.declare_pattern(&p, ty);
+                    let scrut = c
+                        .children()
+                        .find(|x| is_expr(x.kind()))
+                        .map_or(Hint::None, |x| self.expr_hint(&x));
+                    self.hint_pattern(&p, scrut);
                 }
             } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
                 // A range yields integers (copy); other iterables are not
@@ -3971,7 +3997,7 @@ impl Checker<'_> {
                 Hint::Struct(id) => Some(id),
                 _ => recv.as_ref().and_then(|r| self.written_struct(r)),
             };
-            if matches!(hint, Hint::Std | Hint::Coll(_)) {
+            if hint.is_std() {
                 // A std or primitive receiver: no struct's members apply.
                 return Ty::Unknown;
             }
@@ -4196,6 +4222,7 @@ impl Checker<'_> {
             Ty::Struct(id) => Hint::Struct(id),
             // A package enum may have methods of any name: not std.
             Ty::Unknown | Ty::Never | Ty::Enum(_) => Hint::None,
+            Ty::String | Ty::Str => Hint::Str,
             _ => Hint::Std,
         }
     }
@@ -4243,8 +4270,13 @@ impl Checker<'_> {
                     Some("List" | "Set" | "Iter") if args.len() == 1 => {
                         Some(self.type_hints(&args[0]))
                     }
-                    // Map iteration yields pairs.
-                    Some("Map") => Some(Hint::Std),
+                    Some("Map") if args.len() == 2 => {
+                        let k = self.type_hints(&args[0]);
+                        let v = self.type_hints(&args[1]);
+                        let (k, v) = (self.coll(k), self.coll(v));
+                        self.map_colls.push((k, v));
+                        return Hint::Map(self.map_colls.len() as u32 - 1);
+                    }
                     _ => None,
                 }
             }
@@ -4280,6 +4312,20 @@ impl Checker<'_> {
             if let Some(i) = e.children().find(|c| is_expr(c.kind())) {
                 return self.expr_hint(&i);
             }
+        }
+        if e.kind() == K::LITERAL && first_token(&e, K::STRING).is_some() {
+            return Hint::Str;
+        }
+        // `x!` on an `Option` of known payload.
+        if e.kind() == K::UNWRAP_EXPR {
+            if let Some(Hint::Opt(i)) = e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map(|i| self.expr_hint(&i))
+            {
+                return self.hint_elems[i as usize];
+            }
+            return Hint::None;
         }
         // `w.names`: the field's written type on a known struct.
         if e.kind() == K::FIELD_EXPR {
@@ -4340,14 +4386,103 @@ impl Checker<'_> {
             if l.parent().and_then(|a| a.parent()) != list {
                 continue;
             }
-            let param = l
+            let params: Vec<Option<SyntaxToken>> = l
                 .descendants()
-                .find(|d| d.kind() == K::LAMBDA_PARAM)
-                .and_then(|p| child(&p, K::IDENT_PAT))
-                .and_then(|p| first_token(&p, K::IDENT));
-            if let Some(t) = param {
-                self.lambda_hints.insert(tspan(&t), elem);
+                .filter(|d| d.kind() == K::LAMBDA_PARAM)
+                .map(|p| child(&p, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT)))
+                .collect();
+            // `fold(init, (acc, x) => ...)`: the accumulator has the type of
+            // `init`; `reduce((a, b) => ...)`: both are elements.
+            let hints: Vec<Hint> = match m.text() {
+                "fold" => {
+                    let init = list
+                        .iter()
+                        .flat_map(|a| a.children().filter(|c| c.kind() == K::ARG))
+                        .next()
+                        .and_then(|a| a.children().find(|c| is_expr(c.kind())))
+                        .map_or(Hint::None, |x| self.expr_hint(&x));
+                    vec![init, elem]
+                }
+                "reduce" => vec![elem, elem],
+                _ => vec![elem],
+            };
+            for (p, h) in params.iter().zip(hints) {
+                if let Some(t) = p {
+                    self.lambda_hints.insert(tspan(t), h);
+                }
             }
+        }
+    }
+
+    /// After `xs.map(x => body)` is typed: the result's elements have the
+    /// body's hint, with `x` taking the element hint.
+    fn map_result(&mut self, e: &SyntaxNode, callee: Option<&SyntaxNode>) {
+        let Some(c) = callee.filter(|c| c.kind() == K::FIELD_EXPR) else {
+            return;
+        };
+        if first_token(c, K::IDENT).is_none_or(|m| m.text() != "map") {
+            return;
+        }
+        let Some(Hint::Coll(i)) = c
+            .children()
+            .find(|x| is_expr(x.kind()))
+            .map(|r| self.expr_hint(&r))
+        else {
+            return;
+        };
+        let Some(l) = child(e, K::ARG_LIST)
+            .and_then(|a| a.children().find(|c| c.kind() == K::ARG))
+            .and_then(|a| a.children().find(|c| c.kind() == K::LAMBDA))
+        else {
+            return;
+        };
+        let Some(body) = l.children().filter(|c| is_expr(c.kind())).last() else {
+            return;
+        };
+        let param = l
+            .descendants()
+            .find(|d| d.kind() == K::LAMBDA_PARAM)
+            .and_then(|p| child(&p, K::IDENT_PAT))
+            .and_then(|p| first_token(&p, K::IDENT));
+        let mut scope = HashMap::new();
+        if let Some(t) = param {
+            scope.insert(
+                t.text().to_string(),
+                Local {
+                    mutable: false,
+                    ty: Ty::Unknown,
+                    let_kw: None,
+                    untyped_err: false,
+                    hint: self.hint_elems[i as usize],
+                },
+            );
+        }
+        self.scopes.push(scope);
+        let h = self.expr_hint(&body);
+        self.scopes.pop();
+        if h != Hint::None {
+            let h = self.coll(h);
+            self.call_hints.insert(span(e), h);
+        }
+    }
+
+    /// `Some(p)` matched against an `Option` of known payload: `p` takes it.
+    fn hint_pattern(&mut self, pat: &SyntaxNode, scrut: Hint) {
+        let Hint::Opt(i) = scrut else { return };
+        if pat.kind() != K::CASE_PAT || case_name(pat).is_none_or(|t| t.text() != "Some") {
+            return;
+        }
+        let fields = case_fields(pat);
+        let [f] = fields.as_slice() else { return };
+        let Some(t) = (f.kind() == K::IDENT_PAT)
+            .then(|| first_token(f, K::IDENT))
+            .flatten()
+        else {
+            return;
+        };
+        let h = self.hint_elems[i as usize];
+        if let Some(l) = self.scopes.last_mut().and_then(|s| s.get_mut(t.text())) {
+            l.hint = h;
         }
     }
 
@@ -4367,18 +4502,45 @@ impl Checker<'_> {
         if m == "clone" {
             return Some(rh);
         }
+        // A package type may declare a method of any name: a std result
+        // applies to a known std receiver, or to an unknown one only when
+        // no package type declares a method of that name.
+        let declared = self.method_vis.keys().any(|(_, x)| x == m);
         match rh {
-            // A struct of the package may declare a method of any name.
             Hint::Struct(_) => None,
-            // Only results whose type does not depend on the receiver.
-            // Only results whose type does not depend on the receiver, and
-            // only when no struct of the package declares such a method.
-            Hint::None => (matches!(m, "toString" | "len" | "count" | "isEmpty")
-                && !self.method_vis.keys().any(|(_, x)| x == m))
-            .then_some(Hint::Std),
-            _ if SAME_ELEMS.contains(&m) => matches!(rh, Hint::Coll(_)).then_some(rh),
-            _ if STR_ELEMS.contains(&m) => Some(Hint::Coll(0)),
-            _ => STD_RESULT.contains(&m).then_some(Hint::Std),
+            Hint::None => (!declared && matches!(m, "toString" | "len" | "count" | "isEmpty"))
+                .then_some(Hint::Std),
+            Hint::Map(i) => {
+                let (k, v) = self.map_colls[i as usize];
+                match m {
+                    "keys" => Some(k),
+                    "values" => Some(v),
+                    "get" | "getMut" => match v {
+                        Hint::Coll(j) => Some(Hint::Opt(j)),
+                        _ => None,
+                    },
+                    _ if STD_RESULT.contains(&m) => Some(Hint::Std),
+                    _ => None,
+                }
+            }
+            Hint::Coll(i) => {
+                if SAME_ELEMS.contains(&m) {
+                    Some(rh)
+                } else if ELEM_RESULT.contains(&m) {
+                    Some(Hint::Opt(i))
+                } else if m == "map" {
+                    self.call_hints.get(&span(e)).copied()
+                } else {
+                    STD_RESULT.contains(&m).then_some(Hint::Std)
+                }
+            }
+            Hint::Str => match m {
+                "lines" | "split" | "splitWhitespace" => Some(Hint::Coll(1)),
+                "chars" | "bytes" => Some(Hint::Coll(0)),
+                _ if STR_RESULT.contains(&m) => Some(Hint::Str),
+                _ => STD_RESULT.contains(&m).then_some(Hint::Std),
+            },
+            Hint::Std | Hint::Opt(_) => STD_RESULT.contains(&m).then_some(Hint::Std),
         }
     }
 
@@ -4398,6 +4560,7 @@ impl Checker<'_> {
                 .children()
                 .find(|c| is_expr(c.kind()))
                 .map_or(Hint::None, |i| self.expr_hint(&i)),
+            // A map iterates over pairs, which are not hinted.
             _ => match self.expr_hint(e) {
                 Hint::Coll(i) => self.hint_elems[i as usize],
                 _ => Hint::None,
@@ -4632,6 +4795,11 @@ impl Checker<'_> {
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
                     self.declare_pattern(&pat, scrut_ty);
+                    let scrut = e
+                        .children()
+                        .find(|c| is_expr(c.kind()))
+                        .map_or(Hint::None, |x| self.expr_hint(&x));
+                    self.hint_pattern(&pat, scrut);
                 }
                 for c in arm.children() {
                     if c.kind() == K::MATCH_GUARD {
@@ -5832,6 +6000,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.map_result(e, callee.as_ref());
         if let Some(n) = name.as_deref() {
             if BUILTIN_FNS.contains(&n)
                 && n != "assert"
