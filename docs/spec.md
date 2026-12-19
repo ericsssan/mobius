@@ -338,7 +338,7 @@ let { name, .. } = older                  // moves `name` out; `older` is partia
 let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: no `..`
 ```
 There are no implicit coercions besides `never`: a missing field value is written `None` and a present one `Some(x)` (§9).
-- A literal gives each field at most once (E0310) and every field without a default unless a `...old` spread supplies the rest (E0404); a struct declares each field name once (E0302); a field name the struct does not declare, in a literal or in `x.f`, is E0308 (the fix suggests a close field name). Assigning to a field (`u.age = 41`) requires the binding that owns the struct to be `var` (E0301).
+- A literal gives each field at most once (E0310) and every field without a default unless a `...old` spread supplies the rest (E0404); a struct declares each field name once, and a method in its `impl` may not share a field's name, since `s.f(x)` could mean either (E0302); a field name the struct does not declare, in a literal or in `x.f`, is E0308 (the fix suggests a close field name). Assigning to a field (`u.age = 41`) requires the binding that owns the struct to be `var` (E0301).
 - Fields are private to the module unless `pub`.
 - `@json("name")` before a struct field sets its JSON key for `@derive(Json)` (§18 `std.json`), so outside names that are keywords still map: `@json("type") kind: String`. Other derives ignore it; on a field whose type has its own derive, `@json` sets only the key under which the outer struct writes that field, and the field's value is encoded by its own type's derive. Keys are compared as exact decoded strings: case-sensitive, after JSON unescaping, with no Unicode normalisation; this applies both to uniqueness and to matching input keys when decoding. Rules, each violation E0418 (**[Later]**: the checker does not emit E0418 yet):
   - the argument is exactly one non-empty string literal (no template, no comptime expression); `@json` appears at most once per field;
@@ -628,6 +628,7 @@ A fallback without a binding on an `E!void` operand cannot use the error, so it 
 
 Known gaps in the M1 checker:
 - Inferred `!T` sets are not computed from the body. Their membership is not checked, so `try` on a `!T` value in a function with a named set is rejected (E0803, with a note saying the set is not known), and a `match` on a `!T` value needs `error e` or `_`.
+- A call through a fn-typed struct field (`s.f(x)`) is typed like any function value: its arguments and result are checked. An `Option<fn(A) R>` field is not callable directly; unwrap it first (`if let Some(f) = s.f { f(x) }`).
 - `try` through a method in a postfix chain (`try load(p).filter(f)`) is not checked while methods are untyped.
 - A lambda passed directly to an untyped method (`xs.iter().filter(x => ...)`) has parameters and a result of unknown type, so `try` in its body is not checked against its return type. The exception closes when methods are typed (§3).
 

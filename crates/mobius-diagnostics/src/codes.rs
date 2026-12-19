@@ -142,7 +142,8 @@ declared `var x: T`.",
         code: "E0302",
         title: "name defined more than once",
         explain: "No function overloading: one name per scope (spec §3), and a struct declares each \
-field name once (spec §4.5). Rename one of the definitions.",
+field name once and no method may share a field's name (spec §4.5). Rename one of the \
+definitions.",
     },
     CodeInfo {
         code: "E0303",

@@ -97,6 +97,10 @@ pub enum Ty {
     Enum(u32),
     /// An error union `E!T` by index into the checker's union table.
     Union(u32),
+    /// `[]T` or `[N]T` by index into the checker's list element table.
+    /// Lists are outside the typed subset and fit anything; the element
+    /// type is kept only so a list literal's elements expect `T`.
+    List(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
 }
@@ -115,6 +119,7 @@ impl Ty {
             Ty::Struct(_) => "a struct",
             Ty::Enum(_) => "an enum",
             Ty::Union(_) => "an error union",
+            Ty::List(_) => "a list",
             Ty::Unknown => "_",
         }
     }
@@ -136,7 +141,7 @@ impl Ty {
 /// Whether a value of type `found` may be used where `expected` is required.
 fn fits(expected: Ty, found: Ty) -> bool {
     match (expected, found) {
-        (Ty::Unknown, _) | (_, Ty::Unknown) | (_, Ty::Never) => true,
+        (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) | (_, Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
         (a, b) => a == b,
     }
@@ -145,7 +150,7 @@ fn fits(expected: Ty, found: Ty) -> bool {
 /// The common type of two operands that must be identical (§4.2).
 fn join(a: Ty, b: Ty) -> Option<Ty> {
     match (a, b) {
-        (Ty::Unknown, _) | (_, Ty::Unknown) => Some(Ty::Unknown),
+        (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) => Some(Ty::Unknown),
         (Ty::Never, t) | (t, Ty::Never) => Some(t),
         (Ty::IntLit, t) | (t, Ty::IntLit) if t.is_int() => Some(t),
         (a, b) if a == b => Some(a),
@@ -463,6 +468,7 @@ struct Field {
     name: String,
     ty: Ty,
     has_default: bool,
+    span: Span,
 }
 
 struct StructDef {
@@ -566,6 +572,8 @@ struct Checker {
     union_exprs: std::collections::HashSet<Span>,
     fn_tys: Vec<FnTy>,
     fn_ty_ids: HashMap<FnTy, u32>,
+    /// Element types of `Ty::List`.
+    lists: Vec<Ty>,
     /// Nesting of lambda bodies being checked, so messages about `try`,
     /// `return` and `errdefer` can say "lambda" instead of "function".
     lambdas: usize,
@@ -601,6 +609,7 @@ pub fn check(root: &SyntaxNode) -> Vec<Diagnostic> {
         union_exprs: std::collections::HashSet::new(),
         fn_tys: Vec::new(),
         fn_ty_ids: HashMap::new(),
+        lists: Vec::new(),
         lambdas: 0,
         infer_ret: false,
     };
@@ -775,6 +784,7 @@ impl Checker {
             }
             let ty = tnode.map_or(Ty::Unknown, |t| self.lower(&t));
             fields.push(Field {
+                span: tspan(&name),
                 name: text,
                 ty,
                 has_default: first_token(&f, K::EQ).is_some(),
@@ -960,6 +970,20 @@ impl Checker {
                 };
                 let escaping = first_token(n, K::ESCAPING_KW).is_some();
                 self.fn_ty(params, ret, escaping)
+            }
+            K::SLICE_TYPE | K::ARRAY_TYPE => {
+                let el = n
+                    .children()
+                    .find(|c| is_type(c.kind()))
+                    .map_or(Ty::Unknown, |t| self.lower(&t));
+                let i = match self.lists.iter().position(|&t| t == el) {
+                    Some(i) => i,
+                    None => {
+                        self.lists.push(el);
+                        self.lists.len() - 1
+                    }
+                };
+                Ty::List(i as u32)
             }
             _ => Ty::Unknown,
         }
@@ -1615,10 +1639,45 @@ impl Checker {
         }
     }
 
+    /// E0302 for a method named like a field of its struct: `s.f(x)`
+    /// would mean either one (§4.5).
+    fn method_field_clash(&mut self, item: &SyntaxNode) {
+        let Some(id) = child(item, K::PATH_TYPE)
+            .and_then(|t| self.struct_ids.get(t.text().to_string().trim()).copied())
+        else {
+            return;
+        };
+        for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
+            for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
+                let Some(name) = first_token(&f, K::IDENT) else {
+                    continue;
+                };
+                let def = &self.structs[id as usize];
+                if let Some(field) = def.fields.iter().find(|x| x.name == name.text()) {
+                    let d = Diagnostic::error(
+                        "E0302",
+                        format!(
+                            "method `{}` has the same name as a field of `{}`",
+                            name.text(),
+                            def.name
+                        ),
+                        tspan(&name),
+                    )
+                    .with_label(field.span.clone(), "field declared here")
+                    .with_note("a field and a method of one type share a namespace, since `s.f(x)` could call either (spec §4.5)");
+                    self.diags.push(d);
+                }
+            }
+        }
+    }
+
     fn item(&mut self, item: &SyntaxNode) {
         match item.kind() {
             K::FN_DECL => self.function(item),
             K::IMPL_DECL | K::TRAIT_DECL => {
+                if item.kind() == K::IMPL_DECL {
+                    self.method_field_clash(item);
+                }
                 for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
                     for f in list.children() {
                         self.item(&f);
@@ -2177,32 +2236,14 @@ impl Checker {
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
-        let ty_node = s.children().find(|c| is_type(c.kind()));
-        let declared = ty_node.as_ref().map(|t| self.lower(t));
+        let declared = s
+            .children()
+            .find(|c| is_type(c.kind()))
+            .map(|t| self.lower(&t));
         let init = s.children().find(|c| is_expr(c.kind()));
-        // `[]T` and `[N]T` are not typed yet, but their literal's elements
-        // still expect `T`, so a lambda element takes its parameter types.
-        let elem = ty_node
-            .as_ref()
-            .filter(|t| matches!(t.kind(), K::SLICE_TYPE | K::ARRAY_TYPE))
-            .and_then(|t| t.children().find(|c| is_type(c.kind())));
-        let found = match (&init, elem) {
-            (Some(e), Some(el)) if e.kind() == K::LIST_EXPR => {
-                let want = self.lower(&el);
-                for c in e.children() {
-                    if is_expr(c.kind()) {
-                        let t = self.expr_as(&c, want);
-                        self.expect(want, t, &c);
-                    } else {
-                        self.walk(&c);
-                    }
-                }
-                Ty::Unknown
-            }
-            _ => init.as_ref().map_or(Ty::Unknown, |e| {
-                self.expr_as(e, declared.unwrap_or(Ty::Unknown))
-            }),
-        };
+        let found = init.as_ref().map_or(Ty::Unknown, |e| {
+            self.expr_as(e, declared.unwrap_or(Ty::Unknown))
+        });
         let ty = match (declared, &init) {
             (Some(d), Some(e)) => {
                 self.expect(d, found, e);
@@ -2496,6 +2537,19 @@ impl Checker {
             K::ERROR_EXPR => self.error_expr(e, want),
             K::OK_EXPR => self.ok_expr(e, want),
             K::LAMBDA => self.lambda(e, want),
+            K::LIST_EXPR if matches!(want, Ty::List(_)) => {
+                let Ty::List(i) = want else { unreachable!() };
+                let el = self.lists[i as usize];
+                for c in e.children() {
+                    if is_expr(c.kind()) {
+                        let t = self.expr_as(&c, el);
+                        self.expect(el, t, &c);
+                    } else {
+                        self.walk(&c);
+                    }
+                }
+                want
+            }
             // A generic case where a union is expected is its success value.
             _ => match self.generic_ctor(
                 e,

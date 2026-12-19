@@ -2091,12 +2091,50 @@ fn function_value_call_notes_dropped_defaults() {
 }
 
 #[test]
-fn array_literal_elements_take_the_expected_element_type() {
+fn list_literals_take_the_expected_element_type() {
     let f = |body: &str| codes(&format!("fn main() {{\n    {body}\n}}\n"));
     assert!(f("let fs: []fn(i32) i32 = [x => x]").is_empty());
     assert!(f("let fs: []fn(i32) i32 = [x => x, (y: i32) => y + 1]").is_empty());
     assert_eq!(f("let fs: []fn(i32) i32 = [x => true]"), ["E0401"]);
     assert_eq!(f("let xs: []i32 = [1, true]"), ["E0401"]);
+}
+
+#[test]
+fn list_literal_argument_takes_the_parameter_element_type() {
+    let src = "fn t(fs: []fn(i32) i32) i32 = 0\nfn main() {\n    let n = t([x => x])\n}\n";
+    assert!(codes(src).is_empty());
+}
+
+#[test]
+fn list_literal_result_takes_the_return_element_type() {
+    assert!(codes("fn t() []fn(i32) i32 = [x => x]\n").is_empty());
+}
+
+#[test]
+fn list_literal_assignment_takes_the_variable_element_type() {
+    let src = "fn main() {\n    var fs: []fn(i32) i32 = []\n    fs = [x => x]\n}\n";
+    assert!(codes(src).is_empty());
+}
+
+#[test]
+fn nested_list_literals_take_the_inner_element_type() {
+    let f = |body: &str| codes(&format!("fn main() {{\n    {body}\n}}\n"));
+    assert!(f("let fs: [][]fn(i32) i32 = [[x => x]]").is_empty());
+    assert_eq!(f("let fs: [][]i32 = [[true]]"), ["E0401"]);
+}
+
+#[test]
+fn method_named_like_a_field_is_e0302() {
+    let src = "struct S { f: fn(i32) i32 }\nimpl S {\n    fn f(self) bool = true\n}\n";
+    assert_eq!(codes(src), ["E0302"]);
+    let ok = "struct S { f: fn(i32) i32 }\nimpl S {\n    fn g(self) bool = true\n}\n";
+    assert!(codes(ok).is_empty());
+}
+
+#[test]
+fn lambda_struct_field_default_owns_its_return() {
+    let src = "struct S { f: fn() i32 = () => { return 1 } }\nfn main() {\n    let s = S {}\n}\n";
+    assert!(codes(src).is_empty());
 }
 
 #[test]
