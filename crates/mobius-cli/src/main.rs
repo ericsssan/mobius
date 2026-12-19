@@ -9,13 +9,18 @@ use mobius_diagnostics::{Diagnostic, FileDiagnostics, Severity, sanitize_for_ter
 /// should come near this).
 const MAX_FILE_BYTES: u64 = 16 << 20;
 
+mod query;
+mod report;
 mod test;
+
+use mobius_diagnostics::json_string;
+use report::Reporter;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> String {
     format!(
-        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <path> [--json]    report syntax, name and type errors of a file, or\n                           of a package directory (with mobius.toml)\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n  build [<dir>] [--release]\n                           compile a package to target/<name>\n  run [<dir>] [--release] [-- <args>]\n                           build a package and run it\n  test [--release] [--timeout <seconds>] [<filter>]\n                           build and run the tests of the package in the\n                           current directory whose name contains <filter>\n\nNot yet implemented: query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
+        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <path> [--json]    report syntax, name and type errors of a file, or\n                           of a package directory (with mobius.toml)\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n  build [<dir>] [--release]\n                           compile a package to target/<name>\n  run [<dir>] [--release] [-- <args>]\n                           build a package and run it\n  test [--release] [--timeout <seconds>] [<filter>]\n                           build and run the tests of the package in the\n                           current directory whose name contains <filter>\n  query type-at <file>:<line>:<col>\n                           print the type of the expression at a position\n\nbuild, run, test and query take --json for one JSON document on stdout\n\nNot yet implemented: fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
         mobius_syntax::COMPONENT,
         mobius_check::COMPONENT,
         mobius_ir::COMPONENT,
@@ -228,6 +233,9 @@ fn report_package(dir: &str, sources: &[mobius_check::ModuleSource], json: bool)
     errors
 }
 
+/// The `mobius run --json` fields when the program did not run.
+const RUN_NOT_RUN: &str = ",\"executable\":null,\"exitCode\":null,\"stdout\":\"\",\"stderr\":\"\"";
+
 /// `mobius build` and `mobius run` options.
 struct BuildArgs {
     dir: String,
@@ -235,7 +243,7 @@ struct BuildArgs {
     run_args: Vec<String>,
 }
 
-fn build_args(cmd: &str, args: &[String]) -> Result<BuildArgs, ExitCode> {
+fn build_args(cmd: &str, args: &[String], rep: &mut Reporter) -> Result<BuildArgs, ExitCode> {
     let mut b = BuildArgs {
         dir: ".".into(),
         release: false,
@@ -246,6 +254,7 @@ fn build_args(cmd: &str, args: &[String]) -> Result<BuildArgs, ExitCode> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--release" => b.release = true,
+            "--json" => {}
             // Nothing is sandboxed before M2 (spec §10), so there is
             // nothing to turn off yet.
             "--no-sandbox" if cmd == "run" => {}
@@ -253,13 +262,14 @@ fn build_args(cmd: &str, args: &[String]) -> Result<BuildArgs, ExitCode> {
                 b.run_args = it.by_ref().cloned().collect();
             }
             s if s.starts_with('-') => {
-                return Err(build_usage(cmd, &format!("unknown option `{s}`")));
+                return Err(build_usage(cmd, &format!("unknown option `{s}`"), rep));
             }
             s => {
                 if dir.is_some() {
                     return Err(build_usage(
                         cmd,
                         &format!("`{cmd}` takes one package directory"),
+                        rep,
                     ));
                 }
                 dir = Some(s.to_string());
@@ -272,12 +282,22 @@ fn build_args(cmd: &str, args: &[String]) -> Result<BuildArgs, ExitCode> {
     Ok(b)
 }
 
-fn build_usage(cmd: &str, msg: &str) -> ExitCode {
-    eprintln!(
-        "mobius: {}\n\nUsage: mobius {cmd} [<dir>] [--release]{}",
-        shown(msg),
-        if cmd == "run" { " [-- <args>]" } else { "" }
-    );
+fn build_usage(cmd: &str, msg: &str, rep: &mut Reporter) -> ExitCode {
+    if rep.json {
+        rep.error(report::USAGE, msg);
+        let extra = if cmd == "run" {
+            RUN_NOT_RUN
+        } else {
+            ",\"executable\":null"
+        };
+        rep.finish(cmd, false, extra);
+    } else {
+        eprintln!(
+            "mobius: {}\n\nUsage: mobius {cmd} [<dir>] [--release] [--json]{}",
+            shown(msg),
+            if cmd == "run" { " [-- <args>]" } else { "" }
+        );
+    }
     ExitCode::from(2)
 }
 
@@ -291,15 +311,37 @@ struct Checked {
 }
 
 /// Load and check a package; only one with no check errors is returned.
-fn check_for_build(dir: &str) -> Result<Checked, ExitCode> {
+fn check_for_build(dir: &str, rep: &mut Reporter) -> Result<Checked, ExitCode> {
     let sources = match mobius_check::load_package(std::path::Path::new(dir)) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("mobius: {}", shown(&e));
+            rep.error(report::IO, &e);
             return Err(ExitCode::from(2));
         }
     };
-    if report_package(dir, &sources, false) > 0 {
+    let results = mobius_check::check_package(&sources);
+    let errors: usize = results
+        .iter()
+        .map(|r| {
+            r.diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .count()
+                + r.dropped
+        })
+        .sum();
+    let fds: Vec<FileDiagnostics> = sources
+        .iter()
+        .zip(&results)
+        .map(|(s, r)| FileDiagnostics {
+            path: &s.path,
+            src: &s.src,
+            diagnostics: &r.diagnostics,
+            dropped: r.dropped,
+        })
+        .collect();
+    rep.files(dir, &fds, errors);
+    if errors > 0 {
         return Err(ExitCode::from(1));
     }
     let modules = sources
@@ -329,9 +371,11 @@ fn check_for_build(dir: &str) -> Result<Checked, ExitCode> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if !valid {
-        eprintln!(
-            "mobius: package name `{}` in mobius.toml is not an identifier; it names the executable in target/",
-            shown(&name)
+        rep.error(
+            report::IO,
+            &format!(
+                "package name `{name}` in mobius.toml is not an identifier; it names the executable in target/"
+            ),
         );
         return Err(ExitCode::from(2));
     }
@@ -342,39 +386,38 @@ fn check_for_build(dir: &str) -> Result<Checked, ExitCode> {
     })
 }
 
-/// Lower a checked package, printing lowering diagnostics on failure.
+/// Lower a checked package, reporting lowering diagnostics on failure.
 fn lower(
     dir: &str,
     c: &Checked,
     opts: mobius_ir::BuildOptions,
+    rep: &mut Reporter,
 ) -> Result<mobius_ir::Program, ExitCode> {
     match mobius_ir::lower_package(&c.modules, opts) {
         Ok(p) => Ok(p),
         Err(diags) => {
-            let stderr = std::io::stderr();
-            let color = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
-            let mut out = std::io::BufWriter::new(stderr.lock());
-            for (i, s) in c.sources.iter().enumerate() {
-                let mine: Vec<Diagnostic> = diags
-                    .iter()
-                    .filter(|(m, _)| *m == i)
-                    .map(|(_, d)| d.clone())
-                    .collect();
-                if mine.is_empty() {
-                    continue;
-                }
-                let fd = FileDiagnostics {
+            let per_module: Vec<Vec<Diagnostic>> = (0..c.sources.len())
+                .map(|i| {
+                    diags
+                        .iter()
+                        .filter(|(m, _)| *m == i)
+                        .map(|(_, d)| d.clone())
+                        .collect()
+                })
+                .collect();
+            let fds: Vec<FileDiagnostics> = c
+                .sources
+                .iter()
+                .zip(&per_module)
+                .filter(|(_, d)| !d.is_empty())
+                .map(|(s, d)| FileDiagnostics {
                     path: &s.path,
                     src: &s.src,
-                    diagnostics: &mine,
+                    diagnostics: d,
                     dropped: 0,
-                };
-                let _ = mobius_diagnostics::render_human(&fd, color, &mut out);
-            }
-            let n = diags.len();
-            let s = if n == 1 { "" } else { "s" };
-            let _ = writeln!(out, "mobius: {}: {n} error{s}", shown(dir));
-            let _ = out.flush();
+                })
+                .collect();
+            rep.files(dir, &fds, diags.len());
             Err(ExitCode::from(1))
         }
     }
@@ -386,24 +429,24 @@ fn emit(
     prog: &mobius_ir::Program,
     target: &std::path::Path,
     name: &str,
+    rep: &mut Reporter,
 ) -> Result<std::path::PathBuf, ExitCode> {
     let obj = target.join(format!("{name}.o"));
     let exe = target.join(name);
     // A planted symlink would make the build write somewhere else.
     for p in [target, exe.as_path(), obj.as_path()] {
         if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-            eprintln!(
-                "mobius: refusing to build: {} is a symbolic link",
-                shown(&p.display().to_string())
+            rep.error(
+                report::IO,
+                &format!("refusing to build: {} is a symbolic link", p.display()),
             );
             return Err(ExitCode::from(1));
         }
     }
     if let Err(e) = std::fs::create_dir_all(target) {
-        eprintln!(
-            "mobius: cannot create {}: {}",
-            shown(&target.display().to_string()),
-            shown(&e.to_string())
+        rep.error(
+            report::IO,
+            &format!("cannot create {}: {e}", target.display()),
         );
         return Err(ExitCode::from(1));
     }
@@ -425,12 +468,21 @@ fn emit(
         let _ = std::fs::remove_file(&tmp_exe);
         // An older executable must not look like the result of this build.
         let removed = std::fs::remove_file(&exe).is_ok();
-        eprintln!("mobius: build failed: {}", shown(&e));
-        if removed {
-            eprintln!(
-                "mobius: removed the previous {}",
-                shown(&exe.display().to_string())
-            );
+        if rep.json {
+            let also = if removed {
+                format!("; removed the previous {}", exe.display())
+            } else {
+                String::new()
+            };
+            rep.error(report::IO, &format!("build failed: {e}{also}"));
+        } else {
+            rep.error(report::IO, &format!("build failed: {e}"));
+            if removed {
+                rep.error(
+                    report::IO,
+                    &format!("removed the previous {}", exe.display()),
+                );
+            }
         }
         return Err(ExitCode::from(1));
     }
@@ -438,52 +490,104 @@ fn emit(
 }
 
 /// Check, lower, compile and link a package; returns the executable.
-fn build_package(b: &BuildArgs) -> Result<std::path::PathBuf, ExitCode> {
-    let c = check_for_build(&b.dir)?;
+fn build_package(b: &BuildArgs, rep: &mut Reporter) -> Result<std::path::PathBuf, ExitCode> {
+    let c = check_for_build(&b.dir, rep)?;
     let opts = mobius_ir::BuildOptions {
         release: b.release,
         test: None,
     };
-    let prog = lower(&b.dir, &c, opts)?;
-    emit(&prog, &std::path::Path::new(&b.dir).join("target"), &c.name)
+    let prog = lower(&b.dir, &c, opts, rep)?;
+    emit(
+        &prog,
+        &std::path::Path::new(&b.dir).join("target"),
+        &c.name,
+        rep,
+    )
 }
 
 fn build(args: &[String]) -> ExitCode {
-    let b = match build_args("build", args) {
+    let mut rep = Reporter::new(report::wants_json(args));
+    let b = match build_args("build", args, &mut rep) {
         Ok(b) => b,
         Err(code) => return code,
     };
-    match build_package(&b) {
+    match build_package(&b, &mut rep) {
         Ok(exe) => {
-            eprintln!("mobius: built {}", shown(&exe.display().to_string()));
+            let exe = exe.display().to_string();
+            if rep.json {
+                rep.finish(
+                    "build",
+                    true,
+                    &format!(",\"executable\":{}", json_string(&exe)),
+                );
+            } else {
+                eprintln!("mobius: built {}", shown(&exe));
+            }
             ExitCode::SUCCESS
         }
-        Err(code) => code,
+        Err(code) => {
+            rep.finish("build", false, ",\"executable\":null");
+            code
+        }
     }
 }
 
 fn run(args: &[String]) -> ExitCode {
-    let b = match build_args("run", args) {
+    let mut rep = Reporter::new(report::wants_json(args));
+    let b = match build_args("run", args, &mut rep) {
         Ok(b) => b,
         Err(code) => return code,
     };
-    let exe = match build_package(&b) {
+    let exe = match build_package(&b, &mut rep) {
         Ok(exe) => exe,
-        Err(code) => return code,
-    };
-    match std::process::Command::new(&exe).args(&b.run_args).status() {
-        // A program killed by a signal has no exit code; report it like a
-        // panic (spec §19).
-        Ok(st) => ExitCode::from(st.code().map_or(101, |c| c as u8)),
-        Err(e) => {
-            eprintln!(
-                "mobius: cannot run {}: {}",
-                shown(&exe.display().to_string()),
-                shown(&e.to_string())
-            );
-            ExitCode::from(1)
+        Err(code) => {
+            rep.finish("run", false, RUN_NOT_RUN);
+            return code;
         }
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&b.run_args);
+    if !rep.json {
+        return match cmd.status() {
+            // A program killed by a signal has no exit code; report it like
+            // a panic (spec §19).
+            Ok(st) => ExitCode::from(st.code().map_or(101, |c| c as u8)),
+            Err(e) => {
+                rep.error(report::IO, &format!("cannot run {}: {e}", exe.display()));
+                ExitCode::from(1)
+            }
+        };
     }
+    // With `--json` the program's output goes into the document, so stdout
+    // stays one JSON value.
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            rep.error(report::IO, &format!("cannot run {}: {e}", exe.display()));
+            rep.finish("run", false, RUN_NOT_RUN);
+            return ExitCode::from(1);
+        }
+    };
+    let out = test::capped(child.stdout.take().expect("piped stdout"));
+    let err = test::capped(child.stderr.take().expect("piped stderr"));
+    let code = child.wait().ok().map_or(101, |st| st.code().unwrap_or(101));
+    let stdout = out.join().unwrap_or_default();
+    let stderr = err.join().unwrap_or_default();
+    rep.finish(
+        "run",
+        code == 0,
+        &format!(
+            ",\"executable\":{},\"exitCode\":{code},\"stdout\":{},\"stderr\":{}",
+            json_string(&exe.display().to_string()),
+            json_string(&stdout),
+            json_string(&stderr)
+        ),
+    );
+    ExitCode::from(code as u8)
 }
 
 /// A file that is not UTF-8 gets an E0012 diagnostic at the first bad byte,
@@ -546,6 +650,7 @@ fn main() -> ExitCode {
         Some("build") => build(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("test") => test::test(&args[1..]),
+        Some("query") => query::query(&args[1..]),
         Some(cmd) => {
             eprintln!("mobius: command `{}` is not implemented yet", shown(cmd));
             ExitCode::from(2)

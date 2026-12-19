@@ -10,7 +10,7 @@ mod modules;
 mod moves;
 mod typeck;
 
-use mobius_diagnostics::{Counts, Diagnostic};
+use mobius_diagnostics::{Counts, Diagnostic, Span};
 use mobius_syntax::{SyntaxKind, SyntaxNode};
 
 /// Name of this compiler component.
@@ -41,7 +41,7 @@ pub fn check_source(src: &str) -> CheckResult {
         let (pkg, mut imports) = modules::resolve(std::slice::from_ref(&source), &[root]);
         // A lone file has no module name of its own to validate.
         imports[0].retain(|d| d.code != "E1506");
-        diagnostics = check_module(&pkg, 0, std::mem::take(&mut imports[0]));
+        diagnostics = check_module(&pkg, 0, std::mem::take(&mut imports[0]), false).0;
     }
     CheckResult {
         diagnostics,
@@ -69,7 +69,7 @@ pub fn check_package(sources: &[ModuleSource]) -> Vec<CheckResult> {
             let counts = count(&roots[i]);
             let mut diagnostics = parse.diagnostics;
             if diagnostics.is_empty() && parse.dropped == 0 {
-                diagnostics = check_module(&pkg, i, imports);
+                diagnostics = check_module(&pkg, i, imports, false).0;
             }
             CheckResult {
                 diagnostics,
@@ -126,8 +126,14 @@ fn duplicate_tests(sources: &[ModuleSource], roots: &[SyntaxNode]) -> Vec<(usize
     out
 }
 
-fn check_module(pkg: &modules::Pkg, i: usize, mut d: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    let (t, facts) = typeck::check_module(pkg, i);
+fn check_module(
+    pkg: &modules::Pkg,
+    i: usize,
+    mut d: Vec<Diagnostic>,
+    record_types: bool,
+) -> (Vec<Diagnostic>, Vec<(Span, String)>) {
+    let (t, mut facts) = typeck::check_module(pkg, i, record_types);
+    let types = std::mem::take(&mut facts.types);
     // A move error on exactly a member access reported as E1505 adds
     // nothing: the access itself is the error.
     d.extend(t);
@@ -137,7 +143,58 @@ fn check_module(pkg: &modules::Pkg, i: usize, mut d: Vec<Diagnostic>) -> Vec<Dia
             .filter(|m| !facts.hidden_exprs.contains(&m.span)),
     );
     d.sort_by_key(|d| (d.span.start, d.span.end));
-    d
+    (d, types)
+}
+
+/// What `mobius query type-at` found (spec §19).
+pub struct TypeAt {
+    /// The diagnostics of the queried module.
+    pub check: CheckResult,
+    /// The innermost typed expression or binding containing the offset,
+    /// and its type; `None` when there is none or the module does not parse.
+    pub found: Option<(Span, String)>,
+    /// False when the module has syntax errors and was not type checked.
+    pub typed: bool,
+}
+
+/// The type at byte `offset` of module `module` of a package. A lone file
+/// is a one-module package with an empty path and name.
+pub fn type_at(sources: &[ModuleSource], module: usize, offset: usize) -> TypeAt {
+    let parses: Vec<_> = sources
+        .iter()
+        .map(|s| mobius_syntax::parse(&s.src))
+        .collect();
+    let roots: Vec<SyntaxNode> = parses.iter().map(|p| p.syntax()).collect();
+    let (pkg, mut imports) = modules::resolve(sources, &roots);
+    let mut imports = std::mem::take(&mut imports[module]);
+    if sources[module].path.is_empty() {
+        imports.retain(|d| d.code != "E1506");
+    }
+    let parse = &parses[module];
+    let counts = count(&roots[module]);
+    let mut found = None;
+    let mut diagnostics = parse.diagnostics.clone();
+    let typed = diagnostics.is_empty() && parse.dropped == 0;
+    if typed {
+        let (d, types) = check_module(&pkg, module, imports, true);
+        diagnostics = d;
+        // The last record of a span wins: it has the type from context
+        // (an integer literal passed as `i32` is `i32`).
+        found = types
+            .into_iter()
+            .rev()
+            .filter(|(s, _)| s.start <= offset && offset < s.end)
+            .min_by_key(|(s, _)| s.end - s.start);
+    }
+    TypeAt {
+        check: CheckResult {
+            diagnostics,
+            counts,
+            dropped: parse.dropped,
+        },
+        found,
+        typed,
+    }
 }
 
 /// Read a package from its directory: the name from `mobius.toml`'s

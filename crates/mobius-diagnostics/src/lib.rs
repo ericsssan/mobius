@@ -304,7 +304,56 @@ fn json_span(out: &mut String, idx: &LineIndex, span: &Span) {
 
 /// The `mobius check --json` object (spec §20.2), on one line.
 pub fn to_json(files: &[FileDiagnostics], counts: Counts) -> String {
-    let mut out = String::from("{\"version\":1,\"diagnostics\":[");
+    let d = diagnostics_json(files);
+    format!(
+        "{{\"version\":1,\"diagnostics\":[{}],\"truncated\":{},\"summary\":{{\"errors\":{},\"warnings\":{}}},\"counts\":{{\"panicSites\":{},\"catchSites\":{},\"nativeCalls\":{}}}}}",
+        d.items,
+        d.truncated,
+        d.errors,
+        d.warnings,
+        counts.panic_sites,
+        counts.catch_sites,
+        counts.native_calls
+    )
+}
+
+/// The diagnostic objects of spec §20.2 for some files, ready to go
+/// between `[` and `]`, with the totals for `summary` and `truncated`.
+pub struct JsonDiagnostics {
+    pub items: String,
+    pub errors: usize,
+    pub warnings: usize,
+    pub truncated: usize,
+}
+
+/// A JSON string literal for `s`, escaped as spec §20.2 asks.
+pub fn json_string(s: &str) -> String {
+    let mut out = String::new();
+    json_str(&mut out, s);
+    out
+}
+
+/// An error that belongs to no source file (a usage error, a package that
+/// cannot be read, a linker failure): `file` and `span` are `null`.
+pub fn tool_diagnostic_json(code: &str, message: &str) -> String {
+    format!(
+        "{{\"code\":{},\"severity\":\"error\",\"message\":{},\"file\":null,\"span\":null,\"labels\":[],\"notes\":[],\"fixes\":[],\"explain\":{}}}",
+        json_string(code),
+        json_string(message),
+        json_string(&format!("mobius check --explain {code}"))
+    )
+}
+
+/// The span object of spec §20.2 for `span` in `src`.
+pub fn span_json(src: &str, span: &Span) -> String {
+    let mut out = String::new();
+    json_span(&mut out, &LineIndex::new(src), span);
+    out
+}
+
+/// See [`JsonDiagnostics`].
+pub fn diagnostics_json(files: &[FileDiagnostics]) -> JsonDiagnostics {
+    let mut out = String::new();
     let (mut errors, mut warnings) = (0, 0);
     let mut truncated = 0usize;
     let mut first = true;
@@ -383,12 +432,12 @@ pub fn to_json(files: &[FileDiagnostics], counts: Counts) -> String {
             out.push('}');
         }
     }
-    let _ = write!(
-        out,
-        "],\"truncated\":{truncated},\"summary\":{{\"errors\":{errors},\"warnings\":{warnings}}},\"counts\":{{\"panicSites\":{},\"catchSites\":{},\"nativeCalls\":{}}}}}",
-        counts.panic_sites, counts.catch_sites, counts.native_calls
-    );
-    out
+    JsonDiagnostics {
+        items: out,
+        errors,
+        warnings,
+        truncated,
+    }
 }
 
 /// The source line holding the first edit, after applying `fix`. Only the
