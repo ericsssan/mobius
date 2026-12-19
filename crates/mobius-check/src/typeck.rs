@@ -712,6 +712,9 @@ struct Local {
     /// Holds a value known not to be of a type parameter (a method result
     /// or element of a concrete list), for the generic-body check.
     not_t: bool,
+    /// Its written type mentions a type parameter (`Option<T>`): it is not
+    /// a `T`, but its elements and method results may be.
+    mentions_t: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -2565,7 +2568,8 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                let tparam = written
+                let tparam = written.as_ref().is_some_and(|w| self.is_type_param(w));
+                let mentions_t = written
                     .as_ref()
                     .is_some_and(|w| self.mentions_type_param(w));
                 let hint = match &written {
@@ -2582,6 +2586,7 @@ impl Checker<'_> {
                             untyped_err: false,
                             tparam,
                             not_t: false,
+                            mentions_t,
                             hint,
                         },
                     );
@@ -2769,6 +2774,7 @@ impl Checker<'_> {
                         untyped_err,
                         tparam: false,
                         not_t: false,
+                        mentions_t: false,
                         hint: Hint::None,
                     },
                 );
@@ -2927,6 +2933,7 @@ impl Checker<'_> {
                             untyped_err: false,
                             tparam: false,
                             not_t: false,
+                            mentions_t: false,
                             hint,
                         },
                     );
@@ -3112,9 +3119,16 @@ impl Checker<'_> {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
         });
         let written = s.children().find(|c| is_type(c.kind()));
-        let mut tparam_let = written
+        let mut tparam_let = written.as_ref().is_some_and(|w| self.is_type_param(w));
+        let mentions_t_let = written
             .as_ref()
-            .is_some_and(|w| self.mentions_type_param(w));
+            .is_some_and(|w| self.mentions_type_param(w))
+            || init
+                .as_ref()
+                .filter(|e| e.kind() == K::PATH_EXPR)
+                .and_then(single_ident)
+                .and_then(|t| self.lookup(t.text()))
+                .is_some_and(|l| l.mentions_t);
         let not_t_let = written.is_none() && init.as_ref().is_some_and(|e| self.not_t(e));
         if written.is_none()
             && init
@@ -3188,6 +3202,7 @@ impl Checker<'_> {
                         untyped_err: false,
                         tparam: tparam_let,
                         not_t: not_t_let,
+                        mentions_t: mentions_t_let,
                         hint,
                     },
                 );
@@ -3422,7 +3437,11 @@ impl Checker<'_> {
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
         self.expr_tys.insert(span(e), t);
-        if matches!(e.kind(), K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR) && self.not_t(e) {
+        if matches!(
+            e.kind(),
+            K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR | K::PATH_EXPR
+        ) && self.not_t(e)
+        {
             self.nt_exprs.insert(span(e));
         }
         self.note_union(e, t);
@@ -3433,7 +3452,11 @@ impl Checker<'_> {
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
         self.expr_tys.insert(span(e), t);
-        if matches!(e.kind(), K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR) && self.not_t(e) {
+        if matches!(
+            e.kind(),
+            K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR | K::PATH_EXPR
+        ) && self.not_t(e)
+        {
             self.nt_exprs.insert(span(e));
         }
         self.note_union(e, t);
@@ -3692,6 +3715,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             untyped_err: false,
                             tparam: false,
                             not_t: false,
+                            mentions_t: false,
                             hint: Hint::None,
                         },
                     );
@@ -3709,6 +3733,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 untyped_err: false,
                                 tparam: false,
                                 not_t: false,
+                                mentions_t: false,
                                 hint: Hint::None,
                             },
                         );
@@ -4746,6 +4771,13 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
         if self.nt_exprs.contains(&span(e)) {
             return true;
         }
+        // A binding of `Option<T>`, `List<T>` or another type that mentions
+        // `T` without being `T`.
+        if e.kind() == K::PATH_EXPR {
+            return single_ident(e)
+                .and_then(|t| self.lookup(t.text()))
+                .is_some_and(|l| l.mentions_t && !l.tparam);
+        }
         let recv = match e.kind() {
             K::PAREN_EXPR => {
                 return e
@@ -4773,7 +4805,7 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
         // A local whose type mentions no type parameter and is not itself
         // a `T`: its methods and elements are concrete.
         self.lookup(name.text())
-            .is_some_and(|l| !l.tparam && !self.t_exprs.contains(&span(&r)))
+            .is_some_and(|l| !l.tparam && !l.mentions_t && !self.t_exprs.contains(&span(&r)))
     }
 
     /// Whether written type `t` is a bare type parameter in scope there.
@@ -5257,6 +5289,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     untyped_err: false,
                     tparam: false,
                     not_t: false,
+                    mentions_t: false,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -5814,6 +5847,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 untyped_err: false,
                 tparam: false,
                 not_t: false,
+                mentions_t: false,
                 hint: Hint::None,
             },
         );

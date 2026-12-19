@@ -783,3 +783,19 @@ fn ordinary_generic_code_is_clean() {
         ["E0702"]
     );
 }
+
+#[test]
+fn container_of_type_parameter_is_not_one() {
+    for src in [
+        "fn f<T>(o: Option<T>) T = o\n",
+        "fn f<T>(xs: List<T>) T = xs\n",
+        "fn f<T>(g: fn(T) T) T = g\n",
+        "fn f<T>(o: Option<T>) T {\n    let p = o\n    p\n}\n",
+    ] {
+        assert!(codes(src).contains(&"E0401"), "{src}: {:?}", codes(src));
+    }
+    assert_eq!(
+        codes("fn f<T>(xs: List<T>) Option<T> {\n    let ys = xs\n    ys.first()\n}\n"),
+        NONE
+    );
+}
