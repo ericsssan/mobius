@@ -107,6 +107,10 @@ pub enum Ty {
     Cap(Cap),
     /// The std `Caps` struct `main` and tests receive (§10, §17).
     Caps,
+    /// A type parameter of a generic function, by index into the
+    /// checker's table of (declaring function, name) (§13). It fits only
+    /// itself; a call site substitutes it from the argument types.
+    Param(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
 }
@@ -264,6 +268,7 @@ impl Ty {
             Ty::List(_) => "a list",
             Ty::Cap(c) => c.name(),
             Ty::Caps => "Caps",
+            Ty::Param(_) => "a type parameter",
             Ty::Unknown => "_",
         }
     }
@@ -285,6 +290,10 @@ impl Ty {
 /// Whether a value of type `found` may be used where `expected` is required.
 fn fits(expected: Ty, found: Ty) -> bool {
     match (expected, found) {
+        // A type parameter fits only itself (unknown values are checked by
+        // `expect`), and only an unknown expectation takes one.
+        (Ty::Param(a), f) => f == Ty::Param(a) || matches!(f, Ty::Never | Ty::Unknown),
+        (e, Ty::Param(_)) => e == Ty::Unknown,
         (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) | (_, Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
         (a, b) => a == b,
@@ -294,6 +303,12 @@ fn fits(expected: Ty, found: Ty) -> bool {
 /// The common type of two operands that must be identical (§4.2).
 fn join(a: Ty, b: Ty) -> Option<Ty> {
     match (a, b) {
+        (Ty::Param(x), Ty::Param(y)) => (x == y).then_some(a),
+        (Ty::Param(_), Ty::Never) | (Ty::Never, Ty::Param(_)) => {
+            Some(if a == Ty::Never { b } else { a })
+        }
+        (Ty::Param(_), Ty::Unknown) | (Ty::Unknown, Ty::Param(_)) => Some(Ty::Unknown),
+        (Ty::Param(_), _) | (_, Ty::Param(_)) => None,
         (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) => Some(Ty::Unknown),
         (Ty::Never, t) | (t, Ty::Never) => Some(t),
         (Ty::IntLit, t) | (t, Ty::IntLit) if t.is_int() => Some(t),
@@ -340,14 +355,6 @@ const STD_TYPES: &[&str] = &[
     "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net", "Caps",
     "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set", "Iter",
 ];
-
-/// The name of a written type that is a single bare identifier (`T`).
-fn type_param_name(t: &SyntaxNode) -> Option<String> {
-    if t.kind() != K::PATH_TYPE || child(t, K::GENERIC_ARGS).is_some() {
-        return None;
-    }
-    single_ident(&child(t, K::PATH)?).map(|x| x.text().to_string())
-}
 
 /// The type parameter names a declaration introduces itself.
 fn own_generics(f: &SyntaxNode) -> Vec<String> {
@@ -707,14 +714,6 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
-    /// Bound with a bare type parameter type in a generic body (§13).
-    tparam: bool,
-    /// Holds a value known not to be of a type parameter (a method result
-    /// or element of a concrete list), for the generic-body check.
-    not_t: bool,
-    /// Its written type mentions a type parameter (`Option<T>`): it is not
-    /// a `T`, but its elements and method results may be.
-    mentions_t: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -863,18 +862,10 @@ struct Checker<'a> {
     cap_rets: HashMap<Span, Ty>,
     /// Checking a default argument (outside any lambda in it).
     in_default: bool,
-    /// Generic functions whose result is a bare type parameter: the
-    /// indices of the parameters written as that same parameter (§13).
-    generic_rets: HashMap<String, Vec<usize>>,
-    /// The type of every checked expression, by span.
-    expr_tys: HashMap<Span, Ty>,
-    /// In a generic body: names bound with a bare type parameter type, and
-    /// expressions known to have one.
-    t_exprs: std::collections::HashSet<Span>,
-    /// Paths to bindings with `not_t`.
-    nt_exprs: std::collections::HashSet<Span>,
-    /// The current function returns a bare type parameter.
-    gen_ret: bool,
+    /// Type parameters: their declaring function and name (§13).
+    tparams: Vec<(SyntaxNode, String)>,
+    /// The function whose body is being checked.
+    cur_fn: Option<SyntaxNode>,
     prelude_root: SyntaxNode,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
@@ -961,11 +952,8 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         reported: std::collections::HashSet::new(),
         cap_rets: HashMap::new(),
         in_default: false,
-        generic_rets: HashMap::new(),
-        expr_tys: HashMap::new(),
-        t_exprs: std::collections::HashSet::new(),
-        nt_exprs: std::collections::HashSet::new(),
-        gen_ret: false,
+        tparams: Vec::new(),
+        cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
@@ -1081,6 +1069,131 @@ impl Checker<'_> {
             }
         };
         AUTHORITY_TYPES.iter().copied().find(|&x| x == name)
+    }
+
+    /// The list type with elements `el`.
+    fn list_of(&mut self, el: Ty) -> Ty {
+        let i = match self.lists.iter().position(|&t| t == el) {
+            Some(i) => i,
+            None => {
+                self.lists.push(el);
+                self.lists.len() - 1
+            }
+        };
+        Ty::List(i as u32)
+    }
+
+    /// `T` written inside a generic function that declares it (§13).
+    fn type_param(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        if child(n, K::GENERIC_ARGS).is_some() || text.contains('.') {
+            return None;
+        }
+        let owner = n
+            .ancestors()
+            .find(|a| a.kind() == K::FN_DECL && own_generics(a).iter().any(|g| g == text))?;
+        let i = match self
+            .tparams
+            .iter()
+            .position(|(o, name)| *o == owner && name == text)
+        {
+            Some(i) => i,
+            None => {
+                self.tparams.push((owner, text.to_string()));
+                self.tparams.len() - 1
+            }
+        };
+        Some(Ty::Param(i as u32))
+    }
+
+    /// The std `List<X>` (no package type named `List`): a list of `X`.
+    fn std_list(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        if text != "List" || (self.cur.is_none() && self.items.contains_key("List")) {
+            return None;
+        }
+        let ga = child(n, K::GENERIC_ARGS)?;
+        let args: Vec<SyntaxNode> = ga.children().filter(|c| is_type(c.kind())).collect();
+        let [a] = args.as_slice() else {
+            return None;
+        };
+        let el = self.lower(a);
+        Some(self.list_of(el))
+    }
+
+    /// Whether `t` mentions a type parameter in `ps`.
+    fn mentions_params(&self, t: Ty, ps: &[u32]) -> bool {
+        match t {
+            Ty::Param(p) => ps.contains(&p),
+            Ty::Enum(i) => self.enums[i as usize]
+                .generic
+                .as_ref()
+                .is_some_and(|(_, args)| args.iter().any(|&a| self.mentions_params(a, ps))),
+            Ty::Union(u) => self.mentions_params(self.unions[u as usize].ok, ps),
+            Ty::List(l) => self.mentions_params(self.lists[l as usize], ps),
+            Ty::Func(f) => {
+                let d = &self.fn_tys[f as usize];
+                d.params.iter().any(|&p| self.mentions_params(p, ps))
+                    || self.mentions_params(d.ret, ps)
+            }
+            _ => false,
+        }
+    }
+
+    /// The type parameters in `ts` that the function being checked does
+    /// not declare: a callee's, substituted at the call (§13).
+    fn foreign_params(&self, ts: &[Ty]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for i in 0..self.tparams.len() as u32 {
+            if Some(&self.tparams[i as usize].0) != self.cur_fn.as_ref()
+                && ts.iter().any(|&t| self.mentions_params(t, &[i]))
+            {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// `t` with each type parameter in `ps` replaced by its type in `map`,
+    /// or the unknown type when it has none.
+    fn subst(&mut self, t: Ty, ps: &[u32], map: &HashMap<u32, Ty>) -> Ty {
+        if !self.mentions_params(t, ps) {
+            return t;
+        }
+        match t {
+            Ty::Param(p) => map.get(&p).copied().unwrap_or(Ty::Unknown),
+            Ty::Enum(i) => {
+                let Some((g, args)) = self.enums[i as usize].generic.clone() else {
+                    return t;
+                };
+                let args: Vec<Ty> = args.into_iter().map(|a| self.subst(a, ps, map)).collect();
+                if args.contains(&Ty::Unknown) {
+                    return Ty::Unknown;
+                }
+                self.instantiate(g, args).map_or(Ty::Unknown, Ty::Enum)
+            }
+            Ty::Union(u) => {
+                let (set, ok) = (
+                    self.unions[u as usize].set.clone(),
+                    self.unions[u as usize].ok,
+                );
+                let ok = self.subst(ok, ps, map);
+                Ty::Union(self.union(set, ok))
+            }
+            Ty::List(l) => {
+                let el = self.lists[l as usize];
+                let el = self.subst(el, ps, map);
+                self.list_of(el)
+            }
+            Ty::Func(f) => {
+                let (params, ret, esc) = {
+                    let d = &self.fn_tys[f as usize];
+                    (d.params.clone(), d.ret, d.escaping)
+                };
+                let params = params.into_iter().map(|p| self.subst(p, ps, map)).collect();
+                let ret = self.subst(ret, ps, map);
+                self.fn_ty(params, ret, esc)
+            }
+            _ => t,
+        }
     }
 
     /// The capability type a resolved type name denotes (see
@@ -1612,6 +1725,12 @@ impl Checker<'_> {
                 if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
                     return t;
                 }
+                if let Some(t) = self.type_param(n, text) {
+                    return t;
+                }
+                if let Some(t) = self.std_list(n, text) {
+                    return t;
+                }
                 if self.cur.is_none() {
                     if let Some(p) = child(n, K::PATH) {
                         if !self.check_qualified(&p) {
@@ -1710,14 +1829,7 @@ impl Checker<'_> {
                     .children()
                     .find(|c| is_type(c.kind()))
                     .map_or(Ty::Unknown, |t| self.lower(&t));
-                let i = match self.lists.iter().position(|&t| t == el) {
-                    Some(i) => i,
-                    None => {
-                        self.lists.push(el);
-                        self.lists.len() - 1
-                    }
-                };
-                Ty::List(i as u32)
+                self.list_of(el)
             }
             _ => Ty::Unknown,
         }
@@ -2027,6 +2139,12 @@ impl Checker<'_> {
     /// (wrapped as success), a value of one of its error sets (an error
     /// return) or a union whose sets are a subset of its own.
     fn fits(&self, expected: Ty, found: Ty) -> bool {
+        // Two lists fit when their elements do, so a list of `Env` is not
+        // a list of `Fs`.
+        if let (Ty::List(a), Ty::List(b)) = (expected, found) {
+            let (a, b) = (self.lists[a as usize], self.lists[b as usize]);
+            return a == b || self.fits(a, b);
+        }
         if fits(expected, found) {
             return true;
         }
@@ -2142,6 +2260,7 @@ impl Checker<'_> {
     /// A type's name for messages.
     fn tn(&self, t: Ty) -> String {
         match t {
+            Ty::Param(p) => self.tparams[p as usize].1.clone(),
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
             Ty::Enum(i) => self.enums[i as usize].display.clone(),
             Ty::Union(u) => {
@@ -2191,7 +2310,17 @@ impl Checker<'_> {
         let Some(sig) = self.fns.get(name) else {
             return Ty::Unknown;
         };
-        let (params, ret) = (sig.params.clone(), sig.ret);
+        let (mut params, mut ret) = (sig.params.clone(), sig.ret);
+        let mut all = params.clone();
+        all.push(ret);
+        let foreign = self.foreign_params(&all);
+        if !foreign.is_empty() {
+            let none = HashMap::new();
+            for p in params.iter_mut() {
+                *p = self.subst(*p, &foreign, &none);
+            }
+            ret = self.subst(ret, &foreign, &none);
+        }
         self.fn_ty(params, ret, false)
     }
 
@@ -2327,28 +2456,6 @@ impl Checker<'_> {
     }
 
     fn signature(&mut self, f: &SyntaxNode) -> FnSig {
-        let name = first_token(f, K::IDENT);
-        let free = self.cur.is_none() && f.parent().is_some_and(|p| p.kind() == K::SOURCE_FILE);
-        if let (true, Some(n)) = (free, &name) {
-            // A later non-generic declaration must not keep a stale entry.
-            self.generic_rets.remove(n.text());
-        }
-        if let (true, Some(name), Some(r)) = (free, name, self.ret_type_param(f)) {
-            let idx: Vec<usize> = child(f, K::PARAM_LIST)
-                .map(|l| {
-                    l.children()
-                        .enumerate()
-                        .filter(|(_, p)| {
-                            p.children()
-                                .find(|c| is_type(c.kind()))
-                                .is_some_and(|t| type_param_name(&t).as_deref() == Some(r.as_str()))
-                        })
-                        .map(|(i, _)| i)
-                        .collect()
-                })
-                .unwrap_or_default();
-            self.generic_rets.insert(name.text().to_string(), idx);
-        }
         let mut params = Vec::new();
         let mut names = Vec::new();
         let mut defaults = Vec::new();
@@ -2543,6 +2650,7 @@ impl Checker<'_> {
     }
 
     fn function(&mut self, f: &SyntaxNode) {
+        self.cur_fn = Some(f.clone());
         let sig = self.signature(f);
         self.main_signature(f, &sig.params);
         // A default is evaluated at each call, before the callee runs (§2.4),
@@ -2562,16 +2670,11 @@ impl Checker<'_> {
             }
         }
         self.ret = sig.ret;
-        self.gen_ret = self.ret_type_param(f).is_some();
         let mut scope = HashMap::new();
         if let Some(list) = child(f, K::PARAM_LIST) {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                let tparam = written.as_ref().is_some_and(|w| self.is_type_param(w));
-                let mentions_t = written
-                    .as_ref()
-                    .is_some_and(|w| self.mentions_type_param(w));
                 let hint = match &written {
                     Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
                     _ => Hint::None,
@@ -2584,9 +2687,6 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
-                            tparam,
-                            not_t: false,
-                            mentions_t,
                             hint,
                         },
                     );
@@ -2597,12 +2697,7 @@ impl Checker<'_> {
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
-                Some(tail) => {
-                    if self.gen_ret {
-                        self.expect_type_param(ty, &tail);
-                    }
-                    self.expect(sig.ret, ty, &tail)
-                }
+                Some(tail) => self.expect(sig.ret, ty, &tail),
                 None if ty != Ty::Never && !self.fits(sig.ret, Ty::Void) => {
                     let at = body
                         .last_token()
@@ -2627,13 +2722,9 @@ impl Checker<'_> {
         } else if let Some(body) = child(f, K::FN_BODY) {
             if let Some(e) = body.children().find(|c| is_expr(c.kind())) {
                 let ty = self.expr_as(&e, sig.ret);
-                if self.gen_ret {
-                    self.expect_type_param(ty, &e);
-                }
                 self.expect(sig.ret, ty, &e);
             }
         }
-        self.gen_ret = false;
         self.scopes.pop();
     }
 
@@ -2772,9 +2863,6 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
-                        tparam: false,
-                        not_t: false,
-                        mentions_t: false,
                         hint: Hint::None,
                     },
                 );
@@ -2836,10 +2924,8 @@ impl Checker<'_> {
         // A lambda used as a default is its own function (§3): its body
         // may use the capabilities its caller passes it.
         let outer = std::mem::replace(&mut self.in_default, false);
-        let outer_gen = std::mem::replace(&mut self.gen_ret, false);
         let t = self.lambda_inner(e, want);
         self.in_default = outer;
-        self.gen_ret = outer_gen;
         t
     }
 
@@ -2931,9 +3017,6 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
-                            tparam: false,
-                            not_t: false,
-                            mentions_t: false,
                             hint,
                         },
                     );
@@ -3118,30 +3201,6 @@ impl Checker<'_> {
         let found = init.as_ref().map_or(Ty::Unknown, |e| {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
         });
-        let written = s.children().find(|c| is_type(c.kind()));
-        let mut tparam_let = written.as_ref().is_some_and(|w| self.is_type_param(w));
-        let mentions_t_let = written
-            .as_ref()
-            .is_some_and(|w| self.mentions_type_param(w))
-            || init
-                .as_ref()
-                .filter(|e| e.kind() == K::PATH_EXPR)
-                .and_then(single_ident)
-                .and_then(|t| self.lookup(t.text()))
-                .is_some_and(|l| l.mentions_t);
-        let not_t_let = written.is_none() && init.as_ref().is_some_and(|e| self.not_t(e));
-        if written.is_none()
-            && init
-                .as_ref()
-                .is_some_and(|e| self.t_exprs.contains(&span(e)))
-        {
-            tparam_let = true;
-        }
-        if written.as_ref().is_some_and(|w| self.is_type_param(w)) {
-            if let Some(e) = &init {
-                self.expect_type_param(found, e);
-            }
-        }
         let ty = match (declared, &init) {
             (Some(d), Some(e)) => {
                 self.expect(d, found, e);
@@ -3200,9 +3259,6 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
-                        tparam: tparam_let,
-                        not_t: not_t_let,
-                        mentions_t: mentions_t_let,
                         hint,
                     },
                 );
@@ -3436,14 +3492,6 @@ impl Checker<'_> {
     /// enum case such as `None`.
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
-        self.expr_tys.insert(span(e), t);
-        if matches!(
-            e.kind(),
-            K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR | K::PATH_EXPR
-        ) && self.not_t(e)
-        {
-            self.nt_exprs.insert(span(e));
-        }
         self.note_union(e, t);
         self.default_cap(e, t);
         t
@@ -3451,14 +3499,6 @@ impl Checker<'_> {
 
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
-        self.expr_tys.insert(span(e), t);
-        if matches!(
-            e.kind(),
-            K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR | K::PATH_EXPR
-        ) && self.not_t(e)
-        {
-            self.nt_exprs.insert(span(e));
-        }
         self.note_union(e, t);
         self.default_cap(e, t);
         t
@@ -3494,7 +3534,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
             Ty::Cap(_) => Some(true),
-            Ty::Caps => Some(false),
+            Ty::Caps | Ty::Param(_) => Some(false),
             Ty::List(_) | Ty::Unknown => None,
         }
     }
@@ -3604,6 +3644,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 if let Ty::Union(u) = t {
                     return self.unions[u as usize].ok;
                 }
+                // `o!` unwraps an `Option` too (§9).
+                if let Some(p) = self.std_method_ret(t, "unwrap") {
+                    return p;
+                }
                 if !matches!(t, Ty::Unknown | Ty::Never) {
                     self.diags.push(Diagnostic::error(
                         "E0401",
@@ -3620,9 +3664,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 match e.children().find(|c| is_expr(c.kind())) {
                     Some(v) => {
                         let t = self.expr_as(&v, self.ret);
-                        if self.gen_ret {
-                            self.expect_type_param(t, &v);
-                        }
                         self.expect(self.ret, t, &v);
                     }
                     None => {
@@ -3713,9 +3754,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
-                            tparam: false,
-                            not_t: false,
-                            mentions_t: false,
                             hint: Hint::None,
                         },
                     );
@@ -3731,9 +3769,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
-                                tparam: false,
-                                not_t: false,
-                                mentions_t: false,
                                 hint: Hint::None,
                             },
                         );
@@ -4161,14 +4196,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 );
                 return Ty::Unknown;
             }
-            let (ty, tparam, not_t) = (l.ty, l.tparam, l.not_t);
-            if simple && tparam {
-                self.t_exprs.insert(span(e));
-            }
-            if simple && not_t {
-                self.nt_exprs.insert(span(e));
-            }
-            return if simple { ty } else { Ty::Unknown };
+            return if simple { l.ty } else { Ty::Unknown };
         }
         if simple && self.fns.contains_key(name) {
             return self.fn_value(name);
@@ -4425,6 +4453,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
+        if callee {
+            if let Some(r) = self.std_method_ret(rt, tok.text()) {
+                self.cap_rets.insert(span(e), r);
+                return Ty::Unknown;
+            }
+        }
         let Ty::Struct(id) = rt else {
             // The type is not known (a borrow, a loop element): check
             // visibility through the written type, else by name.
@@ -4526,6 +4560,28 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// The result of the std methods that hand out an element: `unwrap`
+    /// and `expect` on `Option<T>` give `T`; `first`, `last` and `get` on
+    /// a list of `T` give `Option<T>` (§9, §18). Other methods are not
+    /// typed yet.
+    fn std_method_ret(&mut self, rt: Ty, m: &str) -> Option<Ty> {
+        match rt {
+            Ty::Enum(i) if matches!(m, "unwrap" | "expect") => {
+                let (g, args) = self.enums[i as usize].generic.clone()?;
+                (self.generics[g as usize].name == "Option" && args.len() == 1).then(|| args[0])
+            }
+            Ty::List(l) if matches!(m, "first" | "last" | "get") => {
+                let el = self.lists[l as usize];
+                if el == Ty::Unknown {
+                    return None;
+                }
+                let g = *self.generic_ids.get("Option")?;
+                self.instantiate(g, vec![el]).map(Ty::Enum)
+            }
+            _ => None,
+        }
     }
 
     /// `caps.fs` and `fs.readToString(...)` (§10, §18): `Caps` has one
@@ -4662,13 +4718,14 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
     /// expression (`todo()`, `return`) fits; a binding of type `never`
     /// does not. Returns whether it reported.
     fn untyped_authority(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) -> bool {
-        // Also through `Option<Fs>`, `E!Fs`, lists and struct fields.
-        if !self.holds_authority(expected) {
+        // Also through `Option<Fs>`, `E!Fs`, lists and struct fields; and
+        // a type parameter, which nothing untyped may become (§13).
+        if !self.holds_authority(expected) && !matches!(expected, Ty::Param(_)) {
             return false;
         }
         let coll = found == Ty::Unknown
             && matches!(self.expr_hint(at), Hint::Coll(_) | Hint::Map(_) | Hint::Str);
-        if matches!(found, Ty::List(_)) || coll {
+        if (matches!(found, Ty::List(_)) || coll) && !matches!(expected, Ty::List(_)) {
             // A list is never a capability: a plain mismatch.
             let msg = format!(
                 "mismatched types: expected {}, found a list",
@@ -4680,6 +4737,8 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
             return true;
         }
         let untyped = match found {
+            // A list of capabilities passed as one: checked by `fits`.
+            Ty::List(_) => false,
             Ty::Unknown => true,
             Ty::Never => matches!(at.kind(), K::PATH_EXPR | K::FIELD_EXPR),
             _ => false,
@@ -4687,12 +4746,16 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
         if !untyped {
             return false;
         }
-        // A forged capability (E1001) inside it is reported already.
+        // A forged capability (E1001) or a mismatch (E0401) inside it is
+        // reported already.
         let at_span = span(at);
         if self
             .reported
             .iter()
             .any(|(c, sp)| *c == "E1001" && at_span.start <= sp.start && sp.end <= at_span.end)
+            || self.diags.iter().any(|d| {
+                d.code == "E0401" && at_span.start <= d.span.start && d.span.end <= at_span.end
+            })
         {
             return true;
         }
@@ -4743,103 +4806,6 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
 `caps.fs` and the others on (spec §10)",
             ),
         );
-    }
-
-    /// The bare type parameter `f` returns (`T` in `fn id<T>(x: T) T`).
-    fn ret_type_param(&self, f: &SyntaxNode) -> Option<String> {
-        let ret = child(f, K::RET_TYPE)?
-            .children()
-            .find(|c| is_type(c.kind()))?;
-        let name = type_param_name(&ret)?;
-        own_generics(f).contains(&name).then_some(name)
-    }
-
-    /// Whether written type `t` mentions a type parameter of its function
-    /// (`T`, `Option<T>`, `List<T>`, `[N]T`, `fn(T) T`).
-    fn mentions_type_param(&self, t: &SyntaxNode) -> bool {
-        std::iter::once(t.clone())
-            .chain(t.descendants())
-            .filter(|n| n.kind() == K::PATH_TYPE)
-            .any(|n| self.is_type_param(&n))
-    }
-
-    /// Whether `e` is known not to be a value of a type parameter: a method
-    /// result or element of a receiver whose type mentions none (a
-    /// `List<i64>`, a list literal), or a binding of such a value. Values
-    /// of unknown origin are given the benefit of the doubt (§13).
-    fn not_t(&self, e: &SyntaxNode) -> bool {
-        if self.nt_exprs.contains(&span(e)) {
-            return true;
-        }
-        // A binding of `Option<T>`, `List<T>` or another type that mentions
-        // `T` without being `T`.
-        if e.kind() == K::PATH_EXPR {
-            return single_ident(e)
-                .and_then(|t| self.lookup(t.text()))
-                .is_some_and(|l| l.mentions_t && !l.tparam);
-        }
-        let recv = match e.kind() {
-            K::PAREN_EXPR => {
-                return e
-                    .children()
-                    .find(|c| is_expr(c.kind()))
-                    .is_some_and(|i| self.not_t(&i));
-            }
-            K::INDEX_EXPR => e.children().find(|c| is_expr(c.kind())),
-            K::CALL_EXPR => e
-                .children()
-                .find(|c| is_expr(c.kind()))
-                .filter(|c| c.kind() == K::FIELD_EXPR)
-                .and_then(|f| f.children().find(|c| is_expr(c.kind()))),
-            _ => None,
-        };
-        let Some(r) = recv else {
-            return false;
-        };
-        if r.kind() == K::LIST_EXPR {
-            return true;
-        }
-        let Some(name) = single_ident(&r).filter(|_| r.kind() == K::PATH_EXPR) else {
-            return false;
-        };
-        // A local whose type mentions no type parameter and is not itself
-        // a `T`: its methods and elements are concrete.
-        self.lookup(name.text())
-            .is_some_and(|l| !l.tparam && !l.mentions_t && !self.t_exprs.contains(&span(&r)))
-    }
-
-    /// Whether written type `t` is a bare type parameter in scope there.
-    fn is_type_param(&self, t: &SyntaxNode) -> bool {
-        type_param_name(t).is_some_and(|n| {
-            !self.generic_ids.contains_key(&n)
-                && t.ancestors()
-                    .any(|a| a.kind() == K::FN_DECL && own_generics(&a).contains(&n))
-        })
-    }
-
-    /// E0401 for a value of unknown type where a type parameter `T` is
-    /// expected in a generic body: only a value known to be a `T` (a
-    /// parameter or binding of type `T`, or a generic call on one) fits,
-    /// so nothing untyped becomes a `T` its caller picks (§13).
-    fn expect_type_param(&mut self, found: Ty, at: &SyntaxNode) {
-        // A type parameter lowers to the unknown type, so a concrete value
-        // (`1`, a `String`) would fit it unchecked: it is not a `T` either.
-        let concrete = !matches!(found, Ty::Unknown | Ty::Never);
-        if self.t_exprs.contains(&span(at)) || !(concrete || self.not_t(at)) {
-            return;
-        }
-        let d = Diagnostic::error(
-            "E0401",
-            "mismatched types: expected a type parameter, found a value whose type is not known",
-            span(at),
-        )
-        .with_note(
-            "only a value of the type parameter itself fits it: return a parameter of that \
-type, or annotate the binding the value comes from (spec §13)",
-        );
-        if self.reported.insert(("E0401", span(at))) {
-            self.diags.push(d);
-        }
     }
 
     /// `v as T` (§4.2). Casts between other types are not typed yet, but
@@ -5287,9 +5253,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ty: Ty::Unknown,
                     let_kw: None,
                     untyped_err: false,
-                    tparam: false,
-                    not_t: false,
-                    mentions_t: false,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -5845,9 +5808,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 ty,
                 let_kw: None,
                 untyped_err: false,
-                tparam: false,
-                not_t: false,
-                mentions_t: false,
                 hint: Hint::None,
             },
         );
@@ -6179,6 +6139,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// exhaustiveness check, reporting (E0501) a pattern that cannot match
     /// a value of an enum. `None` after an error.
     fn lower_pattern(&mut self, pat: &SyntaxNode, ty: Ty) -> Option<Pat> {
+        // List patterns are not typed yet: a list is matched like a value
+        // of unknown type.
+        let ty = if matches!(ty, Ty::List(_)) {
+            Ty::Unknown
+        } else {
+            ty
+        };
         let ty = match ty {
             Ty::Union(u) => Ty::Enum(self.union_enum(u)),
             t => t,
@@ -6762,63 +6729,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if let Some(&r) = self.cap_rets.get(&span(&c)) {
             return r;
         }
-        self.generic_result(e, &c).unwrap_or(t)
-    }
-
-    /// The result of a call to a generic function returning its type
-    /// parameter `T`: the type of the first argument passed for a `T`
-    /// parameter, when known (§13). `T` is never taken from the expected
-    /// type, so `let fs: Fs = forge()` stays unknown.
-    fn generic_result(&mut self, e: &SyntaxNode, callee: &SyntaxNode) -> Option<Ty> {
-        let name = single_ident(callee)?;
-        if self.lookup(name.text()).is_some() {
-            return None;
-        }
-        let idx = self.generic_rets.get(name.text())?.clone();
-        let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)?
-            .children()
-            .filter(|c| c.kind() == K::ARG)
-            .collect();
-        let names = self.fns.get(name.text())?.names.clone();
-        // Every argument passed for `T`, positional or named, must agree:
-        // one known type for all of them, or the result stays unknown.
-        let (mut found, mut all_t, mut any, mut some_t) = (None, true, false, false);
-        for (i, a) in args.iter().enumerate() {
-            let slot = match first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT)) {
-                Some(l) => names.iter().position(|n| n.as_deref() == Some(l.text())),
-                None => Some(i),
-            };
-            if !slot.is_some_and(|k| idx.contains(&k)) {
-                continue;
-            }
-            any = true;
-            let Some(v) = a.children().find(|c| is_expr(c.kind())) else {
-                return Some(Ty::Unknown);
-            };
-            if self.t_exprs.contains(&span(&v)) {
-                some_t = true;
-                continue;
-            }
-            all_t = false;
-            let t = match self.expr_tys.get(&span(&v)).copied() {
-                Some(Ty::IntLit) => Ty::Int(Int::I64),
-                Some(Ty::Unknown) | None => return Some(Ty::Unknown),
-                Some(t) => t,
-            };
-            if found.is_some_and(|f| f != t) {
-                return Some(Ty::Unknown);
-            }
-            found = Some(t);
-        }
-        if any && all_t {
-            self.t_exprs.insert(span(e));
-            return Some(Ty::Unknown);
-        }
-        // `T` values mixed with concrete ones are not one known type.
-        if some_t {
-            return Some(Ty::Unknown);
-        }
-        Some(found.unwrap_or(Ty::Unknown))
+        t
     }
 
     fn call_inner(&mut self, e: &SyntaxNode) -> Ty {
@@ -6881,24 +6792,67 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.elem_lambdas(e, callee.as_ref());
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
+        // A generic callee's type parameters (§13): open while the
+        // arguments are checked, then fixed from the arguments passed for
+        // a bare `T`. All of them must have one known type, or `T` stays
+        // unknown; `T` never comes from the expected type.
+        let foreign = sig.as_ref().map_or_else(Vec::new, |(params, .., ret)| {
+            let mut all = params.clone();
+            all.push(*ret);
+            self.foreign_params(&all)
+        });
         let mut arg_tys = Vec::new();
+        let mut slots = Vec::new();
         let mut nth = 0;
         for a in &args {
             let v = a.children().find(|c| is_expr(c.kind()));
             // The parameter this argument fills, for its expected type.
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
-            let want = sig.as_ref().map_or(Ty::Unknown, |(params, names, ..)| {
-                let slot = match &label {
-                    Some(l) => names.iter().position(|n| n.as_deref() == Some(l.text())),
-                    None => {
-                        nth += 1;
-                        Some(nth - 1)
-                    }
-                };
-                slot.and_then(|i| params.get(i).copied())
-                    .unwrap_or(Ty::Unknown)
+            let slot = sig.as_ref().and_then(|(_, names, ..)| match &label {
+                Some(l) => names.iter().position(|n| n.as_deref() == Some(l.text())),
+                None => {
+                    nth += 1;
+                    Some(nth - 1)
+                }
             });
-            arg_tys.push(v.as_ref().map(|v| (self.expr_as(v, want), v.clone())));
+            let raw = slot
+                .and_then(|i| sig.as_ref().and_then(|(params, ..)| params.get(i).copied()))
+                .unwrap_or(Ty::Unknown);
+            let want = if foreign.is_empty() {
+                raw
+            } else {
+                self.subst(raw, &foreign, &HashMap::new())
+            };
+            let t = v.as_ref().map(|v| (self.expr_as(v, want), v.clone()));
+            if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
+                slots.push((p, *ty));
+            }
+            arg_tys.push(t);
+        }
+        if !foreign.is_empty() {
+            let mut map: HashMap<u32, Ty> = HashMap::new();
+            let mut poisoned = Vec::new();
+            for &(p, t) in &slots {
+                if !foreign.contains(&p) {
+                    continue;
+                }
+                match t {
+                    Ty::Unknown => poisoned.push(p),
+                    Ty::Never => {}
+                    t => {
+                        map.entry(p).or_insert(t.defaulted());
+                    }
+                }
+            }
+            for p in poisoned {
+                map.remove(&p);
+            }
+            if let Some((params, _, _, _, ret)) = sig.as_mut() {
+                for x in params.iter_mut() {
+                    *x = self.subst(*x, &foreign, &map);
+                }
+                *ret = self.subst(*ret, &foreign, &map);
+            }
         }
         if spread {
             for s in child(e, K::ARG_LIST).iter().flat_map(|l| l.children()) {

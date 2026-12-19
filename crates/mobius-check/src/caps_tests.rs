@@ -729,7 +729,8 @@ fn generic_result_needs_agreeing_arguments() {
         codes(&format!(
             "{pick}fn f(fs: Fs, xs: List<i64>) {{\n    use(pick(b: xs.first(), a: fs))\n}}\n"
         )),
-        ["E0401"]
+        // `T` is `Option<i64>` from `b`: `a` and the result mismatch.
+        ["E0401", "E0401"]
     );
     assert_eq!(
         codes(&format!(
@@ -796,6 +797,80 @@ fn container_of_type_parameter_is_not_one() {
     }
     assert_eq!(
         codes("fn f<T>(xs: List<T>) Option<T> {\n    let ys = xs\n    ys.first()\n}\n"),
+        NONE
+    );
+}
+
+// ---- type parameters are real types (§13) ----
+
+const USE: &str = "fn use(fs: Fs) {}\n";
+
+#[test]
+fn env_through_if_arm_is_not_t() {
+    assert_eq!(
+        codes(&format!(
+            "{USE}fn sel<T>(c: bool, x: T, e: Env) T = if c {{ e }} else {{ x }}\nfn f(fs: Fs, env: Env) {{\n    use(sel(true, fs, env))\n}}\n"
+        )),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn env_through_chained_or_field_receiver_is_not_t() {
+    assert_eq!(
+        codes(&format!(
+            "{USE}fn g<T>(x: T, es: List<Env>) T = es.first().unwrap()\nfn f(fs: Fs, es: List<Env>) {{\n    use(g(fs, es))\n}}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{USE}struct H {{ e: Env }}\nfn g<T>(x: T, h: H) T = h.e\nfn f(fs: Fs, h: H) {{\n    use(g(fs, h))\n}}\n"
+        )),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn assignment_keeps_the_binding_type() {
+    assert_eq!(
+        codes(&format!(
+            "{USE}fn g<T>(x: T, e: Env) T {{\n    var y = x\n    y = e\n    y\n}}\nfn f(fs: Fs, env: Env) {{\n    use(g(fs, env))\n}}\n"
+        )),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn type_parameters_are_told_apart() {
+    assert_eq!(codes("fn sw<T, U>(a: T, b: U) T = b\n"), ["E0401"]);
+    assert_eq!(codes("fn sw<T, U>(a: T, b: U) U = b\n"), NONE);
+}
+
+#[test]
+fn option_of_t_is_not_t() {
+    assert_eq!(codes("fn f<T>(o: Option<T>) T = o\n"), ["E0401"]);
+    assert_eq!(codes("fn f<T>(o: Option<T>) T = o.unwrap()\n"), NONE);
+}
+
+#[test]
+fn launder_through_unknown_body_value() {
+    assert_eq!(
+        codes(&format!(
+            "{USE}fn launder<T>(x: T, xs: List<i64>) T {{\n    let v = xs.handle()\n    v\n}}\nfn f(fs: Fs, xs: List<i64>) {{\n    use(launder(fs.readOnly(), xs))\n}}\n"
+        )),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn list_of_env_is_not_list_of_fs() {
+    assert_eq!(
+        codes("fn g(xs: List<Fs>) {}\nfn f(es: List<Env>) {\n    g(es)\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn g(xs: List<Fs>) {}\nfn f(fss: List<Fs>) {\n    g(fss)\n}\n"),
         NONE
     );
 }
