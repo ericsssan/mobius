@@ -741,6 +741,14 @@ pub fn main(caps: Caps) !void { ... }
 - `print(s)` / `eprint(s)` are ambient for convenience; all other I/O goes through `caps.stdio`.
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
 
+Known gaps in the M1 checker:
+- Capabilities and `Caps` are typed: a capability fits only the same capability (E0401 otherwise, casts included), `caps.<field>` has the capability's type, `fs.subdir`/`fs.readOnly` return `Fs`, and a method or field the §18 summary does not list on `Fs`, `Env`, `Clock`, `Stdio` or `Caps` is E0308. A value whose type the checker does not know yet (a list element, an untyped std result) still fits a capability parameter; no std function returns a capability from a non-capability, so such a value can only come from a capability.
+- E1001 covers every use of a std capability type name as a value, not only literals and calls: `Fs.readToString(...)`, a bare `Fs`, and `fs.Fs {}` through `import std.fs`. It also covers `File`, `Reader` and `Writer`, which only a capability hands out. Names are resolved first: a package type, import or generic parameter named `Fs` is not the capability.
+- The std I/O modules (`std.fs`, `std.io`, `std.env`, `std.time`) export only their types, so `fs.readToString(...)` through `import std.fs` (no local `fs` in scope) is E0308.
+- A `const` whose type or value holds a capability or `Caps` (also inside `Option`, a list, or a struct field) is E1403, since a const is evaluated at comptime.
+- A default argument whose value (outside a lambda in it) holds a capability is E0307, the code §3 names for this rule.
+- Not checked: `main` taking anything other than no parameters or one `Caps` (no code is reserved for it); the methods of `Spawn`, `Exec`, `Random` and `Net` (M2 and later). `Stdio.in` cannot be called as written: `in` is a keyword (§1), so `stdio.in()` is a syntax error; the method needs another name.
+
 ---
 
 ## 11. Panics [M1 for main; M2 for processes]

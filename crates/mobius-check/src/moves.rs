@@ -1703,6 +1703,7 @@ impl Mover<'_> {
         let std_m = STD_BORROWING.contains(&m) || borrows::STD_MUTATING.contains(&m);
         match self.recv_owner(recv) {
             Some(Owner::Std) => !std_m,
+            Some(Owner::Cap) => false,
             Some(Owner::Named(t)) => match self.typed_methods.get(&(t, m.to_string())) {
                 Some(&by_value) => by_value,
                 None => !std_m,

@@ -152,6 +152,15 @@ definitions.",
 argument must be named too: `greet(\"Ada\", greeting: \"Hi\")` (spec §3).",
     },
     CodeInfo {
+        code: "E0307",
+        title: "effectful code where a pure function is required",
+        explain: "A default argument is evaluated at each call site, before the callee runs, and \
+must be constant or pure: it may not use a capability (`Fs`, `Env`, `Clock`, `Stdio`, `Caps`, or a \
+value holding one). Take the capability as an ordinary parameter and let the caller pass it. A \
+lambda used as a default is its own function, so its body may use the capabilities it is passed \
+(spec §3, §3.1).",
+    },
+    CodeInfo {
         code: "E0308",
         title: "unknown name",
         explain: "The name, or type name, is not a local binding, a parameter, an item of this file, \
@@ -379,6 +388,23 @@ so it may not `return` or `try` either; a lambda used as a default is its own fu
         explain: "A `defer` or `errdefer` body may not register another `defer` or `errdefer`: \
 the body runs while its block exits, so the inner defer has nothing left to guard. Write the \
 cleanup directly (spec §8.5).",
+    },
+    CodeInfo {
+        code: "E1001",
+        title: "capability constructed by user code",
+        explain: "Mobius code has no ambient authority: files, environment variables, the clock and \
+stdin/stdout/stderr (beyond `print`/`eprint`) are reached only through a capability value (`Fs`, \
+`Env`, `Clock`, `Stdio`). Only the runtime creates them: `main(caps: Caps)` and test blocks receive \
+`caps`. User code cannot write a literal, call or static member of a capability, of `Caps`, or of a \
+handle a capability hands out (`File`, `Reader`, `Writer`). Take the capability as a parameter, \
+such as `fn load(fs: Fs, path: &str)`, and call its methods: `fs.readToString(path)` (spec §10).",
+    },
+    CodeInfo {
+        code: "E1403",
+        title: "comptime code uses a capability",
+        explain: "A `const` is evaluated at compile time, where there are no capabilities, so its type \
+and value may not hold one (`const F: Fs`, a struct with an `Fs` field, `List<Fs>`). Pass the \
+capability as a parameter, or keep it in a struct value built at run time (spec §10, §14).",
     },
     CodeInfo {
         code: "E1501",

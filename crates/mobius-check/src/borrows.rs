@@ -693,6 +693,10 @@ impl Mover<'_> {
         match self.recv_owner(recv) {
             Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).copied(),
             Some(Owner::Std) => None,
+            Some(Owner::Cap) => Some(MethodInfo {
+                mode: SelfMode::Value,
+                ret_carry: false,
+            }),
             None => {
                 let all = self.method_names.get(m)?;
                 Some(MethodInfo {

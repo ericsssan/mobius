@@ -103,8 +103,125 @@ pub enum Ty {
     /// Lists are outside the typed subset and fit anything; the element
     /// type is kept only so a list literal's elements expect `T`.
     List(u32),
+    /// A std capability (§10). It fits only the same capability.
+    Cap(Cap),
+    /// The std `Caps` struct `main` and tests receive (§10, §17).
+    Caps,
     /// Outside the typed subset; compatible with everything.
     Unknown,
+}
+
+/// The std capability types (§10). Only the runtime creates them (E1001).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cap {
+    Fs,
+    Env,
+    Clock,
+    Stdio,
+    Spawn,
+    Exec,
+    Random,
+    Net,
+}
+
+impl Cap {
+    const ALL: [Cap; 8] = [
+        Cap::Fs,
+        Cap::Env,
+        Cap::Clock,
+        Cap::Stdio,
+        Cap::Spawn,
+        Cap::Exec,
+        Cap::Random,
+        Cap::Net,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Cap::Fs => "Fs",
+            Cap::Env => "Env",
+            Cap::Clock => "Clock",
+            Cap::Stdio => "Stdio",
+            Cap::Spawn => "Spawn",
+            Cap::Exec => "Exec",
+            Cap::Random => "Random",
+            Cap::Net => "Net",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Cap> {
+        Cap::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    /// The field of `Caps` that holds it.
+    fn field(self) -> &'static str {
+        match self {
+            Cap::Fs => "fs",
+            Cap::Env => "env",
+            Cap::Clock => "clock",
+            Cap::Stdio => "stdio",
+            Cap::Spawn => "spawn",
+            Cap::Exec => "exec",
+            Cap::Random => "random",
+            Cap::Net => "net",
+        }
+    }
+
+    /// The std module that declares it (§18); `Caps` is in the prelude.
+    fn module(self) -> &'static str {
+        match self {
+            Cap::Fs => "fs",
+            Cap::Env => "env",
+            Cap::Clock => "time",
+            Cap::Stdio => "io",
+            Cap::Spawn => "process",
+            Cap::Exec => "os",
+            Cap::Random => "random",
+            Cap::Net => "net",
+        }
+    }
+
+    /// The methods std gives it in M1 (§10, §18), with whether each
+    /// returns a capability of the same kind (narrowing). `None` for the
+    /// capabilities whose API is a later milestone.
+    fn methods(self) -> Option<&'static [(&'static str, bool)]> {
+        Some(match self {
+            Cap::Fs => &[
+                ("open", false),
+                ("create", false),
+                ("readToString", false),
+                ("writeString", false),
+                ("listDir", false),
+                ("remove", false),
+                ("subdir", true),
+                ("readOnly", true),
+            ],
+            Cap::Env => &[("get", false), ("args", false)],
+            Cap::Clock => &[("now", false)],
+            Cap::Stdio => &[("out", false), ("err", false), ("in", false)],
+            _ => return None,
+        })
+    }
+}
+
+/// Std types that carry authority: the capabilities, `Caps`, and the
+/// handles only a capability hands out (`File` from `Fs.open`, `Reader`
+/// and `Writer` from `Stdio`). User code cannot build any of them (E1001).
+const AUTHORITY_TYPES: &[&str] = &[
+    "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net", "Caps", "File", "Reader",
+    "Writer",
+];
+
+/// Members of the std I/O modules (§18): their types only. Std I/O has no
+/// free functions; it is reached through a capability value.
+fn std_io_members(module: &str) -> Option<&'static [&'static str]> {
+    Some(match module {
+        "fs" => &["Fs", "File", "FsError"],
+        "io" => &["Reader", "Writer", "Stdio"],
+        "env" => &["Env"],
+        "time" => &["Clock", "Instant", "Duration"],
+        _ => return None,
+    })
 }
 
 impl Ty {
@@ -122,6 +239,8 @@ impl Ty {
             Ty::Enum(_) => "an enum",
             Ty::Union(_) => "an error union",
             Ty::List(_) => "a list",
+            Ty::Cap(c) => c.name(),
+            Ty::Caps => "Caps",
             Ty::Unknown => "_",
         }
     }
@@ -195,7 +314,7 @@ const PRIM_NAMES: &[&str] = &[
 /// Std types usable without an import (spec §4.9, §10, §18). Typed by later
 /// slices; until then they are opaque.
 const STD_TYPES: &[&str] = &[
-    "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net",
+    "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net", "Caps",
     "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set", "Iter",
 ];
 
@@ -688,6 +807,11 @@ struct Checker<'a> {
     /// (code, span) of diagnostics reported from code that runs more than
     /// once over the same node, such as type lowering.
     reported: std::collections::HashSet<(&'static str, Span)>,
+    /// Callees `fs.subdir`, `fs.readOnly`: the capability their call
+    /// returns (narrowing keeps the kind, §10).
+    cap_rets: HashMap<Span, Ty>,
+    /// Checking a default argument (outside any lambda in it).
+    in_default: bool,
     prelude_root: SyntaxNode,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
@@ -726,6 +850,9 @@ struct Checker<'a> {
 pub enum Owner {
     Named(String),
     Std,
+    /// A std capability or `Caps` (§10): its methods neither move nor
+    /// mutate the receiver.
+    Cap,
 }
 
 /// What the move checker needs from type checking.
@@ -769,6 +896,8 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         instance_count: 0,
         loose: 0,
         reported: std::collections::HashSet::new(),
+        cap_rets: HashMap::new(),
+        in_default: false,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
@@ -847,6 +976,53 @@ impl Checker<'_> {
     /// The module whose scope names resolve in.
     fn scope_mod(&self) -> usize {
         self.cur.unwrap_or(self.me)
+    }
+
+    /// The std module a std import alias names in the scope module, when no
+    /// local binding shadows it (`fs` for `import std.fs`).
+    fn std_alias(&self, name: &str) -> Option<&str> {
+        if self.cur.is_none() && self.lookup(name).is_some() {
+            return None;
+        }
+        self.pkg.mods[self.scope_mod()]
+            .std_aliases
+            .iter()
+            .find(|(a, _)| a == name)
+            .map(|(_, m)| m.as_str())
+    }
+
+    /// The std authority type a resolved name denotes at `n` (spec §10):
+    /// `Fs`, `Caps`, ... when no item, import or generic parameter of that
+    /// name shadows the prelude, or `fs.Fs` through an import of its std
+    /// module. A package type named `Fs` is not the capability.
+    fn std_authority(&self, n: &SyntaxNode, text: &str) -> Option<&'static str> {
+        let name = match text.split_once('.') {
+            Some((head, rest)) => {
+                let m = self.std_alias(head)?;
+                std_io_members(m)?.iter().find(|&&x| x == rest)?;
+                rest
+            }
+            None => {
+                if (self.cur.is_none() && self.items.contains_key(text))
+                    || self.generic_ids.contains_key(text)
+                    || generic_in_scope(n, text)
+                {
+                    return None;
+                }
+                text
+            }
+        };
+        AUTHORITY_TYPES.iter().copied().find(|&x| x == name)
+    }
+
+    /// The capability type a resolved type name denotes (see
+    /// `std_authority`).
+    fn std_cap_type(&self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        let name = self.std_authority(n, text)?;
+        if name == "Caps" {
+            return Some(Ty::Caps);
+        }
+        Cap::from_name(name).map(Ty::Cap)
     }
 
     /// Resolve a written path (`User`, `u.User`, `u.Color.Red`) to its table
@@ -1060,7 +1236,7 @@ impl Checker<'_> {
     /// Whether `name` is an import's name in the checked module.
     fn is_module_name(&self, name: &str) -> bool {
         let m = &self.pkg.mods[self.me];
-        m.aliases.contains_key(name) || m.std_aliases.iter().any(|a| a == name)
+        m.aliases.contains_key(name) || m.std_aliases.iter().any(|(a, _)| a == name)
     }
 
     /// `alias.f` as a callee: the resolved name of the imported function.
@@ -1431,6 +1607,7 @@ impl Checker<'_> {
                 prim(text)
                     .or_else(|| self.struct_ids.get(text).map(|&i| Ty::Struct(i)))
                     .or_else(|| self.enum_ids.get(text).map(|&i| Ty::Enum(i)))
+                    .or_else(|| self.std_cap_type(n, text))
                     .unwrap_or(Ty::Unknown)
             }
             K::REF_TYPE => {
@@ -2254,8 +2431,20 @@ impl Checker<'_> {
             K::CONST_DECL | K::TEST_DECL => {
                 self.scopes.push(HashMap::new());
                 self.ret = Ty::Unknown;
+                if item.kind() == K::TEST_DECL {
+                    // A test body has `caps: Caps` in scope (§17).
+                    self.bind("caps", Ty::Caps);
+                }
+                let mut values = Vec::new();
                 for c in item.children().filter(|c| is_expr(c.kind())) {
-                    self.expr(&c);
+                    let t = self.expr(&c);
+                    values.push((c, t));
+                }
+                if item.kind() == K::CONST_DECL && !self.const_type(item) {
+                    if let Some((c, t)) = values.into_iter().find(|&(_, t)| self.holds_authority(t))
+                    {
+                        self.comptime_cap(&c, t);
+                    }
                 }
                 self.scopes.pop();
             }
@@ -2273,7 +2462,9 @@ impl Checker<'_> {
                 if let Some(d) = p.children().find(|c| is_expr(c.kind())) {
                     self.leaves_default(&d);
                     self.scopes.push(HashMap::new());
+                    self.in_default = true;
                     let t = self.expr_as(&d, ty);
+                    self.in_default = false;
                     self.expect(ty, t, &d);
                     self.scopes.pop();
                 }
@@ -2531,6 +2722,15 @@ impl Checker<'_> {
     /// the body's type. Captured locals keep their types; the move and
     /// borrow rules for captures are left to the ownership slices.
     fn lambda(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        // A lambda used as a default is its own function (§3): its body
+        // may use the capabilities its caller passes it.
+        let outer = std::mem::replace(&mut self.in_default, false);
+        let t = self.lambda_inner(e, want);
+        self.in_default = outer;
+        t
+    }
+
+    fn lambda_inner(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let expected = match want {
             Ty::Func(f) => Some(self.fn_tys[f as usize].clone()),
             _ => None,
@@ -3091,13 +3291,36 @@ impl Checker<'_> {
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
         self.note_union(e, t);
+        self.default_cap(e, t);
         t
     }
 
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
         self.note_union(e, t);
+        self.default_cap(e, t);
         t
+    }
+
+    /// E0307 for a value that holds a capability inside a default
+    /// argument: a default is evaluated at the call site and must be pure,
+    /// so it may not use capabilities (§3, §3.1).
+    fn default_cap(&mut self, e: &SyntaxNode, t: Ty) {
+        if !self.in_default || !self.holds_authority(t) {
+            return;
+        }
+        let d = Diagnostic::error(
+            "E0307",
+            format!("a default argument uses a capability (`{}`)", self.tn(t)),
+            span(e),
+        )
+        .with_note(
+            "a default is evaluated at each call and must be pure; take the capability as a \
+parameter without a default and let the caller pass it (spec §3, §10)",
+        );
+        if self.reported.insert(("E0307", span(e))) {
+            self.diags.push(d);
+        }
     }
 
     /// Whether values of `t` are copied rather than moved (§4.9), or `None`
@@ -3108,6 +3331,8 @@ impl Checker<'_> {
             Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Str | Ty::Void | Ty::Never => Some(true),
             Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
+            Ty::Cap(_) => Some(true),
+            Ty::Caps => Some(false),
             Ty::List(_) | Ty::Unknown => None,
         }
     }
@@ -3126,6 +3351,7 @@ impl Checker<'_> {
                 None => self.enums[id as usize].name.clone(),
             })),
             Ty::String | Ty::Str | Ty::List(_) => Some(Owner::Std),
+            Ty::Cap(_) | Ty::Caps => Some(Owner::Cap),
             _ => None,
         };
         if let Some(o) = owner {
@@ -3204,12 +3430,7 @@ impl Checker<'_> {
             K::BLOCK => self.block(e).0,
             K::PREFIX_EXPR => self.prefix(e),
             K::BIN_EXPR => self.binary(e),
-            K::CAST_EXPR => {
-                self.walk(e);
-                e.children()
-                    .find(|c| is_type(c.kind()))
-                    .map_or(Ty::Unknown, |t| self.lower(&t))
-            }
+            K::CAST_EXPR => self.cast(e),
             K::CALL_EXPR => self.call(e),
             K::STRUCT_LIT => self.struct_lit(e),
             K::FIELD_EXPR => self.field(e),
@@ -3786,8 +4007,36 @@ impl Checker<'_> {
         {
             return Ty::Unknown;
         }
+        if let Some(t) = self.std_authority(e, name) {
+            self.forged(t, &first);
+            return Ty::Unknown;
+        }
         self.unknown_name(&first);
         Ty::Unknown
+    }
+
+    /// E1001 for a std authority type `t` named as a value at `tok`: a
+    /// literal, a call or a static member of it would make a capability
+    /// (or a handle one hands out) out of nothing (spec §10).
+    fn forged(&mut self, t: &str, tok: &SyntaxToken) {
+        let what = match t {
+            "Caps" => "`Caps` holds the program's capabilities",
+            "File" | "Reader" | "Writer" => "only a capability hands out this handle",
+            _ => "it is a capability",
+        };
+        let d = Diagnostic::error(
+            "E1001",
+            format!("user code cannot create or name `{t}` as a value: {what}"),
+            tspan(tok),
+        )
+        .with_note(
+            "only the runtime creates capabilities: `main(caps: Caps)` and tests receive them; \
+pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToString(path)`) \
+(spec §10)",
+        );
+        if self.reported.insert(("E1001", tspan(tok))) {
+            self.diags.push(d);
+        }
     }
 
     fn unknown_name(&mut self, tok: &SyntaxToken) {
@@ -3963,6 +4212,12 @@ impl Checker<'_> {
     /// method resolution, a later slice.
     fn field(&mut self, e: &SyntaxNode) -> Ty {
         let recv = e.children().find(|c| is_expr(c.kind()));
+        if let Some(head) = recv.as_ref().and_then(single_ident) {
+            if let Some(m) = self.std_alias(head.text()).map(str::to_string) {
+                self.std_member(&m, e);
+                return Ty::Unknown;
+            }
+        }
         if let Some(t) = recv
             .as_ref()
             .and_then(single_ident)
@@ -3989,6 +4244,9 @@ impl Checker<'_> {
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        if matches!(rt, Ty::Cap(_) | Ty::Caps) {
+            return self.cap_member(rt, &tok, e, callee);
+        }
         let Ty::Struct(id) = rt else {
             // The type is not known (a borrow, a loop element): check
             // visibility through the written type, else by name.
@@ -4090,6 +4348,196 @@ impl Checker<'_> {
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// `caps.fs` and `fs.readToString(...)` (§10, §18): `Caps` has one
+    /// field per capability and no methods; a capability has no fields,
+    /// and the M1 capabilities have exactly the std methods (narrowing
+    /// ones return the same capability). Anything else is E0308.
+    fn cap_member(&mut self, rt: Ty, tok: &SyntaxToken, e: &SyntaxNode, callee: bool) -> Ty {
+        let name = tok.text();
+        let (found, known): (Option<Ty>, Vec<&str>) = match rt {
+            Ty::Caps if !callee => (
+                Cap::ALL
+                    .into_iter()
+                    .find(|c| c.field() == name)
+                    .map(Ty::Cap),
+                Cap::ALL.iter().map(|c| c.field()).collect(),
+            ),
+            Ty::Cap(c) if callee => {
+                let Some(methods) = c.methods() else {
+                    // Spawn, Exec, Random and Net: their APIs are M2 and
+                    // later, not typed yet.
+                    return Ty::Unknown;
+                };
+                let m = methods.iter().find(|(m, _)| *m == name);
+                if let Some(&(_, true)) = m {
+                    self.cap_rets.insert(span(e), rt);
+                }
+                (
+                    m.map(|_| Ty::Unknown),
+                    methods.iter().map(|(m, _)| *m).collect(),
+                )
+            }
+            _ => (None, Vec::new()),
+        };
+        if let Some(t) = found {
+            return t;
+        }
+        let what = if callee { "method" } else { "field" };
+        let d = Diagnostic::error(
+            "E0308",
+            format!("no {what} `{name}` on type `{}`", rt.name()),
+            tspan(tok),
+        );
+        let d = with_suggestion(d, tok, closest(name, known.into_iter()));
+        self.diags.push(d);
+        Ty::Unknown
+    }
+
+    /// Whether values of `t` hold a capability or `Caps`, directly or in a
+    /// struct field or enum payload (§3.1 lists the places).
+    fn holds_authority(&self, t: Ty) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.holds_authority_in(t, &mut seen)
+    }
+
+    fn holds_authority_in(&self, t: Ty, seen: &mut std::collections::HashSet<Ty>) -> bool {
+        if !seen.insert(t) {
+            return false;
+        }
+        match t {
+            Ty::Cap(_) | Ty::Caps => true,
+            Ty::Struct(i) => self.structs[i as usize]
+                .fields
+                .iter()
+                .any(|f| self.holds_authority_in(f.ty, seen)),
+            Ty::Enum(i) => self.enums[i as usize]
+                .cases
+                .iter()
+                .any(|c| c.payload.iter().any(|&p| self.holds_authority_in(p, seen))),
+            Ty::Union(u) => self.holds_authority_in(self.unions[u as usize].ok, seen),
+            Ty::List(l) => self.holds_authority_in(self.lists[l as usize], seen),
+            // A function value that takes or returns a capability holds
+            // none; a lambda that captures one cannot be built at comptime.
+            _ => false,
+        }
+    }
+
+    /// E1403 for a `const` whose written type names a capability or `Caps`
+    /// anywhere (`List<Fs>`, `Option<Caps>`) or holds one in a field: a
+    /// const is evaluated at comptime, which has no capabilities (§14).
+    /// Returns whether it reported.
+    fn const_type(&mut self, item: &SyntaxNode) -> bool {
+        let Some(ty) = item.children().find(|c| is_type(c.kind())) else {
+            return false;
+        };
+        for t in ty
+            .descendants()
+            .filter(|n| n.kind() == K::PATH_TYPE)
+            .filter(|n| !n.ancestors().any(|a| a.kind() == K::FN_TYPE))
+            .collect::<Vec<_>>()
+        {
+            let Some(path) = child(&t, K::PATH) else {
+                continue;
+            };
+            let text = self.canon(path.text().to_string().trim());
+            if self.std_authority(&t, &text).is_some() {
+                let d = self.comptime_cap_diag(&t, &text);
+                self.report_once(&t, d);
+                return true;
+            }
+        }
+        let lowered = self.lower(&ty);
+        if self.holds_authority(lowered) {
+            self.comptime_cap(&ty, lowered);
+            return true;
+        }
+        false
+    }
+
+    fn comptime_cap(&mut self, at: &SyntaxNode, t: Ty) {
+        let d = self.comptime_cap_diag(at, &self.tn(t));
+        self.report_once(at, d);
+    }
+
+    fn comptime_cap_diag(&self, at: &SyntaxNode, what: &str) -> Diagnostic {
+        Diagnostic::error(
+            "E1403",
+            format!("a `const` cannot hold a capability (`{what}`)"),
+            span(at),
+        )
+        .with_note(
+            "a const is evaluated at compile time, which has no capabilities; pass the \
+capability as a parameter or store it in a struct value at run time (spec §10, §14)",
+        )
+    }
+
+    /// `v as T` (§4.2). Casts between other types are not typed yet, but
+    /// a capability or `Caps` never converts to or from anything: that
+    /// would forge one from a number, or leak one as data (E0401).
+    fn cast(&mut self, e: &SyntaxNode) -> Ty {
+        let from = e
+            .children()
+            .find(|c| is_expr(c.kind()))
+            .map_or(Ty::Unknown, |v| self.expr(&v));
+        let to = match e.children().find(|c| is_type(c.kind())) {
+            Some(t) => {
+                self.walk(&t);
+                self.lower(&t)
+            }
+            None => Ty::Unknown,
+        };
+        let cap = |t: Ty| matches!(t, Ty::Cap(_) | Ty::Caps);
+        if (cap(from) || cap(to)) && from != to && from != Ty::Never {
+            let msg = format!("cannot cast {} to {}", self.tn(from), self.tn(to));
+            self.diags
+                .push(Diagnostic::error("E0401", msg, span(e)).with_note(
+                    "a capability is not data: no cast makes one or turns one into \
+another type (spec §10)",
+                ));
+            return if cap(to) { Ty::Unknown } else { to };
+        }
+        to
+    }
+
+    /// `alias.member` for an import of std module `m` used as a value. The
+    /// std I/O modules (§18) export only types, so a member that is not one
+    /// of them is E0308 and a capability type used as a value is E1001;
+    /// other std modules are not typed yet.
+    fn std_member(&mut self, m: &str, e: &SyntaxNode) {
+        let Some(members) = std_io_members(m) else {
+            return;
+        };
+        let Some(tok) = first_token(e, K::IDENT) else {
+            return;
+        };
+        let name = tok.text();
+        if AUTHORITY_TYPES.contains(&name) && members.contains(&name) {
+            self.forged(name, &tok);
+            return;
+        }
+        if members.contains(&name) {
+            return;
+        }
+        let cap = Cap::ALL
+            .into_iter()
+            .find(|c| c.module() == m)
+            .unwrap_or(Cap::Fs);
+        let d = Diagnostic::error(
+            "E0308",
+            format!("cannot find `{name}` in `std.{m}`"),
+            tspan(&tok),
+        )
+        .with_note(format!(
+            "`std.{m}` has no free functions; its I/O is reached through a capability value, \
+such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
+            cap.field(),
+            cap.name()
+        ));
+        if self.reported.insert(("E0308", tspan(&tok))) {
+            self.diags.push(d);
+        }
     }
 
     /// E1505 for a field or method of struct `id` hidden from here.
@@ -4374,6 +4822,7 @@ impl Checker<'_> {
                 .get(n)
                 .map_or(Hint::None, |&id| Hint::Struct(id)),
             Some(Owner::Std) if !self.items.contains_key("String") => Hint::Std,
+            Some(Owner::Cap) => Hint::Std,
             _ => Hint::None,
         }
     }
@@ -5931,6 +6380,14 @@ impl Checker<'_> {
     }
 
     fn call(&mut self, e: &SyntaxNode) -> Ty {
+        let t = self.call_inner(e);
+        match e.children().find(|c| is_expr(c.kind())) {
+            Some(c) => self.cap_rets.get(&span(&c)).copied().unwrap_or(t),
+            None => t,
+        }
+    }
+
+    fn call_inner(&mut self, e: &SyntaxNode) -> Ty {
         let callee = e.children().find(|c| is_expr(c.kind()));
         let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
             .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())

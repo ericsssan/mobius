@@ -1,0 +1,516 @@
+//! Capabilities `Fs`, `Env`, `Clock`, `Stdio` and `Caps` (spec §10, §18):
+//! one passing and one failing program per case.
+
+use crate::{ModuleSource, check_package, check_source};
+
+const NONE: [&str; 0] = [];
+
+fn codes(src: &str) -> Vec<&'static str> {
+    check_source(src)
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect()
+}
+
+/// Every code of a package of (package, module, source) files.
+fn pkg_codes(files: &[(&str, &str, &str)]) -> Vec<&'static str> {
+    let sources: Vec<ModuleSource> = files
+        .iter()
+        .map(|(p, n, s)| ModuleSource {
+            path: format!("{n}.mob"),
+            package: p.to_string(),
+            name: n.to_string(),
+            src: s.to_string(),
+        })
+        .collect();
+    check_package(&sources)
+        .iter()
+        .flat_map(|r| r.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>())
+        .collect()
+}
+
+// ---- main and Caps ----
+
+#[test]
+fn main_receives_caps() {
+    assert_eq!(
+        codes(
+            "pub fn main(caps: Caps) !void {
+    let text = try caps.fs.readToString(\"in.txt\")
+    let home = caps.env.get(\"HOME\")
+    let now = caps.clock.now()
+    let out = caps.stdio.out()
+    print(text)
+}
+"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn caps_cannot_be_built() {
+    assert_eq!(
+        codes("fn f() {\n    let c = Caps { fs: f }\n}\n"),
+        ["E1001"]
+    );
+    assert_eq!(codes("fn f() {\n    let c = Caps()\n}\n"), ["E1001"]);
+}
+
+#[test]
+fn caps_fields() {
+    assert_eq!(
+        codes(
+            "fn f(caps: Caps) {
+    let a: Fs = caps.fs
+    let b: Env = caps.env
+    let c: Clock = caps.clock
+    let d: Stdio = caps.stdio
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(caps: Caps) {\n    let a = caps.files\n}\n"),
+        ["E0308"]
+    );
+    // `Caps` has no methods.
+    assert_eq!(codes("fn f(caps: Caps) {\n    caps.fs()\n}\n"), ["E0308"]);
+}
+
+#[test]
+fn caps_field_types_differ() {
+    assert_eq!(
+        codes("fn f(caps: Caps) {\n    let a: Env = caps.fs\n}\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn caps_moves_but_capabilities_copy() {
+    // `Caps` is a struct (§4.9): it moves.
+    assert_eq!(
+        codes("fn run(caps: Caps) {}\nfn f(caps: Caps) {\n    run(caps)\n    run(caps)\n}\n"),
+        ["E0701"]
+    );
+    // Capabilities are copy types (§10), and so is a field read out of `Caps`.
+    assert_eq!(
+        codes(
+            "fn a(fs: Fs) {}
+fn f(caps: Caps) {
+    a(caps.fs)
+    a(caps.fs)
+    let fs = caps.fs
+    a(fs)
+    a(fs)
+    run(caps)
+}
+fn run(caps: Caps) {}
+"
+        ),
+        NONE
+    );
+}
+
+// ---- std I/O methods (§18) ----
+
+#[test]
+fn fs_methods() {
+    assert_eq!(
+        codes(
+            "fn f(fs: Fs) !void {
+    let file = try fs.open(\"a\")
+    let made = try fs.create(\"b\")
+    let text = try fs.readToString(\"a\")
+    try fs.writeString(\"b\", text)
+    let names = try fs.listDir(\".\")
+    try fs.remove(\"b\")
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(fs: Fs) {\n    let t = fs.readToStrin(\"a\")\n}\n"),
+        ["E0308"]
+    );
+    // A capability has no fields.
+    assert_eq!(codes("fn f(fs: Fs) {\n    let r = fs.root\n}\n"), ["E0308"]);
+}
+
+#[test]
+fn env_clock_stdio_methods() {
+    assert_eq!(
+        codes(
+            "fn f(env: Env, clock: Clock, stdio: Stdio) {
+    let home = env.get(\"HOME\")
+    let args = env.args()
+    let now = clock.now()
+    let out = stdio.out()
+    let err = stdio.err()
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(env: Env) {\n    env.set(\"A\", \"b\")\n}\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        codes("fn f(clock: Clock) {\n    clock.sleep(1)\n}\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        codes("fn f(stdio: Stdio) {\n    stdio.readLine()\n}\n"),
+        ["E0308"]
+    );
+}
+
+#[test]
+fn narrowing_keeps_the_capability() {
+    assert_eq!(
+        codes(
+            "fn f(fs: Fs) Fs {
+    let dir: Fs = fs.subdir(\"data/\")
+    dir.readOnly()
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(fs: Fs) {\n    let e: Env = fs.subdir(\"data/\").readOnly()\n}\n"),
+        ["E0401"]
+    );
+}
+
+// ---- no forging ----
+
+#[test]
+fn capability_literals_and_calls() {
+    assert_eq!(codes("fn f() {\n    let fs = Fs {}\n}\n"), ["E1001"]);
+    assert_eq!(codes("fn f() {\n    let fs = Fs()\n}\n"), ["E1001"]);
+    assert_eq!(codes("fn f() {\n    let fs = Fs.new()\n}\n"), ["E1001"]);
+    assert_eq!(
+        codes("fn f() {\n    let e = Env.get(\"HOME\")\n}\n"),
+        ["E1001"]
+    );
+    assert_eq!(codes("fn f() {\n    let c = Clock.now()\n}\n"), ["E1001"]);
+    assert_eq!(codes("fn f() {\n    let o = Stdio.out()\n}\n"), ["E1001"]);
+    assert_eq!(codes("fn f() {\n    let x = Fs\n}\n"), ["E1001"]);
+    // The handles a capability hands out are not built by hand either.
+    assert_eq!(
+        codes("fn f() {\n    let x = File { fd: 1 }\n}\n"),
+        ["E1001"]
+    );
+    assert_eq!(codes("fn f() {\n    let x = Writer()\n}\n"), ["E1001"]);
+    // Passing one on is how a callee gets it.
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f(fs: Fs) {\n    g(fs)\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn capability_from_a_non_capability_value() {
+    assert_eq!(codes("fn f(n: i64) {\n    let fs: Fs = n\n}\n"), ["E0401"]);
+    assert_eq!(codes("fn f() {\n    let fs: Fs = \"/\"\n}\n"), ["E0401"]);
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f(env: Env) {\n    g(env)\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(codes("fn f(n: i64) Fs = n\n"), ["E0401"]);
+    assert_eq!(codes("fn f(fs: Fs) Fs = fs\n"), NONE);
+}
+
+#[test]
+fn capability_casts() {
+    assert_eq!(
+        codes("fn f(n: i64) {\n    let fs = n as Fs\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(codes("fn f(fs: Fs) i64 = fs as i64\n"), ["E0401"]);
+    assert_eq!(codes("fn f(n: i32) i64 = n as i64\n"), NONE);
+}
+
+#[test]
+fn capability_is_not_data() {
+    assert_eq!(codes("fn f(fs: Fs) {\n    let n: i64 = fs\n}\n"), ["E0401"]);
+    assert_eq!(codes("fn f(fs: Fs) {\n    let n = fs + 1\n}\n"), ["E0401"]);
+    assert_eq!(codes("fn f(fs: Fs) {\n    fs()\n}\n"), ["E0401"]);
+}
+
+// ---- resolved names, not bare names ----
+
+#[test]
+fn user_type_named_like_a_capability() {
+    assert_eq!(
+        codes(
+            "struct Fs { root: i64 }
+impl Fs {
+    fn read(self: &Fs) i64 = self.root
+}
+fn f() i64 {
+    let fs = Fs { root: 1 }
+    let n: Fs = fs
+    n.read()
+}
+"
+        ),
+        NONE
+    );
+    // The user's `Fs` is not the capability: it has no `readToString`, and
+    // a std capability does not fit it.
+    assert_eq!(
+        codes("struct Fs { root: i64 }\nfn f(caps: Caps) {\n    let fs: Fs = caps.fs\n}\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn generic_parameter_named_like_a_capability() {
+    assert_eq!(codes("fn f<Fs>(x: Fs) Fs = x\n"), NONE);
+}
+
+#[test]
+fn imported_type_named_like_a_capability() {
+    let other = "pub struct Fs { pub root: i64 }\npub fn make() Fs = Fs { root: 1 }\n";
+    assert_eq!(
+        pkg_codes(&[
+            (
+                "app",
+                "main",
+                "import app.disk\nfn f() disk.Fs {\n    disk.Fs { root: 1 }\n}\n",
+            ),
+            ("app", "disk", other),
+        ]),
+        NONE
+    );
+    // The bare name in the importer is still the std capability.
+    assert_eq!(
+        pkg_codes(&[
+            (
+                "app",
+                "main",
+                "import app.disk\nfn f() {\n    let fs = Fs { root: 1 }\n}\n",
+            ),
+            ("app", "disk", other),
+        ]),
+        ["E1001"]
+    );
+}
+
+#[test]
+fn std_io_modules_have_no_free_functions() {
+    assert_eq!(
+        codes("import std.fs\nfn f() {\n    let t = fs.readToString(\"a\")\n}\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        codes("import std.time\nfn f() {\n    let t = time.now()\n}\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        codes("import std.env\nfn f() {\n    let t = env.get(\"HOME\")\n}\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        codes("import std.io\nfn f() {\n    let t = io.stdout()\n}\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        codes("import std.fs\nfn f() {\n    let x = fs.Fs {}\n}\n"),
+        ["E1001"]
+    );
+    assert_eq!(
+        codes("import std.fs as files\nfn f() {\n    let x = files.File()\n}\n"),
+        ["E1001"]
+    );
+    // A parameter shadows the import: `fs` is the capability.
+    assert_eq!(
+        codes("import std.fs\nfn f(fs: Fs) !String {\n    try fs.readToString(\"a\")\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn qualified_capability_types() {
+    assert_eq!(
+        codes(
+            "import std.fs as files
+import std.time
+fn f(fs: files.Fs, clock: time.Clock) {
+    let g: Fs = fs
+    let now = clock.now()
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("import std.fs as files\nfn f(fs: files.Fs) {\n    let n: i64 = fs\n}\n"),
+        ["E0401"]
+    );
+}
+
+// ---- where a capability may live ----
+
+#[test]
+fn capability_in_struct_field() {
+    assert_eq!(
+        codes(
+            "struct Ctx { fs: Fs, id: i64 }
+fn make(fs: Fs) Ctx = Ctx { fs, id: 1 }
+fn read(c: &Ctx) !String {
+    try c.fs.readToString(\"a\")
+}
+"
+        ),
+        NONE
+    );
+    // Not in a field of another type.
+    assert_eq!(
+        codes("struct Ctx { id: i64 }\nfn make(fs: Fs) Ctx = Ctx { id: fs }\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn capability_in_enum_payload() {
+    assert_eq!(
+        codes(
+            "fn f(o: Option<Fs>) {
+    match o {
+        Some(fs) => {
+            let t = fs.readToString(\"a\")
+        }
+        None => {}
+    }
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f() {\n    let o: Option<Fs> = Some(5)\n}\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn capability_in_const() {
+    assert_eq!(codes("const F: Fs = Fs {}\n"), ["E1403", "E1001"]);
+    assert_eq!(codes("const F: Option<Fs> = todo()\n"), ["E1403"]);
+    assert_eq!(
+        codes("struct Ctx { fs: Fs }\nfn mk() Ctx = todo()\nconst C: Ctx = mk()\n"),
+        ["E1403"]
+    );
+    assert_eq!(codes("fn mk() Fs = todo()\nconst F = mk()\n"), ["E1403"]);
+    assert_eq!(
+        codes("struct Point { x: i64 }\nconst LIMIT: i64 = 10\nconst NAME = \"fs\"\n"),
+        NONE
+    );
+}
+
+#[test]
+fn tests_receive_caps() {
+    assert_eq!(
+        codes(
+            "test \"reads\" {
+    let text = try caps.fs.readToString(\"testdata/a.txt\")
+    let fs: Fs = caps.fs
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(codes("test \"t\" {\n    let x = caps.disk\n}\n"), ["E0308"]);
+    // Outside a test there is no ambient `caps`.
+    assert_eq!(
+        codes("fn f() {\n    let t = caps.fs.readToString(\"a\")\n}\n"),
+        ["E0308"]
+    );
+}
+
+#[test]
+fn ambient_print_needs_no_capability() {
+    assert_eq!(
+        codes("fn f() {\n    print(\"a\")\n    eprint(\"b\")\n}\n"),
+        NONE
+    );
+    // Other output goes through `Stdio`, which is not ambient.
+    assert_eq!(codes("fn f() {\n    let o = stdio.out()\n}\n"), ["E0308"]);
+}
+
+// ---- lambdas and captures ----
+
+#[test]
+fn lambdas_capture_and_take_capabilities() {
+    assert_eq!(
+        codes(
+            "fn f(fs: Fs) {
+    let read = () => fs.readToString(\"a\")
+    let keep: escaping fn() = () => {
+        let t = fs.readToString(\"b\")
+    }
+    let with: fn(Fs) = (g: Fs) => {
+        let t = g.readToString(\"c\")
+    }
+    with(fs)
+}
+"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(n: i64) {
+    let with: fn(Fs) = (g: Fs) => {
+        let t = g.readToString(\"c\")
+    }
+    with(n)
+}
+"
+        ),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn f() {\n    let with: fn(Fs) = (g: i64) => {}\n}\n"),
+        ["E0401"]
+    );
+}
+
+// ---- default arguments are pure (§3) ----
+
+#[test]
+fn default_uses_capability() {
+    let mk = "fn mk() Fs = todo()\nstruct Ctx { fs: Fs }\nfn ctx() Ctx = todo()\n";
+    assert_eq!(codes(&format!("{mk}fn g(fs: Fs = mk()) {{}}\n")), ["E0307"]);
+    assert_eq!(
+        codes(&format!(
+            "{mk}fn g(n: usize = mk().readToString(\"a\").len()) {{}}\n"
+        )),
+        ["E0307"]
+    );
+    assert_eq!(
+        codes(&format!("{mk}fn g(c: Ctx = ctx()) {{}}\n")),
+        ["E0307"]
+    );
+    assert_eq!(codes("fn g(fs: Fs = Fs {}) {}\n"), ["E1001"]);
+}
+
+#[test]
+fn default_lambda_takes_capability() {
+    assert_eq!(
+        codes(
+            "fn g(read: fn(Fs) = (f: Fs) => {
+    let t = f.readToString(\"a\")
+}, n: i64 = 2) {}
+"
+        ),
+        NONE
+    );
+}
