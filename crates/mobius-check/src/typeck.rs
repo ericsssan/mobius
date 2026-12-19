@@ -2333,7 +2333,7 @@ impl Checker<'_> {
         match found {
             Ty::Union(v) => {
                 let other = &self.unions[v as usize];
-                fits(def.ok, other.ok)
+                self.fits(def.ok, other.ok)
                     && match (&def.set, &other.set) {
                         (Some(a), Some(b)) => b.iter().all(|s| a.contains(s)),
                         // An inferred set may hold errors outside a named one.
