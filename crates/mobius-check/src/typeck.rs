@@ -5147,6 +5147,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         self.option_payload(t).filter(|&p| p != Ty::Unknown)
     }
 
+    /// A string view retains its source even inside a prelude option.
+    fn carries_string_view(&self, mut t: Ty) -> bool {
+        while let Some(payload) = self.prelude_option_payload(t) {
+            t = payload;
+        }
+        t == Ty::Str
+    }
+
     /// Use the checked body of an inline callback instead of the return
     /// type imposed by its context. Named callbacks use their signature.
     fn callback_return(&self, call: &SyntaxNode, signature: &FnTy) -> Ty {
@@ -5305,11 +5313,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     {
                         self.option_of(el)
                     }
-                    "fold" => args
-                        .first()
-                        .copied()
-                        .filter(|&t| t != Ty::Unknown)
-                        .map(Ty::defaulted),
+                    "fold" => {
+                        let acc = args.first().copied()?.defaulted();
+                        if self.carries_string_view(acc) && has_positional_args(e, 2) {
+                            self.pass_through_calls.insert(span(e));
+                        }
+                        (acc != Ty::Unknown).then_some(acc)
+                    }
                     "enumerate" => {
                         self.enumerated.insert(span(e), el);
                         None
@@ -7675,10 +7685,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let [seed, callback] = args else {
             return None;
         };
-        if method != "fold"
-            || args.iter().any(|a| first_token(a, K::COLON).is_some())
-            || child(call, K::ARG_LIST)?.children().count() != args.len()
-        {
+        if method != "fold" || !has_positional_args(call, 2) {
             return None;
         }
         let seed = seed.children().find(|c| is_expr(c.kind()))?;
@@ -8061,12 +8068,17 @@ fn lambda_argument(lambda: &SyntaxNode) -> Option<SyntaxNode> {
 }
 
 fn has_single_positional_arg(call: &SyntaxNode) -> bool {
+    has_positional_args(call, 1)
+}
+
+fn has_positional_args(call: &SyntaxNode, count: usize) -> bool {
     child(call, K::ARG_LIST).is_some_and(|args| {
         let mut slots = args.children();
-        slots
-            .next()
-            .is_some_and(|arg| arg.kind() == K::ARG && first_token(&arg, K::COLON).is_none())
-            && slots.next().is_none()
+        (0..count).all(|_| {
+            slots
+                .next()
+                .is_some_and(|arg| arg.kind() == K::ARG && first_token(&arg, K::COLON).is_none())
+        }) && slots.next().is_none()
     })
 }
 
