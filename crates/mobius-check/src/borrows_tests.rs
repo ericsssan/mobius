@@ -350,6 +350,24 @@ fn returned_borrow_ties_the_argument() {
 }
 
 #[test]
+fn checked_named_shared_argument_preserves_the_return_loan() {
+    let setup = "fn first(tag: i64, xs: &List<i64>) &i64 = &xs[0]\nfn f() {\n var xs = [1, 2]\n";
+    for args in ["xs: &xs, tag: 0", "0, xs: &xs"] {
+        let setup = format!("{setup} let result = first({args})\n");
+        assert_eq!(
+            codes(&format!("{setup} xs.push(3)\n print(result)\n}}\n")),
+            ["E0709"],
+            "{args}"
+        );
+        assert_eq!(
+            codes(&format!("{setup} print(result)\n xs.push(3)\n}}\n")),
+            NONE,
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn returned_reborrow_uses_the_named_parameter_slot() {
     let setup = "fn first(xs: &mut List<i64>, tag: i64) &i64 = &xs[0]\nfn f() {\n var xs = [1, 2]\n let holder = &mut xs\n";
     for call in [
