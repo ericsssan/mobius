@@ -1785,6 +1785,56 @@ fn named_reference_generic_map_and_list_keep_existing_comparison() {
 }
 
 #[test]
+fn named_iterator_factories_require_complete_proven_arguments() {
+    let defs = "pub fn make(xs: &List<i64>, tag: i64 = 0) Iter<&i64> = xs.iter()\n";
+    for (params, setup, args, expected) in [
+        ("xs: &List<i64>", "", "tag: 0, xs: xs", NONE.as_slice()),
+        ("xs: &List<i64>", "", "xs, tag: 0", NONE.as_slice()),
+        ("xs: &List<i64>", "", "xs: xs", &["E0701"][..]),
+        (
+            "xs: &List<i64>",
+            "let typed: &List<i64> = xs",
+            "tag: 0, xs: typed",
+            &["E0701"][..],
+        ),
+        (
+            "xs: Set<i64>",
+            "",
+            "tag: 0, xs: xs.opaque()",
+            &["E0701"][..],
+        ),
+        (
+            "xs: &List<i64>",
+            "",
+            "tag: xs.opaque(), xs: xs",
+            &["E0701"][..],
+        ),
+        ("xs: &[2]i64", "", "tag: 0, xs: xs", &["E0401", "E0701"][..]),
+        (
+            "xs: &List<i64>",
+            "",
+            "tag: 0, tag: 1, xs: xs",
+            &["E0310", "E0701"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.factory\nfn f({params}) {{\n {setup}\n let it = factory.make({args})\n let alias = it\n let next = alias.map(x => x)\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+    for source in ["[1 + 1]i64", "List<Map<i64, [2]i64>>"] {
+        let main = format!(
+            "fn make(xs: &{source}, tag: i64) Iter<&i64> = todo()\nfn f(xs: &{source}) {{\n let alias = make(tag: 0, xs: xs)\n let next = alias.map(x => x)\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), ["E0701"], "{main}");
+    }
+}
+
+#[test]
 fn written_iterator_results_keep_receiver_identity_in_immutable_aliases() {
     let factory = "pub fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\n";
     for (prefix, call) in [

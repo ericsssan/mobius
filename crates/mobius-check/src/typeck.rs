@@ -5391,6 +5391,34 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
+    /// Named iterator identity requires a fully known shared source. In
+    /// particular `Ty::List` alone cannot distinguish a list from an array.
+    fn is_proven_iter_source(&self, ty: Ty, shape: &[CallSequenceKind]) -> bool {
+        match (ty, shape) {
+            (Ty::List(i), [CallSequenceKind::List, rest @ ..]) => {
+                self.is_proven_iter_source(self.lists[i as usize], rest)
+            }
+            (Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String, []) => true,
+            _ => false,
+        }
+    }
+
+    fn named_iter_arg_is_proven(
+        &self,
+        expected: Ty,
+        (pointee, shape): &(Ty, Vec<CallSequenceKind>),
+        found: Ty,
+        arg: &SyntaxNode,
+    ) -> bool {
+        if *pointee != Ty::Unknown {
+            return self.is_proven_iter_source(*pointee, shape)
+                && self.shared_pointee(arg) == *pointee
+                && self.argument_call_sequence(arg) == *shape;
+        }
+        matches!(expected, Ty::Int(_) | Ty::Bool | Ty::Char)
+            && (expected == found || matches!((expected, found), (Ty::Int(_), Ty::IntLit)))
+    }
+
     /// The receiver type and method name of a std method callee.
     fn std_callee(&self, callee: Option<&SyntaxNode>) -> Option<(Ty, String)> {
         let c = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
@@ -8124,6 +8152,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
             .map(|s| s.shared_params.clone());
+        let mut named_iter = named_sig.is_some_and(|s| s.returns_std_iter)
+            && shared_params.as_ref().is_some_and(|params| {
+                params.iter().filter(|(ty, _)| *ty != Ty::Unknown).count() == 1
+            });
         let std_iter =
             named_sig.is_some_and(|s| s.returns_std_iter && has_positional_args(e, s.params.len()));
         let mut sig = named_sig.map(|s| {
@@ -8371,6 +8403,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.expect(params[slot], t, &v);
                 if let Some(shared_params) = &shared_params {
                     self.check_shared_argument(&shared_params[slot], &v);
+                    if named_iter {
+                        named_iter = self.named_iter_arg_is_proven(
+                            params[slot],
+                            &shared_params[slot],
+                            t,
+                            &v,
+                        );
+                    }
                 }
             }
         }
@@ -8424,6 +8464,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .iter()
                 .any(|d| d.severity == Severity::Error)
         {
+            if named_iter && filled.iter().all(Option::is_some) {
+                self.expr_owner.insert(span(e), Owner::StdIter);
+            }
             self.named_call_arg_slots.extend(
                 filled
                     .into_iter()
