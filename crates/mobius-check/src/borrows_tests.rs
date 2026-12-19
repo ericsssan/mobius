@@ -802,6 +802,53 @@ fn string_chars_borrows_through_the_loop_but_yields_owned_copies() {
     );
 }
 
+#[test]
+fn immutable_string_iterator_aliases_preserve_source_and_item_loans() {
+    for (method, ty, init) in [
+        ("bytes", "u8", "0"),
+        ("chars", "char", "'é'"),
+        ("lines", "&str", "\"\""),
+    ] {
+        let setup = format!(
+            "fn takeItem(v: {ty}) {{}}\nfn f(input: String) {{\n var s = input\n var saved: {ty} = {init}\n let it = s.{method}()\n let alias = it\n"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{setup} for v in (alias) {{ s.push(\"x\") }}\n}}\n"
+            )),
+            ["E0709"],
+            "{method}"
+        );
+        let after_loop =
+            format!("{setup} for v in (alias) {{ takeItem(v)\n takeItem(v)\n saved = v }}\n");
+        let expected: &[&str] = if method == "lines" {
+            &["E0709"]
+        } else {
+            NONE.as_slice()
+        };
+        assert_eq!(
+            codes(&format!(
+                "{after_loop} s.push(\"x\")\n takeItem(saved)\n}}\n"
+            )),
+            expected,
+            "{method}"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{after_loop} takeItem(saved)\n s.push(\"x\")\n}}\n"
+            )),
+            NONE,
+            "{method}"
+        );
+    }
+    assert_eq!(
+        codes(
+            "fn f() {\n let it = \"x\".toString().chars()\n let alias = it\n for c in alias { print(c) }\n}\n"
+        ),
+        ["E0713", "E0713"]
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

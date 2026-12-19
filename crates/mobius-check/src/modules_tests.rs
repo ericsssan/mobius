@@ -2056,7 +2056,7 @@ fn string_bytes_infers_u8_for_direct_for_bindings() {
         ("String", "s.bytes(0)", "i64", NONE.as_slice()),
         ("String", "s.bytes(mode: 0)", "i64", NONE.as_slice()),
         ("String", "s.bytes(...[])", "i64", NONE.as_slice()),
-        ("String", "it", "i64", NONE.as_slice()),
+        ("String", "it", "i64", &["E0401"][..]),
         ("Set<i64>", "s.bytes()", "i64", NONE.as_slice()),
     ] {
         let setup = if iterable == "it" {
@@ -2126,7 +2126,7 @@ fn string_lines_infers_str_for_direct_for_bindings() {
             "it",
             "let it = s.lines()",
             "let n: i64 = line",
-            NONE.as_slice(),
+            &["E0401"][..],
         ),
         (
             "Set<i64>",
@@ -2171,7 +2171,7 @@ fn string_chars_infers_char_for_direct_for_bindings() {
         ("String", "", "s.chars(0)", "u32", NONE.as_slice()),
         ("String", "", "s.chars(mode: 0)", "u32", NONE.as_slice()),
         ("String", "", "s.chars(...[])", "u32", NONE.as_slice()),
-        ("String", "let it = s.chars()", "it", "u32", NONE.as_slice()),
+        ("String", "let it = s.chars()", "it", "u32", &["E0401"][..]),
         ("Set<i64>", "", "s.chars()", "u32", NONE.as_slice()),
     ] {
         let main = format!(
@@ -2186,6 +2186,36 @@ fn string_chars_infers_char_for_direct_for_bindings() {
         ["E0401"]
     );
     let custom = "import app.m\nfn f(s: m.String) { for c in s.chars() { let n: i64 = c } }\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn immutable_string_iterator_aliases_retain_items_from_their_initializer() {
+    for (method, ty) in [("bytes", "u8"), ("chars", "char"), ("lines", "&str")] {
+        let setup = format!("let r = &s\n let it = ((r).{method}())\n let alias = (it)");
+        for (expected_type, expected) in [(ty, NONE.as_slice()), ("bool", &["E0401"][..])] {
+            let main = format!(
+                "fn f(s: String) {{\n {setup}\n for alias in (alias) {{ let n: {expected_type} = alias }}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+        for (receiver, binding, args) in [
+            ("String", "var", ""),
+            ("String", "let", "0"),
+            ("String", "let", "...[]"),
+            ("Set<i64>", "let", ""),
+        ] {
+            let main = format!(
+                "fn f(s: {receiver}) {{\n {binding} it = s.{method}({args})\n let alias = it\n for v in alias {{ let n: bool = v }}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+        }
+    }
+    let defs = "pub struct String { pub n: i64 }\nimpl String { fn chars(self: &String) List<i64> = [self.n] }\n";
+    let custom = "import app.m\nfn f(s: m.String) {\n let it = s.chars()\n for c in it { let n: i64 = c }\n}\n";
     assert_eq!(
         all(&[("app", "main", custom), ("app", "m", defs)]),
         ["E1505"]
