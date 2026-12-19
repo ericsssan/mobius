@@ -637,6 +637,7 @@ struct FnSig {
     required: usize,
     ret: Ty,
     returns_std_iter: bool,
+    named_iter_list_unshadowed: bool,
 }
 
 /// A function type (§2 `type`, §7.6). `escaping` is kept for display;
@@ -729,6 +730,8 @@ struct Local {
     untyped_err: bool,
     pointee: SharedPointee,
     call_sequence: Vec<CallSequenceKind>,
+    /// Independent value evidence for named iterator calls only.
+    named_iter_value: bool,
     /// Item type of an immutable local holding a resolved string iterator.
     string_item: Option<Ty>,
     /// Ownership identity from a written iterator return, without its item type.
@@ -2774,19 +2777,24 @@ impl Checker<'_> {
             returns_std_iter: child(f, K::RET_TYPE)
                 .and_then(|r| r.children().find(|c| is_type(c.kind())))
                 .is_some_and(|t| self.is_written_std_iter(&t)),
+            named_iter_list_unshadowed: self.prelude_name_unshadowed("List"),
         }
     }
 
-    fn is_written_std_iter(&self, t: &SyntaxNode) -> bool {
+    fn prelude_name_unshadowed(&self, name: &str) -> bool {
         let module = self.scope_mod();
         let scope = &self.pkg.mods[module];
+        self.pkg.item(module, name).is_none()
+            && !scope.aliases.contains_key(name)
+            && !scope.std_aliases.iter().any(|(alias, _)| alias == name)
+    }
+
+    fn is_written_std_iter(&self, t: &SyntaxNode) -> bool {
         t.kind() == K::PATH_TYPE
             && child(t, K::PATH).is_some_and(|p| p.text() == "Iter")
             && child(t, K::GENERIC_ARGS)
                 .is_some_and(|a| a.children().filter(|c| is_type(c.kind())).count() == 1)
-            && self.pkg.item(module, "Iter").is_none()
-            && !scope.aliases.contains_key("Iter")
-            && !scope.std_aliases.iter().any(|(name, _)| name == "Iter")
+            && self.prelude_name_unshadowed("Iter")
             && !generic_in_scope(t, "Iter")
     }
 
@@ -2992,6 +3000,7 @@ impl Checker<'_> {
                             untyped_err: false,
                             pointee,
                             call_sequence: call_sequence.clone(),
+                            named_iter_value: !mutable && child(&p, K::IDENT_PAT).is_some(),
                             string_item: None,
                             std_iter: false,
                             checked_predicate: false,
@@ -3173,6 +3182,7 @@ impl Checker<'_> {
                         untyped_err,
                         pointee: SharedPointee::Unknown,
                         call_sequence: Vec::new(),
+                        named_iter_value: false,
                         string_item: None,
                         std_iter: false,
                         checked_predicate: false,
@@ -3333,6 +3343,7 @@ impl Checker<'_> {
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
                             call_sequence: Vec::new(),
+                            named_iter_value: false,
                             string_item: None,
                             std_iter: false,
                             checked_predicate: false,
@@ -3525,6 +3536,7 @@ impl Checker<'_> {
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
+        let start_diags = self.diags.len();
         let written = s.children().find(|c| is_type(c.kind()));
         let declared = written.as_ref().map(|t| self.lower(t));
         let init = s.children().find(|c| is_expr(c.kind()));
@@ -3587,6 +3599,22 @@ impl Checker<'_> {
         } else {
             Vec::new()
         };
+        let named_iter_value = single
+            && init.as_ref().is_some_and(|e| {
+                self.named_iter_value_has_evidence(e)
+                    && declared.is_none_or(|d| {
+                        (d == found || matches!((d, found), (Ty::Int(_), Ty::IntLit)))
+                            && found != Ty::Unknown
+                            && self.written_call_sequence(written.as_ref(), d)
+                                == self.argument_call_sequence(e)
+                    })
+            })
+            && !self.diags[start_diags..]
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+            && (!mutable
+                || first_token(&pats[0], K::IDENT)
+                    .is_some_and(|name| Self::named_iter_binding_is_unrebound(s, name.text())));
         let string_item = if inferred_immutable {
             init.as_ref().and_then(|e| self.string_iterator_item(e))
         } else {
@@ -3630,6 +3658,7 @@ impl Checker<'_> {
                         untyped_err: false,
                         pointee,
                         call_sequence: call_sequence.clone(),
+                        named_iter_value,
                         string_item,
                         std_iter,
                         checked_predicate,
@@ -4223,6 +4252,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
                             call_sequence: Vec::new(),
+                            named_iter_value: false,
                             string_item: None,
                             std_iter: false,
                             checked_predicate: false,
@@ -4243,6 +4273,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 untyped_err: false,
                                 pointee: SharedPointee::Unknown,
                                 call_sequence: Vec::new(),
+                                named_iter_value: false,
                                 string_item: None,
                                 std_iter: false,
                                 checked_predicate: false,
@@ -5391,6 +5422,85 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
+    /// Named iterator identity requires a fully known shared source. In
+    /// particular `Ty::List` alone cannot distinguish a list from an array.
+    fn is_proven_iter_source(&self, ty: Ty, shape: &[CallSequenceKind]) -> bool {
+        match (ty, shape) {
+            (Ty::List(i), [CallSequenceKind::List, rest @ ..]) => {
+                self.is_proven_iter_source(self.lists[i as usize], rest)
+            }
+            (Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String, []) => true,
+            _ => false,
+        }
+    }
+
+    fn named_iter_value_has_evidence(&self, e: &SyntaxNode) -> bool {
+        match e.kind() {
+            K::PATH_EXPR => single_ident(e)
+                .and_then(|name| self.lookup(name.text()))
+                .is_some_and(|local| local.named_iter_value),
+            K::PAREN_EXPR | K::PREFIX_EXPR
+                if e.kind() == K::PAREN_EXPR || first_token(e, K::AMP).is_some() =>
+            {
+                e.children()
+                    .find(|c| is_expr(c.kind()))
+                    .is_some_and(|inner| self.named_iter_value_has_evidence(&inner))
+            }
+            K::LITERAL => true,
+            K::LIST_EXPR => e
+                .children()
+                .filter(|c| is_expr(c.kind()))
+                .all(|item| self.named_iter_value_has_evidence(&item)),
+            _ => false,
+        }
+    }
+
+    /// A mutable local can supply its initializer's evidence only if it is
+    /// never rebound. Count same-name assignments conservatively, even in
+    /// nested scopes, rather than trying to track the value through control flow.
+    fn named_iter_binding_is_unrebound(binding: &SyntaxNode, name: &str) -> bool {
+        binding
+            .ancestors()
+            .find(|n| n.kind() == K::FN_DECL)
+            .is_some_and(|function| {
+                !function
+                    .descendants()
+                    .filter(|n| n.kind() == K::ASSIGN_STMT)
+                    .any(|assign| {
+                        let Some(mut target) = assign.children().find(|c| is_expr(c.kind())) else {
+                            return false;
+                        };
+                        while target.kind() == K::PAREN_EXPR {
+                            let Some(inner) = target.children().find(|c| is_expr(c.kind())) else {
+                                return false;
+                            };
+                            target = inner;
+                        }
+                        target.kind() == K::PATH_EXPR
+                            && single_ident(&target).is_some_and(|t| t.text() == name)
+                    })
+            })
+    }
+
+    fn named_iter_arg_is_proven(
+        &self,
+        expected: Ty,
+        (pointee, shape): &(Ty, Vec<CallSequenceKind>),
+        found: Ty,
+        arg: &SyntaxNode,
+    ) -> bool {
+        if !self.named_iter_value_has_evidence(arg) {
+            return false;
+        }
+        if *pointee != Ty::Unknown {
+            return self.is_proven_iter_source(*pointee, shape)
+                && self.shared_pointee(arg) == *pointee
+                && self.argument_call_sequence(arg) == *shape;
+        }
+        matches!(expected, Ty::Int(_) | Ty::Bool | Ty::Char)
+            && (expected == found || matches!((expected, found), (Ty::Int(_), Ty::IntLit)))
+    }
+
     /// The receiver type and method name of a std method callee.
     fn std_callee(&self, callee: Option<&SyntaxNode>) -> Option<(Ty, String)> {
         let c = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
@@ -6393,6 +6503,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     untyped_err: false,
                     pointee: SharedPointee::Unknown,
                     call_sequence: Vec::new(),
+                    named_iter_value: false,
                     string_item: None,
                     std_iter: false,
                     checked_predicate: false,
@@ -7005,6 +7116,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 untyped_err: false,
                 pointee: SharedPointee::Unknown,
                 call_sequence: Vec::new(),
+                named_iter_value: false,
                 string_item: None,
                 std_iter: false,
                 checked_predicate: false,
@@ -8124,6 +8236,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
             .map(|s| s.shared_params.clone());
+        let mut named_iter = named_sig.is_some_and(|s| {
+            s.returns_std_iter
+                && (s.named_iter_list_unshadowed
+                    || s.shared_params.iter().all(|(_, shape)| shape.is_empty()))
+        }) && shared_params
+            .as_ref()
+            .is_some_and(|params| params.iter().filter(|(ty, _)| *ty != Ty::Unknown).count() == 1);
         let std_iter =
             named_sig.is_some_and(|s| s.returns_std_iter && has_positional_args(e, s.params.len()));
         let mut sig = named_sig.map(|s| {
@@ -8371,6 +8490,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.expect(params[slot], t, &v);
                 if let Some(shared_params) = &shared_params {
                     self.check_shared_argument(&shared_params[slot], &v);
+                    if named_iter {
+                        named_iter = self.named_iter_arg_is_proven(
+                            params[slot],
+                            &shared_params[slot],
+                            t,
+                            &v,
+                        );
+                    }
                 }
             }
         }
@@ -8424,6 +8551,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .iter()
                 .any(|d| d.severity == Severity::Error)
         {
+            if named_iter && filled.iter().all(Option::is_some) {
+                self.expr_owner.insert(span(e), Owner::StdIter);
+            }
             self.named_call_arg_slots.extend(
                 filled
                     .into_iter()

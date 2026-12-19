@@ -334,6 +334,23 @@ fn written_iterator_return_keeps_source_loan_through_adapter_aliases() {
 }
 
 #[test]
+fn reordered_named_iterator_factories_preserve_source_loans() {
+    let setup = "fn words(s: &String, tag: i64) Iter<&str> = s.lines()\nfn f(input: String) {\n var s = input\n let iter = words(tag: 0, s: &s)\n let alias = iter\n let result = alias.filter(x => true)\n print(alias.count())\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} s.push(\"x\")\n print(result.count())\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} print(result.count())\n s.push(\"x\")\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
 fn returned_borrow_ties_the_argument() {
     assert_eq!(
         codes(
