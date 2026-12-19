@@ -4123,11 +4123,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     } else {
                         it
                     };
-                    let string_bytes = self.is_string_bytes_iterable(&c);
+                    let string_item = self.string_iterator_item(&c);
                     let el = match it {
                         Ty::List(l) => self.lists[l as usize],
-                        _ if string_bytes => Ty::Int(Int::U8),
-                        _ => Ty::Unknown,
+                        _ => string_item.unwrap_or(Ty::Unknown),
                     };
                     let h = if el == Ty::Unknown {
                         self.expr_elem(&c)
@@ -4154,8 +4153,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         }
                     }
                     let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
-                    if let Some(n) = name.as_ref().filter(|_| string_bytes) {
-                        self.owned_loop_items.insert(span(e));
+                    if let (Some(n), Some(item)) = (name.as_ref(), string_item) {
+                        if item == Ty::Int(Int::U8) {
+                            self.owned_loop_items.insert(span(e));
+                        }
                         self.bind_copy.insert(tspan(n), Some(true));
                         self.record_type(tspan(n), el);
                     }
@@ -4839,7 +4840,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         };
         if callee {
             if matches!(rt, Ty::String | Ty::Str)
-                && matches!(tok.text(), "startsWith" | "endsWith" | "bytes")
+                && matches!(tok.text(), "startsWith" | "endsWith" | "bytes" | "lines")
             {
                 self.method_recv.insert(span(e), rt);
                 return Ty::Unknown;
@@ -5032,22 +5033,22 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         Some((rt, first_token(c, K::IDENT)?.text().to_string()))
     }
 
-    /// The byte item type is known even though the iterator itself is not typed.
-    fn is_string_bytes_iterable(&self, iterable: &SyntaxNode) -> bool {
+    /// The item type can be known even though the iterator itself is not typed.
+    fn string_iterator_item(&self, iterable: &SyntaxNode) -> Option<Ty> {
         let mut call = iterable.clone();
         while call.kind() == K::PAREN_EXPR {
-            let Some(inner) = call.children().find(|c| is_expr(c.kind())) else {
-                return false;
-            };
-            call = inner;
+            call = call.children().find(|c| is_expr(c.kind()))?;
         }
-        call.kind() == K::CALL_EXPR
-            && child(&call, K::ARG_LIST).is_some_and(|args| args.children().next().is_none())
-            && self
-                .std_callee(call.children().find(|c| is_expr(c.kind())).as_ref())
-                .is_some_and(|(recv, method)| {
-                    matches!(recv, Ty::String | Ty::Str) && method == "bytes"
-                })
+        if call.kind() != K::CALL_EXPR || child(&call, K::ARG_LIST)?.children().next().is_some() {
+            return None;
+        }
+        let (recv, method) =
+            self.std_callee(call.children().find(|c| is_expr(c.kind())).as_ref())?;
+        match (recv, method.as_str()) {
+            (Ty::String | Ty::Str, "bytes") => Some(Ty::Int(Int::U8)),
+            (Ty::String | Ty::Str, "lines") => Some(Ty::Str),
+            _ => None,
+        }
     }
 
     fn option_of(&mut self, t: Ty) -> Option<Ty> {

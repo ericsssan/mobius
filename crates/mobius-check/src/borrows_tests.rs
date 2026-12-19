@@ -707,7 +707,8 @@ fn as_str_keeps_the_receiver_borrowed_until_last_use() {
 
 #[test]
 fn string_bytes_borrows_through_the_loop_but_the_byte_can_outlive_it() {
-    let setup = "fn f(input: String) {\n var s = input\n var saved: u8 = 0\n";
+    let setup =
+        "fn takeByte(b: u8) {}\nfn f(input: String) {\n var s = input\n var saved: u8 = 0\n";
     assert_eq!(
         codes(&format!(
             "{setup} for byte in s.bytes() {{ saved = byte\n s.push(\"x\") }}\n}}\n"
@@ -716,8 +717,21 @@ fn string_bytes_borrows_through_the_loop_but_the_byte_can_outlive_it() {
     );
     assert_eq!(
         codes(&format!(
-            "{setup} for byte in s.bytes() {{ saved = byte }}\n s.push(\"x\")\n print(saved)\n}}\n"
+            "{setup} for byte in s.bytes() {{ takeByte(byte)\n takeByte(byte)\n saved = byte }}\n s.push(\"x\")\n print(saved)\n}}\n"
         )),
+        NONE
+    );
+}
+
+#[test]
+fn string_lines_keep_the_source_borrowed_through_last_use() {
+    let setup = "fn f(input: String) {\n var s = input\n var saved: &str = \"\"\n for line in s.lines() { saved = line }\n";
+    assert_eq!(
+        codes(&format!("{setup} s.push(\"x\")\n print(saved)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!("{setup} print(saved)\n s.push(\"x\")\n}}\n")),
         NONE
     );
 }

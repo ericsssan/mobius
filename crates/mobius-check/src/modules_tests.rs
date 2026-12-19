@@ -2025,6 +2025,77 @@ fn string_bytes_infers_u8_for_direct_for_bindings() {
 }
 
 #[test]
+fn string_lines_infers_str_for_direct_for_bindings() {
+    for (receiver, iterable, setup, tail, expected) in [
+        (
+            "String",
+            "s.lines()",
+            "",
+            "let n: i64 = line.len()",
+            NONE.as_slice(),
+        ),
+        (
+            "&String",
+            "s.lines()",
+            "",
+            "let n: String = line",
+            &["E0401"][..],
+        ),
+        (
+            "&str",
+            "(s.lines())",
+            "",
+            "let n: bool = line.len()",
+            &["E0401"][..],
+        ),
+        (
+            "String",
+            "s.lines(mode: 0)",
+            "",
+            "let n: i64 = line",
+            NONE.as_slice(),
+        ),
+        (
+            "String",
+            "s.lines(...[])",
+            "",
+            "let n: i64 = line",
+            NONE.as_slice(),
+        ),
+        (
+            "String",
+            "it",
+            "let it = s.lines()",
+            "let n: i64 = line",
+            NONE.as_slice(),
+        ),
+        (
+            "Set<i64>",
+            "s.lines()",
+            "",
+            "let n: i64 = line",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main =
+            format!("fn f(s: {receiver}) {{\n {setup}\n for line in {iterable} {{ {tail} }}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct String { pub n: i64 }\nimpl String { fn lines(self: &String) List<i64> = [self.n] }\n";
+    let literal = "fn f() { for line in \"abc\".lines() { let n: i64 = line } }\n";
+    assert_eq!(
+        all(&[("app", "main", literal), ("app", "m", defs)]),
+        ["E0401"]
+    );
+    let custom =
+        "import app.m\nfn f(s: m.String) { for line in s.lines() { let n: i64 = line } }\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
