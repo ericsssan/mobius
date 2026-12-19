@@ -2327,6 +2327,79 @@ fn immutable_string_iterator_aliases_retain_items_from_their_initializer() {
 }
 
 #[test]
+fn enumerate_types_each_named_slot_without_shifting_wildcards() {
+    for (receiver, iterable, pattern, tail, expected) in [
+        (
+            "List<bool>",
+            "xs.enumerate()",
+            "(_, item)",
+            "let n: i64 = item",
+            &["E0401"][..],
+        ),
+        (
+            "List<bool>",
+            "xs.enumerate()",
+            "(i, _)",
+            "let n: usize = i",
+            &["E0401"][..],
+        ),
+        (
+            "&List<bool>",
+            "((xs)).enumerate()",
+            "(i, item)",
+            "let n: i64 = i\n let b: bool = item",
+            NONE.as_slice(),
+        ),
+        (
+            "&List<bool>",
+            "((xs)).enumerate()",
+            "(_, item)",
+            "let n: i64 = item",
+            &["E0401"][..],
+        ),
+        (
+            "List<bool>",
+            "(&xs).iter().enumerate()",
+            "(i, _)",
+            "let n: bool = i",
+            &["E0401"][..],
+        ),
+        (
+            "List<bool>",
+            "xs.enumerate()",
+            "(_, _)",
+            "",
+            NONE.as_slice(),
+        ),
+        (
+            "Set<bool>",
+            "xs.enumerate()",
+            "(_, item)",
+            "let n: i64 = item",
+            NONE.as_slice(),
+        ),
+        (
+            "List<bool>",
+            "xs.enumerate()",
+            "((i, j), item)",
+            "let n: i64 = item",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main =
+            format!("fn f(xs: {receiver}) {{\n for {pattern} in {iterable} {{ {tail} }}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct Public { pub value: bool }\npub struct Hidden { value: bool }\n";
+    for (ty, expected) in [("Public", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+        let main = format!(
+            "import app.m\nfn f(xs: &List<m.{ty}>) {{\n for (_, item) in (xs).enumerate() {{ let b: bool = item.value }}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main), ("app", "m", defs)]), expected);
+    }
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
