@@ -2774,28 +2774,35 @@ impl Checker<'_> {
         };
         let bare = sname.text().to_string();
         let sname = self.key(&bare);
-        let inherent_struct = after_for.is_none()
-            && child(item, K::GENERIC_PARAMS).is_none()
-            && target.parent().as_ref() == Some(item)
-            && child(&target, K::PATH).is_some_and(|p| single_ident(&p).is_some())
-            && child(&target, K::GENERIC_ARGS).is_none()
-            && self.struct_ids.contains_key(&sname);
+        let inherent_owner = self.struct_ids.get(&sname).copied().filter(|_| {
+            after_for.is_none()
+                && child(item, K::GENERIC_PARAMS).is_none()
+                && target.parent().as_ref() == Some(item)
+                && child(&target, K::PATH).is_some_and(|p| single_ident(&p).is_some())
+                && child(&target, K::GENERIC_ARGS).is_none()
+        });
         for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
             for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
                 if let Some(name) = first_token(&f, K::IDENT) {
                     let key = (sname.clone(), name.text().to_string());
-                    let clone_result = if name.text() == "clone"
-                        && inherent_struct
-                        && !self.method_vis.contains_key(&key)
-                        && child(&f, K::GENERIC_PARAMS).is_none()
-                        && child(&f, K::PARAM_LIST).is_some_and(|p| {
-                            let mut params = p.children();
-                            params.next().is_some_and(|p| p.kind() == K::SELF_PARAM)
-                                && params.next().is_none()
-                        }) {
+                    let clone_result = if let Some(owner) = inherent_owner.filter(|_| {
+                        name.text() == "clone"
+                            && !self.method_vis.contains_key(&key)
+                            && child(&f, K::GENERIC_PARAMS).is_none()
+                            && child(&f, K::PARAM_LIST).is_some_and(|p| {
+                                let mut params = p.children();
+                                params.next().is_some_and(|p| p.kind() == K::SELF_PARAM)
+                                    && params.next().is_none()
+                            })
+                    }) {
                         child(&f, K::RET_TYPE)
                             .and_then(|r| r.children().find(|c| is_type(c.kind())))
-                            .map(|t| self.lower(&t))
+                            .map(|t| {
+                                self.env.push(("Self".into(), Ty::Struct(owner)));
+                                let result = self.lower(&t);
+                                self.env.pop();
+                                result
+                            })
                     } else {
                         None
                     };
@@ -4922,9 +4929,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     if let Some(method) = self.user_clone(id) {
                         if !self.member_visible(id, &tok, true) {
                             self.hidden_exprs.insert(span(e));
-                        } else if let Some(ret) = method.clone_result {
-                            if e.parent().is_some_and(|call| has_positional_args(&call, 0)) {
-                                self.cap_rets.insert(span(e), ret);
+                        } else {
+                            if let Some(recv) = &recv {
+                                self.expr_owner.insert(
+                                    span(recv),
+                                    Owner::Named(self.structs[id as usize].name.clone()),
+                                );
+                            }
+                            if let Some(ret) = method.clone_result {
+                                if e.parent().is_some_and(|call| has_positional_args(&call, 0)) {
+                                    self.cap_rets.insert(span(e), ret);
+                                }
                             }
                         }
                         return Ty::Unknown;
@@ -5113,6 +5128,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             },
             K::PREFIX_EXPR => match self.shared_pointee(e) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
+                t @ Ty::Struct(id) if method == "clone" && self.user_clone(id).is_some() => t,
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,

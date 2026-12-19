@@ -958,6 +958,52 @@ fn explicit_user_clone_uses_its_written_result() {
 }
 
 #[test]
+fn explicit_user_clone_resolves_written_self_as_its_owner() {
+    let model =
+        "pub struct P { pub n: i64 }\nimpl P { pub fn clone(self: &Self) Self = P { n: 1 } }\n";
+    for (prefix, owner) in [(model, "P"), ("import app.model\n", "model.P")] {
+        for (ret, expected) in [(owner, NONE.as_slice()), ("bool", &["E0401"][..])] {
+            let main = format!("{prefix}fn f(p: {owner}) {ret} = p.clone()\n");
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "model", model)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+    let nested =
+        "struct P { n: i64 }\nimpl P { fn clone(self: &Self) Option<Self> = Some(P { n: 1 }) }\n";
+    for (ret, expected) in [("P", NONE.as_slice()), ("bool", &["E0401"][..])] {
+        let main = format!("{nested}fn f(p: &P) {ret} = p.clone()!\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
+fn explicit_user_clone_resolves_grouped_inline_shared_receiver() {
+    let public = "pub struct P { n: i64 }\nimpl P { pub fn clone(self: &Self) bool = true }\n";
+    let hidden = "pub struct Q { n: i64 }\nimpl Q { fn clone(self: &Self) bool = true }\n";
+    for (owner, ret, expected) in [
+        ("model.P", "bool", NONE.as_slice()),
+        ("model.P", "i64", &["E0401"][..]),
+        ("other.Q", "i64", &["E1505"][..]),
+    ] {
+        let main = format!(
+            "import app.model\nimport app.other\nfn f(p: {owner}) {ret} = ((&p)).clone()\n"
+        );
+        assert_eq!(
+            all(&[
+                ("app", "main", &main),
+                ("app", "model", public),
+                ("app", "other", hidden)
+            ]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
 fn explicit_user_clone_unsupported_signatures_keep_unknown_result() {
     for (method, call) in [
         (

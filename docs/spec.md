@@ -375,7 +375,7 @@ Enums may take type parameters [M1; generic structs and functions are M2]: `enum
 ### 4.8 Type inference
 Resolved local bindings retain their type through supported typed method results, including `Map.values`, mapped lambda results, and `Option` payloads from list/map `get` and `getMut`. Unsupported methods still yield unknown types. Receiver identity for a resolved local comes from that type rather than a separate binding hint. Constructs still outside the typed subset retain the conservative unknown-receiver checks.
 
-A zero-argument call to a visible, non-generic inherent `clone` on a resolved non-generic struct uses its written result type when that type resolves. If the checker recognizes an explicit struct method but cannot type the call this way, the result stays unknown. Standard and implicit clones keep their existing behavior (§7.1).
+A zero-argument call to a visible, non-generic inherent `clone` on a resolved non-generic struct uses its written result type when that type resolves. `Self` in the result type names the struct of the impl, and a grouped inline shared borrow such as `(&p).clone()` uses the method of the borrowed struct. If the checker recognizes an explicit struct method but cannot type the call this way, the result stays unknown. Standard and implicit clones keep their existing behavior (§7.1).
 
 Grouping parentheses around an inline method callback preserve its contextual parameter and result typing. Argument names, spreads, and additional arguments still follow the method's existing checks.
 
