@@ -730,6 +730,7 @@ struct Local {
     string_item: Option<Ty>,
     /// Ownership identity from a written iterator return, without its item type.
     std_iter: bool,
+    checked_predicate: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -904,6 +905,7 @@ struct Checker<'a> {
     call_args: HashMap<Span, Vec<Ty>>,
     /// Checked body types before a contextual return type is applied.
     contextual_lambda_bodies: HashMap<Span, Ty>,
+    checked_predicate_lambdas: std::collections::HashSet<Span>,
     /// `xs.enumerate()` calls on a list: the element type, for `for (i, v)`.
     enumerated: HashMap<Span, Ty>,
     /// Break values of the enclosing `loop`s.
@@ -1023,6 +1025,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         method_recv: HashMap::new(),
         call_args: HashMap::new(),
         contextual_lambda_bodies: HashMap::new(),
+        checked_predicate_lambdas: std::collections::HashSet::new(),
         enumerated: HashMap::new(),
         cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
@@ -2956,6 +2959,7 @@ impl Checker<'_> {
                             pointee,
                             string_item: None,
                             std_iter: false,
+                            checked_predicate: false,
                             hint,
                         },
                     );
@@ -3135,6 +3139,7 @@ impl Checker<'_> {
                         pointee: SharedPointee::Unknown,
                         string_item: None,
                         std_iter: false,
+                        checked_predicate: false,
                         hint: Hint::None,
                     },
                 );
@@ -3202,6 +3207,7 @@ impl Checker<'_> {
     }
 
     fn lambda_inner(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        let start_diags = self.diags.len();
         let expected = match want {
             Ty::Func(f) => Some(self.fn_tys[f as usize].clone()),
             _ => None,
@@ -3292,6 +3298,7 @@ impl Checker<'_> {
                             pointee: SharedPointee::Unknown,
                             string_item: None,
                             std_iter: false,
+                            checked_predicate: false,
                             hint,
                         },
                     );
@@ -3379,6 +3386,12 @@ impl Checker<'_> {
         }
         if reported {
             return want;
+        }
+        if matches!(ret, Ty::Bool | Ty::Never)
+            && self.diags.len() == start_diags
+            && (ret_want != Ty::Unknown || !lambda_has_explicit_return(e))
+        {
+            self.checked_predicate_lambdas.insert(span(e));
         }
         let escaping = expected.is_some_and(|x| x.escaping);
         self.fn_ty(params, ret, escaping)
@@ -3540,6 +3553,12 @@ impl Checker<'_> {
             && init
                 .as_ref()
                 .is_some_and(|e| self.expr_owner.get(&span(e)) == Some(&Owner::StdIter));
+        let checked_predicate = single
+            && !mutable
+            && matches!(ty, Ty::Func(_))
+            && init
+                .as_ref()
+                .is_some_and(|e| self.has_checked_predicate_return(e));
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
             let written = s.children().find(|c| is_type(c.kind()));
@@ -3570,6 +3589,7 @@ impl Checker<'_> {
                         pointee,
                         string_item,
                         std_iter,
+                        checked_predicate,
                         hint,
                     },
                 );
@@ -4161,6 +4181,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             pointee: SharedPointee::Unknown,
                             string_item: None,
                             std_iter: false,
+                            checked_predicate: false,
                             hint: Hint::None,
                         },
                     );
@@ -4179,6 +4200,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 pointee: SharedPointee::Unknown,
                                 string_item: None,
                                 std_iter: false,
+                                checked_predicate: false,
                                 hint: Hint::None,
                             },
                         );
@@ -6215,6 +6237,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     pointee: SharedPointee::Unknown,
                     string_item: None,
                     std_iter: false,
+                    checked_predicate: false,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -6825,6 +6848,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 pointee: SharedPointee::Unknown,
                 string_item: None,
                 std_iter: false,
+                checked_predicate: false,
                 hint: Hint::None,
             },
         );
@@ -7808,34 +7832,30 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(method) = first_token(callee, K::IDENT) else {
             return false;
         };
+        let argument = child(call, K::ARG_LIST)
+            .and_then(|args| child(&args, K::ARG))
+            .and_then(|arg| arg.children().find(|c| is_expr(c.kind())));
         let (arity, result) = match self.call_args.get(&span(call)).map(Vec::as_slice) {
             Some([Ty::Func(f)]) => {
+                if method.text() == "filter"
+                    && !argument
+                        .as_ref()
+                        .is_some_and(|arg| self.has_checked_predicate_return(arg))
+                {
+                    return false;
+                }
                 let callback = &self.fn_tys[*f as usize];
                 (callback.params.len(), callback.ret)
             }
             _ => {
                 // An inline lambda on an untyped method still has a known
                 // arity and may have a known body type.
-                let Some(lambda) = child(call, K::ARG_LIST)
-                    .and_then(|args| child(&args, K::ARG))
-                    .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))
-                    .and_then(ungrouped_lambda)
-                else {
+                let Some(lambda) = argument.and_then(ungrouped_lambda) else {
                     return false;
                 };
                 // An explicit return is unchecked here. Its expression is
                 // Never even when the value returned by the callback is not bool.
-                if method.text() == "filter"
-                    && lambda.descendants().any(|node| {
-                        node.kind() == K::RETURN_EXPR
-                            && node
-                                .ancestors()
-                                .skip(1)
-                                .find(|scope| matches!(scope.kind(), K::LAMBDA | K::FN_DECL))
-                                .as_ref()
-                                == Some(&lambda)
-                    })
-                {
+                if method.text() == "filter" && lambda_has_explicit_return(&lambda) {
                     return false;
                 }
                 let params = child(&lambda, K::PARAM_LIST).unwrap_or_else(|| lambda.clone());
@@ -7857,6 +7877,32 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 "filter" => matches!(result, Ty::Bool | Ty::Never),
                 _ => false,
             }
+    }
+
+    /// Predicate evidence belongs to a callable, not its interned function type.
+    fn has_checked_predicate_return(&self, e: &SyntaxNode) -> bool {
+        match e.kind() {
+            K::PAREN_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|inner| self.has_checked_predicate_return(&inner)),
+            K::LAMBDA => self.checked_predicate_lambdas.contains(&span(e)),
+            K::PATH_EXPR => single_ident(e).is_some_and(|name| {
+                self.lookup(name.text()).map_or_else(
+                    || {
+                        self.fns
+                            .get(name.text())
+                            .is_some_and(|sig| matches!(sig.ret, Ty::Bool | Ty::Never))
+                    },
+                    |local| local.checked_predicate,
+                )
+            }),
+            K::FIELD_EXPR => self
+                .module_callee(e)
+                .and_then(|key| self.fns.get(&key))
+                .is_some_and(|sig| matches!(sig.ret, Ty::Bool | Ty::Never)),
+            _ => false,
+        }
     }
 
     fn has_std_iter_receiver(&self, callee: &SyntaxNode) -> bool {
@@ -8254,6 +8300,18 @@ fn plural(n: usize) -> String {
     } else {
         format!("{n} arguments")
     }
+}
+
+fn lambda_has_explicit_return(lambda: &SyntaxNode) -> bool {
+    lambda.descendants().any(|node| {
+        node.kind() == K::RETURN_EXPR
+            && node
+                .ancestors()
+                .skip(1)
+                .find(|scope| matches!(scope.kind(), K::LAMBDA | K::FN_DECL))
+                .as_ref()
+                == Some(lambda)
+    })
 }
 
 fn ungrouped_lambda(mut e: SyntaxNode) -> Option<SyntaxNode> {
