@@ -1960,6 +1960,43 @@ fn trim_infers_a_borrowed_string_for_resolved_zero_argument_calls() {
 }
 
 #[test]
+fn string_bytes_infers_u8_for_direct_for_bindings() {
+    for (receiver, iterable, binding, expected) in [
+        ("String", "s.bytes()", "u8", NONE.as_slice()),
+        ("String", "s.bytes()", "i64", &["E0401"][..]),
+        ("&String", "s.bytes()", "i64", &["E0401"][..]),
+        ("&str", "(s.bytes())", "bool", &["E0401"][..]),
+        ("String", "s.bytes(0)", "i64", NONE.as_slice()),
+        ("String", "s.bytes(mode: 0)", "i64", NONE.as_slice()),
+        ("String", "s.bytes(...[])", "i64", NONE.as_slice()),
+        ("String", "it", "i64", NONE.as_slice()),
+        ("Set<i64>", "s.bytes()", "i64", NONE.as_slice()),
+    ] {
+        let setup = if iterable == "it" {
+            "let it = s.bytes()\n"
+        } else {
+            ""
+        };
+        let main = format!(
+            "fn f(s: {receiver}) {{\n {setup} for byte in {iterable} {{ let n: {binding} = byte }}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct String { pub n: i64 }\nimpl String { fn bytes(self: &String) List<i64> = [self.n] }\n";
+    let literal = "fn f() { for byte in \"abc\".bytes() { let n: bool = byte } }\n";
+    assert_eq!(
+        all(&[("app", "main", literal), ("app", "m", defs)]),
+        ["E0401"]
+    );
+    let custom =
+        "import app.m\nfn f(s: m.String) { for byte in s.bytes() { let n: i64 = byte } }\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",

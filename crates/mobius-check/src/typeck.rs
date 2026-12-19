@@ -937,6 +937,7 @@ struct Checker<'a> {
     bind_copy: HashMap<Span, Option<bool>>,
     expr_owner: HashMap<Span, Owner>,
     pass_through_calls: std::collections::HashSet<Span>,
+    owned_loop_items: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
     types: Vec<(Span, String)>,
@@ -961,6 +962,8 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Resolved std calls whose result carries receiver and argument loans.
     pub pass_through_calls: std::collections::HashSet<Span>,
+    /// Loops whose iterator loans do not carry into their item bindings.
+    pub owned_loop_items: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
     pub union_exprs: std::collections::HashSet<Span>,
     /// Member accesses reported as E1505 (the whole `x.f` span).
@@ -1032,6 +1035,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         bind_copy: HashMap::new(),
         expr_owner: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
+        owned_loop_items: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
     };
@@ -1060,6 +1064,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         bind_copy: c.bind_copy,
         expr_owner: c.expr_owner,
         pass_through_calls: c.pass_through_calls,
+        owned_loop_items: c.owned_loop_items,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
         types: c.types,
@@ -4118,8 +4123,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     } else {
                         it
                     };
+                    let string_bytes = self.is_string_bytes_iterable(&c);
                     let el = match it {
                         Ty::List(l) => self.lists[l as usize],
+                        _ if string_bytes => Ty::Int(Int::U8),
                         _ => Ty::Unknown,
                     };
                     let h = if el == Ty::Unknown {
@@ -4147,6 +4154,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         }
                     }
                     let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
+                    if let Some(n) = name.as_ref().filter(|_| string_bytes) {
+                        self.owned_loop_items.insert(span(e));
+                        self.bind_copy.insert(tspan(n), Some(true));
+                        self.record_type(tspan(n), el);
+                    }
                     if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
                         if let Some(l) = scope.get_mut(n.text()) {
                             l.hint = h;
@@ -4826,7 +4838,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             rt
         };
         if callee {
-            if matches!(rt, Ty::String | Ty::Str) && matches!(tok.text(), "startsWith" | "endsWith")
+            if matches!(rt, Ty::String | Ty::Str)
+                && matches!(tok.text(), "startsWith" | "endsWith" | "bytes")
             {
                 self.method_recv.insert(span(e), rt);
                 return Ty::Unknown;
@@ -5016,6 +5029,24 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let c = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
         let rt = *self.method_recv.get(&span(c))?;
         Some((rt, first_token(c, K::IDENT)?.text().to_string()))
+    }
+
+    /// The byte item type is known even though the iterator itself is not typed.
+    fn is_string_bytes_iterable(&self, iterable: &SyntaxNode) -> bool {
+        let mut call = iterable.clone();
+        while call.kind() == K::PAREN_EXPR {
+            let Some(inner) = call.children().find(|c| is_expr(c.kind())) else {
+                return false;
+            };
+            call = inner;
+        }
+        call.kind() == K::CALL_EXPR
+            && child(&call, K::ARG_LIST).is_some_and(|args| args.children().next().is_none())
+            && self
+                .std_callee(call.children().find(|c| is_expr(c.kind())).as_ref())
+                .is_some_and(|(recv, method)| {
+                    matches!(recv, Ty::String | Ty::Str) && method == "bytes"
+                })
     }
 
     fn option_of(&mut self, t: Ty) -> Option<Ty> {
