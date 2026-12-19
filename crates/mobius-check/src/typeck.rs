@@ -107,6 +107,8 @@ pub enum Ty {
     Cap(Cap),
     /// The std `Caps` struct `main` and tests receive (§10, §17).
     Caps,
+    /// The std `Map<K, V>` by index into the checker's map table.
+    Map(u32),
     /// A type parameter of a generic function, by index into the
     /// checker's table of (declaring function, name) (§13). It fits only
     /// itself; a call site substitutes it from the argument types.
@@ -269,6 +271,7 @@ impl Ty {
             Ty::Cap(c) => c.name(),
             Ty::Caps => "Caps",
             Ty::Param(_) => "a type parameter",
+            Ty::Map(_) => "a map",
             Ty::Unknown => "_",
         }
     }
@@ -292,7 +295,7 @@ fn fits(expected: Ty, found: Ty) -> bool {
     match (expected, found) {
         // A type parameter fits only itself (unknown values are checked by
         // `expect`), and only an unknown expectation takes one.
-        (Ty::Param(a), f) => f == Ty::Param(a) || matches!(f, Ty::Never | Ty::Unknown),
+        (Ty::Param(a), f) => f == Ty::Param(a) || f == Ty::Never,
         (e, Ty::Param(_)) => e == Ty::Unknown,
         (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) | (_, Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
@@ -307,7 +310,6 @@ fn join(a: Ty, b: Ty) -> Option<Ty> {
         (Ty::Param(_), Ty::Never) | (Ty::Never, Ty::Param(_)) => {
             Some(if a == Ty::Never { b } else { a })
         }
-        (Ty::Param(_), Ty::Unknown) | (Ty::Unknown, Ty::Param(_)) => Some(Ty::Unknown),
         (Ty::Param(_), _) | (_, Ty::Param(_)) => None,
         (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) => Some(Ty::Unknown),
         (Ty::Never, t) | (t, Ty::Never) => Some(t),
@@ -862,6 +864,16 @@ struct Checker<'a> {
     cap_rets: HashMap<Span, Ty>,
     /// Checking a default argument (outside any lambda in it).
     in_default: bool,
+    /// `Map<K, V>` key and value types.
+    maps: Vec<(Ty, Ty)>,
+    /// Generic structs (declaration, type parameters), by name, and their
+    /// instances by (name, arguments), with display names.
+    generic_structs: HashMap<String, (SyntaxNode, Vec<String>)>,
+    struct_instances: HashMap<(String, Vec<Ty>), u32>,
+    struct_display: HashMap<u32, String>,
+    instance_of: HashMap<u32, String>,
+    /// Break values of the enclosing `loop`s.
+    breaks: Vec<Vec<(Ty, SyntaxNode)>>,
     /// Type parameters: their declaring function and name (§13).
     tparams: Vec<(SyntaxNode, String)>,
     /// The function whose body is being checked.
@@ -953,6 +965,12 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         cap_rets: HashMap::new(),
         in_default: false,
         tparams: Vec::new(),
+        maps: Vec::new(),
+        generic_structs: HashMap::new(),
+        struct_instances: HashMap::new(),
+        struct_display: HashMap::new(),
+        instance_of: HashMap::new(),
+        breaks: Vec::new(),
         cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
@@ -1071,6 +1089,58 @@ impl Checker<'_> {
         AUTHORITY_TYPES.iter().copied().find(|&x| x == name)
     }
 
+    /// The std `Map<K, V>` (no package type named `Map`).
+    fn std_map(&mut self, ga: &SyntaxNode, text: &str) -> Option<Ty> {
+        if text != "Map" || (self.cur.is_none() && self.items.contains_key("Map")) {
+            return None;
+        }
+        let args: Vec<SyntaxNode> = ga.children().filter(|c| is_type(c.kind())).collect();
+        let [k, v] = args.as_slice() else {
+            return None;
+        };
+        let (k, v) = (self.lower(k), self.lower(v));
+        let i = match self.maps.iter().position(|&m| m == (k, v)) {
+            Some(i) => i,
+            None => {
+                self.maps.push((k, v));
+                self.maps.len() - 1
+            }
+        };
+        Some(Ty::Map(i as u32))
+    }
+
+    /// The instance of generic struct `name` with type arguments `args`:
+    /// its fields with the parameters substituted (§13).
+    fn struct_instance(&mut self, name: &str, args: Vec<Ty>) -> Option<u32> {
+        let key = (name.to_string(), args.clone());
+        if let Some(&id) = self.struct_instances.get(&key) {
+            return Some(id);
+        }
+        let (decl, params) = self.generic_structs.get(name)?.clone();
+        if params.len() != args.len() || self.structs.len() > MAX_INSTANCES {
+            return None;
+        }
+        let id = self.structs.len() as u32;
+        self.structs.push(StructDef {
+            name: name.to_string(),
+            fields: Vec::new(),
+            module: self.scope_mod(),
+        });
+        self.struct_instances.insert(key, id);
+        let shown: Vec<String> = args.iter().map(|&a| self.tn(a)).collect();
+        self.struct_display
+            .insert(id, format!("{name}<{}>", shown.join(", ")));
+        self.instance_of.insert(id, name.to_string());
+        let env = params.into_iter().zip(args).collect();
+        let saved = std::mem::replace(&mut self.env, env);
+        // Declaration errors are reported once, not per instance.
+        let n = self.diags.len();
+        self.struct_fields(&decl, id);
+        self.diags.truncate(n);
+        self.env = saved;
+        Some(id)
+    }
+
     /// The list type with elements `el`.
     fn list_of(&mut self, el: Ty) -> Ty {
         let i = match self.lists.iter().position(|&t| t == el) {
@@ -1129,6 +1199,13 @@ impl Checker<'_> {
                 .is_some_and(|(_, args)| args.iter().any(|&a| self.mentions_params(a, ps))),
             Ty::Union(u) => self.mentions_params(self.unions[u as usize].ok, ps),
             Ty::List(l) => self.mentions_params(self.lists[l as usize], ps),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                self.mentions_params(k, ps) || self.mentions_params(v, ps)
+            }
+            Ty::Struct(i) => self.struct_instances.iter().any(|((_, args), &id)| {
+                id == i && args.iter().any(|&a| self.mentions_params(a, ps))
+            }),
             Ty::Func(f) => {
                 let d = &self.fn_tys[f as usize];
                 d.params.iter().any(|&p| self.mentions_params(p, ps))
@@ -1182,6 +1259,34 @@ impl Checker<'_> {
                 let el = self.lists[l as usize];
                 let el = self.subst(el, ps, map);
                 self.list_of(el)
+            }
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                let (k, v) = (self.subst(k, ps, map), self.subst(v, ps, map));
+                let i = match self.maps.iter().position(|&x| x == (k, v)) {
+                    Some(i) => i,
+                    None => {
+                        self.maps.push((k, v));
+                        self.maps.len() - 1
+                    }
+                };
+                Ty::Map(i as u32)
+            }
+            Ty::Struct(i) => {
+                let Some(((name, args), _)) = self
+                    .struct_instances
+                    .iter()
+                    .find(|(_, id)| **id == i)
+                    .map(|(k, v)| (k.clone(), *v))
+                else {
+                    return t;
+                };
+                let args: Vec<Ty> = args.into_iter().map(|a| self.subst(a, ps, map)).collect();
+                if args.contains(&Ty::Unknown) {
+                    return Ty::Unknown;
+                }
+                self.struct_instance(&name, args)
+                    .map_or(Ty::Unknown, Ty::Struct)
             }
             Ty::Func(f) => {
                 let (params, ret, esc) = {
@@ -1480,6 +1585,11 @@ impl Checker<'_> {
                 continue;
             }
             self.items.insert(text.clone(), tspan(&name));
+            if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_some() {
+                let params = own_generics(&item);
+                self.generic_structs
+                    .insert(text.clone(), (item.clone(), params));
+            }
             if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_none() {
                 self.struct_ids
                     .insert(text.clone(), self.structs.len() as u32);
@@ -1740,6 +1850,19 @@ impl Checker<'_> {
                 }
                 let text = &*self.canon(text);
                 if let Some(ga) = child(n, K::GENERIC_ARGS) {
+                    if let Some(t) = self.std_map(&ga, text) {
+                        return t;
+                    }
+                    if self.generic_structs.contains_key(text) {
+                        let args: Vec<Ty> = ga
+                            .children()
+                            .filter(|c| is_type(c.kind()))
+                            .map(|a| self.lower(&a))
+                            .collect();
+                        return self
+                            .struct_instance(text, args)
+                            .map_or(Ty::Unknown, Ty::Struct);
+                    }
                     let Some(&g) = self.generic_ids.get(text) else {
                         return Ty::Unknown;
                     };
@@ -2145,6 +2268,10 @@ impl Checker<'_> {
             let (a, b) = (self.lists[a as usize], self.lists[b as usize]);
             return a == b || self.fits(a, b);
         }
+        if let (Ty::Map(a), Ty::Map(b)) = (expected, found) {
+            let ((ak, av), (bk, bv)) = (self.maps[a as usize], self.maps[b as usize]);
+            return self.fits(ak, bk) && self.fits(av, bv);
+        }
         if fits(expected, found) {
             return true;
         }
@@ -2261,6 +2388,14 @@ impl Checker<'_> {
     fn tn(&self, t: Ty) -> String {
         match t {
             Ty::Param(p) => self.tparams[p as usize].1.clone(),
+            Ty::List(l) => format!("List<{}>", self.tn(self.lists[l as usize])),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                format!("Map<{}, {}>", self.tn(k), self.tn(v))
+            }
+            Ty::Struct(i) if self.struct_display.contains_key(&i) => {
+                self.struct_display[&i].clone()
+            }
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
             Ty::Enum(i) => self.enums[i as usize].display.clone(),
             Ty::Union(u) => {
@@ -3534,7 +3669,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
             Ty::Cap(_) => Some(true),
-            Ty::Caps | Ty::Param(_) => Some(false),
+            Ty::Caps | Ty::Param(_) | Ty::Map(_) => Some(false),
             Ty::List(_) | Ty::Unknown => None,
         }
     }
@@ -3573,6 +3708,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::BLOCK => self.block_as(e, want).0,
             K::IF_EXPR => self.if_expr(e, want),
             K::MATCH_EXPR => self.match_expr(e, want),
+            K::STRUCT_LIT => self.struct_lit(e, want),
             K::CATCH_EXPR => self.catch_expr(e, want),
             K::ERROR_EXPR => self.error_expr(e, want),
             K::OK_EXPR => self.ok_expr(e, want),
@@ -3634,7 +3770,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::BIN_EXPR => self.binary(e),
             K::CAST_EXPR => self.cast(e),
             K::CALL_EXPR => self.call(e),
-            K::STRUCT_LIT => self.struct_lit(e),
+            K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
                 let t = match e.children().find(|c| is_expr(c.kind())) {
@@ -3682,8 +3818,55 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 Ty::Never
             }
             K::BREAK_EXPR | K::CONTINUE_EXPR => {
-                self.walk(e);
+                let v = e.children().find(|c| is_expr(c.kind()));
+                // `break v` in a `loop` gives the loop its value.
+                let in_loop = e
+                    .ancestors()
+                    .skip(1)
+                    .find(|a| {
+                        matches!(
+                            a.kind(),
+                            K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR | K::LAMBDA
+                        )
+                    })
+                    .is_some_and(|a| a.kind() == K::LOOP_EXPR);
+                match v {
+                    Some(v) if e.kind() == K::BREAK_EXPR && in_loop && !self.breaks.is_empty() => {
+                        let t = self.expr(&v);
+                        if let Some(b) = self.breaks.last_mut() {
+                            b.push((t, v));
+                        }
+                    }
+                    _ => self.walk(e),
+                }
                 Ty::Never
+            }
+            K::LOOP_EXPR => {
+                self.breaks.push(Vec::new());
+                self.walk(e);
+                let vals = self.breaks.pop().unwrap_or_default();
+                let mut ty = Ty::Never;
+                for (t, v) in vals {
+                    match join(ty, t) {
+                        Some(j) => ty = j,
+                        None => {
+                            let msg = format!(
+                                "mismatched types: `break` values are {} and {}",
+                                self.tn(ty),
+                                self.tn(t)
+                            );
+                            self.diags.push(Diagnostic::error("E0401", msg, span(&v)));
+                            ty = Ty::Unknown;
+                        }
+                    }
+                }
+                if ty == Ty::Never && !e.descendants().any(|d| d.kind() == K::BREAK_EXPR) {
+                    Ty::Never
+                } else if ty == Ty::Never {
+                    Ty::Void
+                } else {
+                    ty
+                }
             }
             K::IF_EXPR => self.if_expr(e, Ty::Unknown),
             K::WHILE_EXPR => {
@@ -3808,16 +3991,21 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                 }
             } else if is_expr(c.kind()) {
-                self.expr(&c);
+                let it = self.expr(&c);
                 // `for p in xs`: `p` holds an element of `xs`.
                 let iterable = e.kind() == K::FOR_EXPR
                     && e.children().find(|x| is_expr(x.kind())).as_ref() == Some(&c);
                 if iterable {
                     let h = self.expr_elem(&c);
+                    let el = match it {
+                        Ty::List(l) => self.lists[l as usize],
+                        _ => Ty::Unknown,
+                    };
                     let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
                     if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
                         if let Some(l) = scope.get_mut(n.text()) {
                             l.hint = h;
+                            l.ty = el;
                         }
                     }
                 }
@@ -4278,7 +4466,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// `S { f: v, g, ...old }` (§4.5): every field named once, each value of
     /// its field's type, and every field without a default given unless a
     /// spread fills the rest.
-    fn struct_lit(&mut self, e: &SyntaxNode) -> Ty {
+    fn struct_lit(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let path = e.children().find(|c| is_expr(c.kind()));
         if let Some(p) = &path {
             self.expr(p);
@@ -4287,7 +4475,21 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             .as_ref()
             .and_then(single_ident)
             .filter(|t| self.lookup(t.text()).is_none())
-            .and_then(|t| self.struct_ids.get(t.text()).copied())
+            .and_then(|t| {
+                self.struct_ids
+                    .get(t.text())
+                    .copied()
+                    .or_else(|| match want {
+                        // A generic struct takes its type arguments from the
+                        // expected type (§13).
+                        Ty::Struct(i)
+                            if self.instance_of.get(&i).map(String::as_str) == Some(t.text()) =>
+                        {
+                            Some(i)
+                        }
+                        _ => None,
+                    })
+            })
             .or_else(|| {
                 // `alias.S { ... }`: a struct of an imported module.
                 let p = path.as_ref().filter(|p| p.kind() == K::FIELD_EXPR)?;
@@ -4568,10 +4770,20 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// typed yet.
     fn std_method_ret(&mut self, rt: Ty, m: &str) -> Option<Ty> {
         match rt {
-            Ty::Enum(i) if matches!(m, "unwrap" | "expect") => {
+            t if m == "clone" && !matches!(t, Ty::Unknown | Ty::Never) => Some(t),
+            Ty::Map(i) if m == "get" => {
+                let v = self.maps[i as usize].1;
+                if v == Ty::Unknown {
+                    return None;
+                }
+                let g = *self.generic_ids.get("Option")?;
+                self.instantiate(g, vec![v]).map(Ty::Enum)
+            }
+            Ty::Enum(i) if matches!(m, "unwrap" | "expect" | "unwrapOr") => {
                 let (g, args) = self.enums[i as usize].generic.clone()?;
                 (self.generics[g as usize].name == "Option" && args.len() == 1).then(|| args[0])
             }
+            Ty::List(_) if matches!(m, "iter" | "intoIter") => Some(rt),
             Ty::List(l) if matches!(m, "first" | "last" | "get") => {
                 let el = self.lists[l as usize];
                 if el == Ty::Unknown {
@@ -4657,6 +4869,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .any(|c| c.payload.iter().any(|&p| self.holds_authority_in(p, seen))),
             Ty::Union(u) => self.holds_authority_in(self.unions[u as usize].ok, seen),
             Ty::List(l) => self.holds_authority_in(self.lists[l as usize], seen),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                self.holds_authority_in(k, seen) || self.holds_authority_in(v, seen)
+            }
             // A function value that takes or returns a capability holds
             // none; a lambda that captures one cannot be built at comptime.
             _ => false,
@@ -4728,8 +4944,13 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
             && matches!(self.expr_hint(at), Hint::Coll(_) | Hint::Map(_) | Hint::Str);
         if (matches!(found, Ty::List(_)) || coll) && !matches!(expected, Ty::List(_)) {
             // A list is never a capability: a plain mismatch.
+            let shown = if matches!(found, Ty::List(_)) {
+                self.tn(found)
+            } else {
+                "a list".to_string()
+            };
             let msg = format!(
-                "mismatched types: expected {}, found a list",
+                "mismatched types: expected {}, found {shown}",
                 self.tn(expected)
             );
             if self.reported.insert(("E0401", span(at))) {

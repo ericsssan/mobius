@@ -700,7 +700,7 @@ fn list_of_capabilities_is_not_one() {
         .collect();
     assert_eq!(
         d,
-        [("E0401", "mismatched types: expected Fs, found a list")]
+        [("E0401", "mismatched types: expected Fs, found List<Fs>")]
     );
     assert!(r.diagnostics[0].notes.is_empty());
 }
@@ -891,4 +891,111 @@ fn untyped_value_does_not_become_option_or_list_of_t() {
 fn spread_leaves_type_parameter_unknown() {
     let src = "struct A { a: Env }\nfn pick<T>(a: T) T = a\nfn use(fs: Fs) {}\nfn f(fs: Fs, s: A) {\n    use(pick(fs, ...s))\n}\n";
     assert!(codes(src).contains(&"E0401"), "{:?}", codes(src));
+}
+
+// ---- typed generic code (§13) ----
+
+#[test]
+fn more_generic_code_is_typed() {
+    for src in [
+        "fn f<T>(xs: List<T>, d: T) T {\n    for v in xs {\n        return v\n    }\n    d\n}\n",
+        "fn f<T>(x: T) T = x.clone()\n",
+        "fn f<T>(o: Option<T>, d: T) T = o.unwrapOr(d)\n",
+        "fn f<T>(x: T) T {\n    let y = loop {\n        break x\n    }\n    y\n}\n",
+        "struct Box<T> { v: T }\nfn f<T>(b: Box<T>) T = b.v\n",
+        "fn f<K, V>(m: Map<K, V>, k: K, d: V) V {\n    match m.get(k) {\n        Some(v) => v,\n        None => d,\n    }\n}\n",
+    ] {
+        assert_eq!(codes(src), NONE, "{src}");
+    }
+}
+
+// ---- strict default: unknown values at each T sink are E0401 ----
+
+#[test]
+fn unknown_into_t_assignment() {
+    assert_eq!(
+        codes("fn f<T>(x: T, xs: List<i64>) {\n    var y: T = x\n    y = xs.handle()\n}\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn struct_literal_field_of_type_t() {
+    let b = "struct Box<T> { v: T }\n";
+    assert_eq!(
+        codes(&format!(
+            "{b}fn mk<T>(x: T, e: Env) Box<T> = Box {{ v: e }}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{b}fn mk<T>(x: T, xs: List<i64>) Box<T> = Box {{ v: xs.handle() }}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!("{b}fn mk<T>(x: T) Box<T> = Box {{ v: x }}\n")),
+        NONE
+    );
+}
+
+#[test]
+fn some_of_unknown_as_option_of_t() {
+    assert_eq!(
+        codes("fn f<T>(x: T, xs: List<i64>) Option<T> = Some(xs.handle())\n"),
+        ["E0401"]
+    );
+    assert_eq!(codes("fn f<T>(x: T) Option<T> = Some(x)\n"), NONE);
+}
+
+#[test]
+fn unknown_argument_to_t_parameter() {
+    assert_eq!(
+        codes("fn f<T>(x: T, xs: List<i64>) {\n    f(xs.handle(), [])\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn h<T, R>(x: T, k: fn(T) R, xs: List<i64>) R = k(xs.handle())\n"),
+        ["E0401"]
+    );
+    assert_eq!(codes("fn h<T, R>(x: T, k: fn(T) R) R = k(x)\n"), NONE);
+}
+
+#[test]
+fn join_of_t_and_unknown() {
+    assert_eq!(
+        codes("fn f<T>(c: bool, x: T, xs: List<i64>) T = if c { x } else { xs.handle() }\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(
+            "fn f<T>(c: bool, x: T, xs: List<i64>) T = match c {\n    true => x,\n    false => xs.handle(),\n}\n"
+        ),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn list_literal_of_t_and_unknown() {
+    assert_eq!(
+        codes("fn f<T>(x: T, xs: List<i64>) List<T> = [x, xs.handle()]\n"),
+        ["E0401"]
+    );
+    assert_eq!(codes("fn f<T>(x: T) List<T> = [x]\n"), NONE);
+}
+
+#[test]
+fn names_show_element_types() {
+    let r = check_source("fn f(es: List<Env>) {\n    let a: List<Fs> = es\n}\n");
+    assert_eq!(
+        r.diagnostics[0].message,
+        "mismatched types: expected List<Fs>, found List<Env>"
+    );
+    let r = check_source("fn f<T>(o: Option<T>) T = o\n");
+    assert!(
+        r.diagnostics[0].message.contains("Option<T>"),
+        "{}",
+        r.diagnostics[0].message
+    );
 }
