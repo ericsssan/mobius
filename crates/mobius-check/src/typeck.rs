@@ -4720,7 +4720,8 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
     fn untyped_authority(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) -> bool {
         // Also through `Option<Fs>`, `E!Fs`, lists and struct fields; and
         // a type parameter, which nothing untyped may become (§13).
-        if !self.holds_authority(expected) && !matches!(expected, Ty::Param(_)) {
+        let all: Vec<u32> = (0..self.tparams.len() as u32).collect();
+        if !self.holds_authority(expected) && !self.mentions_params(expected, &all) {
             return false;
         }
         let coll = found == Ty::Unknown
@@ -6846,6 +6847,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             for p in poisoned {
                 map.remove(&p);
+            }
+            // Spread arguments are not matched to parameters: `T` stays
+            // unknown rather than taken from the others.
+            if spread {
+                map.clear();
             }
             if let Some((params, _, _, _, ret)) = sig.as_mut() {
                 for x in params.iter_mut() {

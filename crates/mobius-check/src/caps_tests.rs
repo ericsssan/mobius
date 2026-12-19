@@ -874,3 +874,21 @@ fn list_of_env_is_not_list_of_fs() {
         NONE
     );
 }
+
+#[test]
+fn untyped_value_does_not_become_option_or_list_of_t() {
+    assert_eq!(
+        codes("fn f<T>(x: T, xs: List<i64>) Option<T> = xs.handle()\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn f<T>(x: T, xs: List<i64>) List<T> = xs.handle()\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn spread_leaves_type_parameter_unknown() {
+    let src = "struct A { a: Env }\nfn pick<T>(a: T) T = a\nfn use(fs: Fs) {}\nfn f(fs: Fs, s: A) {\n    use(pick(fs, ...s))\n}\n";
+    assert!(codes(src).contains(&"E0401"), "{:?}", codes(src));
+}
