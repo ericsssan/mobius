@@ -1,0 +1,1931 @@
+//! Lowering function bodies: statements, expressions and patterns.
+
+use std::collections::HashMap;
+
+use mobius_syntax::{SyntaxKind as K, SyntaxNode};
+
+use super::*;
+
+/// An argument as written: its name when passed by name, and its node.
+type ArgSrc = (Option<String>, SyntaxNode);
+
+/// A parameter or payload field an argument may fill: name, type, and a
+/// default value with the module it is written in.
+type Slot = (String, Ty, Option<(usize, SyntaxNode)>);
+
+impl Lower {
+    pub(super) fn ensure_body(&mut self, f: FnId) {
+        if self.bodies[f as usize].is_some() || self.lowering.contains(&f) {
+            return;
+        }
+        self.lowering.insert(f);
+        let sig = self.sigs[f as usize].clone();
+        let saved = self.module;
+        self.module = sig.module;
+        let r = self.with_self(sig.self_ty.clone(), |l| l.function(f, &sig));
+        self.module = saved;
+        self.lowering.remove(&f);
+        if let Ok(func) = r {
+            self.bodies[f as usize] = Some(func);
+        }
+    }
+
+    fn fn_ret(&mut self, f: FnId, at: &SyntaxNode) -> R<Ty> {
+        if let Some(t) = &self.sigs[f as usize].ret {
+            return Ok(t.clone());
+        }
+        if self.lowering.contains(&f) {
+            self.unsupported(
+                at,
+                "a recursive call of a function without a written return type",
+            );
+            return Err(());
+        }
+        self.ensure_body(f);
+        match &self.bodies[f as usize] {
+            Some(b) => Ok(b.ret.clone()),
+            None => Err(()),
+        }
+    }
+
+    fn function(&mut self, f: FnId, sig: &Sig) -> R<Func> {
+        let mut fx = Fx {
+            locals: Vec::new(),
+            scopes: vec![Vec::new()],
+            ret: sig.ret.clone().unwrap_or(Ty::Void),
+            loops: Vec::new(),
+        };
+        let params: Vec<LocalId> = sig
+            .params
+            .iter()
+            .map(|p| fx.local(&p.name, p.ty.clone()))
+            .collect();
+        let want = sig.ret.clone();
+        let body = if let Some(b) = child(&sig.node, K::BLOCK) {
+            self.block(&mut fx, &b, want.as_ref())?
+        } else if let Some(fb) = child(&sig.node, K::FN_BODY) {
+            if want.is_none() && fb.descendants().any(|d| d.kind() == K::RETURN_EXPR) {
+                self.unsupported(&fb, "`return` in a function without a written return type");
+                return Err(());
+            }
+            let e = exprs(&fb).into_iter().next().ok_or(())?;
+            self.expr(&mut fx, &e, want.as_ref())?
+        } else {
+            self.unsupported(&sig.node, "a function without a body");
+            return Err(());
+        };
+        let ret = want.unwrap_or_else(|| body.ty.clone());
+        let body = self.coerce(body, &ret);
+        Ok(Func {
+            name: self.fns[f as usize].clone(),
+            module: sig.module,
+            params,
+            locals: fx.locals,
+            ret,
+            body,
+        })
+    }
+
+    /// Make `e` a value of type `want` where Mobius converts implicitly.
+    fn coerce(&self, e: Expr, want: &Ty) -> Expr {
+        if e.ty == *want || e.ty.is_never() {
+            return e;
+        }
+        let sp = e.span.clone();
+        match want {
+            Ty::Union(t, _) => match &e.ty {
+                Ty::Union(..) => e,
+                Ty::Err(_) => mk(ExprKind::WrapErr(Box::new(e)), want.clone(), sp),
+                _ => {
+                    let inner = self.coerce(e, t);
+                    mk(ExprKind::WrapOk(Box::new(inner)), want.clone(), sp)
+                }
+            },
+            Ty::Void => mk(ExprKind::Block(vec![Stmt::Expr(e)], None), Ty::Void, sp),
+            _ => e,
+        }
+    }
+
+    // ---- statements --------------------------------------------------------
+
+    fn block(&mut self, fx: &mut Fx, b: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        fx.scopes.push(Vec::new());
+        let r = self.block_inner(fx, b, want);
+        fx.scopes.pop();
+        r
+    }
+
+    fn block_inner(&mut self, fx: &mut Fx, b: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let kids: Vec<SyntaxNode> = b.children().collect();
+        let mut stmts = Vec::new();
+        let mut value = None;
+        for (i, s) in kids.iter().enumerate() {
+            let last = i + 1 == kids.len();
+            match s.kind() {
+                K::LET_STMT | K::VAR_STMT => stmts.push(self.let_stmt(fx, s)?),
+                K::EXPR_STMT => {
+                    let e = exprs(s).into_iter().next().ok_or(())?;
+                    if last {
+                        value = Some(self.expr(fx, &e, want)?);
+                    } else {
+                        let x = self.expr(fx, &e, None)?;
+                        stmts.push(Stmt::Expr(x));
+                    }
+                }
+                K::ASSIGN_STMT => stmts.push(self.assign(fx, s)?),
+                K::DEFER_STMT => stmts.push(self.defer(fx, s)?),
+                _ => {
+                    self.unsupported(s, "an item inside a function");
+                    return Err(());
+                }
+            }
+        }
+        let ty = value.as_ref().map(|v| v.ty.clone()).unwrap_or(Ty::Void);
+        Ok(mk(ExprKind::Block(stmts, value.map(Box::new)), ty, span(b)))
+    }
+
+    fn let_stmt(&mut self, fx: &mut Fx, s: &SyntaxNode) -> R<Stmt> {
+        let ann = match s.children().find(|c| is_type(c.kind())) {
+            Some(t) => Some(self.ty(&t)?),
+            None => None,
+        };
+        let init = exprs(s).into_iter().last().ok_or(())?;
+        let e = self.expr(fx, &init, ann.as_ref())?;
+        let ty = match &ann {
+            Some(t) => t.clone(),
+            None => e.ty.clone(),
+        };
+        let e = self.coerce(e, &ty);
+        let pat_node = s.children().find(|c| is_pat(c.kind())).ok_or(())?;
+        let pat = self.pattern(fx, &pat_node, &ty, &mut HashMap::new())?;
+        Ok(Stmt::Let(pat, e))
+    }
+
+    /// A place: a local and a path of field indices into it, with its type.
+    fn place(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<(LocalId, Vec<usize>, Ty)> {
+        match n.kind() {
+            K::PATH_EXPR => {
+                let name = n.text().to_string();
+                let Some(id) = fx.lookup(name.trim()) else {
+                    self.unsupported(n, "assignment to this place");
+                    return Err(());
+                };
+                Ok((id, Vec::new(), fx.locals[id as usize].clone()))
+            }
+            K::PAREN_EXPR => {
+                let inner = exprs(n).into_iter().next().ok_or(())?;
+                self.place(fx, &inner)
+            }
+            K::FIELD_EXPR => {
+                let base = exprs(n).into_iter().next().ok_or(())?;
+                let (id, mut path, ty) = self.place(fx, &base)?;
+                let name = idents(n)
+                    .last()
+                    .map(|t| t.text().to_string())
+                    .unwrap_or_default();
+                let Ty::Struct(s) = ty else {
+                    self.unsupported(n, "assignment to this place");
+                    return Err(());
+                };
+                let fields = &self.structs[s as usize].fields;
+                let Some(i) = fields.iter().position(|f| f.0 == name) else {
+                    self.unsupported(n, "assignment to this place");
+                    return Err(());
+                };
+                let fty = fields[i].1.clone();
+                path.push(i);
+                Ok((id, path, fty))
+            }
+            _ => {
+                self.unsupported(n, "assignment to this place");
+                Err(())
+            }
+        }
+    }
+
+    fn read_place(&self, fx: &Fx, id: LocalId, path: &[usize], sp: Span) -> Expr {
+        let mut e = mk(
+            ExprKind::Local(id),
+            fx.locals[id as usize].clone(),
+            sp.clone(),
+        );
+        for &i in path {
+            let Ty::Struct(s) = &e.ty else { break };
+            let fty = self.structs[*s as usize].fields[i].1.clone();
+            e = mk(ExprKind::Field(Box::new(e), i), fty, sp.clone());
+        }
+        e
+    }
+
+    fn assign(&mut self, fx: &mut Fx, s: &SyntaxNode) -> R<Stmt> {
+        let parts = exprs(s);
+        let [lhs, rhs] = parts.as_slice() else {
+            return Err(());
+        };
+        let (id, path, ty) = self.place(fx, lhs)?;
+        let op = s
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| {
+                matches!(
+                    t.kind(),
+                    K::EQ | K::PLUS_EQ | K::MINUS_EQ | K::STAR_EQ | K::SLASH_EQ | K::PERCENT_EQ
+                )
+            })
+            .map(|t| t.kind())
+            .ok_or(())?;
+        let value = self.expr(fx, rhs, Some(&ty))?;
+        let value = match op {
+            K::EQ => self.coerce(value, &ty),
+            _ => {
+                if !matches!(ty, Ty::Int(_)) {
+                    self.unsupported(s, "compound assignment on this type");
+                    return Err(());
+                }
+                let bop = match op {
+                    K::PLUS_EQ => BinOp::Add,
+                    K::MINUS_EQ => BinOp::Sub,
+                    K::STAR_EQ => BinOp::Mul,
+                    K::SLASH_EQ => BinOp::Div,
+                    _ => BinOp::Rem,
+                };
+                let read = self.read_place(fx, id, &path, span(lhs));
+                mk(
+                    ExprKind::Binary(bop, Box::new(read), Box::new(value)),
+                    ty.clone(),
+                    span(s),
+                )
+            }
+        };
+        Ok(Stmt::Assign(id, path, value))
+    }
+
+    fn defer(&mut self, fx: &mut Fx, s: &SyntaxNode) -> R<Stmt> {
+        let is_err = token(s, K::ERRDEFER_KW).is_some();
+        if is_err && !fx.loops.is_empty() {
+            self.unsupported(s, "`errdefer` inside a loop");
+            return Err(());
+        }
+        let bind_name = idents(s).first().map(|t| t.text().to_string());
+        fx.scopes.push(Vec::new());
+        let err_ty = match &fx.ret {
+            Ty::Union(_, sets) => Ty::Err(sets.clone()),
+            _ => Ty::Err(None),
+        };
+        let bind = bind_name.map(|n| fx.local(&n, err_ty));
+        let loops = std::mem::take(&mut fx.loops);
+        let body = (|| {
+            let b = s.children().last().ok_or(())?;
+            match b.kind() {
+                K::BLOCK => self.block(fx, &b, Some(&Ty::Void)),
+                K::EXPR_STMT => {
+                    let e = exprs(&b).into_iter().next().ok_or(())?;
+                    self.expr(fx, &e, Some(&Ty::Void))
+                }
+                K::ASSIGN_STMT => {
+                    let st = self.assign(fx, &b)?;
+                    Ok(mk(ExprKind::Block(vec![st], None), Ty::Void, span(&b)))
+                }
+                _ => Err(()),
+            }
+        })();
+        fx.loops = loops;
+        fx.scopes.pop();
+        let body = self.coerce(body?, &Ty::Void);
+        Ok(if is_err {
+            Stmt::Errdefer(bind, body, span(s))
+        } else {
+            Stmt::Defer(body)
+        })
+    }
+
+    // ---- expressions -------------------------------------------------------
+
+    fn expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        match n.kind() {
+            K::LITERAL => self.literal(n, want),
+            K::TEMPLATE => self.template(fx, n),
+            K::PATH_EXPR => self.path(fx, n, want),
+            K::PAREN_EXPR => {
+                let inner = exprs(n).into_iter().next().ok_or(())?;
+                self.expr(fx, &inner, want)
+            }
+            K::BLOCK => self.block(fx, n, want),
+            K::IF_EXPR => self.if_expr(fx, n, want),
+            K::MATCH_EXPR => self.match_expr(fx, n, want),
+            K::WHILE_EXPR => self.while_expr(fx, n),
+            K::LOOP_EXPR => {
+                let b = child(n, K::BLOCK).ok_or(())?;
+                fx.loops.push((false, None));
+                let body = self.block(fx, &b, Some(&Ty::Void));
+                let (broke, vt) = fx.loops.pop().expect("loop");
+                let body = self.coerce(body?, &Ty::Void);
+                let ty = match (broke, vt) {
+                    (false, _) => Ty::Never,
+                    (true, Some(t)) => t,
+                    (true, None) => Ty::Void,
+                };
+                Ok(mk(ExprKind::Loop(Box::new(body)), ty, sp))
+            }
+            K::FOR_EXPR => self.for_expr(fx, n),
+            K::RETURN_EXPR => {
+                let ret = fx.ret.clone();
+                let v = match exprs(n).into_iter().next() {
+                    Some(e) => {
+                        let v = self.expr(fx, &e, Some(&ret))?;
+                        Some(Box::new(self.coerce(v, &ret)))
+                    }
+                    None if matches!(ret, Ty::Union(..)) => {
+                        let u = unit(sp.clone());
+                        Some(Box::new(self.coerce(u, &ret)))
+                    }
+                    None => None,
+                };
+                Ok(mk(ExprKind::Return(v), Ty::Never, sp))
+            }
+            K::BREAK_EXPR => {
+                let hint = fx.loops.last().and_then(|l| l.1.clone());
+                let v = match exprs(n).into_iter().next() {
+                    Some(e) => {
+                        let v = self.expr(fx, &e, hint.as_ref())?;
+                        let v = match &hint {
+                            Some(h) => self.coerce(v, h),
+                            None => v,
+                        };
+                        if let Some(l) = fx.loops.last_mut() {
+                            l.0 = true;
+                            if l.1.is_none() && !v.ty.is_never() {
+                                l.1 = Some(v.ty.clone());
+                            }
+                        }
+                        Some(Box::new(v))
+                    }
+                    None => {
+                        if let Some(l) = fx.loops.last_mut() {
+                            l.0 = true;
+                        }
+                        None
+                    }
+                };
+                Ok(mk(ExprKind::Break(v), Ty::Never, sp))
+            }
+            K::CONTINUE_EXPR => Ok(mk(ExprKind::Continue, Ty::Never, sp)),
+            K::BIN_EXPR => self.binary(fx, n, want),
+            K::PREFIX_EXPR => self.prefix(fx, n, want),
+            K::CAST_EXPR => {
+                let inner = exprs(n).into_iter().next().ok_or(())?;
+                let t = n.children().find(|c| is_type(c.kind())).ok_or(())?;
+                let target = self.ty(&t)?;
+                if untyped_int(&inner) && matches!(target, Ty::Int(_)) {
+                    let e = self.expr(fx, &inner, Some(&target))?;
+                    return Ok(mk(ExprKind::Cast(Box::new(e)), target, sp));
+                }
+                let e = self.expr(fx, &inner, None)?;
+                if !matches!((&e.ty, &target), (Ty::Int(_), Ty::Int(_))) {
+                    self.unsupported(n, "this `as` conversion");
+                    return Err(());
+                }
+                Ok(mk(ExprKind::Cast(Box::new(e)), target, sp))
+            }
+            K::FIELD_EXPR => self.field(fx, n),
+            K::CALL_EXPR => self.call(fx, n, want, None),
+            K::UNWRAP_EXPR => {
+                let inner = exprs(n).into_iter().next().ok_or(())?;
+                let e = self.expr(fx, &inner, None)?;
+                let Ty::Union(t, _) = e.ty.clone() else {
+                    self.unsupported(n, "`!` on a value that is not an error union");
+                    return Err(());
+                };
+                Ok(mk(ExprKind::Unwrap(Box::new(e)), *t, sp))
+            }
+            K::CATCH_EXPR => self.catch(fx, n),
+            K::ERROR_EXPR => self.error_value(fx, n, want),
+            K::OK_EXPR => {
+                let Some(w @ Ty::Union(t, _)) = want else {
+                    self.unsupported(n, "`ok(...)` without a known error union type");
+                    return Err(());
+                };
+                let arg = n
+                    .descendants()
+                    .find(|d| d.kind() == K::ARG)
+                    .and_then(|a| exprs(&a).into_iter().next())
+                    .or_else(|| exprs(n).into_iter().next())
+                    .ok_or(())?;
+                let v = self.expr(fx, &arg, Some(t))?;
+                let v = self.coerce(v, t);
+                Ok(mk(ExprKind::WrapOk(Box::new(v)), w.clone(), sp))
+            }
+            K::STRUCT_LIT => self.struct_lit(fx, n),
+            other => {
+                let what = match other {
+                    K::LIST_EXPR => "a list literal",
+                    K::TUPLE_EXPR => "a tuple",
+                    K::LAMBDA => "a lambda",
+                    K::INDEX_EXPR => "indexing or slicing",
+                    K::RANGE_EXPR => "a range outside `for`",
+                    K::COMPTIME_EXPR => "`comptime`",
+                    K::BUILTIN_EXPR => "a builtin call",
+                    _ => "this expression",
+                };
+                self.unsupported(n, what);
+                Err(())
+            }
+        }
+    }
+
+    fn literal(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        let tok = n.first_token().ok_or(())?;
+        match tok.kind() {
+            K::INT => {
+                let v = parse_int(tok.text()).ok_or(())?;
+                let ty = match want {
+                    Some(Ty::Int(i)) => Ty::Int(*i),
+                    _ => Ty::Int(IntTy::I64),
+                };
+                if let Ty::Int(i) = ty {
+                    if v > i.max() {
+                        self.unsupported(n, "this integer literal");
+                        return Err(());
+                    }
+                }
+                Ok(mk(ExprKind::Int(v), ty, sp))
+            }
+            K::TRUE_KW => Ok(mk(ExprKind::Bool(true), Ty::Bool, sp)),
+            K::FALSE_KW => Ok(mk(ExprKind::Bool(false), Ty::Bool, sp)),
+            K::STRING => {
+                let t = tok.text();
+                let inner = t.get(1..t.len().saturating_sub(1)).unwrap_or("");
+                Ok(mk(ExprKind::Str(unescape(inner)), Ty::Str, sp))
+            }
+            K::FLOAT => {
+                self.unsupported(n, "a floating-point value");
+                Err(())
+            }
+            K::CHAR => {
+                self.unsupported(n, "a `char` value");
+                Err(())
+            }
+            _ => {
+                self.unsupported(n, "this literal");
+                Err(())
+            }
+        }
+    }
+
+    fn template(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+        let mut pieces = Vec::new();
+        for e in n.children_with_tokens() {
+            match e {
+                rowan::NodeOrToken::Token(t) => {
+                    let s = t.text();
+                    let s = match t.kind() {
+                        K::TEMPLATE_START => s.strip_prefix('"').and_then(|s| s.strip_suffix("${")),
+                        K::TEMPLATE_MID => s.strip_prefix('}').and_then(|s| s.strip_suffix("${")),
+                        K::TEMPLATE_END => s.strip_prefix('}').and_then(|s| s.strip_suffix('"')),
+                        _ => None,
+                    };
+                    match s {
+                        Some(s) if !s.is_empty() => pieces.push(Piece::Lit(unescape(s))),
+                        Some(_) => {}
+                        None if matches!(
+                            t.kind(),
+                            K::TEMPLATE_START | K::TEMPLATE_MID | K::TEMPLATE_END
+                        ) =>
+                        {
+                            self.unsupported(n, "this string template");
+                            return Err(());
+                        }
+                        None => {}
+                    }
+                }
+                rowan::NodeOrToken::Node(i) if i.kind() == K::INTERPOLATION => {
+                    let debug = token(&i, K::QUESTION).is_some();
+                    let inner = exprs(&i).into_iter().next().ok_or(())?;
+                    let v = self.expr(fx, &inner, None)?;
+                    if !self.formattable(&v.ty, debug) {
+                        let what = if debug {
+                            "`${x:?}` of this type"
+                        } else {
+                            "`${x}` of this type"
+                        };
+                        self.unsupported(&inner, what);
+                        return Err(());
+                    }
+                    pieces.push(if debug {
+                        Piece::Debug(v)
+                    } else {
+                        Piece::Display(v)
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(mk(ExprKind::Template(pieces), Ty::Str, span(n)))
+    }
+
+    fn formattable(&self, t: &Ty, debug: bool) -> bool {
+        match t {
+            Ty::Int(_) | Ty::Bool | Ty::Str => true,
+            Ty::Void | Ty::Err(_) if debug => true,
+            Ty::Struct(s) if debug => self.structs[*s as usize]
+                .fields
+                .iter()
+                .all(|f| self.formattable(&f.1, true)),
+            Ty::Enum(e) if debug => self.enums[*e as usize]
+                .cases
+                .iter()
+                .all(|c| c.fields.iter().all(|f| self.formattable(&f.1, true))),
+            _ => false,
+        }
+    }
+
+    fn lookup_type(&self, name: &str) -> Option<TypeRef> {
+        if let Some(t) = self.type_names.get(&(self.module, name.to_string())) {
+            return Some(t.clone());
+        }
+        match name {
+            "FsError" => Some(TypeRef::ErrSet(0)),
+            "Self" => self.self_ty_hint.clone().map(TypeRef::Ty),
+            _ => None,
+        }
+    }
+
+    fn path(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        let name = n.text().to_string();
+        let name = name.trim();
+        if let Some(id) = fx.lookup(name) {
+            return Ok(mk(ExprKind::Local(id), fx.locals[id as usize].clone(), sp));
+        }
+        if let Some(Ty::Enum(e)) = want {
+            if let Some(i) = self.enums[*e as usize]
+                .cases
+                .iter()
+                .position(|c| c.name == name && c.fields.is_empty())
+            {
+                return Ok(mk(
+                    ExprKind::EnumLit(i as u32, Vec::new()),
+                    Ty::Enum(*e),
+                    sp,
+                ));
+            }
+        }
+        let konst = self.mods[self.module]
+            .root
+            .children()
+            .find(|i| i.kind() == K::CONST_DECL && name_of(i) == name);
+        if let Some(c) = konst {
+            let ann = match c.children().find(|k| is_type(k.kind())) {
+                Some(t) => Some(self.ty(&t)?),
+                None => None,
+            };
+            let e = exprs(&c).into_iter().last().ok_or(())?;
+            let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
+            let v = self.expr(fx, &e, ann.as_ref().or(want));
+            fx.scopes = saved;
+            let mut v = v?;
+            v.span = sp;
+            return Ok(v);
+        }
+        if self.fn_names.contains_key(&(self.module, name.to_string())) {
+            self.unsupported(n, "a function used as a value");
+        } else {
+            self.unsupported(n, &format!("the name `{name}` here"));
+        }
+        Err(())
+    }
+
+    /// Lower two operands that must share a type: an untyped literal takes
+    /// the other side's type.
+    fn operands(
+        &mut self,
+        fx: &mut Fx,
+        l: &SyntaxNode,
+        r: &SyntaxNode,
+        hint: Option<&Ty>,
+    ) -> R<(Expr, Expr)> {
+        if untyped_int(l) && !untyped_int(r) {
+            let re = self.expr(fx, r, hint)?;
+            let lt = re.ty.clone();
+            let le = self.expr(fx, l, Some(&lt))?;
+            Ok((le, re))
+        } else {
+            let le = self.expr(fx, l, hint)?;
+            let lt = le.ty.clone();
+            let re = self.expr(fx, r, Some(&lt))?;
+            Ok((le, re))
+        }
+    }
+
+    fn binary(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        let parts = exprs(n);
+        let [l, r] = parts.as_slice() else {
+            return Err(());
+        };
+        let op = n
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| {
+                !matches!(
+                    t.kind(),
+                    K::WHITESPACE | K::NEWLINE | K::COMMENT | K::DOC_COMMENT
+                )
+            })
+            .map(|t| t.kind())
+            .ok_or(())?;
+        if op == K::PIPE_GT {
+            if r.kind() != K::CALL_EXPR {
+                self.unsupported(n, "this pipe");
+                return Err(());
+            }
+            return self.call(fx, r, want, Some(l));
+        }
+        let bop = match op {
+            K::PLUS => BinOp::Add,
+            K::MINUS => BinOp::Sub,
+            K::STAR => BinOp::Mul,
+            K::SLASH => BinOp::Div,
+            K::PERCENT => BinOp::Rem,
+            K::PLUS_PERCENT => BinOp::WrapAdd,
+            K::MINUS_PERCENT => BinOp::WrapSub,
+            K::STAR_PERCENT => BinOp::WrapMul,
+            K::AMP => BinOp::BitAnd,
+            K::PIPE => BinOp::BitOr,
+            K::CARET => BinOp::BitXor,
+            K::SHL => BinOp::Shl,
+            K::SHR => BinOp::Shr,
+            K::EQ2 => BinOp::Eq,
+            K::NEQ => BinOp::Ne,
+            K::LT => BinOp::Lt,
+            K::LTEQ => BinOp::Le,
+            K::GT => BinOp::Gt,
+            K::GTEQ => BinOp::Ge,
+            K::AMP2 => BinOp::And,
+            K::PIPE2 => BinOp::Or,
+            _ => {
+                self.unsupported(n, "this operator");
+                return Err(());
+            }
+        };
+        match bop {
+            BinOp::And | BinOp::Or => {
+                let le = self.expr(fx, l, Some(&Ty::Bool))?;
+                let re = self.expr(fx, r, Some(&Ty::Bool))?;
+                Ok(mk(
+                    ExprKind::Binary(bop, Box::new(le), Box::new(re)),
+                    Ty::Bool,
+                    sp,
+                ))
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let (le, re) = self.operands(fx, l, r, None)?;
+                let ok = match &le.ty {
+                    Ty::Int(_) => true,
+                    Ty::Bool | Ty::Str => matches!(bop, BinOp::Eq | BinOp::Ne),
+                    _ => false,
+                };
+                if !ok || (le.ty != re.ty && !re.ty.is_never() && !le.ty.is_never()) {
+                    self.unsupported(n, "comparison of values of this type");
+                    return Err(());
+                }
+                Ok(mk(
+                    ExprKind::Binary(bop, Box::new(le), Box::new(re)),
+                    Ty::Bool,
+                    sp,
+                ))
+            }
+            _ => {
+                let hint = match want {
+                    Some(t @ Ty::Int(_)) => Some(t),
+                    _ => None,
+                };
+                let (le, re) = self.operands(fx, l, r, hint)?;
+                let Ty::Int(_) = le.ty else {
+                    self.unsupported(n, "arithmetic on this type");
+                    return Err(());
+                };
+                if le.ty != re.ty && !re.ty.is_never() {
+                    self.unsupported(n, "arithmetic on operands of different integer types");
+                    return Err(());
+                }
+                let ty = le.ty.clone();
+                Ok(mk(
+                    ExprKind::Binary(bop, Box::new(le), Box::new(re)),
+                    ty,
+                    sp,
+                ))
+            }
+        }
+    }
+
+    fn prefix(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        let inner = exprs(n).into_iter().next().ok_or(())?;
+        let op = n
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| !matches!(t.kind(), K::WHITESPACE | K::NEWLINE | K::COMMENT))
+            .map(|t| t.kind())
+            .ok_or(())?;
+        match op {
+            K::MINUS => {
+                if inner.kind() == K::LITERAL && token(&inner, K::INT).is_some() {
+                    let v = parse_int(&inner.text().to_string()).ok_or(())?;
+                    let ty = match want {
+                        Some(Ty::Int(i)) => *i,
+                        _ => IntTy::I64,
+                    };
+                    return Ok(mk(ExprKind::Int(-v), Ty::Int(ty), sp));
+                }
+                let e = self.expr(fx, &inner, want)?;
+                if !matches!(e.ty, Ty::Int(_)) {
+                    self.unsupported(n, "negation of this type");
+                    return Err(());
+                }
+                let ty = e.ty.clone();
+                Ok(mk(ExprKind::Unary(UnOp::Neg, Box::new(e)), ty, sp))
+            }
+            K::BANG => {
+                let e = self.expr(fx, &inner, Some(&Ty::Bool))?;
+                Ok(mk(ExprKind::Unary(UnOp::Not, Box::new(e)), Ty::Bool, sp))
+            }
+            K::TILDE => {
+                let e = self.expr(fx, &inner, want)?;
+                let ty = e.ty.clone();
+                Ok(mk(ExprKind::Unary(UnOp::BitNot, Box::new(e)), ty, sp))
+            }
+            // A shared borrow reads the value; nothing can change it while
+            // the borrow lives (§7.4), so a copy is the same value.
+            K::AMP => self.expr(fx, &inner, want),
+            K::TRY_KW => {
+                let e = self.expr(fx, &inner, None)?;
+                let Ty::Union(t, _) = e.ty.clone() else {
+                    self.unsupported(n, "`try` on this expression");
+                    return Err(());
+                };
+                Ok(mk(ExprKind::Try(Box::new(e)), *t, sp))
+            }
+            _ => {
+                self.unsupported(n, "a `&mut` borrow");
+                Err(())
+            }
+        }
+    }
+
+    fn catch(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+        let sp = span(n);
+        let lhs = exprs(n).into_iter().next().ok_or(())?;
+        let e = self.expr(fx, &lhs, None)?;
+        let Ty::Union(t, sets) = e.ty.clone() else {
+            self.unsupported(n, "`catch` on this expression");
+            return Err(());
+        };
+        let t = *t;
+        fx.scopes.push(Vec::new());
+        let r = (|| {
+            if let Some(h) = child(n, K::CATCH_HANDLER) {
+                let name = idents(&h).first().map(|t| t.text().to_string());
+                let bind = name.map(|nm| fx.local(&nm, Ty::Err(sets.clone())));
+                let body = exprs(&h).into_iter().last().ok_or(())?;
+                let hv = self.expr(fx, &body, Some(&t))?;
+                Ok((bind, self.coerce(hv, &t)))
+            } else {
+                let body = exprs(n).into_iter().nth(1).ok_or(())?;
+                let hv = self.expr(fx, &body, Some(&t))?;
+                Ok((None, self.coerce(hv, &t)))
+            }
+        })();
+        fx.scopes.pop();
+        let (bind, h) = r?;
+        Ok(mk(ExprKind::Catch(Box::new(e), bind, Box::new(h)), t, sp))
+    }
+
+    /// The case id of `error.Name`, from the sets the context allows.
+    fn err_case(&mut self, at: &SyntaxNode, name: &str, sets: &Sets) -> R<u32> {
+        let candidates: Vec<u32> = match sets {
+            Some(s) => s.clone(),
+            None => {
+                let mine: Vec<u32> = self
+                    .type_names
+                    .iter()
+                    .filter(|((m, _), _)| *m == self.module)
+                    .filter_map(|(_, t)| match t {
+                        TypeRef::ErrSet(s) => Some(*s),
+                        _ => None,
+                    })
+                    .chain([0])
+                    .collect();
+                mine
+            }
+        };
+        let found: Vec<u32> = candidates
+            .iter()
+            .flat_map(|s| self.error_sets[*s as usize].cases.clone())
+            .filter(|g| self.error_cases[*g as usize - 1].name == name)
+            .collect();
+        match found.as_slice() {
+            [g] => Ok(*g),
+            _ => {
+                self.unsupported(at, &format!("`error.{name}` without a known error set"));
+                Err(())
+            }
+        }
+    }
+
+    fn error_value(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        let sets = match want {
+            Some(Ty::Union(_, s)) | Some(Ty::Err(s)) => s.clone(),
+            _ => None,
+        };
+        let name = idents(n)
+            .last()
+            .map(|t| t.text().to_string())
+            .unwrap_or_default();
+        let g = self.err_case(n, &name, &sets)?;
+        let fields = self.error_cases[g as usize - 1].fields.clone();
+        let args = self.args_of(n);
+        let slots: Vec<Slot> = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
+        let (pre, vals) = self.match_args(fx, &slots, &args, None, n)?;
+        let e = mk(ExprKind::ErrLit(g, vals), Ty::Err(sets), sp);
+        Ok(wrap_pre(pre, e))
+    }
+
+    fn args_of(&self, n: &SyntaxNode) -> Vec<ArgSrc> {
+        let Some(list) = child(n, K::ARG_LIST) else {
+            return Vec::new();
+        };
+        list.children()
+            .filter(|a| a.kind() == K::ARG)
+            .filter_map(|a| {
+                let e = exprs(&a).into_iter().last()?;
+                let named = token(&a, K::COLON)
+                    .and(token(&a, K::IDENT))
+                    .map(|t| t.text().to_string());
+                Some((named, e))
+            })
+            .collect()
+    }
+
+    /// Match arguments to slots: positional ones first, then by name, then
+    /// defaults. Arguments are evaluated in source order (§2.4): when that
+    /// differs from slot order they are bound to temporaries first.
+    fn match_args(
+        &mut self,
+        fx: &mut Fx,
+        slots: &[Slot],
+        args: &[ArgSrc],
+        piped: Option<&SyntaxNode>,
+        at: &SyntaxNode,
+    ) -> R<(Vec<Stmt>, Vec<Expr>)> {
+        let mut all: Vec<ArgSrc> = Vec::new();
+        if let Some(p) = piped {
+            all.push((None, p.clone()));
+        }
+        all.extend(args.iter().cloned());
+        if all.iter().any(|(_, e)| e.kind() == K::SPREAD) {
+            self.unsupported(at, "a spread argument");
+            return Err(());
+        }
+        let mut filled: Vec<Option<Expr>> = vec![None; slots.len()];
+        let mut order = Vec::new();
+        let mut pos = 0;
+        for (name, node) in &all {
+            let i = match name {
+                Some(nm) => slots.iter().position(|s| s.0 == *nm).ok_or(())?,
+                None => {
+                    let i = pos;
+                    pos += 1;
+                    i
+                }
+            };
+            let slot = slots.get(i).ok_or(())?;
+            let v = self.expr(fx, node, Some(&slot.1))?;
+            filled[i] = Some(self.coerce(v, &slot.1));
+            order.push(i);
+        }
+        let in_order = order.windows(2).all(|w| w[0] < w[1]);
+        let mut pre = Vec::new();
+        if !in_order {
+            for &i in &order {
+                let v = filled[i].take().expect("filled");
+                let sp = v.span.clone();
+                let ty = v.ty.clone();
+                let t = fx.temp(ty.clone());
+                pre.push(Stmt::Let(Pat::Bind(t), v));
+                filled[i] = Some(mk(ExprKind::Local(t), ty, sp));
+            }
+        }
+        let mut out = Vec::new();
+        for (i, f) in filled.into_iter().enumerate() {
+            match f {
+                Some(v) => out.push(v),
+                None => {
+                    let (_, ty, def) = &slots[i];
+                    let Some((m, d)) = def.clone() else {
+                        return Err(());
+                    };
+                    let saved_mod = std::mem::replace(&mut self.module, m);
+                    let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
+                    let v = self.expr(fx, &d, Some(ty));
+                    fx.scopes = saved;
+                    self.module = saved_mod;
+                    let v = v?;
+                    out.push(self.coerce(v, ty));
+                }
+            }
+        }
+        Ok((pre, out))
+    }
+
+    fn call(
+        &mut self,
+        fx: &mut Fx,
+        n: &SyntaxNode,
+        want: Option<&Ty>,
+        piped: Option<&SyntaxNode>,
+    ) -> R<Expr> {
+        let sp = span(n);
+        let callee = n.first_child().ok_or(())?;
+        if child(n, K::GENERIC_ARGS).is_some() || callee.kind() == K::GENERIC_ARGS {
+            self.unsupported(n, "a generic call");
+            return Err(());
+        }
+        let args = self.args_of(n);
+        match callee.kind() {
+            K::PATH_EXPR => {
+                let name = callee.text().to_string();
+                let name = name.trim();
+                if fx.lookup(name).is_some() {
+                    self.unsupported(n, "calling a function value");
+                    return Err(());
+                }
+                if let Some(&f) = self.fn_names.get(&(self.module, name.to_string())) {
+                    return self.call_fn(fx, f, &args, piped, None, n);
+                }
+                match name {
+                    "print" | "eprint" => {
+                        let vals = self.plain_args(fx, &args, piped, &[Ty::Str], n)?;
+                        let i = if name == "print" {
+                            Intrinsic::Print
+                        } else {
+                            Intrinsic::Eprint
+                        };
+                        return Ok(mk(ExprKind::Intrinsic(i, vals), Ty::Void, sp));
+                    }
+                    "panic" => {
+                        let mut vals = self.plain_args(fx, &args, piped, &[Ty::Str], n)?;
+                        let msg = vals.pop().ok_or(())?;
+                        return Ok(mk(ExprKind::Panic(Box::new(msg)), Ty::Never, sp));
+                    }
+                    "todo" | "unimplemented" if args.is_empty() => {
+                        let text = if name == "todo" {
+                            "not yet implemented"
+                        } else {
+                            "not implemented"
+                        };
+                        let msg = mk(ExprKind::Str(text.into()), Ty::Str, sp.clone());
+                        return Ok(mk(ExprKind::Panic(Box::new(msg)), Ty::Never, sp));
+                    }
+                    "assert" if args.len() == 1 && piped.is_none() => {
+                        let c = self.expr(fx, &args[0].1, Some(&Ty::Bool))?;
+                        let not = mk(
+                            ExprKind::Unary(UnOp::Not, Box::new(c)),
+                            Ty::Bool,
+                            sp.clone(),
+                        );
+                        let msg = mk(
+                            ExprKind::Str("assertion failed".into()),
+                            Ty::Str,
+                            sp.clone(),
+                        );
+                        let p = mk(ExprKind::Panic(Box::new(msg)), Ty::Never, sp.clone());
+                        return Ok(mk(
+                            ExprKind::If(Box::new(not), Box::new(p), None),
+                            Ty::Void,
+                            sp,
+                        ));
+                    }
+                    _ => {}
+                }
+                if name == "Some" {
+                    let payload = want.and_then(|w| self.option_payload(w));
+                    let mut vals = self.plain_args(
+                        fx,
+                        &args,
+                        piped,
+                        &[payload.clone().unwrap_or(Ty::Never)],
+                        n,
+                    )?;
+                    let v = vals.pop().ok_or(())?;
+                    let t = payload.unwrap_or_else(|| v.ty.clone());
+                    let e = self.option(t.clone());
+                    let v = self.coerce(v, &t);
+                    return Ok(mk(ExprKind::EnumLit(0, vec![v]), Ty::Enum(e), sp));
+                }
+                if let Some(Ty::Enum(e)) = want {
+                    let e = *e;
+                    if let Some(i) = self.enums[e as usize]
+                        .cases
+                        .iter()
+                        .position(|c| c.name == name)
+                    {
+                        return self.enum_case(fx, e, i as u32, &args, piped, n);
+                    }
+                }
+                self.unsupported(n, &format!("calling `{name}`"));
+                Err(())
+            }
+            K::FIELD_EXPR => {
+                let base = exprs(&callee).into_iter().next().ok_or(())?;
+                let mname = idents(&callee)
+                    .last()
+                    .map(|t| t.text().to_string())
+                    .unwrap_or_default();
+                if base.kind() == K::PATH_EXPR {
+                    let bname = base.text().to_string();
+                    let bname = bname.trim();
+                    if fx.lookup(bname).is_none() {
+                        if let Some(&m) = self.mods[self.module].aliases.get(bname) {
+                            let Some(&f) = self.fn_names.get(&(m, mname.clone())) else {
+                                self.unsupported(n, "this module member");
+                                return Err(());
+                            };
+                            return self.call_fn(fx, f, &args, piped, None, n);
+                        }
+                        match self.lookup_type(bname) {
+                            Some(TypeRef::Ty(t)) => {
+                                if let Ty::Enum(e) = t {
+                                    if let Some(i) = self.enums[e as usize]
+                                        .cases
+                                        .iter()
+                                        .position(|c| c.name == mname)
+                                    {
+                                        return self.enum_case(fx, e, i as u32, &args, piped, n);
+                                    }
+                                }
+                                if let Some(&f) = self.methods.get(&(t.clone(), mname.clone())) {
+                                    if !self.sigs[f as usize].has_self {
+                                        return self.call_fn(fx, f, &args, piped, None, n);
+                                    }
+                                }
+                                self.unsupported(n, "this associated call");
+                                return Err(());
+                            }
+                            Some(TypeRef::ErrSet(s)) => {
+                                let g = self.err_case(n, &mname, &Some(vec![s]))?;
+                                let fields = self.error_cases[g as usize - 1].fields.clone();
+                                let slots: Vec<Slot> =
+                                    fields.into_iter().map(|(n, t)| (n, t, None)).collect();
+                                let (pre, vals) = self.match_args(fx, &slots, &args, piped, n)?;
+                                return Ok(wrap_pre(
+                                    pre,
+                                    mk(ExprKind::ErrLit(g, vals), Ty::Err(Some(vec![s])), sp),
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let recv = self.expr(fx, &base, None)?;
+                self.method(fx, recv, &mname, &args, piped, n)
+            }
+            _ => {
+                self.unsupported(n, "this call");
+                Err(())
+            }
+        }
+    }
+
+    /// Positional arguments of a built-in, each lowered with its type.
+    fn plain_args(
+        &mut self,
+        fx: &mut Fx,
+        args: &[ArgSrc],
+        piped: Option<&SyntaxNode>,
+        tys: &[Ty],
+        at: &SyntaxNode,
+    ) -> R<Vec<Expr>> {
+        let mut all: Vec<SyntaxNode> = piped.into_iter().cloned().collect();
+        for (name, a) in args {
+            if name.is_some() {
+                self.unsupported(at, "a named argument here");
+                return Err(());
+            }
+            all.push(a.clone());
+        }
+        if all.len() != tys.len() {
+            self.unsupported(at, "this call");
+            return Err(());
+        }
+        let mut out = Vec::new();
+        for (a, t) in all.iter().zip(tys) {
+            let hint = if t.is_never() { None } else { Some(t) };
+            out.push(self.expr(fx, a, hint)?);
+        }
+        Ok(out)
+    }
+
+    fn method(
+        &mut self,
+        fx: &mut Fx,
+        recv: Expr,
+        m: &str,
+        args: &[ArgSrc],
+        piped: Option<&SyntaxNode>,
+        n: &SyntaxNode,
+    ) -> R<Expr> {
+        let sp = span(n);
+        let i64t = Ty::Int(IntTy::I64);
+        match recv.ty.clone() {
+            t @ (Ty::Struct(_) | Ty::Enum(_)) => {
+                if let Some(&f) = self.methods.get(&(t, m.to_string())) {
+                    if self.sigs[f as usize].has_self {
+                        return self.call_fn(fx, f, args, piped, Some(recv), n);
+                    }
+                }
+            }
+            Ty::Str => {
+                let none: &[Ty] = &[];
+                match m {
+                    "len" => {
+                        self.plain_args(fx, args, piped, none, n)?;
+                        return Ok(mk(
+                            ExprKind::Intrinsic(Intrinsic::StrLen, vec![recv]),
+                            i64t,
+                            sp,
+                        ));
+                    }
+                    "isEmpty" => {
+                        self.plain_args(fx, args, piped, none, n)?;
+                        let len = mk(
+                            ExprKind::Intrinsic(Intrinsic::StrLen, vec![recv]),
+                            i64t.clone(),
+                            sp.clone(),
+                        );
+                        let zero = mk(ExprKind::Int(0), i64t, sp.clone());
+                        return Ok(mk(
+                            ExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)),
+                            Ty::Bool,
+                            sp,
+                        ));
+                    }
+                    // Strings are immutable in the supported subset, so a
+                    // copy can share the bytes.
+                    "toString" | "clone" => {
+                        self.plain_args(fx, args, piped, none, n)?;
+                        let mut r = recv;
+                        r.span = sp;
+                        return Ok(r);
+                    }
+                    _ => {}
+                }
+            }
+            Ty::Int(_) | Ty::Bool if m == "toString" => {
+                self.plain_args(fx, args, piped, &[], n)?;
+                return Ok(mk(
+                    ExprKind::Template(vec![Piece::Display(recv)]),
+                    Ty::Str,
+                    sp,
+                ));
+            }
+            Ty::Cap => {
+                let (i, tys, ret): (Intrinsic, Vec<Ty>, Ty) = match m {
+                    "stdout" => (Intrinsic::Stdout, vec![], Ty::Writer),
+                    "stderr" => (Intrinsic::Stderr, vec![], Ty::Writer),
+                    "readToString" | "writeString" | "remove" => {
+                        self.unsupported(
+                            n,
+                            &format!("`fs.{m}` (until the Fs root is enforced in M2, spec §19)"),
+                        );
+                        return Err(());
+                    }
+                    "get" => {
+                        let o = self.option(Ty::Str);
+                        (Intrinsic::EnvGet, vec![Ty::Str], Ty::Enum(o))
+                    }
+                    _ => {
+                        self.unsupported(n, &format!("the capability method `{m}`"));
+                        return Err(());
+                    }
+                };
+                let vals = self.plain_args(fx, args, piped, &tys, n)?;
+                return Ok(mk(ExprKind::Intrinsic(i, vals), ret, sp));
+            }
+            Ty::Writer if m == "write" || m == "print" => {
+                let mut vals = vec![recv];
+                vals.extend(self.plain_args(fx, args, piped, &[Ty::Str], n)?);
+                let i = if m == "write" {
+                    Intrinsic::WriterWrite
+                } else {
+                    Intrinsic::WriterPrint
+                };
+                return Ok(mk(ExprKind::Intrinsic(i, vals), Ty::Void, sp));
+            }
+            _ => {}
+        }
+        self.unsupported(n, &format!("the method `{m}` on this type"));
+        Err(())
+    }
+
+    fn call_fn(
+        &mut self,
+        fx: &mut Fx,
+        f: FnId,
+        args: &[ArgSrc],
+        piped: Option<&SyntaxNode>,
+        recv: Option<Expr>,
+        n: &SyntaxNode,
+    ) -> R<Expr> {
+        let sig = self.sigs[f as usize].clone();
+        let ret = self.fn_ret(f, n)?;
+        let skip = usize::from(recv.is_some());
+        if sig.has_self && recv.is_none() {
+            self.unsupported(n, "calling a method by its type name");
+            return Err(());
+        }
+        let slots: Vec<Slot> = sig.params[skip..]
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.ty.clone(),
+                    p.default.clone().map(|d| (sig.module, d)),
+                )
+            })
+            .collect();
+        let saved = self.self_ty_hint.clone();
+        let (pre, vals) = self.match_args(fx, &slots, args, piped, n)?;
+        self.self_ty_hint = saved;
+        let mut all: Vec<Expr> = recv.into_iter().collect();
+        all.extend(vals);
+        Ok(wrap_pre(pre, mk(ExprKind::Call(f, all), ret, span(n))))
+    }
+
+    fn enum_case(
+        &mut self,
+        fx: &mut Fx,
+        e: u32,
+        i: u32,
+        args: &[ArgSrc],
+        piped: Option<&SyntaxNode>,
+        n: &SyntaxNode,
+    ) -> R<Expr> {
+        let fields = self.enums[e as usize].cases[i as usize].fields.clone();
+        let slots: Vec<Slot> = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
+        let (pre, vals) = self.match_args(fx, &slots, args, piped, n)?;
+        Ok(wrap_pre(
+            pre,
+            mk(ExprKind::EnumLit(i, vals), Ty::Enum(e), span(n)),
+        ))
+    }
+
+    fn field(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+        let sp = span(n);
+        let base = exprs(n).into_iter().next().ok_or(())?;
+        let Some(name) = idents(n).last().map(|t| t.text().to_string()) else {
+            self.unsupported(n, "a tuple field");
+            return Err(());
+        };
+        if base.kind() == K::PATH_EXPR {
+            let bname = base.text().to_string();
+            let bname = bname.trim();
+            if fx.lookup(bname).is_none() {
+                match self.lookup_type(bname) {
+                    Some(TypeRef::Ty(Ty::Enum(e))) => {
+                        if let Some(i) = self.enums[e as usize]
+                            .cases
+                            .iter()
+                            .position(|c| c.name == name && c.fields.is_empty())
+                        {
+                            return Ok(mk(
+                                ExprKind::EnumLit(i as u32, Vec::new()),
+                                Ty::Enum(e),
+                                sp,
+                            ));
+                        }
+                    }
+                    Some(TypeRef::ErrSet(s)) => {
+                        let g = self.err_case(n, &name, &Some(vec![s]))?;
+                        return Ok(mk(
+                            ExprKind::ErrLit(g, Vec::new()),
+                            Ty::Err(Some(vec![s])),
+                            sp,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let b = self.expr(fx, &base, None)?;
+        match b.ty.clone() {
+            Ty::Struct(s) => {
+                let fields = &self.structs[s as usize].fields;
+                let Some(i) = fields.iter().position(|f| f.0 == name) else {
+                    self.unsupported(n, "this field");
+                    return Err(());
+                };
+                let fty = fields[i].1.clone();
+                Ok(mk(ExprKind::Field(Box::new(b), i), fty, sp))
+            }
+            Ty::Cap if matches!(name.as_str(), "fs" | "env" | "clock" | "stdio") => {
+                Ok(mk(ExprKind::Unit, Ty::Cap, sp))
+            }
+            _ => {
+                self.unsupported(n, "this field access");
+                Err(())
+            }
+        }
+    }
+
+    fn struct_lit(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+        let sp = span(n);
+        let tnode = n.first_child().ok_or(())?;
+        let tref = match tnode.kind() {
+            K::PATH_EXPR => {
+                let t = tnode.text().to_string();
+                self.lookup_type(t.trim())
+            }
+            K::FIELD_EXPR => {
+                let base = exprs(&tnode).into_iter().next().ok_or(())?;
+                let b = base.text().to_string();
+                let nm = idents(&tnode)
+                    .last()
+                    .map(|t| t.text().to_string())
+                    .unwrap_or_default();
+                self.mods[self.module]
+                    .aliases
+                    .get(b.trim())
+                    .and_then(|m| self.type_names.get(&(*m, nm)).cloned())
+            }
+            _ => None,
+        };
+        let Some(TypeRef::Ty(Ty::Struct(s))) = tref else {
+            self.unsupported(n, "this struct literal");
+            return Err(());
+        };
+        let fields = self.structs[s as usize].fields.clone();
+        let mut given: Vec<Option<Expr>> = vec![None; fields.len()];
+        let mut pre = Vec::new();
+        let mut spread = None;
+        for c in n.children() {
+            match c.kind() {
+                K::FIELD_INIT => {
+                    let fname = idents(&c)
+                        .first()
+                        .map(|t| t.text().to_string())
+                        .unwrap_or_default();
+                    let i = fields.iter().position(|f| f.0 == fname).ok_or(())?;
+                    let fty = fields[i].1.clone();
+                    let v = match exprs(&c).into_iter().next() {
+                        Some(e) => self.expr(fx, &e, Some(&fty))?,
+                        None => {
+                            let id = fx.lookup(&fname).ok_or(())?;
+                            mk(
+                                ExprKind::Local(id),
+                                fx.locals[id as usize].clone(),
+                                span(&c),
+                            )
+                        }
+                    };
+                    let v = self.coerce(v, &fty);
+                    let t = fx.temp(fty.clone());
+                    pre.push(Stmt::Let(Pat::Bind(t), v));
+                    given[i] = Some(mk(ExprKind::Local(t), fty, span(&c)));
+                }
+                K::SPREAD => {
+                    let e = exprs(&c).into_iter().next().ok_or(())?;
+                    let v = self.expr(fx, &e, Some(&Ty::Struct(s)))?;
+                    let t = fx.temp(Ty::Struct(s));
+                    pre.push(Stmt::Let(Pat::Bind(t), v));
+                    spread = Some(t);
+                }
+                _ => {}
+            }
+        }
+        let decl = self.struct_nodes[s as usize].clone();
+        let mut vals = Vec::new();
+        for (i, g) in given.into_iter().enumerate() {
+            match g {
+                Some(v) => vals.push(v),
+                None => {
+                    let fty = fields[i].1.clone();
+                    if let Some(t) = spread {
+                        let base = mk(ExprKind::Local(t), Ty::Struct(s), sp.clone());
+                        vals.push(mk(ExprKind::Field(Box::new(base), i), fty, sp.clone()));
+                        continue;
+                    }
+                    let fnode = child(&decl.1, K::FIELD_LIST)
+                        .and_then(|l| l.children().filter(|c| c.kind() == K::FIELD).nth(i))
+                        .ok_or(())?;
+                    let d = exprs(&fnode).into_iter().last().ok_or(())?;
+                    let saved_mod = std::mem::replace(&mut self.module, decl.0);
+                    let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
+                    let v = self.expr(fx, &d, Some(&fty));
+                    fx.scopes = saved;
+                    self.module = saved_mod;
+                    let v = v?;
+                    vals.push(self.coerce(v, &fty));
+                }
+            }
+        }
+        Ok(wrap_pre(
+            pre,
+            mk(ExprKind::StructLit(vals), Ty::Struct(s), sp),
+        ))
+    }
+
+    /// The type both branches of an `if` or the arms of a `match` share.
+    fn join(want: Option<&Ty>, tys: &[&Ty]) -> Ty {
+        if let Some(w) = want {
+            return w.clone();
+        }
+        tys.iter()
+            .find(|t| !t.is_never())
+            .map(|t| (*t).clone())
+            .unwrap_or(Ty::Never)
+    }
+
+    fn if_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        let then_b = child(n, K::BLOCK).ok_or(())?;
+        let else_n = n
+            .children()
+            .filter(|c| matches!(c.kind(), K::BLOCK | K::IF_EXPR))
+            .nth(1);
+        let has_else = token(n, K::ELSE_KW).is_some() && else_n.is_some();
+        let lower_else = |l: &mut Self, fx: &mut Fx, hint: Option<&Ty>| -> R<Option<Expr>> {
+            match (&else_n, has_else) {
+                (Some(e), true) => Ok(Some(l.expr(fx, e, hint)?)),
+                _ => Ok(None),
+            }
+        };
+        if let Some(lc) = child(n, K::LET_COND) {
+            let scrut_n = exprs(&lc).into_iter().last().ok_or(())?;
+            let scrut = self.expr(fx, &scrut_n, None)?;
+            fx.scopes.push(Vec::new());
+            let r = (|| {
+                let pn = lc.children().find(|c| is_pat(c.kind())).ok_or(())?;
+                let pat = self.pattern(fx, &pn, &scrut.ty, &mut HashMap::new())?;
+                let then =
+                    self.block(fx, &then_b, if has_else { want } else { Some(&Ty::Void) })?;
+                Ok((pat, then))
+            })();
+            fx.scopes.pop();
+            let (pat, then) = r?;
+            let hint = if has_else {
+                want.or(Some(&then.ty)).cloned()
+            } else {
+                None
+            };
+            let els = lower_else(self, fx, hint.as_ref())?;
+            let ty = match &els {
+                Some(e) => Self::join(want, &[&then.ty, &e.ty]),
+                None => Ty::Void,
+            };
+            let then = self.coerce(then, &ty);
+            let els = match els {
+                Some(e) => self.coerce(e, &ty),
+                None => unit(sp.clone()),
+            };
+            let arms = vec![
+                Arm {
+                    pat,
+                    guard: None,
+                    body: then,
+                },
+                Arm {
+                    pat: Pat::Wild,
+                    guard: None,
+                    body: els,
+                },
+            ];
+            return Ok(mk(ExprKind::Match(Box::new(scrut), arms), ty, sp));
+        }
+        let cond_n = exprs(n).into_iter().next().ok_or(())?;
+        let cond = self.expr(fx, &cond_n, Some(&Ty::Bool))?;
+        let then = self.block(fx, &then_b, if has_else { want } else { Some(&Ty::Void) })?;
+        let hint = if has_else {
+            want.or(Some(&then.ty)).cloned()
+        } else {
+            None
+        };
+        let els = lower_else(self, fx, hint.as_ref())?;
+        let ty = match &els {
+            Some(e) => Self::join(want, &[&then.ty, &e.ty]),
+            None => Ty::Void,
+        };
+        let then = self.coerce(then, &ty);
+        let els = els.map(|e| Box::new(self.coerce(e, &ty)));
+        Ok(mk(
+            ExprKind::If(Box::new(cond), Box::new(then), els),
+            ty,
+            sp,
+        ))
+    }
+
+    fn match_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        let sp = span(n);
+        let scrut_n = exprs(n).into_iter().next().ok_or(())?;
+        let scrut = self.expr(fx, &scrut_n, None)?;
+        let mut arms = Vec::new();
+        let mut hint = want.cloned();
+        for a in n.children().filter(|c| c.kind() == K::MATCH_ARM) {
+            fx.scopes.push(Vec::new());
+            let r = (|| {
+                let pn = a.children().find(|c| is_pat(c.kind())).ok_or(())?;
+                let pat = self.pattern(fx, &pn, &scrut.ty, &mut HashMap::new())?;
+                let guard = match child(&a, K::MATCH_GUARD) {
+                    Some(g) => {
+                        let ge = exprs(&g).into_iter().next().ok_or(())?;
+                        Some(self.expr(fx, &ge, Some(&Ty::Bool))?)
+                    }
+                    None => None,
+                };
+                let body_n = exprs(&a).into_iter().last().ok_or(())?;
+                let body = self.expr(fx, &body_n, hint.as_ref())?;
+                Ok(Arm { pat, guard, body })
+            })();
+            fx.scopes.pop();
+            let arm = r?;
+            if hint.is_none() && !arm.body.ty.is_never() {
+                hint = Some(arm.body.ty.clone());
+            }
+            arms.push(arm);
+        }
+        let tys: Vec<&Ty> = arms.iter().map(|a| &a.body.ty).collect();
+        let ty = Self::join(want, &tys);
+        let arms = arms
+            .into_iter()
+            .map(|a| Arm {
+                body: self.coerce(a.body, &ty),
+                ..a
+            })
+            .collect();
+        Ok(mk(ExprKind::Match(Box::new(scrut), arms), ty, sp))
+    }
+
+    fn while_expr(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+        let sp = span(n);
+        let body_b = child(n, K::BLOCK).ok_or(())?;
+        if let Some(lc) = child(n, K::LET_COND) {
+            let scrut_n = exprs(&lc).into_iter().last().ok_or(())?;
+            fx.loops.push((false, None));
+            fx.scopes.push(Vec::new());
+            let r = (|| {
+                let scrut = self.expr(fx, &scrut_n, None)?;
+                let pn = lc.children().find(|c| is_pat(c.kind())).ok_or(())?;
+                let pat = self.pattern(fx, &pn, &scrut.ty, &mut HashMap::new())?;
+                let body = self.block(fx, &body_b, Some(&Ty::Void))?;
+                Ok((scrut, pat, body))
+            })();
+            fx.scopes.pop();
+            fx.loops.pop();
+            let (scrut, pat, body) = r?;
+            let body = self.coerce(body, &Ty::Void);
+            let brk = mk(ExprKind::Break(None), Ty::Never, sp.clone());
+            let arms = vec![
+                Arm {
+                    pat,
+                    guard: None,
+                    body,
+                },
+                Arm {
+                    pat: Pat::Wild,
+                    guard: None,
+                    body: brk,
+                },
+            ];
+            let m = mk(ExprKind::Match(Box::new(scrut), arms), Ty::Void, sp.clone());
+            return Ok(mk(ExprKind::Loop(Box::new(m)), Ty::Void, sp));
+        }
+        let cond_n = exprs(n).into_iter().next().ok_or(())?;
+        let cond = self.expr(fx, &cond_n, Some(&Ty::Bool))?;
+        fx.loops.push((false, None));
+        let body = self.block(fx, &body_b, Some(&Ty::Void));
+        fx.loops.pop();
+        let body = self.coerce(body?, &Ty::Void);
+        Ok(mk(
+            ExprKind::While(Box::new(cond), Box::new(body)),
+            Ty::Void,
+            sp,
+        ))
+    }
+
+    fn for_expr(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+        let sp = span(n);
+        let iter = exprs(n)
+            .into_iter()
+            .find(|e| e.kind() != K::BLOCK)
+            .ok_or(())?;
+        if iter.kind() != K::RANGE_EXPR {
+            self.unsupported(&iter, "`for` over anything but an integer range");
+            return Err(());
+        }
+        let bounds = exprs(&iter);
+        let [lo, hi] = bounds.as_slice() else {
+            self.unsupported(&iter, "an open range");
+            return Err(());
+        };
+        let inclusive = token(&iter, K::DOT2EQ).is_some();
+        let (lo, hi) = self.operands(fx, lo, hi, None)?;
+        let t = lo.ty.clone();
+        if !matches!(t, Ty::Int(_)) {
+            self.unsupported(&iter, "`for` over this range");
+            return Err(());
+        }
+        let body_b = child(n, K::BLOCK).ok_or(())?;
+        let pn = n.children().find(|c| is_pat(c.kind())).ok_or(())?;
+        fx.scopes.push(Vec::new());
+        fx.loops.push((false, None));
+        let r = (|| {
+            let pat = self.pattern(fx, &pn, &t, &mut HashMap::new())?;
+            let body = self.block(fx, &body_b, Some(&Ty::Void))?;
+            Ok((pat, body))
+        })();
+        fx.loops.pop();
+        fx.scopes.pop();
+        let (pat, body) = r?;
+        let body = self.coerce(body, &Ty::Void);
+        let i = fx.temp(t.clone());
+        let end = fx.temp(t.clone());
+        let local = |id| mk(ExprKind::Local(id), t.clone(), sp.clone());
+        let one = mk(ExprKind::Int(1), t.clone(), sp.clone());
+        let inc = Stmt::Assign(
+            i,
+            Vec::new(),
+            mk(
+                ExprKind::Binary(BinOp::Add, Box::new(local(i)), Box::new(one)),
+                t.clone(),
+                sp.clone(),
+            ),
+        );
+        let cmp = |op, a: Expr, b: Expr| {
+            mk(
+                ExprKind::Binary(op, Box::new(a), Box::new(b)),
+                Ty::Bool,
+                sp.clone(),
+            )
+        };
+        let block = |stmts: Vec<Stmt>| mk(ExprKind::Block(stmts, None), Ty::Void, sp.clone());
+        let mut stmts = vec![Stmt::Let(Pat::Bind(i), lo), Stmt::Let(Pat::Bind(end), hi)];
+        if inclusive {
+            let go = fx.temp(Ty::Bool);
+            let golocal = mk(ExprKind::Local(go), Ty::Bool, sp.clone());
+            stmts.push(Stmt::Let(
+                Pat::Bind(go),
+                cmp(BinOp::Le, local(i), local(end)),
+            ));
+            let stop = Stmt::Assign(
+                go,
+                Vec::new(),
+                mk(ExprKind::Bool(false), Ty::Bool, sp.clone()),
+            );
+            let step = mk(
+                ExprKind::If(
+                    Box::new(cmp(BinOp::Eq, local(i), local(end))),
+                    Box::new(block(vec![stop])),
+                    Some(Box::new(block(vec![inc]))),
+                ),
+                Ty::Void,
+                sp.clone(),
+            );
+            let inner = block(vec![
+                Stmt::Let(pat, local(i)),
+                Stmt::Expr(step),
+                Stmt::Expr(body),
+            ]);
+            stmts.push(Stmt::Expr(mk(
+                ExprKind::While(Box::new(golocal), Box::new(inner)),
+                Ty::Void,
+                sp.clone(),
+            )));
+        } else {
+            let inner = block(vec![Stmt::Let(pat, local(i)), inc, Stmt::Expr(body)]);
+            let c = cmp(BinOp::Lt, local(i), local(end));
+            stmts.push(Stmt::Expr(mk(
+                ExprKind::While(Box::new(c), Box::new(inner)),
+                Ty::Void,
+                sp.clone(),
+            )));
+        }
+        Ok(block(stmts))
+    }
+
+    // ---- patterns ------------------------------------------------------------
+
+    fn pattern(
+        &mut self,
+        fx: &mut Fx,
+        n: &SyntaxNode,
+        ty: &Ty,
+        binds: &mut HashMap<String, LocalId>,
+    ) -> R<Pat> {
+        match n.kind() {
+            K::WILDCARD_PAT => Ok(Pat::Wild),
+            K::IDENT_PAT => {
+                let name = name_of(n);
+                if let Ty::Enum(e) = ty {
+                    if let Some(i) = self.enums[*e as usize]
+                        .cases
+                        .iter()
+                        .position(|c| c.name == name && c.fields.is_empty())
+                    {
+                        return Ok(Pat::Case(i as u32, Vec::new()));
+                    }
+                }
+                if let Some(&id) = binds.get(&name) {
+                    return Ok(Pat::Bind(id));
+                }
+                let id = fx.local(&name, ty.clone());
+                binds.insert(name, id);
+                Ok(Pat::Bind(id))
+            }
+            K::LITERAL_PAT => {
+                let neg = n.descendants_with_tokens().any(|e| e.kind() == K::MINUS);
+                let tok = n
+                    .descendants_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .find(|t| matches!(t.kind(), K::INT | K::TRUE_KW | K::FALSE_KW | K::STRING));
+                match tok.map(|t| (t.kind(), t.text().to_string())) {
+                    Some((K::INT, s)) => {
+                        let v = parse_int(&s).ok_or(())?;
+                        Ok(Pat::Int(if neg { -v } else { v }))
+                    }
+                    Some((K::TRUE_KW, _)) => Ok(Pat::Bool(true)),
+                    Some((K::FALSE_KW, _)) => Ok(Pat::Bool(false)),
+                    Some((K::STRING, s)) => {
+                        let inner = s.get(1..s.len().saturating_sub(1)).unwrap_or("");
+                        Ok(Pat::Str(unescape(inner)))
+                    }
+                    _ => {
+                        self.unsupported(n, "this literal pattern");
+                        Err(())
+                    }
+                }
+            }
+            K::RANGE_PAT => {
+                let Ty::Int(it) = ty else {
+                    self.unsupported(n, "this range pattern");
+                    return Err(());
+                };
+                let mut lo = None;
+                let mut hi = None;
+                let mut neg = false;
+                let mut after = false;
+                let mut inclusive = false;
+                for t in n.descendants_with_tokens().filter_map(|e| e.into_token()) {
+                    match t.kind() {
+                        K::MINUS => neg = true,
+                        K::INT => {
+                            let v = parse_int(t.text()).ok_or(())?;
+                            let v = if neg { -v } else { v };
+                            neg = false;
+                            if after { hi = Some(v) } else { lo = Some(v) }
+                        }
+                        K::DOT2 => after = true,
+                        K::DOT2EQ => {
+                            after = true;
+                            inclusive = true;
+                        }
+                        _ => {}
+                    }
+                }
+                let lo = lo.unwrap_or(it.min());
+                let hi = match hi {
+                    Some(h) if inclusive => h,
+                    Some(h) => h - 1,
+                    None => it.max(),
+                };
+                Ok(Pat::Range(lo, hi))
+            }
+            K::CASE_PAT => {
+                let path = child(n, K::PATH).ok_or(())?;
+                let name = idents(&path)
+                    .last()
+                    .map(|t| t.text().to_string())
+                    .unwrap_or_default();
+                let Ty::Enum(e) = ty else {
+                    self.unsupported(n, "this case pattern");
+                    return Err(());
+                };
+                let Some(ci) = self.enums[*e as usize]
+                    .cases
+                    .iter()
+                    .position(|c| c.name == name)
+                else {
+                    self.unsupported(n, "this case pattern");
+                    return Err(());
+                };
+                let fields = self.enums[*e as usize].cases[ci].fields.clone();
+                let subs = self.sub_patterns(fx, n, &fields, binds)?;
+                Ok(Pat::Case(ci as u32, subs))
+            }
+            K::STRUCT_PAT => {
+                let Ty::Struct(s) = ty else {
+                    self.unsupported(n, "this struct pattern");
+                    return Err(());
+                };
+                let fields = self.structs[*s as usize].fields.clone();
+                let mut out = Vec::new();
+                for fp in n.children().filter(|c| c.kind() == K::FIELD_PAT) {
+                    let fname = idents(&fp)
+                        .first()
+                        .map(|t| t.text().to_string())
+                        .unwrap_or_default();
+                    let i = fields.iter().position(|f| f.0 == fname).ok_or(())?;
+                    let p = match fp.children().find(|c| is_pat(c.kind())) {
+                        Some(sub) => self.pattern(fx, &sub, &fields[i].1, binds)?,
+                        None => {
+                            let id = fx.local(&fname, fields[i].1.clone());
+                            binds.insert(fname, id);
+                            Pat::Bind(id)
+                        }
+                    };
+                    out.push((i, p));
+                }
+                Ok(Pat::Struct(out))
+            }
+            K::OK_PAT => {
+                let Ty::Union(t, _) = ty else {
+                    self.unsupported(n, "this `ok` pattern");
+                    return Err(());
+                };
+                let sub = n.children().find(|c| is_pat(c.kind())).ok_or(())?;
+                Ok(Pat::Ok(Box::new(self.pattern(fx, &sub, t, binds)?)))
+            }
+            K::ERROR_CASE_PAT => {
+                let sets = match ty {
+                    Ty::Union(_, s) | Ty::Err(s) => s.clone(),
+                    _ => None,
+                };
+                let path = child(n, K::PATH).ok_or(())?;
+                let name = idents(&path)
+                    .last()
+                    .map(|t| t.text().to_string())
+                    .unwrap_or_default();
+                let g = self.err_case(n, &name, &sets)?;
+                let fields = self.error_cases[g as usize - 1].fields.clone();
+                let subs = self.sub_patterns(fx, n, &fields, binds)?;
+                Ok(Pat::ErrCase(g, subs))
+            }
+            K::ERROR_BIND_PAT => {
+                let sets = match ty {
+                    Ty::Union(_, s) | Ty::Err(s) => s.clone(),
+                    _ => None,
+                };
+                let inner = match token(n, K::IDENT) {
+                    Some(t) => {
+                        let id = fx.local(t.text(), Ty::Err(sets));
+                        binds.insert(t.text().to_string(), id);
+                        Pat::Bind(id)
+                    }
+                    None => Pat::Wild,
+                };
+                Ok(Pat::ErrAny(Box::new(inner)))
+            }
+            K::OR_PAT => {
+                let mut alts = Vec::new();
+                for a in n.children().filter(|c| is_pat(c.kind())) {
+                    alts.push(self.pattern(fx, &a, ty, binds)?);
+                }
+                Ok(Pat::Or(alts))
+            }
+            _ => {
+                self.unsupported(n, "this pattern");
+                Err(())
+            }
+        }
+    }
+
+    fn sub_patterns(
+        &mut self,
+        fx: &mut Fx,
+        n: &SyntaxNode,
+        fields: &[(String, Ty)],
+        binds: &mut HashMap<String, LocalId>,
+    ) -> R<Vec<Pat>> {
+        let subs: Vec<SyntaxNode> = n.children().filter(|c| is_pat(c.kind())).collect();
+        let mut out = Vec::new();
+        for (i, (_, t)) in fields.iter().enumerate() {
+            match subs.get(i) {
+                Some(s) => out.push(self.pattern(fx, s, t, binds)?),
+                None => out.push(Pat::Wild),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Evaluate `pre` (argument temporaries) before `e`.
+fn wrap_pre(pre: Vec<Stmt>, e: Expr) -> Expr {
+    if pre.is_empty() {
+        return e;
+    }
+    let ty = e.ty.clone();
+    let sp = e.span.clone();
+    mk(ExprKind::Block(pre, Some(Box::new(e))), ty, sp)
+}

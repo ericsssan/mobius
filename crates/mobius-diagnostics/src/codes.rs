@@ -467,6 +467,28 @@ of a type it cannot name. Make the type as visible as the item, or the item as p
 (spec §15).",
     },
     CodeInfo {
+        code: "E1703",
+        title: "`todo()` or `unimplemented()` in a release build",
+        explain: "`mobius build --release` refuses a package that still calls `todo()` or \
+`unimplemented()`: they panic when reached, and a release build must not ship a known gap. Write \
+the missing code, or build without `--release` (spec §21).",
+    },
+    CodeInfo {
+        code: "E1805",
+        title: "construct not supported by the code generator yet",
+        explain: "The package passes `mobius check`, but it uses something the M1 code generator \
+cannot compile yet (the message names it; spec §19 lists the known gaps). `mobius build` stops \
+rather than compile it wrongly. Rewrite that part with supported constructs, or keep using \
+`mobius check` until the code generator covers it.",
+    },
+    CodeInfo {
+        code: "E1806",
+        title: "package has no `main` to build",
+        explain: "`mobius build` and `mobius run` compile an executable, which starts at `main`: \
+`pub fn main()` or `pub fn main(caps: Caps)` (`pub` is optional), in `src/main.mob` (spec §10, §19). A package without one can \
+still be checked with `mobius check`.",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \

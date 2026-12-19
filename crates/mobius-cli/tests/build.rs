@@ -1,0 +1,597 @@
+//! `mobius build` and `mobius run`: small packages are compiled to native
+//! executables and run, and their output and exit codes are checked.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Write a package named `name` with the given `src/` files.
+fn package(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("build")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("mobius.toml"),
+        format!("[package]\nname = \"{name}\"\n"),
+    )
+    .unwrap();
+    for (path, src) in files {
+        let p = dir.join("src").join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, src).unwrap();
+    }
+    dir
+}
+
+fn mobius(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mobius"))
+        .current_dir(dir)
+        .args(args)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run mobius")
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// `mobius run` a one-module package.
+fn run(name: &str, src: &str) -> Run {
+    run_files(name, &[("main.mob", src)])
+}
+
+fn run_files(name: &str, files: &[(&str, &str)]) -> Run {
+    let dir = package(name, files);
+    let out = mobius(&dir, &["run"]);
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+#[track_caller]
+fn assert_ok(r: &Run, stdout: &str) {
+    assert_eq!(r.code, Some(0), "stderr:\n{}", r.stderr);
+    assert_eq!(r.stdout, stdout);
+}
+
+#[test]
+fn hello() {
+    let r = run("hello", "pub fn main() {\n    print(\"hello\")\n}\n");
+    assert_ok(&r, "hello\n");
+    assert!(r.stderr.is_empty(), "{}", r.stderr);
+}
+
+#[test]
+fn build_writes_an_executable_into_target() {
+    let dir = package(
+        "built",
+        &[(
+            "main.mob",
+            "pub fn main() {\n    print(\"from the binary\")\n}\n",
+        )],
+    );
+    let out = mobius(&dir, &["build"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exe = dir.join("target/built");
+    let ran = Command::new(&exe).output().expect("run the built program");
+    assert_eq!(ran.status.code(), Some(0));
+    assert_eq!(String::from_utf8(ran.stdout).unwrap(), "from the binary\n");
+    assert!(!dir.join("target/built.o").exists());
+}
+
+#[test]
+fn integers_and_control_flow() {
+    let r = run(
+        "control",
+        r#"
+fn fact(n: i64) i64 = if n <= 1 { 1 } else { n * fact(n - 1) }
+
+fn total(n: i64) i64 {
+    var sum = 0
+    for i in 0..n {
+        if i == 3 { continue }
+        sum += i
+    }
+    sum
+}
+
+fn collatz(start: i64) i64 {
+    var n = start
+    var steps = 0
+    while n != 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }
+        steps += 1
+    }
+    steps
+}
+
+pub fn main() {
+    print("${fact(10)} ${total(6)} ${collatz(27)}")
+    for k in 1..=3 { print("k ${k}") }
+    let first = loop {
+        break 42
+    }
+    let small: u8 = 250
+    let wrapped: u8 = small +% 10
+    let neg: i32 = -7
+    print("${first} ${wrapped} ${neg / 2} ${neg % 2} ${1 << 4} ${255 & 15} ${-(3 - 10)}")
+    print("${true && !false} ${3 > 4 || 2 >= 2} ${(300 as u16) as i64}")
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "3628800 12 111\nk 1\nk 2\nk 3\n42 4 -3 -1 16 15 7\ntrue true 300\n",
+    );
+}
+
+#[test]
+fn structs_methods_and_defaults() {
+    let r = run(
+        "structs",
+        r#"
+pub struct Point {
+    x: i64
+    y: i64 = 10
+}
+
+struct Line { from: Point, to: Point }
+
+impl Point {
+    pub fn origin() Point = Point { x: 0, y: 0 }
+    pub fn len2(self: &Self) i64 = self.x * self.x + self.y * self.y
+}
+
+fn greet(name: &str, greeting: &str = "Hello", mark: &str = "!") String = "${greeting}, ${name}${mark}"
+
+pub fn main() {
+    var p = Point { x: 3 }
+    p.y = 4
+    let q = Point { x: 9, ...Point.origin() }
+    let l = Line { from: Point.origin(), to: Point { x: 1, y: 2 } }
+    print("${p.len2()} ${q.x} ${q.y} ${l.to.y}")
+    print("${p:?}")
+    print(greet("Ada"))
+    print(greet("Bo", mark: "?", greeting: "Hi"))
+}
+"#,
+    );
+    assert_ok(&r, "25 9 0 2\nPoint { x: 3, y: 4 }\nHello, Ada!\nHi, Bo?\n");
+}
+
+#[test]
+fn enums_match_and_option() {
+    let r = run(
+        "enums",
+        r#"
+enum Shape { Circle(r: i64), Rect(w: i64, h: i64), Empty }
+
+fn area(s: &Shape) i64 = match s {
+    Circle(r) => 3 * r * r,
+    Rect(w, h) if w == h => w * w,
+    Rect(w, h) => w * h,
+    Empty => 0,
+}
+
+fn half(n: i64) Option<i64> {
+    if n % 2 == 0 { return Some(n / 2) }
+    None
+}
+
+fn kind(n: i64) &str = match n {
+    0 => "zero",
+    1 | 2 | 3 => "small",
+    4..=9 => "medium",
+    _ => "large",
+}
+
+pub fn main() {
+    print("${area(&Shape.Circle(r: 2))} ${area(&Shape.Rect(w: 3, h: 3))} ${area(&Shape.Rect(w: 2, h: 5))} ${area(&Shape.Empty)}")
+    if let Some(h) = half(8) { print("half ${h}") }
+    match half(7) {
+        Some(h) => print("half ${h}"),
+        None => print("odd"),
+    }
+    var n = 40
+    while let Some(h) = half(n) {
+        n = h
+    }
+    print("${n} ${kind(0)} ${kind(2)} ${kind(7)} ${kind(70)}")
+    let s: Shape = Rect(w: 1, h: 2)
+    print("${s:?} ${half(4):?}")
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "12 9 10 0\nhalf 4\nodd\n5 zero small medium large\nRect(w: 1, h: 2) Some(value: 2)\n",
+    );
+}
+
+#[test]
+fn error_unions_try_catch_and_defer() {
+    let r = run(
+        "errors",
+        r#"
+error MathError { DivByZero, TooBig(n: i64) }
+
+fn div(a: i64, b: i64) MathError!i64 {
+    if b == 0 { return error.DivByZero }
+    if a > 1000 { return MathError.TooBig(n: a) }
+    a / b
+}
+
+fn step(a: i64, b: i64) MathError!i64 {
+    defer print("defer 1")
+    errdefer |e| print("errdefer ${e:?}")
+    defer print("defer 2")
+    let q = try div(a, b)
+    q + 1
+}
+
+pub fn main() !void {
+    print("${div(10, 0) catch 7}")
+    let good = step(20, 2) catch 0
+    print("ok ${good}")
+    let bad = step(5000, 1) catch e => {
+        print("caught ${e:?}")
+        0 - 1
+    }
+    print("bad ${bad}")
+    match div(1, 0) {
+        ok(v) => print("ok ${v}"),
+        error.DivByZero => print("div by zero"),
+        error e => print("other ${e:?}"),
+    }
+    {
+        defer print("block exit")
+        print("in block")
+    }
+    try div(2000, 1)
+    print("not reached")
+}
+"#,
+    );
+    assert_eq!(r.code, Some(1), "stderr:\n{}", r.stderr);
+    assert_eq!(
+        r.stdout,
+        "7\ndefer 2\ndefer 1\nok 11\ndefer 2\nerrdefer TooBig(n: 5000)\ndefer 1\ncaught TooBig(n: 5000)\nbad -1\ndiv by zero\nin block\nblock exit\n"
+    );
+    assert_eq!(r.stderr, "error: TooBig(n: 2000)\n");
+}
+
+#[test]
+fn panics_exit_101_with_a_location() {
+    let cases = [
+        (
+            "overflow",
+            "fn add(a: i32, b: i32) i32 = a + b\npub fn main() {\n    print(\"${add(2147483647, 1)}\")\n}\n",
+            "integer overflow",
+            "main.mob:1:30",
+        ),
+        (
+            "divzero",
+            "fn d(a: i64, b: i64) i64 = a / b\npub fn main() {\n    print(\"${d(1, 0)}\")\n}\n",
+            "division by zero",
+            "main.mob:1:28",
+        ),
+        (
+            "explicit",
+            "pub fn main() {\n    panic(\"boom\")\n}\n",
+            "boom",
+            "main.mob:2:5",
+        ),
+        (
+            "cast",
+            "fn c(a: i64) u8 = a as u8\npub fn main() {\n    print(\"${c(300)}\")\n}\n",
+            "integer conversion out of range",
+            "main.mob:1:19",
+        ),
+        (
+            "unwrap",
+            "error E { Nope }\nfn f() E!i64 = error.Nope\npub fn main() {\n    print(\"${f()!}\")\n}\n",
+            "unwrapped an error: Nope",
+            "main.mob:4:14",
+        ),
+        (
+            "todo",
+            "fn later() i64 = todo()\npub fn main() {\n    print(\"${later()}\")\n}\n",
+            "not yet implemented",
+            "main.mob:1:18",
+        ),
+    ];
+    for (name, src, msg, at) in cases {
+        let r = run(&format!("panic-{name}"), src);
+        assert_eq!(r.code, Some(101), "{name}: {}", r.stderr);
+        assert!(
+            r.stderr.starts_with(&format!("panic: {msg}\n  at ")),
+            "{name}: {}",
+            r.stderr
+        );
+        assert!(r.stderr.trim_end().ends_with(at), "{name}: {}", r.stderr);
+    }
+}
+
+#[test]
+fn strings_and_templates() {
+    let r = run(
+        "strings",
+        r#"
+fn shout(s: &str) String = "${s}!"
+
+pub fn main() {
+    let name: &str = "Ada"
+    let s = shout(name)
+    print("${s}")
+    print("len ${s.len()} empty ${"".isEmpty()} eq ${s == "Ada!".toString()} ne ${name != "Bo"}")
+    print("tab[\t] quote[\"] dollar[\${x}] unicode[\u{e9}]")
+    print("${name:?} ${42.toString()} ${-5}")
+    let label = match name {
+        "Ada" => "found",
+        _ => "missing",
+    }
+    print(label)
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "Ada!\nlen 4 empty true eq true ne true\ntab[\t] quote[\"] dollar[${x}] unicode[\u{e9}]\n\"Ada\" 42 -5\nfound\n",
+    );
+}
+
+#[test]
+fn capabilities_stdio_and_env() {
+    let src = r#"
+pub fn main(caps: Caps) {
+    let out = caps.stdio.stdout()
+    out.write("no newline, ")
+    out.print("then one")
+    caps.stdio.stderr().print("to stderr")
+    match caps.env.get("MOBIUS_E2E_VAR") {
+        Some(v) => print("env ${v}"),
+        None => print("no env"),
+    }
+    match caps.env.get("MOBIUS_E2E_UNSET") {
+        Some(v) => print("env ${v}"),
+        None => print("no env"),
+    }
+}
+"#;
+    let pkg = package("caps", &[("main.mob", src)]);
+    let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
+        .current_dir(&pkg)
+        .args(["run"])
+        .env("MOBIUS_E2E_VAR", "set")
+        .env_remove("MOBIUS_E2E_UNSET")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "no newline, then one\nenv set\nno env\n"
+    );
+    assert_eq!(stderr, "to stderr\n");
+}
+
+/// The root of `caps.fs` is not enforced by M1 builds, so its path methods
+/// are refused rather than given the whole file system.
+#[test]
+fn fs_path_methods_are_refused_until_the_root_is_enforced() {
+    for call in [
+        "try caps.fs.readToString(\"/etc/passwd\")",
+        "try caps.fs.writeString(\"../x\", \"y\")",
+        "try caps.fs.remove(\"x\")",
+    ] {
+        let src = format!("pub fn main(caps: Caps) !void {{\n    let _ = {call}\n}}\n");
+        let r = run("fs-refused", &src);
+        assert_eq!(r.code, Some(1), "{call}: {}", r.stderr);
+        assert!(r.stderr.contains("[E1805]"), "{call}: {}", r.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn planted_symlinks_in_target_are_refused() {
+    let outside = Path::new(env!("CARGO_TARGET_TMPDIR")).join("build/symlink-victim");
+    std::fs::write(&outside, "keep").unwrap();
+    for planted in ["target", "target/sym", "target/sym.o"] {
+        let dir = package("sym", &[("main.mob", "pub fn main() {}\n")]);
+        if planted != "target" {
+            std::fs::create_dir_all(dir.join("target")).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, dir.join(planted)).unwrap();
+        let out = mobius(&dir, &["build"]);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{planted}: {stderr}");
+        assert!(stderr.contains("symbolic link"), "{planted}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn a_failed_link_removes_the_old_executable_and_hints() {
+    let dir = package("relink", &[("main.mob", "pub fn main() {}\n")]);
+    assert_eq!(mobius(&dir, &["build"]).status.code(), Some(0));
+    assert!(dir.join("target/relink").exists());
+    let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
+        .current_dir(&dir)
+        .args(["build"])
+        .env("MOBIUS_LINKER", "/nonexistent/mobius-linker")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("/nonexistent/mobius-linker"), "{stderr}");
+    assert!(stderr.contains("only to link"), "{stderr}");
+    assert!(stderr.contains("removed the previous"), "{stderr}");
+    assert!(!dir.join("target/relink").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.join("target")).unwrap().collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn modules_call_each_other() {
+    let r = run_files(
+        "mods",
+        &[
+            (
+                "main.mob",
+                "import mods.util\nimport mods.text.fmt\n\npub fn main() {\n    let u = util.User { name: \"Ada\".toString(), age: 36 }\n    print(util.describe(&u))\n    let t = \"${util.twice(21)}\"\n    print(fmt.bracket(&t))\n}\n",
+            ),
+            (
+                "util.mob",
+                "pub struct User {\n    pub name: String\n    pub age: i64\n}\n\npub fn describe(u: &User) String = \"${u.name} is ${u.age}\"\n\npub fn twice(n: i64) i64 = n * 2\n",
+            ),
+            (
+                "text/fmt.mob",
+                "pub fn bracket(s: &str) String = \"[${s}]\"\n",
+            ),
+        ],
+    );
+    assert_ok(&r, "Ada is 36\n[42]\n");
+}
+
+#[test]
+fn arguments_evaluate_in_source_order() {
+    let r = run(
+        "order",
+        r#"
+fn tick(n: i64) i64 {
+    print("tick ${n}")
+    n
+}
+
+fn pair(a: i64, b: i64) i64 = a * 10 + b
+
+pub fn main() {
+    print("${pair(b: tick(1), a: tick(2))}")
+}
+"#,
+    );
+    assert_ok(&r, "tick 1\ntick 2\n21\n");
+}
+
+#[test]
+fn only_checked_packages_are_built() {
+    let dir = package(
+        "unchecked",
+        &[("main.mob", "pub fn main() {\n    let x: i64 = \"s\"\n}\n")],
+    );
+    let out = mobius(&dir, &["build"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stderr).unwrap().contains("[E0401]"));
+    assert!(!dir.join("target").exists());
+}
+
+#[test]
+fn unsupported_constructs_fail_with_e1805() {
+    let r = run(
+        "unsupported",
+        "pub fn main() {\n    let xs = [1, 2, 3]\n    print(\"x\")\n}\n",
+    );
+    assert_eq!(r.code, Some(1));
+    assert!(r.stderr.contains("[E1805]"), "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("a list literal is not supported by the code generator yet")
+    );
+    assert!(r.stdout.is_empty());
+}
+
+#[test]
+fn a_package_without_main_fails_with_e1806() {
+    let r = run("nomain", "fn f() i64 = 1\n");
+    assert_eq!(r.code, Some(1));
+    assert!(r.stderr.contains("[E1806]"), "{}", r.stderr);
+}
+
+#[test]
+fn release_builds_refuse_todo() {
+    let dir = package(
+        "release",
+        &[(
+            "main.mob",
+            "fn later() i64 = todo()\npub fn main() {\n    print(\"${later()}\")\n}\n",
+        )],
+    );
+    let out = mobius(&dir, &["build", "--release"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stderr).unwrap().contains("[E1703]"));
+    let ok = package(
+        "release-ok",
+        &[("main.mob", "pub fn main() {\n    print(\"fast\")\n}\n")],
+    );
+    let r = mobius(&ok, &["run", "--release"]);
+    assert_eq!(r.status.code(), Some(0));
+    assert_eq!(String::from_utf8(r.stdout).unwrap(), "fast\n");
+}
+
+#[test]
+fn usage_errors_exit_2() {
+    let dir = package("usage", &[("main.mob", "pub fn main() {}\n")]);
+    assert_eq!(
+        mobius(&dir, &["build", "--frobnicate"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(mobius(&dir, &["build", "a", "b"]).status.code(), Some(2));
+    assert_eq!(
+        mobius(&dir, &["build", "missing-dir"]).status.code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn a_package_name_cannot_escape_target() {
+    let dir = package("escape", &[("main.mob", "pub fn main() {}\n")]);
+    std::fs::write(
+        dir.join("mobius.toml"),
+        "[package]\nname = \"../escaped\"\n",
+    )
+    .unwrap();
+    let out = mobius(&dir, &["build"]);
+    let code = out.status.code();
+    assert!(matches!(code, Some(1 | 2)), "{code:?}");
+    assert!(!dir.join("escaped").exists());
+}
+
+/// The eval references are libraries graded by `mobius check` (no `main`,
+/// and they use lists and floats): they still check clean, and building
+/// one reports why it cannot be built yet instead of compiling it.
+#[test]
+fn eval_references_check_and_report_no_main() {
+    let tasks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/eval/tasks");
+    let mut n = 0;
+    for task in std::fs::read_dir(&tasks).unwrap() {
+        let task = task.unwrap().path();
+        let src = std::fs::read_to_string(task.join("reference/src/main.mob")).unwrap();
+        let name = format!("eval-{}", task.file_name().unwrap().to_string_lossy());
+        let dir = package(&name, &[("main.mob", &src)]);
+        assert_eq!(
+            mobius(&dir, &["check", "."]).status.code(),
+            Some(0),
+            "{name}"
+        );
+        let out = mobius(&dir, &["build"]);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        assert!(
+            stderr.contains("[E1806]") || stderr.contains("[E1805]"),
+            "{name}: {stderr}"
+        );
+        n += 1;
+    }
+    assert!(n >= 3);
+}

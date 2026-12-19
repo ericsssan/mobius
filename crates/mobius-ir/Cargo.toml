@@ -1,6 +1,6 @@
 [package]
 name = "mobius-ir"
-description = "Mobius programming language: ir (stub)"
+description = "Mobius programming language: intermediate representation and lowering"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,3 +9,6 @@ publish = false
 rust-version.workspace = true
 
 [dependencies]
+rowan = { workspace = true }
+mobius-syntax = { path = "../mobius-syntax" }
+mobius-diagnostics = { path = "../mobius-diagnostics" }
