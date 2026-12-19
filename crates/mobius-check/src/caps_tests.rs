@@ -40,7 +40,7 @@ fn main_receives_caps() {
     let text = try caps.fs.readToString(\"in.txt\")
     let home = caps.env.get(\"HOME\")
     let now = caps.clock.now()
-    let out = caps.stdio.out()
+    let out = caps.stdio.stdout()
     print(text)
 }
 "
@@ -148,8 +148,9 @@ fn env_clock_stdio_methods() {
     let home = env.get(\"HOME\")
     let args = env.args()
     let now = clock.now()
-    let out = stdio.out()
-    let err = stdio.err()
+    let out = stdio.stdout()
+    let err = stdio.stderr()
+    let input = stdio.stdin()
 }
 "
         ),
@@ -199,7 +200,10 @@ fn capability_literals_and_calls() {
         ["E1001"]
     );
     assert_eq!(codes("fn f() {\n    let c = Clock.now()\n}\n"), ["E1001"]);
-    assert_eq!(codes("fn f() {\n    let o = Stdio.out()\n}\n"), ["E1001"]);
+    assert_eq!(
+        codes("fn f() {\n    let o = Stdio.stdout()\n}\n"),
+        ["E1001"]
+    );
     assert_eq!(codes("fn f() {\n    let x = Fs\n}\n"), ["E1001"]);
     // The handles a capability hands out are not built by hand either.
     assert_eq!(
@@ -442,7 +446,10 @@ fn ambient_print_needs_no_capability() {
         NONE
     );
     // Other output goes through `Stdio`, which is not ambient.
-    assert_eq!(codes("fn f() {\n    let o = stdio.out()\n}\n"), ["E0308"]);
+    assert_eq!(
+        codes("fn f() {\n    let o = stdio.stdout()\n}\n"),
+        ["E0308"]
+    );
 }
 
 // ---- lambdas and captures ----
@@ -568,8 +575,8 @@ import std.io
 fn f(fs: Fs, stdio: Stdio) !void {
     let file: fs.File = try fs.create(\"a\")
     file.close()
-    let out: io.Writer = stdio.out()
-    let input: io.Reader = stdio.err()
+    let out: io.Writer = stdio.stdout()
+    let input: io.Reader = stdio.stderr()
 }
 "
         ),
@@ -621,4 +628,90 @@ fn untyped_value_inside_a_capability_type() {
         codes("error E { A }\nfn f(fs: Fs) E!Fs = fs\nfn g(o: Option<Fs>) Option<Fs> = o\n"),
         NONE
     );
+}
+
+// ---- generics (§13) ----
+
+#[test]
+fn generic_result_from_known_argument() {
+    let id = "fn id<T>(x: T) T = x\nfn use(fs: Fs) {}\n";
+    assert_eq!(
+        codes(&format!(
+            "{id}fn f(caps: Caps) {{\n    use(id(caps.fs))\n    let f: Fs = id(caps.fs)\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn generic_result_not_from_expected_type() {
+    assert_eq!(
+        codes(
+            "fn forge<T>() T {\n    let xs = [1]\n    xs[0]\n}\nfn f() {\n    let fs: Fs = forge()\n}\n"
+        ),
+        // `xs[0]` also moves out of a list of unknown elements (E0702).
+        ["E0401", "E0702", "E0401"]
+    );
+    assert_eq!(
+        codes("fn id<T>(x: T) T = x\nfn f(xs: List<i64>) {\n    let fs2: Fs = id(xs[0])\n}\n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn unknown_value_does_not_fit_type_parameter() {
+    assert_eq!(
+        codes("fn forge<T>(xs: List<i64>) T {\n    xs.first()\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn forge<T>(xs: List<i64>) {\n    let t: T = xs.first()\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(
+            "fn id<T>(x: T) T {\n    let y: T = x\n    return y\n}\nfn twice<T>(x: T) T = id(x)\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn later_capability_methods_are_untyped() {
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f(net: Net) {\n    g(net.fs())\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(
+            "fn g(fs: Fs) {}\nfn f(stdio: Stdio, fs: Fs) {\n    let w = stdio.stdout()\n    g(fs)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn list_of_capabilities_is_not_one() {
+    let r = check_source("fn g(fs: Fs) {}\nfn f(xs: List<Fs>) {\n    g(xs)\n}\n");
+    let d: Vec<_> = r
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.message.as_str()))
+        .collect();
+    assert_eq!(
+        d,
+        [("E0401", "mismatched types: expected Fs, found a list")]
+    );
+    assert!(r.diagnostics[0].notes.is_empty());
+}
+
+#[test]
+fn moved_caps_help_does_not_clone() {
+    let r = check_source(
+        "fn run(caps: Caps) {}\nfn f(caps: Caps) {\n    run(caps)\n    run(caps)\n}\n",
+    );
+    let d = &r.diagnostics[0];
+    assert_eq!(d.code, "E0701");
+    assert!(d.fixes.is_empty());
+    assert!(d.notes.iter().any(|n| n.contains("caps.fs")));
 }

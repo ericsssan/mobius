@@ -39,7 +39,7 @@ fn area(s: Shape) f64 = match s {
 
 ## Roadmap
 
-- **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `Option<T>` (with the generic enums it needs; M1 has no other way to express absence), error unions, `defer`, ints/bools/strings, move and borrow checks, capabilities and std I/O. Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, the pipe operator `|>`, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
+- **M1:** the spec, plus a compiler for functions, `let`/`var`, structs, enums and `match`, `Option<T>` (with the generic enums it needs; M1 has no other way to express absence), error unions, `defer`, ints/bools/strings, move and borrow checks, the capabilities `Fs`, `Env`, `Clock` and `Stdio` with std I/O (`File`, `Reader`, `Writer`). Also `mobius build/run/test/check --json`, a first `mobius query`, error messages with fixes, the pipe operator `|>`, CI on macOS and Linux, and the [agent eval suite](docs/eval/README.md).
 - **M2:** processes, typed mailboxes, links, supervisors (on OS threads), the rest of generics, native packages, the OS sandbox, the `Random` capability and `std.crypto` (TLS, `rustls` with the `aws-lc-rs` provider, lands with `Net`), effect tracking and `pure` functions, deterministic simulation tests with replay seeds, and dev hot reload (`mobius run --watch` via the Cranelift JIT).
 - **M3:** comptime, derive, the formatter (`mobius fmt`, no options, enforced by `mobius check`), contracts, refined number types, property-based and snapshot tests, an MCP server, and layout sharing.
 - **Later:** `mobius publish` with breaking-change detection, and supervisor-driven live upgrades with typed state migration.

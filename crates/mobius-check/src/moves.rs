@@ -1127,7 +1127,14 @@ impl Mover<'_> {
         if mv.joined {
             d = d.with_note("a value moved on any path is moved after the paths join (spec §7.1)");
         }
-        if !mv.capture {
+        let caps = matches!(self.facts.expr_owner.get(&mv.at), Some(Owner::Cap));
+        if caps {
+            // `Caps` is not `Clone` (§10): hand on only what is needed.
+            d = d.with_note(
+                "`Caps` moves; pass on only the capability the callee needs, such as \
+`caps.fs` (capabilities are copy types), or borrow it with `&caps` (spec §10)",
+            );
+        } else if !mv.capture {
             d = d.with_fix(
                 "clone the value where it moves",
                 Applicability::MaybeIncorrect,

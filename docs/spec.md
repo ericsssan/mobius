@@ -243,7 +243,7 @@ let first = loop {
 - Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones (E0303); parameters with defaults may be omitted. Defaults are evaluated at each call. Passing more arguments than parameters, or leaving a parameter without a default unfilled, is E0309. A name that is not a parameter is E0308; a parameter passed twice (positionally and by name, or by name twice) is E0310.
 - No function overloading: one name per scope (E0302).
 - Every name must resolve to a local binding, a parameter, an item, an import, a generic parameter or a built-in; an unknown name or type name is E0308 (the fix suggests a close name in scope).
-- A default value must have its parameter's type (E0401). It is evaluated at the call site, before the callee runs, so it may use items but not the other parameters (E0308). It must be constant or pure: `return` and `try` in a default are E0809, and it may not use capabilities or other effects (enforced once E0307 is checked).
+- A default value must have its parameter's type (E0401). It is evaluated at the call site, before the callee runs, so it may use items but not the other parameters (E0308). It must be constant or pure: `return` and `try` in a default are E0809, and it may not use capabilities or other effects: a value holding a capability in a default is E0307 (a lambda in a default is its own function and may use what it is passed); other effects in a default are not checked yet.
 - Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`, `() => expr`. There is no implicit `it` parameter, no trailing-lambda call syntax, and no `|x| expr` form (E0001).
 - A lambda is its own function. Where a function type `fn(A) R` is expected (an argument, an annotated `let`, a return value), a parameter without a type takes its type from `A` and the body must produce `R`; a parameter with a type must match `A` exactly, and the number of parameters must match. A wrong parameter count is a type mismatch (E0401), not a call arity error (E0309). Without an expected type, every parameter must be annotated (E0401, with a fix that adds placeholder annotations), the result is the body's type, and `try` in the body is E0401 because the lambda's error set is not known; give the binding a `fn` type. Until methods are typed, a lambda passed directly to a method (`xs.filter(x => ...)`) is the one exception: it stays untyped, and its type does not flow anywhere else. The exception closes when methods are typed. Inside the body, `return`, `try` (E0803, E0804) and `errdefer` (E0808, and the type of `errdefer |e|`) refer to the lambda's return type, not the enclosing function's, and a discarded error union is E0807 as anywhere else.
 - Function values: named functions and non-capturing lambdas have type `fn(A) R`. Capturing lambdas are described in §7.6. A named function used as a value has every parameter in its type, defaulted ones included. Function types match when their parameter types are identical and the result coerces (`never` into any type); anything else is E0401. A function value is called positionally: its type has no parameter names or defaults, so a named argument is E0308 and every argument is required (E0309). Calling a value that is not a function is E0401.
@@ -742,12 +742,14 @@ pub fn main(caps: Caps) !void { ... }
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
 
 Known gaps in the M1 checker:
-- Capabilities, `Caps`, `File`, `Reader` and `Writer` are typed: each fits only itself (E0401 otherwise, casts included), `caps.<field>` has the capability's type, `fs.subdir`/`fs.readOnly` return `Fs`, `fs.open`/`fs.create` return `File` in an error union, `stdio.out`/`err`/`in` return `Writer`/`Reader`, and a method or field the §18 summary does not list on `Fs`, `Env`, `Clock`, `Stdio`, `File` or `Caps` is E0308. Where one of these types is expected, a value whose type the checker does not know (a list element, an untyped std or method result, a binding of `todo()`) is E0401: annotate it. A diverging expression written in place (`todo()`, `return`) still fits.
+- Capabilities, `Caps`, `File`, `Reader` and `Writer` are typed: each fits only itself (E0401 otherwise, casts included), `caps.<field>` has the capability's type, `fs.subdir`/`fs.readOnly` return `Fs`, `fs.open`/`fs.create` return `File` in an error union, `stdio.stdout`/`stderr`/`stdin` return `Writer`/`Reader`, and a method or field the §18 summary does not list on `Fs`, `Env`, `Clock`, `Stdio`, `File` or `Caps` is E0308. Where one of these types is expected, a value whose type the checker does not know (a list element, an untyped std or method result, a binding of `todo()`) is E0401: annotate it. A diverging expression written in place (`todo()`, `return`) still fits.
 - E1001 covers every use of a std capability type name as a value, not only literals and calls: `Fs.readToString(...)`, a bare `Fs`, and `fs.Fs {}` through `import std.fs`. It also covers `File`, `Reader` and `Writer`, which only a capability hands out. Names are resolved first: a package type, import or generic parameter named `Fs` is not the capability.
 - The std I/O modules (`std.fs`, `std.io`, `std.env`, `std.time`) export only their types, so `fs.readToString(...)` through `import std.fs` (no local `fs` in scope) is E0308.
 - A `const` whose type or value holds a capability or `Caps` (also inside `Option`, a list, or a struct field) is E1403, since a const is evaluated at comptime.
 - A default argument whose value (outside a lambda in it) holds a capability is E0307, the code §3 names for this rule.
-- Not checked: the methods of `Spawn`, `Exec`, `Random`, `Net`, `Reader` and `Writer` (M2 and later, or not in the §18 summary). `Stdio.in` cannot be called as written: `in` is a keyword (§1), so `stdio.in()` is a syntax error; the method needs another name.
+- Not checked: the methods of `Spawn`, `Exec`, `Random`, `Net`, `Reader` and `Writer` (M2 and later, or not in the §18 summary). Their results have no known type, so they never stand in for a capability.
+- Where a capability can live: Mobius has no module-level variables, only `const`s, which cannot hold one (E1403). Sending a capability to another process is allowed by design (above: capabilities may be sent in messages); E0704 is only for non-sendable messages (M2). A lambda, escaping or not, may capture a capability by design: a capture is one of the ways §3.1 lets a function receive one.
+- Generic calls: the result of a call to `fn f<T>(x: T) T` has the type of the argument passed for `T` when that is known (`let fs: Fs = id(caps.fs)`). `T` is never taken from the expected type alone, so an untyped argument or a call with none (`let fs: Fs = forge()`) is still E0401. In a generic body, a value of unknown type where `T` is expected (a result, a `let x: T`) is E0401.
 
 ---
 
@@ -952,7 +954,7 @@ test "reads config" {
 |---|---|
 | `std.core` (prelude) | primitives, `String`, `List`, `Map`, `Set`, `print`, `panic`, `todo`, `unimplemented`, `assert`, `assertEq`, `skip`, built-in traits |
 | `std.fs` [M1] | `Fs.open/create/readToString/writeString/listDir/remove`, `File.read/write/close` |
-| `std.io` [M1] | `Reader`, `Writer`, `Stdio.out/err/in` |
+| `std.io` [M1] | `Reader`, `Writer`, `Stdio.stdout/stderr/stdin` |
 | `std.env` [M1] | `Env.get(name) Option<String>`, `Env.args() List<String>` |
 | `std.time` [M1] | `Clock.now()`, `Instant`, `Duration` (`5.seconds`, `200.millis`) |
 | `std.json` [M1] | `json.parse(&str) JsonError!Value`, `json.stringify`, `Value` enum; typed decode with derive [M3] |
@@ -1055,7 +1057,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0304 | `pure fn` takes, captures or builds a capability or process handle (§3.1) | remove `pure` |
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
-| E0307 | effectful function or capturing lambda used as `pure fn(...)`, or effectful impl of a `pure` trait method (§3.1) | remove the effect |
+| E0307 | effectful function or capturing lambda used as `pure fn(...)`, effectful impl of a `pure` trait method (§3.1), or a capability used in a default argument (§3) | remove the effect |
 | E0308 | unknown name or type name (§3), incl. another parameter in a default | the closest name in scope |
 | E0309 | wrong number of arguments (§3) | |
 | E0310 | argument or struct field given more than once (§3, §4.5) | |
