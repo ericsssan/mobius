@@ -5338,7 +5338,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         }
                         (acc != Ty::Unknown).then_some(acc)
                     }
-                    "enumerate" => {
+                    "enumerate" if has_positional_args(e, 0) => {
                         self.enumerated.insert(span(e), el);
                         None
                     }

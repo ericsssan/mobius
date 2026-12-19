@@ -927,6 +927,26 @@ fn enumerate_index_does_not_extend_the_iterators_source_loan() {
 }
 
 #[test]
+fn unsupported_enumerate_arguments_keep_the_index_source_loan() {
+    let setup =
+        "fn f() {\n var xs = [1, 2]\n let shared = &xs\n let start = [0]\n var saved: i64 = 0\n";
+    for args in ["0", "start: 0", "...start"] {
+        let loop_head =
+            format!("{setup} for (i, _) in shared.iter().enumerate({args}) {{ saved = i }}\n");
+        assert_eq!(
+            codes(&format!("{loop_head} xs.push(3)\n use(saved)\n}}\n")),
+            ["E0709"],
+            "{args}"
+        );
+        assert_eq!(
+            codes(&format!("{loop_head} use(saved)\n xs.push(3)\n}}\n")),
+            NONE,
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn enumerate_element_keeps_its_borrowed_source() {
     let setup = "fn f(input: String) {\n var s = input\n let xs = [s.trim()]\n var saved: &str = \"\"\n for (_, item) in xs.iter().enumerate() { saved = item }\n";
     assert_eq!(
