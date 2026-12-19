@@ -2214,3 +2214,28 @@ fn trait_impl_for_a_reference_checks_the_struct() {
     let src = "struct S { f: i32 }\ntrait T { fn f(self) i32 }\nimpl T for &S {\n    fn f(self) i32 = 1\n}\nfn g(s: S) {\n    let n = s.f()\n}\n";
     assert_eq!(codes(src), ["E0302"]);
 }
+
+#[test]
+fn union_success_recursive_shape_compatibility() {
+    let defs = "error E { Bad }\n";
+    for body in ["let xs = [a, b]", "let xs = [b, a]"] {
+        let src = format!("{defs}fn f(a: E!i64, b: E!List<i64>) {{ {body} }}\n");
+        assert!(codes(&src).contains(&"E0401"), "{body}");
+    }
+    for src in [
+        "fn f(a: E!i64, b: E!i64) { let xs = [a, b] }",
+        "fn f(a: E!List<i64>, b: E!List<i64>) { let xs = [a, b] }",
+        "fn take(x: E!List<i64>) {}\nfn f(a: E!List<i64>) { take(a) }",
+        "fn f(a: E!List<i64>) E!List<i64> = a",
+    ] {
+        assert!(codes(&format!("{defs}{src}\n")).is_empty(), "{src}");
+    }
+    for src in [
+        "fn take(x: E!List<i64>) {}\nfn f(a: E!i64) { take(a) }",
+        "fn take(x: E!i64) {}\nfn f(a: E!List<i64>) { take(a) }",
+        "fn f(a: E!i64) E!List<i64> = a",
+        "fn f(a: E!List<i64>) E!i64 = a",
+    ] {
+        assert!(codes(&format!("{defs}{src}\n")).contains(&"E0401"), "{src}");
+    }
+}

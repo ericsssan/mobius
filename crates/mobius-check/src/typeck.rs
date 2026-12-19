@@ -2307,7 +2307,12 @@ impl Checker<'_> {
             let ((ak, av), (bk, bv)) = (self.maps[a as usize], self.maps[b as usize]);
             return self.fits(ak, bk) && self.fits(av, bv);
         }
-        if fits(expected, found) {
+        // Known list shapes must agree before the legacy wildcard fit.
+        // Unknown values and never retain their existing compatibility.
+        let list_shape_mismatch = matches!(expected, Ty::List(_))
+            && !matches!(found, Ty::List(_) | Ty::Unknown | Ty::Never)
+            || matches!(found, Ty::List(_)) && !matches!(expected, Ty::List(_) | Ty::Unknown);
+        if !list_shape_mismatch && fits(expected, found) {
             return true;
         }
         if let (Ty::Func(a), Ty::Func(b)) = (expected, found) {
@@ -2328,7 +2333,7 @@ impl Checker<'_> {
         match found {
             Ty::Union(v) => {
                 let other = &self.unions[v as usize];
-                fits(def.ok, other.ok)
+                self.fits(def.ok, other.ok)
                     && match (&def.set, &other.set) {
                         (Some(a), Some(b)) => b.iter().all(|s| a.contains(s)),
                         // An inferred set may hold errors outside a named one.
@@ -3953,8 +3958,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
             }
             K::LIST_EXPR => {
-                // `List<T>` is typed by a later slice. A bare `None` element
-                // expects the first known element type, or stays untyped.
+                // Infer the element type locally, including deferred enum cases.
+                // An empty list retains an unknown element type.
                 let mut first = Ty::Unknown;
                 let mut late = Vec::new();
                 for c in e.children() {
@@ -3964,6 +3969,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         let t = self.expr(&c);
                         if first == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
                             first = t;
+                        } else {
+                            self.expect(first.defaulted(), t, &c);
                         }
                     } else {
                         self.walk(&c);
@@ -3973,7 +3980,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     let t = self.deferred(&c, first);
                     self.expect(first.defaulted(), t, &c);
                 }
-                Ty::Unknown
+                if first == Ty::Unknown {
+                    Ty::Unknown
+                } else {
+                    self.list_of(first.defaulted())
+                }
             }
             _ => {
                 self.walk(e);

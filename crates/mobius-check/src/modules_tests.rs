@@ -1092,3 +1092,86 @@ fn list_module_alias_does_not_shadow_std_list_receiver() {
         NONE
     );
 }
+
+#[test]
+fn inferred_values_binding_keeps_payload_type() {
+    let main = "import app.om\nfn f(m: Map<String, om.O>) {\n    let values = m.values()\n    let selected = values.find(o => o.id == 1)\n    let q = selected!.qty\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn inferred_list_binding_types_predicate_and_reuse() {
+    let main = "import app.om\nfn f(o: om.O) {\n    let values = [o]\n    let found = values.any(x => x.id == 1)\n    let again = values.any(x => x.id == 2)\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn inferred_list_binding_keeps_loop_and_find_payload() {
+    for body in [
+        "for x in values { let q = x.qty }",
+        "let selected = values.find(x => x.id == 1)\n    let q = selected!.qty",
+    ] {
+        let main =
+            format!("import app.om\nfn f(o: om.O) {{\n    let values = [o]\n    {body}\n}}\n");
+        assert_eq!(with_o(&main), ["E1505"], "{body}");
+    }
+}
+
+#[test]
+fn inferred_list_rejects_incompatible_elements() {
+    let defs = "pub struct A { pub n: i64 }\npub struct B { n: i64 }\n";
+    for elems in ["a, b", "b, a", "a, true", "true, a"] {
+        let main = format!("import app.m\nfn f(a: m.A, b: m.B) {{ let xs = [{elems}] }}\n");
+        assert!(
+            all(&[("app", "main", &main), ("app", "m", defs)]).contains(&"E0401"),
+            "{elems}"
+        );
+    }
+}
+
+#[test]
+fn inferred_list_loop_predicates_preserve_reuse() {
+    let main = "import app.om\nfn f(o: om.O) {\n let xs = [o]\n for i in 0..2 {\n let a = xs.any(x => x.id == i)\n let b = xs.find(x => x.id == i)\n }\n let c = xs.any(x => x.id == 0)\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn inferred_list_noncopy_payload_still_moves() {
+    let main =
+        "import app.om\nfn consume(o: om.O) {}\nfn f(o: om.O) { let xs = [o]\n consume(xs[0])\n}\n";
+    assert!(with_o(main).contains(&"E0702"));
+}
+
+#[test]
+fn inferred_user_list_consuming_impl_stays_strict() {
+    let main = "struct List { n: i64 }\nimpl List { fn any(self: List) bool = true }\nfn f() { let xs = List { n: 1 }\n let a = xs.any()\n let b = xs.any()\n}\n";
+    assert!(all(&[("app", "main", main)]).contains(&"E0701"));
+}
+
+#[test]
+fn inferred_list_recursive_shape_compatibility() {
+    for literal in [
+        "[1, [2]]",
+        "[[2], 1]",
+        "[[1, [2]]]",
+        "[[[2], 1]]",
+        "[[1], [[2]]]",
+        "[[[2]], [1]]",
+    ] {
+        let main = format!("fn f() {{ let xs = {literal} }}\n");
+        assert!(
+            all(&[("app", "main", &main)]).contains(&"E0401"),
+            "{literal}"
+        );
+    }
+    for literal in [
+        "[[1], [2]]",
+        "[[[1]], [[2]]]",
+        "[]",
+        "[[], [1]]",
+        "[[1], []]",
+    ] {
+        let main = format!("fn f() {{ let xs = {literal} }}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{literal}");
+    }
+}
