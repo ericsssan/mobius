@@ -35,6 +35,52 @@ const STD_BORROWING: &[&str] = &[
 /// Std types whose methods are std methods.
 const STD_TYPES: &[&str] = &["List", "Map", "Set", "String", "str", "Option", "Iter"];
 
+/// The std collections and strings. Their known methods read the receiver
+/// unless they consume it ([`std_consuming`]); a name not known moves it.
+const STD_COLLECTIONS: &[&str] = &["List", "Map", "Set", "String", "str"];
+
+/// Std collection and string methods that read their receiver, beyond
+/// [`STD_BORROWING`] and the mutating ones (spec §7.2).
+const STD_COLLECTION_READING: &[&str] = &[
+    "trim",
+    "asStr",
+    "split",
+    "splitWhitespace",
+    "lines",
+    "windows",
+    "chunks",
+    "collect",
+    "toList",
+    "forEach",
+    "fold",
+    "any",
+    "all",
+    "position",
+    "find",
+    "toUpper",
+    "toLower",
+    "startsWith",
+    "endsWith",
+    "eq",
+    "cmp",
+    "containsKey",
+    "enumerate",
+    "flatMap",
+    "reduce",
+    "sorted",
+    "sortedBy",
+    "reversed",
+    "rev",
+    "dedup",
+    "take",
+    "skip",
+    "takeWhile",
+    "skipWhile",
+    "copied",
+    "cloned",
+    "inspect",
+];
+
 fn span(n: &SyntaxNode) -> Span {
     let r = n.text_range();
     r.start().into()..r.end().into()
@@ -256,6 +302,8 @@ struct Var {
     /// For a written list, slice, array or map type: whether its element
     /// (map value) type copies, and the element's struct name.
     elem: Option<(Option<bool>, Option<String>)>,
+    /// Its written type, when it has a single-name declaration with one.
+    ty: Option<SyntaxNode>,
     /// A parameter of the function.
     param: bool,
     /// Declared `var` or `&mut` (may be borrowed `&mut`).
@@ -325,6 +373,9 @@ struct Mover<'a> {
     typed_methods: HashMap<(String, String), bool>,
     /// Struct name -> field name -> written field type copies.
     fields: HashMap<String, HashMap<String, Option<bool>>>,
+    /// Struct name -> field name -> its written type and the resolved-name
+    /// prefix of the module declaring it.
+    field_tys: HashMap<String, HashMap<String, (SyntaxNode, Option<String>)>>,
     /// The `impl` target while checking its methods.
     impl_self: Option<String>,
     /// Enum case name -> per payload field, whether its written type copies
@@ -360,6 +411,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         methods: HashMap::new(),
         typed_methods: HashMap::new(),
         fields: HashMap::new(),
+        field_tys: HashMap::new(),
         impl_self: None,
         cases: HashMap::new(),
         bw: Borrows::default(),
@@ -520,17 +572,20 @@ impl Mover<'_> {
                         continue;
                     };
                     let mut map = HashMap::new();
+                    let mut tys = HashMap::new();
                     if let Some(list) = child(&item, K::FIELD_LIST) {
                         for f in list.children().filter(|c| c.kind() == K::FIELD) {
                             if let Some(n) = first_token(&f, K::IDENT) {
-                                map.insert(
-                                    n.text().to_string(),
-                                    param_type(&f).and_then(|t| syn_copy(&t)),
-                                );
+                                let t = param_type(&f);
+                                map.insert(n.text().to_string(), t.as_ref().and_then(syn_copy));
+                                if let Some(t) = t {
+                                    tys.insert(n.text().to_string(), (t, self.prefix.clone()));
+                                }
                             }
                         }
                     }
                     self.fields.insert(self.key(name.text()), map);
+                    self.field_tys.insert(self.key(name.text()), tys);
                 }
                 _ => {}
             }
@@ -651,6 +706,7 @@ impl Mover<'_> {
             ty_name,
             std: false,
             elem: None,
+            ty: None,
             param: false,
             mutable: false,
             carry: false,
@@ -670,6 +726,7 @@ impl Mover<'_> {
             return;
         };
         self.vars[id].std = std_type(ty);
+        self.vars[id].ty = Some(ty.clone());
         self.vars[id].elem = elem_type(ty).map(|t| (syn_copy(&t), self.tname(&t)));
     }
 
@@ -1245,8 +1302,9 @@ impl Mover<'_> {
                 .ty_name
                 .as_ref()
                 .and_then(|t| self.fields.get(t))
-                .and_then(|m| m.get(f).copied().flatten()),
-            _ => None,
+                .and_then(|m| m.get(f).copied().flatten())
+                .or_else(|| self.written_copy(e)),
+            _ => self.written_copy(e),
         }
     }
 
@@ -1314,6 +1372,7 @@ impl Mover<'_> {
                     .get(&span(e))
                     .copied()
                     .flatten()
+                    .or_else(|| self.written_copy(e))
                     .or_else(|| {
                         // A field of an indexed element of a known struct type.
                         let base = exprs(e).next()?;
@@ -1520,11 +1579,60 @@ impl Mover<'_> {
         if e.kind() != K::INDEX_EXPR {
             return None;
         }
-        let (v, f) = self.place(&exprs(e).next()?)?;
-        if !f.is_empty() {
-            return None;
+        let base = exprs(e).next()?;
+        if let Some((v, f)) = self.place(&base) {
+            if f.is_empty() && self.vars[v].ty.is_none() {
+                return self.vars[v].elem.clone();
+            }
         }
-        self.vars[v].elem.clone()
+        let (t, prefix) = self.written_ty(e)?;
+        Some((syn_copy(&t), self.struct_of(&t, prefix.as_deref())))
+    }
+
+    /// The written type of a place-like expression, followed from a
+    /// binding's declared type through struct fields and indexing
+    /// (`s.items[0]`, `xs[0][1]`, `ps[0].y`), with the resolved-name prefix
+    /// of the module the type was written in (`None`: the checked module).
+    fn written_ty(&self, e: &SyntaxNode) -> Option<(SyntaxNode, Option<String>)> {
+        let e = strip_parens(e);
+        match e.kind() {
+            K::PATH_EXPR => {
+                let (v, _) = self.place(&e)?;
+                Some((self.vars[v].ty.clone()?, None))
+            }
+            K::FIELD_EXPR => {
+                let (base, prefix) = self.written_ty(&exprs(&e).next()?)?;
+                let sname = self.struct_of(&base, prefix.as_deref())?;
+                let fname = e
+                    .children_with_tokens()
+                    .filter_map(|x| x.into_token())
+                    .filter(|t| t.kind() == K::IDENT)
+                    .last()?;
+                self.field_tys.get(&sname)?.get(fname.text()).cloned()
+            }
+            K::INDEX_EXPR => {
+                let (base, prefix) = self.written_ty(&exprs(&e).next()?)?;
+                Some((elem_type(&base)?, prefix))
+            }
+            _ => None,
+        }
+    }
+
+    /// The resolved struct name a written type names (through a borrow).
+    /// A type written in another module resolves there only when it is an
+    /// undotted name.
+    fn struct_of(&self, t: &SyntaxNode, prefix: Option<&str>) -> Option<String> {
+        let n = type_name(t)?;
+        match prefix {
+            None => Some(self.canon(&n)),
+            Some(_) if n.contains('.') => None,
+            Some(p) => Some(format!("{p}.{n}")),
+        }
+    }
+
+    /// Whether the value of `e` copies, from its written type.
+    fn written_copy(&self, e: &SyntaxNode) -> Option<bool> {
+        syn_copy(&self.written_ty(e)?.0)
     }
 
     fn shorthand(&mut self, c: &SyntaxNode, v: usize) {
@@ -1708,6 +1816,9 @@ impl Mover<'_> {
 
     fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
         let std_m = STD_BORROWING.contains(&m) || borrows::STD_MUTATING.contains(&m);
+        if self.std_collection(recv) {
+            return std_consuming(m) || !(std_m || STD_COLLECTION_READING.contains(&m));
+        }
         match self.recv_owner(recv) {
             Some(Owner::Std) => !std_m,
             Some(Owner::Cap) => false,
@@ -1720,6 +1831,17 @@ impl Mover<'_> {
                 None => !std_m,
             },
         }
+    }
+
+    /// Whether `recv` is known to be a std collection or string (not an
+    /// `Option` or iterator), whose methods read it unless they consume.
+    fn std_collection(&self, recv: &SyntaxNode) -> bool {
+        if let Some(o) = self.facts.expr_owner.get(&span(recv)) {
+            // The type checker gives `Std` only for `String`, `str` and lists.
+            return matches!(o, Owner::Std);
+        }
+        self.written_ty(recv)
+            .is_some_and(|(t, _)| std_collection_type(&t))
     }
 
     /// A lambda body is its own function. `nonescaping`: passed straight to
@@ -2063,6 +2185,27 @@ fn std_type(t: &SyntaxNode) -> bool {
         K::PATH_TYPE => STD_TYPES.contains(&path_head(t).as_str()),
         _ => false,
     }
+}
+
+/// A written std collection or string type, through a borrow.
+fn std_collection_type(t: &SyntaxNode) -> bool {
+    match t.kind() {
+        K::SLICE_TYPE | K::ARRAY_TYPE => true,
+        K::REF_TYPE => t
+            .children()
+            .find(|c| is_type(c.kind()))
+            .is_some_and(|i| std_collection_type(&i)),
+        K::PATH_TYPE => STD_COLLECTIONS.contains(&path_head(t).as_str()),
+        _ => false,
+    }
+}
+
+/// A std collection or string method that consumes its receiver: the
+/// `into*` conversions (`intoIter`) and `drain`.
+fn std_consuming(m: &str) -> bool {
+    m.strip_prefix("into")
+        .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase()))
+        || m == "drain"
 }
 
 /// The element type of a written `[]T`, `[N]T`, `List<T>` or `Set<T>`, or

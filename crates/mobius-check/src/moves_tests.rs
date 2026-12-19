@@ -564,3 +564,118 @@ fn not_on_bool_param_reads() {
         NONE
     );
 }
+
+const PS: &str = "struct P {\n    y: i64\n    name: String\n}\nstruct S {\n    items: List<i64>\n    ps: List<P>\n    names: List<String>\n}\n";
+
+#[test]
+fn index_through_struct_field_uses_its_written_type() {
+    assert_eq!(codes(&format!("{PS}fn f(s: &S) i64 = s.items[0]\n")), NONE);
+    assert_eq!(
+        codes(&format!("{PS}fn f(s: &S) {{\n    let n = s.names[0]\n}}\n")),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes(&format!("{PS}fn f(s: &S) {{\n    let p = s.ps[0]\n}}\n")),
+        ["E0702"]
+    );
+}
+
+#[test]
+fn nested_index_follows_the_element_type() {
+    assert_eq!(codes("fn f(xs: &List<List<i64>>) i64 = xs[0][1]\n"), NONE);
+    assert_eq!(codes("fn f(xs: &[][]i64) i64 = xs[0][1]\n"), NONE);
+    assert_eq!(
+        codes("fn f(xs: &List<List<User>>) {\n    take(xs[0][1])\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("fn f(xs: &List<List<User>>) {\n    let ys = xs[0]\n}\n"),
+        ["E0702"]
+    );
+}
+
+#[test]
+fn copy_field_of_an_indexed_element_reads() {
+    assert_eq!(
+        codes(&format!("{PS}fn f(ps: &List<P>) i64 = ps[0].y\n")),
+        NONE
+    );
+    assert_eq!(codes(&format!("{PS}fn f(s: &S) i64 = s.ps[0].y\n")), NONE);
+    assert_eq!(
+        codes(&format!("{PS}fn f(ps: &List<P>) String = ps[0].name\n")),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes(&format!("{PS}fn f(s: &S) String = s.ps[0].name\n")),
+        ["E0702"]
+    );
+    // Element type unknown: still strict.
+    assert_eq!(
+        codes("fn f() {\n    for xs in todo() {\n        let a = xs[0].y\n    }\n}\n"),
+        ["E0702"]
+    );
+}
+
+#[test]
+fn std_collection_methods_read_unless_consuming() {
+    for (m, recv) in [
+        ("trim()", "String"),
+        ("split(\",\")", "String"),
+        ("startsWith(\"a\")", "String"),
+        ("find(\"a\")", "String"),
+        ("endsWith(\"a\")", "String"),
+        ("any((x) => x > 1)", "List<i64>"),
+        ("containsKey(1)", "Map<i64, i64>"),
+    ] {
+        assert_eq!(
+            codes(&format!(
+                "fn f(s: {recv}) {recv} {{\n    let t = s.{m}\n    s\n}}\n"
+            )),
+            NONE,
+            "{m}"
+        );
+    }
+    for m in ["intoIter()", "drain()"] {
+        assert_eq!(
+            codes(&format!(
+                "fn f(s: List<User>) List<User> {{\n    let t = s.{m}\n    s\n}}\n"
+            )),
+            ["E0701"],
+            "{m}"
+        );
+    }
+    // Through a struct field's written type.
+    assert_eq!(
+        codes(&format!(
+            "{PS}fn f(s: S) S {{\n    let t = s.names.isEmpty()\n    let u = s.items.any((x) => x > 1)\n    s\n}}\n"
+        )),
+        NONE
+    );
+    // A method name std does not know still moves a std receiver.
+    assert_eq!(
+        codes("fn f(s: String) String {\n    let t = s.frob()\n    s\n}\n"),
+        ["E0701"]
+    );
+    // A user type keeps strict method lookup.
+    assert_eq!(
+        codes("fn f(u: User) {\n    let t = u.trim()\n    take(u)\n}\n"),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn std_receiver_typed_through_a_function_return() {
+    let g = "fn g() String = \"a\".toString()\n";
+    assert_eq!(
+        codes(&format!(
+            "{g}fn f() String {{\n    let s = g()\n    let t = s.trim()\n    s\n}}\n"
+        )),
+        NONE
+    );
+    assert_eq!(
+        codes(&format!(
+            "{g}fn f() String {{\n    let s = g()\n    let t = s\n    s\n}}\n"
+        )),
+        ["E0701"]
+    );
+}

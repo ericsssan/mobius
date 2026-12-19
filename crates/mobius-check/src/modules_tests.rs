@@ -987,3 +987,16 @@ fn package_struct_named_string_is_not_std() {
     let main = "import app.om\nstruct String { a: i64 }\nfn f(s: String) {\n    for o in s.lines() {\n        let q = o.qty\n    }\n}\n";
     assert_eq!(with_o(main), ["E1505"]);
 }
+
+#[test]
+fn indexed_element_of_an_imported_struct() {
+    let m = "pub struct P {\n    pub y: i64\n    pub name: String\n}\npub struct Bag {\n    pub ps: List<P>\n}\n";
+    // A local struct with a `String` field `y` makes the field-name
+    // candidates disagree, so only the written types decide.
+    let local = "import app.m\nstruct Q {\n    y: String\n}\n";
+    let run = |f: &str| all(&[("app", "main", &format!("{local}{f}")), ("app", "m", m)]);
+    assert_eq!(run("fn f(ps: &List<m.P>) i64 = ps[0].y\n"), NONE);
+    assert_eq!(run("fn f(b: &m.Bag) i64 = b.ps[0].y\n"), NONE);
+    assert_eq!(run("fn f(ps: &List<m.P>) String = ps[0].name\n"), ["E0702"]);
+    assert_eq!(run("fn f(b: &m.Bag) String = b.ps[0].name\n"), ["E0702"]);
+}
