@@ -4222,6 +4222,8 @@ impl Checker<'_> {
             Ty::Struct(id) => Hint::Struct(id),
             // A package enum may have methods of any name: not std.
             Ty::Unknown | Ty::Never | Ty::Enum(_) => Hint::None,
+            // `String` is std only while no package item takes the name.
+            Ty::String | Ty::Str if self.items.contains_key("String") => Hint::None,
             Ty::String | Ty::Str => Hint::Str,
             _ => Hint::Std,
         }
@@ -4245,6 +4247,20 @@ impl Checker<'_> {
             match t.children().find(|c| is_type(c.kind())) {
                 Some(i) => t = i,
                 None => return Hint::None,
+            }
+        }
+        // A std hint only for the real std types: a name that resolves to
+        // a package item (a struct `Map`, an alias), an import or a generic
+        // parameter never gets one.
+        if t.kind() == K::PATH_TYPE {
+            let base = child(&t, K::PATH).map_or_else(String::new, |p| p.text().to_string());
+            let base = base.split('<').next().unwrap_or("").trim().to_string();
+            let key = self.canon(&base);
+            if key.contains('.') || self.items.contains_key(&key) || generic_in_scope(&t, &key) {
+                return match self.lower(&t) {
+                    Ty::Struct(id) => Hint::Struct(id),
+                    _ => Hint::None,
+                };
             }
         }
         let elem = match t.kind() {
@@ -4357,8 +4373,8 @@ impl Checker<'_> {
                 .struct_ids
                 .get(n)
                 .map_or(Hint::None, |&id| Hint::Struct(id)),
-            Some(Owner::Std) => Hint::Std,
-            None => Hint::None,
+            Some(Owner::Std) if !self.items.contains_key("String") => Hint::Std,
+            _ => Hint::None,
         }
     }
 

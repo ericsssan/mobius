@@ -944,3 +944,46 @@ fn lambda_to_user_fn_takes_written_param_type() {
     let main = "import app.om\nfn apply(f: fn(om.O) i64, o: om.O) i64 = f(o)\nfn g(o: om.O) i64 = apply(x => x.id, o)\n";
     assert_eq!(with_o(main), NONE);
 }
+
+// ---- std hints only for the real std types ----
+
+#[test]
+fn package_struct_named_map_is_not_std() {
+    let main = "import app.om\nstruct Map<K, V> { k: K }\nfn f(m: Map<String, om.O>) {\n    for o in m.values() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn package_struct_named_list_is_not_std() {
+    let main =
+        "import app.om\nstruct List<T> { t: T }\nfn f(xs: List<om.O>) i64 = xs.first()!.qty\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn package_struct_named_iter_is_not_std() {
+    let main = "import app.om\nstruct Iter<T> { t: T }\nfn f(xs: Iter<om.O>) {\n    for o in xs.iter() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn imported_struct_named_like_std_is_not_std() {
+    let c = "import app.om\npub struct List { pub a: i64 }\n";
+    let main = "import app.c\nfn f(xs: c.List) {\n    for o in xs.iter() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "om", OM), ("app", "c", c)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn generic_receiver_is_not_std() {
+    let main = "import app.om\nfn f<T>(xs: T) {\n    for o in xs.iter() {\n        let q = o.qty\n    }\n    let v = xs.first()!.qty\n}\n";
+    assert_eq!(with_o(main), ["E1505", "E1505"]);
+}
+
+#[test]
+fn package_struct_named_string_is_not_std() {
+    let main = "import app.om\nstruct String { a: i64 }\nfn f(s: String) {\n    for o in s.lines() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
