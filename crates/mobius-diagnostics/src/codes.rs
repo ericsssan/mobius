@@ -400,6 +400,13 @@ handle a capability hands out (`File`, `Reader`, `Writer`). Take the capability 
 such as `fn load(fs: Fs, path: &str)`, and call its methods: `fs.readToString(path)` (spec §10).",
     },
     CodeInfo {
+        code: "E1002",
+        title: "wrong `main` signature",
+        explain: "`main` takes either no parameters or one `Caps` parameter, which the runtime \
+builds: `pub fn main(caps: Caps) !void`. It cannot ask for a lone capability (`main(fs: Fs)`) or \
+any other value. Take `Caps` and pass its fields (`caps.fs`, `caps.env`, ...) on (spec §10).",
+    },
+    CodeInfo {
         code: "E1403",
         title: "comptime code uses a capability",
         explain: "A `const` is evaluated at compile time, where there are no capabilities, so its type \

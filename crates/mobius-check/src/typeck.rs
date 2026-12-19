@@ -122,7 +122,16 @@ pub enum Cap {
     Exec,
     Random,
     Net,
+    /// Handles a capability hands out (§18): not capabilities themselves
+    /// (no `Caps` field), but unforgeable the same way.
+    File,
+    Reader,
+    Writer,
 }
+
+/// What a capability method returns, when it is a capability or handle:
+/// the kind, and whether it comes as an error union (`FsError!File`).
+type CapRet = Option<(Cap, bool)>;
 
 impl Cap {
     const ALL: [Cap; 8] = [
@@ -146,11 +155,17 @@ impl Cap {
             Cap::Exec => "Exec",
             Cap::Random => "Random",
             Cap::Net => "Net",
+            Cap::File => "File",
+            Cap::Reader => "Reader",
+            Cap::Writer => "Writer",
         }
     }
 
     fn from_name(name: &str) -> Option<Cap> {
-        Cap::ALL.into_iter().find(|c| c.name() == name)
+        Cap::ALL
+            .into_iter()
+            .chain([Cap::File, Cap::Reader, Cap::Writer])
+            .find(|c| c.name() == name)
     }
 
     /// The field of `Caps` that holds it.
@@ -164,6 +179,7 @@ impl Cap {
             Cap::Exec => "exec",
             Cap::Random => "random",
             Cap::Net => "net",
+            Cap::File | Cap::Reader | Cap::Writer => "",
         }
     }
 
@@ -178,27 +194,34 @@ impl Cap {
             Cap::Exec => "os",
             Cap::Random => "random",
             Cap::Net => "net",
+            Cap::File => "fs",
+            Cap::Reader | Cap::Writer => "io",
         }
     }
 
-    /// The methods std gives it in M1 (§10, §18), with whether each
-    /// returns a capability of the same kind (narrowing). `None` for the
-    /// capabilities whose API is a later milestone.
-    fn methods(self) -> Option<&'static [(&'static str, bool)]> {
+    /// The methods std gives it in M1 (§10, §18), with the capability or
+    /// handle each returns. `None` for the types whose API is not typed
+    /// yet (M2 capabilities, `Reader`, `Writer`).
+    fn methods(self) -> Option<&'static [(&'static str, CapRet)]> {
         Some(match self {
             Cap::Fs => &[
-                ("open", false),
-                ("create", false),
-                ("readToString", false),
-                ("writeString", false),
-                ("listDir", false),
-                ("remove", false),
-                ("subdir", true),
-                ("readOnly", true),
+                ("open", Some((Cap::File, true))),
+                ("create", Some((Cap::File, true))),
+                ("readToString", None),
+                ("writeString", None),
+                ("listDir", None),
+                ("remove", None),
+                ("subdir", Some((Cap::Fs, false))),
+                ("readOnly", Some((Cap::Fs, false))),
             ],
-            Cap::Env => &[("get", false), ("args", false)],
-            Cap::Clock => &[("now", false)],
-            Cap::Stdio => &[("out", false), ("err", false), ("in", false)],
+            Cap::Env => &[("get", None), ("args", None)],
+            Cap::Clock => &[("now", None)],
+            Cap::Stdio => &[
+                ("out", Some((Cap::Writer, false))),
+                ("err", Some((Cap::Writer, false))),
+                ("in", Some((Cap::Reader, false))),
+            ],
+            Cap::File => &[("read", None), ("write", None), ("close", None)],
             _ => return None,
         })
     }
@@ -2454,6 +2477,7 @@ impl Checker<'_> {
 
     fn function(&mut self, f: &SyntaxNode) {
         let sig = self.signature(f);
+        self.main_signature(f, &sig.params);
         // A default is evaluated at each call, before the callee runs (§2.4),
         // so it sees items but not the other parameters.
         self.ret = Ty::Unknown;
@@ -3162,6 +3186,9 @@ impl Checker<'_> {
 
     /// Report E0401 if `found` cannot be used as `expected`.
     fn expect(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
+        if self.untyped_authority(expected, found, at) {
+            return;
+        }
         if self.fits(expected, found) {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
@@ -4371,8 +4398,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     return Ty::Unknown;
                 };
                 let m = methods.iter().find(|(m, _)| *m == name);
-                if let Some(&(_, true)) = m {
-                    self.cap_rets.insert(span(e), rt);
+                if let Some(&(_, Some((k, fallible)))) = m {
+                    let t = if fallible {
+                        Ty::Union(self.union(None, Ty::Cap(k)))
+                    } else {
+                        Ty::Cap(k)
+                    };
+                    self.cap_rets.insert(span(e), t);
                 }
                 (
                     m.map(|_| Ty::Unknown),
@@ -4471,6 +4503,81 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             "a const is evaluated at compile time, which has no capabilities; pass the \
 capability as a parameter or store it in a struct value at run time (spec §10, §14)",
         )
+    }
+
+    /// E0401 for a value of unknown type where a capability, `Caps` or a
+    /// handle is expected (§10): only a value whose type resolves to it
+    /// fits, so nothing untyped can stand in for one. A diverging
+    /// expression (`todo()`, `return`) fits; a binding of type `never`
+    /// does not. Returns whether it reported.
+    fn untyped_authority(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) -> bool {
+        if !matches!(expected, Ty::Cap(_) | Ty::Caps) {
+            return false;
+        }
+        let untyped = match found {
+            Ty::Unknown | Ty::List(_) => true,
+            Ty::Never => matches!(at.kind(), K::PATH_EXPR | K::FIELD_EXPR),
+            _ => false,
+        };
+        if !untyped {
+            return false;
+        }
+        // A forged capability (E1001) inside it is reported already.
+        let at_span = span(at);
+        if self
+            .reported
+            .iter()
+            .any(|(c, sp)| *c == "E1001" && at_span.start <= sp.start && sp.end <= at_span.end)
+        {
+            return true;
+        }
+        let d = Diagnostic::error(
+            "E0401",
+            format!(
+                "mismatched types: expected {}, found a value whose type is not known",
+                self.tn(expected)
+            ),
+            span(at),
+        )
+        .with_note(format!(
+            "only a value whose type is `{0}` fits a `{0}`: pass on the one you were given, \
+or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
+            self.tn(expected)
+        ));
+        if self.reported.insert(("E0401", span(at))) {
+            self.diags.push(d);
+        }
+        true
+    }
+
+    /// E1002 for a top-level `main` that takes anything but nothing or one
+    /// `Caps` (§10): the runtime builds only `Caps`, and a `main` taking a
+    /// lone capability would ask for authority outside it.
+    fn main_signature(&mut self, f: &SyntaxNode, params: &[Ty]) {
+        if f.parent().is_none_or(|p| p.kind() != K::SOURCE_FILE)
+            || first_token(f, K::IDENT).is_none_or(|t| t.text() != "main")
+        {
+            return;
+        }
+        if params.is_empty() || (params.len() == 1 && params[0] == Ty::Caps) {
+            return;
+        }
+        let at = child(f, K::PARAM_LIST).map_or_else(|| span(f), |l| span(&l));
+        let found: Vec<String> = params.iter().map(|&t| self.tn(t)).collect();
+        self.diags.push(
+            Diagnostic::error(
+                "E1002",
+                format!(
+                    "`main` takes no parameters or one `Caps`, found ({})",
+                    found.join(", ")
+                ),
+                at,
+            )
+            .with_note(
+                "the runtime builds only `Caps`: write `fn main(caps: Caps)` and pass \
+`caps.fs` and the others on (spec §10)",
+            ),
+        );
     }
 
     /// `v as T` (§4.2). Casts between other types are not typed yet, but

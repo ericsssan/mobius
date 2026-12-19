@@ -728,7 +728,7 @@ pub struct Caps {
 }
 pub fn main(caps: Caps) !void { ... }
 ```
-- `main` takes either no parameters or one `Caps` parameter. The runtime constructs `Caps`.
+- `main` takes either no parameters or one `Caps` parameter (E1002 otherwise). The runtime constructs `Caps`.
 - Capabilities are copy types and cannot be constructed by user code (E1001); only the runtime creates them. They may be passed, stored in structs, and sent in messages.
 - Signatures show effects: `fn fetchPrices(net: Net, url: &str) NetError!List<Price>`.
 - Narrowing [M1 for `Fs`; Later for `Net`]: `fs.subdir("data/")` returns an `Fs` confined to that directory (resolved like test paths, §17: no `..`, no symlink escape); `fs.readOnly()` drops write, create and remove; `net.only("api.x.com:443")` allows only that host and port. Narrowing never widens: there is no operation that turns a narrowed capability back into a wider one, and a narrowed value passed on stays narrowed.
@@ -742,12 +742,12 @@ pub fn main(caps: Caps) !void { ... }
 - Tests receive capabilities via `test` blocks' `caps` binding (§17).
 
 Known gaps in the M1 checker:
-- Capabilities and `Caps` are typed: a capability fits only the same capability (E0401 otherwise, casts included), `caps.<field>` has the capability's type, `fs.subdir`/`fs.readOnly` return `Fs`, and a method or field the §18 summary does not list on `Fs`, `Env`, `Clock`, `Stdio` or `Caps` is E0308. A value whose type the checker does not know yet (a list element, an untyped std result) still fits a capability parameter; no std function returns a capability from a non-capability, so such a value can only come from a capability.
+- Capabilities, `Caps`, `File`, `Reader` and `Writer` are typed: each fits only itself (E0401 otherwise, casts included), `caps.<field>` has the capability's type, `fs.subdir`/`fs.readOnly` return `Fs`, `fs.open`/`fs.create` return `File` in an error union, `stdio.out`/`err`/`in` return `Writer`/`Reader`, and a method or field the §18 summary does not list on `Fs`, `Env`, `Clock`, `Stdio`, `File` or `Caps` is E0308. Where one of these types is expected, a value whose type the checker does not know (a list element, an untyped std or method result, a binding of `todo()`) is E0401: annotate it. A diverging expression written in place (`todo()`, `return`) still fits.
 - E1001 covers every use of a std capability type name as a value, not only literals and calls: `Fs.readToString(...)`, a bare `Fs`, and `fs.Fs {}` through `import std.fs`. It also covers `File`, `Reader` and `Writer`, which only a capability hands out. Names are resolved first: a package type, import or generic parameter named `Fs` is not the capability.
 - The std I/O modules (`std.fs`, `std.io`, `std.env`, `std.time`) export only their types, so `fs.readToString(...)` through `import std.fs` (no local `fs` in scope) is E0308.
 - A `const` whose type or value holds a capability or `Caps` (also inside `Option`, a list, or a struct field) is E1403, since a const is evaluated at comptime.
 - A default argument whose value (outside a lambda in it) holds a capability is E0307, the code §3 names for this rule.
-- Not checked: `main` taking anything other than no parameters or one `Caps` (no code is reserved for it); the methods of `Spawn`, `Exec`, `Random` and `Net` (M2 and later). `Stdio.in` cannot be called as written: `in` is a keyword (§1), so `stdio.in()` is a syntax error; the method needs another name.
+- Not checked: the methods of `Spawn`, `Exec`, `Random`, `Net`, `Reader` and `Writer` (M2 and later, or not in the §18 summary). `Stdio.in` cannot be called as written: `in` is a keyword (§1), so `stdio.in()` is a syntax error; the method needs another name.
 
 ---
 
@@ -1023,6 +1023,7 @@ Security-relevant codes (this table lists security codes only):
 | E0809 | `return`, `try`, `break` or `continue` that leaves a `defer`/`errdefer` body (§8.5), or `return`/`try` in a default argument (§3) |
 | E0810 | `defer` or `errdefer` inside a defer body (§8.5) |
 | E1001 | capability constructed by user code |
+| E1002 | `main` takes something other than nothing or one `Caps` (§10) |
 | E1301 | generic body uses an operation not provided by its bounds (incl. sending `T` without `T: Sendable`) |
 | E1302 | borrow-carrying generic type argument (except std iterator item types, §7.7) |
 | E1403 | comptime code does I/O, uses a capability, calls native code or a process operation |

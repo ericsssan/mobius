@@ -514,3 +514,91 @@ fn default_lambda_takes_capability() {
         NONE
     );
 }
+
+// ---- nothing untyped stands in for a capability ----
+
+#[test]
+fn untyped_local_is_not_a_capability() {
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f(xs: List<i64>) {\n    let x = xs.first()\n    g(x)\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f(fs: Fs) {\n    let x = fs\n    g(x)\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn todo_binding_is_not_a_capability() {
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f() {\n    let t = todo()\n    g(t)\n}\n"),
+        ["E0401"]
+    );
+    // A diverging expression in place still fits.
+    assert_eq!(codes("fn g(fs: Fs) {}\nfn f() {\n    g(todo())\n}\n"), NONE);
+}
+
+#[test]
+fn unknown_method_result_is_not_a_capability() {
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f(xs: List<i64>) {\n    g(xs.handle())\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn f(xs: List<i64>) {\n    let c: Caps = xs.caps()\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("struct H { fs: Fs }\nfn k(xs: List<i64>) H = H { fs: xs.first() }\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("fn g(fs: Fs) {}\nfn f(fs: Fs) {\n    g(fs.subdir(\"d\"))\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn handles_are_typed() {
+    assert_eq!(
+        codes(
+            "import std.fs
+import std.io
+fn f(fs: Fs, stdio: Stdio) !void {
+    let file: fs.File = try fs.create(\"a\")
+    file.close()
+    let out: io.Writer = stdio.out()
+    let input: io.Reader = stdio.err()
+}
+"
+        ),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("import std.fs\nfn f(xs: List<i64>) {\n    let file: fs.File = xs.first()\n}\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(
+            "import std.fs\nfn f(fs: Fs) !void {\n    let file = try fs.open(\"a\")\n    file.seek(1)\n}\n"
+        ),
+        ["E0308"]
+    );
+}
+
+// ---- main (§10) ----
+
+#[test]
+fn main_signature() {
+    assert_eq!(codes("pub fn main() {}\n"), NONE);
+    assert_eq!(codes("pub fn main(caps: Caps) !void {}\n"), NONE);
+    assert_eq!(codes("pub fn main(fs: Fs) {}\n"), ["E1002"]);
+    assert_eq!(codes("pub fn main(caps: Caps, n: i64) {}\n"), ["E1002"]);
+    assert_eq!(codes("pub fn main(args: List<String>) {}\n"), ["E1002"]);
+    // A method named `main` is not the entry point.
+    assert_eq!(
+        codes("struct App {}\nimpl App {\n    fn main(self: &App, n: i64) {}\n}\n"),
+        NONE
+    );
+}
