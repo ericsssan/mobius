@@ -1164,7 +1164,7 @@ fn option_or_else_checks_a_single_positional_callback() {
     }
     let main = "enum Option<T> { Value(v: T) }\nfn spare() Option<i64> = Value(1)\nfn f(o: Option<i64>) bool = o.orElse(spare)\n";
     assert_eq!(all(&[("app", "main", main)]), NONE);
-    let main = "fn f(o: Option<i64>, s: String) bool = o.orElse(() => s.trim().len())\n";
+    let main = "fn f(o: Option<i64>, s: String) bool = o.orElse(() => s.lines().len())\n";
     assert_eq!(all(&[("app", "main", main)]), NONE);
 }
 
@@ -1295,7 +1295,7 @@ fn reduce_result_requires_a_resolved_std_call() {
     for (receiver, args, expected) in [
         ("List<i64>", "add", &["E0401"][..]),
         ("List<i64>", "(a, b) => 1", &["E0401"][..]),
-        ("List<i64>", "(a, b) => s.trim().len()", NONE.as_slice()),
+        ("List<i64>", "(a, b) => s.lines().len()", NONE.as_slice()),
         ("List<i64>", "wrong", NONE.as_slice()),
         ("List<i64>", "wrongReturn", NONE.as_slice()),
         ("List<i64>", "add, ...[]", NONE.as_slice()),
@@ -1319,7 +1319,7 @@ fn reduce_result_requires_a_resolved_std_call() {
 fn grouped_callbacks_keep_contextual_result_inference_and_fallback() {
     for (args, expected) in [
         ("(((a, b) => a + b))", &["E0401"][..]),
-        ("((a, b) => s.trim().len())", NONE.as_slice()),
+        ("((a, b) => s.lines().len())", NONE.as_slice()),
         ("callback: ((a, b) => true)", NONE.as_slice()),
         ("((a, b) => true), ...[]", NONE.as_slice()),
     ] {
@@ -1328,7 +1328,7 @@ fn grouped_callbacks_keep_contextual_result_inference_and_fallback() {
     }
     for (callback, expected) in [
         ("(() => None)", &["E0401"][..]),
-        ("(() => s.trim().len())", NONE.as_slice()),
+        ("(() => s.lines().len())", NONE.as_slice()),
     ] {
         let main = format!("fn f(o: Option<i64>, s: String) bool = o.orElse({callback})\n");
         assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
@@ -1437,7 +1437,7 @@ fn indexing_shared_lists_checks_resolved_element_fields() {
     let unresolved = "fn f() i64 {\n let xs = []\n let r = &xs\n r[0].y\n}\n";
     assert_eq!(with_p(unresolved), ["E1505"]);
 
-    let unknown_index = "import app.m\nfn f(xs: &List<m.P>, s: String) bool {\n let alias = xs\n alias[s.trim().len()].n == 0\n}\n";
+    let unknown_index = "import app.m\nfn f(xs: &List<m.P>, s: String) bool {\n let alias = xs\n alias[s.lines().len()].n == 0\n}\n";
     assert_eq!(
         all(&[("app", "main", unknown_index), ("app", "m", defs)]),
         ["E1505"]
@@ -1617,7 +1617,7 @@ fn list_predicate_results_require_a_resolved_compatible_callback() {
         ("List<i64>", "stop", "i64", &["E0401"][..]),
         ("List<i64>", "wrongReturn", "i64", NONE.as_slice()),
         ("List<i64>", "n => n", "bool", &["E0401"][..]),
-        ("List<i64>", "n => s.trim().len()", "i64", NONE.as_slice()),
+        ("List<i64>", "n => s.lines().len()", "i64", NONE.as_slice()),
         ("List<i64>", "callback: n => n", "i64", NONE.as_slice()),
         ("List<i64>", "testItem, ...[]", "i64", NONE.as_slice()),
         ("List<bool>", "testItem", "i64", NONE.as_slice()),
@@ -1657,7 +1657,7 @@ fn list_position_requires_a_resolved_standard_predicate_call() {
     for (receiver, args, expected) in [
         ("List<i64>", "pick", &["E0401"][..]),
         ("List<i64>", "n => n", &["E0401"][..]),
-        ("List<i64>", "n => s.trim().len()", NONE.as_slice()),
+        ("List<i64>", "n => s.lines().len()", NONE.as_slice()),
         ("List<i64>", "wrong", NONE.as_slice()),
         ("List<i64>", "predicate: pick", NONE.as_slice()),
         ("List<i64>", "pick, ...[]", NONE.as_slice()),
@@ -1927,6 +1927,36 @@ fn string_case_conversion_infers_an_owned_string_for_zero_arguments() {
             ["E1505"]
         );
     }
+}
+
+#[test]
+fn trim_infers_a_borrowed_string_for_resolved_zero_argument_calls() {
+    for (receiver, args, ret, expected) in [
+        ("&String", "", "&str", NONE.as_slice()),
+        ("&String", "", "String", &["E0401"][..]),
+        ("&str", "", "i64", &["E0401"][..]),
+        ("String", "", "i64", &["E0401"][..]),
+        ("String", "0", "i64", NONE.as_slice()),
+        ("String", "mode: 0", "i64", NONE.as_slice()),
+        ("String", "...[]", "i64", NONE.as_slice()),
+        ("Set<i64>", "", "i64", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(s: {receiver}) {ret} = s.trim({args})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct String { pub value: i64 }\nimpl String { fn trim(self: &String) i64 = self.value }\n";
+    let std = "fn f() i64 = \" abc \".trim().len()\n";
+    assert_eq!(all(&[("app", "main", std), ("app", "m", defs)]), NONE);
+    let wrong_len = "fn f() bool = \" abc \".trim().len()\n";
+    assert_eq!(
+        all(&[("app", "main", wrong_len), ("app", "m", defs)]),
+        ["E0401"]
+    );
+    let custom = "import app.m\nfn f(s: m.String) i64 = s.trim()\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
 }
 
 #[test]

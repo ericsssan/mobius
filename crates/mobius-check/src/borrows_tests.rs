@@ -667,6 +667,27 @@ fn string_case_conversion_retains_the_view_loan_until_the_call() {
     }
 }
 
+#[test]
+fn trim_retains_the_receiver_loan_until_the_result_is_last_used() {
+    for receiver in ["s", "view(&s)"] {
+        let setup = format!(
+            "fn view(s: &String) &str = todo()\nfn f(input: String) {{\n var s = input\n let trimmed = {receiver}.trim()\n"
+        );
+        assert_eq!(
+            codes(&format!("{setup} s.push(\"x\")\n print(trimmed)\n}}\n")),
+            ["E0709"]
+        );
+        assert_eq!(
+            codes(&format!("{setup} print(trimmed)\n s.push(\"x\")\n}}\n")),
+            NONE
+        );
+    }
+    assert_eq!(
+        codes("fn f(s: String, other: &str) &str = s.trim()\n"),
+        ["E0707"]
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
