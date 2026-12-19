@@ -587,6 +587,16 @@ fn shared_struct_alias_cannot_move_a_non_copy_field() {
 }
 
 #[test]
+fn resolved_option_predicate_result_can_be_copied() {
+    assert_eq!(
+        codes(
+            "fn useFlag(b: bool) {}\nfn f(o: Option<i64>) {\n let present = o.isSome()\n useFlag(present)\n useFlag(present)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
 fn not_on_bool_param_reads() {
     assert_eq!(
         codes("fn f(b: bool) bool {\n    let c = !b\n    !b && c\n}\n"),

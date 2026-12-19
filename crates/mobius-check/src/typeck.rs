@@ -4830,7 +4830,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::Enum(_)) {
                 self.method_recv.insert(span(e), rt);
             }
-            if let Some(r) = self.std_method_ret(rt, tok.text()) {
+            let ret = if matches!(tok.text(), "isSome" | "isNone")
+                && self.prelude_option_payload(rt).is_some()
+                && e.parent()
+                    .and_then(|p| child(&p, K::ARG_LIST))
+                    .is_some_and(|args| args.children().next().is_none())
+            {
+                Some(Ty::Bool)
+            } else {
+                self.std_method_ret(rt, tok.text())
+            };
+            if let Some(r) = ret {
                 self.cap_rets.insert(span(e), r);
                 return Ty::Unknown;
             }

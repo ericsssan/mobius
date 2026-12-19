@@ -1169,6 +1169,52 @@ fn option_or_else_checks_a_single_positional_callback() {
 }
 
 #[test]
+fn option_predicates_type_only_resolved_zero_argument_calls() {
+    for method in ["isSome", "isNone"] {
+        for (receiver, args, ret, expected) in [
+            ("Option<i64>", "", "bool", NONE.as_slice()),
+            ("Option<i64>", "", "i64", &["E0401"][..]),
+            ("Option<i64>", "0", "i64", NONE.as_slice()),
+            ("Option<i64>", "...[]", "i64", NONE.as_slice()),
+            ("Set<i64>", "", "i64", NONE.as_slice()),
+        ] {
+            let main = format!("fn f(o: {receiver}) {ret} = o.{method}({args})\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+        let shadowed = format!(
+            "enum Option<T> {{ Value(v: T) }}\nimpl Option {{ fn {method}(self: &Option<i64>) i64 = 1 }}\nfn f(o: Option<i64>) i64 = o.{method}()\n"
+        );
+        assert_eq!(all(&[("app", "main", &shadowed)]), NONE);
+        let defs = format!(
+            "pub struct S {{ pub n: i64 }}\nimpl S {{ fn {method}(self: &S) i64 = self.n }}\n"
+        );
+        let std = format!("fn f(o: Option<i64>) bool = o.{method}()\n");
+        assert_eq!(
+            all(&[("app", "main", &std), ("app", "hidden", &defs)]),
+            NONE
+        );
+        let custom = format!("import app.hidden\nfn f(s: hidden.S) i64 = s.{method}()\n");
+        assert_eq!(
+            all(&[("app", "main", &custom), ("app", "hidden", &defs)]),
+            ["E1505"]
+        );
+    }
+}
+
+#[test]
+fn option_predicates_distinguish_or_else_callback_shapes() {
+    let defs = "fn stop() never = todo()\nfn pick(n: i64) Option<i64> = Some(n)\n";
+    for (callback, expected) in [
+        ("stop", &["E0401"][..]),
+        ("pick", NONE.as_slice()),
+        ("n => Some(n)", NONE.as_slice()),
+    ] {
+        let main = format!("{defs}fn f(o: Option<i64>) i64 = o.orElse({callback}).isSome()\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
 fn fold_and_reduce_lambdas_are_typed() {
     let main =
         "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";
