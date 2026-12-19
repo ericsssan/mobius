@@ -628,7 +628,7 @@ const MAX_INSTANCES: usize = 10_000;
 struct FnSig {
     params: Vec<Ty>,
     /// Pointees of written shared parameters in monomorphic direct signatures.
-    shared_params: Vec<Ty>,
+    shared_params: Vec<(Ty, Vec<CallSequenceKind>)>,
     /// Parameter names, for named arguments (§3).
     names: Vec<Option<String>>,
     /// Whether each parameter has a default value.
@@ -728,6 +728,7 @@ struct Local {
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
     pointee: SharedPointee,
+    call_sequence: Vec<CallSequenceKind>,
     /// Item type of an immutable local holding a resolved string iterator.
     string_item: Option<Ty>,
     /// Ownership identity from a written iterator return, without its item type.
@@ -736,6 +737,14 @@ struct Local {
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
+}
+
+/// Sequence constructors retained for named-call checks only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallSequenceKind {
+    List,
+    Slice,
+    Array(Option<u128>),
 }
 
 #[derive(Clone, Copy)]
@@ -2734,11 +2743,15 @@ impl Checker<'_> {
                     .flatten();
                 let ty = written.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
                 params.push(ty);
-                shared_params.push(if monomorphic && ty == Ty::Unknown {
+                let pointee = if monomorphic && ty == Ty::Unknown {
                     self.deref_of(written.as_ref())
                 } else {
                     Ty::Unknown
-                });
+                };
+                shared_params.push((
+                    pointee,
+                    self.written_call_sequence(written.as_ref(), pointee),
+                ));
             }
         }
         let ret = match child(f, K::RET_TYPE) {
@@ -2954,6 +2967,15 @@ impl Checker<'_> {
                         t => SharedPointee::Resolved(t),
                     }
                 };
+                let call_sequence = if mutable || child(&p, K::IDENT_PAT).is_none() {
+                    Vec::new()
+                } else {
+                    let sequence_ty = match pointee {
+                        SharedPointee::Resolved(t) => t,
+                        _ => *ty,
+                    };
+                    self.written_call_sequence(written.as_ref(), sequence_ty)
+                };
                 let hint = match &written {
                     Some(w) if *ty == Ty::Unknown && idents_of_pat(&p).len() == 1 => {
                         self.type_hints(w)
@@ -2969,6 +2991,7 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             pointee,
+                            call_sequence: call_sequence.clone(),
                             string_item: None,
                             std_iter: false,
                             checked_predicate: false,
@@ -3149,6 +3172,7 @@ impl Checker<'_> {
                         let_kw: None,
                         untyped_err,
                         pointee: SharedPointee::Unknown,
+                        call_sequence: Vec::new(),
                         string_item: None,
                         std_iter: false,
                         checked_predicate: false,
@@ -3308,6 +3332,7 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
+                            call_sequence: Vec::new(),
                             string_item: None,
                             std_iter: false,
                             checked_predicate: false,
@@ -3500,10 +3525,8 @@ impl Checker<'_> {
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
-        let declared = s
-            .children()
-            .find(|c| is_type(c.kind()))
-            .map(|t| self.lower(&t));
+        let written = s.children().find(|c| is_type(c.kind()));
+        let declared = written.as_ref().map(|t| self.lower(t));
         let init = s.children().find(|c| is_expr(c.kind()));
         let found = init.as_ref().map_or(Ty::Unknown, |e| {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
@@ -3556,6 +3579,14 @@ impl Checker<'_> {
         } else {
             SharedPointee::Unknown
         };
+        let call_sequence = if inferred_immutable {
+            init.as_ref()
+                .map_or_else(Vec::new, |e| self.argument_call_sequence(e))
+        } else if single && !mutable {
+            self.written_call_sequence(written.as_ref(), ty)
+        } else {
+            Vec::new()
+        };
         let string_item = if inferred_immutable {
             init.as_ref().and_then(|e| self.string_iterator_item(e))
         } else {
@@ -3573,7 +3604,6 @@ impl Checker<'_> {
                 .is_some_and(|e| self.has_checked_predicate_return(e));
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
-            let written = s.children().find(|c| is_type(c.kind()));
             if let Some(w) = &written {
                 hint = self.type_hints(w);
             }
@@ -3599,6 +3629,7 @@ impl Checker<'_> {
                         let_kw: let_kw.clone(),
                         untyped_err: false,
                         pointee,
+                        call_sequence: call_sequence.clone(),
                         string_item,
                         std_iter,
                         checked_predicate,
@@ -4191,6 +4222,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             let_kw: None,
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
+                            call_sequence: Vec::new(),
                             string_item: None,
                             std_iter: false,
                             checked_predicate: false,
@@ -4210,6 +4242,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 let_kw: None,
                                 untyped_err: false,
                                 pointee: SharedPointee::Unknown,
+                                call_sequence: Vec::new(),
                                 string_item: None,
                                 std_iter: false,
                                 checked_predicate: false,
@@ -5246,12 +5279,95 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
-    fn check_shared_argument(&mut self, expected: Ty, argument: &SyntaxNode) {
+    fn written_call_sequence(
+        &self,
+        written: Option<&SyntaxNode>,
+        mut ty: Ty,
+    ) -> Vec<CallSequenceKind> {
+        let mut node = written.and_then(|t| {
+            if t.kind() == K::REF_TYPE {
+                t.children().find(|c| is_type(c.kind()))
+            } else {
+                Some(t.clone())
+            }
+        });
+        let mut shape = Vec::new();
+        while let (Some(t), Ty::List(i)) = (node, ty) {
+            let (kind, element) = match t.kind() {
+                K::PATH_TYPE if child(&t, K::PATH).is_some_and(|p| p.text() == "List") => (
+                    CallSequenceKind::List,
+                    child(&t, K::GENERIC_ARGS)
+                        .and_then(|args| args.children().find(|c| is_type(c.kind()))),
+                ),
+                K::SLICE_TYPE => (
+                    CallSequenceKind::Slice,
+                    t.children().find(|c| is_type(c.kind())),
+                ),
+                K::ARRAY_TYPE => {
+                    let length = t
+                        .children()
+                        .find(|c| is_expr(c.kind()))
+                        .filter(|e| e.kind() == K::LITERAL)
+                        .and_then(|e| first_token(&e, K::INT))
+                        .and_then(|n| int_value(n.text()));
+                    (
+                        CallSequenceKind::Array(length),
+                        t.children().find(|c| is_type(c.kind())),
+                    )
+                }
+                _ => break,
+            };
+            shape.push(kind);
+            node = element;
+            ty = self.lists[i as usize];
+        }
+        shape
+    }
+
+    fn argument_call_sequence(&self, e: &SyntaxNode) -> Vec<CallSequenceKind> {
+        match e.kind() {
+            K::PATH_EXPR => single_ident(e)
+                .and_then(|name| self.lookup(name.text()))
+                .map_or_else(Vec::new, |local| local.call_sequence.clone()),
+            K::PAREN_EXPR | K::PREFIX_EXPR
+                if e.kind() == K::PAREN_EXPR || first_token(e, K::AMP).is_some() =>
+            {
+                e.children()
+                    .find(|c| is_expr(c.kind()))
+                    .map_or_else(Vec::new, |inner| self.argument_call_sequence(&inner))
+            }
+            K::LIST_EXPR => vec![CallSequenceKind::List],
+            _ => Vec::new(),
+        }
+    }
+
+    fn check_shared_argument(
+        &mut self,
+        (expected, shape): &(Ty, Vec<CallSequenceKind>),
+        argument: &SyntaxNode,
+    ) {
+        let expected = *expected;
         if expected == Ty::Unknown {
             return;
         }
         let found = self.shared_pointee(argument);
-        if !self.shared_argument_pointees_fit(expected, found) {
+        if found == Ty::Unknown {
+            return;
+        }
+        let incompatible_shape = shape.iter().zip(self.argument_call_sequence(argument)).any(
+            |(expected, found)| match (*expected, found) {
+                (CallSequenceKind::Array(None), CallSequenceKind::Array(_))
+                | (CallSequenceKind::Array(_), CallSequenceKind::Array(None)) => false,
+                (expected, found) => expected != found,
+            },
+        );
+        if incompatible_shape {
+            self.diags.push(Diagnostic::error(
+                "E0401",
+                "mismatched types: shared argument has a different sequence kind or array length",
+                span(argument),
+            ));
+        } else if !self.shared_argument_pointees_fit(expected, found) {
             self.diags.push(Diagnostic::error(
                 "E0401",
                 format!(
@@ -6276,6 +6392,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     let_kw: None,
                     untyped_err: false,
                     pointee: SharedPointee::Unknown,
+                    call_sequence: Vec::new(),
                     string_item: None,
                     std_iter: false,
                     checked_predicate: false,
@@ -6887,6 +7004,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 let_kw: None,
                 untyped_err: false,
                 pointee: SharedPointee::Unknown,
+                call_sequence: Vec::new(),
                 string_item: None,
                 std_iter: false,
                 checked_predicate: false,
@@ -8252,7 +8370,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if let Some((t, v)) = ty {
                 self.expect(params[slot], t, &v);
                 if let Some(shared_params) = &shared_params {
-                    self.check_shared_argument(shared_params[slot], &v);
+                    self.check_shared_argument(&shared_params[slot], &v);
                 }
             }
         }

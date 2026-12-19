@@ -1716,6 +1716,75 @@ fn named_calls_check_known_shared_pointees_at_the_bound_slot() {
 }
 
 #[test]
+fn named_calls_distinguish_known_written_sequence_types() {
+    for (want, source, setup, args, errors) in [
+        ("List<i64>", "&[]i64", "", "xs: src, tag: 0", &["E0401"][..]),
+        ("List<i64>", "[2]i64", "", "0, xs: &src", &["E0401"][..]),
+        (
+            "[2]i64",
+            "&[3]i64",
+            "let alias = (src)",
+            "xs: alias, tag: 0",
+            &["E0401"][..],
+        ),
+        ("[2]i64", "&[2]i64", "", "xs: src, tag: 0", NONE.as_slice()),
+        ("[]i64", "&[]i64", "", "0, xs: src", NONE.as_slice()),
+        (
+            "[2]i64",
+            "&[1 + 1]i64",
+            "",
+            "xs: src, tag: 0",
+            NONE.as_slice(),
+        ),
+        (
+            "[2]i64",
+            "&List<i64>",
+            "",
+            "xs: src, tag: 0",
+            &["E0401"][..],
+        ),
+        (
+            "List<[2]i64>",
+            "&List<List<i64>>",
+            "",
+            "xs: src, tag: 0",
+            &["E0401"][..],
+        ),
+        (
+            "List<[2]i64>",
+            "&List<[2]i64>",
+            "",
+            "xs: src, tag: 0",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!(
+            "fn read(tag: i64, xs: &{want}) {{}}\nfn f(src: {source}) {{\n {setup}\n read({args})\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+    let mixed = "fn read(xs: &List<i64>, tag: i64) {}\nfn f(src: &[2]i64) { read(src, tag: 0) }\n";
+    assert_eq!(all(&[("app", "main", mixed)]), ["E0401"]);
+    let mixed = mixed.replace("&[2]i64", "&List<i64>");
+    assert_eq!(all(&[("app", "main", &mixed)]), NONE);
+
+    let indirect = "fn get(src: &[3]i64) &[3]i64 = src\nfn read(xs: &[2]i64) {}\nfn f(src: &[3]i64) { read(xs: get(src)) }\n";
+    assert_eq!(all(&[("app", "main", indirect)]), NONE);
+}
+
+#[test]
+fn named_reference_generic_map_and_list_keep_existing_comparison() {
+    for (want, source, expected) in [
+        ("List<List<i64>>", "List<List<T>>", NONE.as_slice()),
+        ("List<Map<i64, i64>>", "List<Map<i64, T>>", &["E0401"][..]),
+    ] {
+        let main =
+            format!("fn read(xs: &{want}) {{}}\nfn f<T>(src: &{source}) {{ read(xs: src) }}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
 fn written_iterator_results_keep_receiver_identity_in_immutable_aliases() {
     let factory = "pub fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\n";
     for (prefix, call) in [
