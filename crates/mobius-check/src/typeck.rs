@@ -4826,6 +4826,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             rt
         };
         if callee {
+            if matches!(rt, Ty::String | Ty::Str) && matches!(tok.text(), "startsWith" | "endsWith")
+            {
+                self.method_recv.insert(span(e), rt);
+                return Ty::Unknown;
+            }
             if matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::Enum(_)) {
                 self.method_recv.insert(span(e), rt);
             }
@@ -5220,6 +5225,20 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     "containsKey" if has_matching_positional_arg(e, &args, k) => Some(Ty::Bool),
                     _ => None,
                 }
+            }
+            Ty::String | Ty::Str
+                if matches!(m.as_str(), "startsWith" | "endsWith")
+                    && has_single_positional_arg(e) =>
+            {
+                let [arg] = args.as_slice() else {
+                    return None;
+                };
+                let shared_string = *arg == Ty::Unknown
+                    && child(e, K::ARG_LIST)
+                        .and_then(|list| child(&list, K::ARG))
+                        .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))
+                        .is_some_and(|arg| self.shared_pointee(&arg) == Ty::String);
+                (*arg == Ty::Str || shared_string).then_some(Ty::Bool)
             }
             t => {
                 let p = self.option_payload(t)?;

@@ -1860,6 +1860,41 @@ fn to_string_distinguishes_string_literals_from_a_shadowing_type() {
 }
 
 #[test]
+fn string_boundary_predicates_infer_bool_for_a_resolved_pattern() {
+    for method in ["startsWith", "endsWith"] {
+        for (receiver, arg, ret, expected) in [
+            ("String", "\"x\"", "bool", NONE.as_slice()),
+            ("&str", "\"x\"", "i64", &["E0401"][..]),
+            ("&String", "&pattern", "i64", &["E0401"][..]),
+            ("String", "borrowed", "i64", &["E0401"][..]),
+            ("String", "pattern", "i64", NONE.as_slice()),
+            ("String", "unknown", "i64", NONE.as_slice()),
+            ("String", "prefix: \"x\"", "i64", NONE.as_slice()),
+            ("String", "\"x\", ...[]", "i64", NONE.as_slice()),
+            ("String", "\"x\", \"y\"", "i64", NONE.as_slice()),
+            ("String", "", "i64", NONE.as_slice()),
+            ("List<String>", "\"x\"", "i64", NONE.as_slice()),
+            ("Set<String>", "\"x\"", "i64", NONE.as_slice()),
+        ] {
+            let main = format!(
+                "fn f(s: {receiver}, pattern: String, borrowed: &String, unknown: &Set<String>) {ret} = s.{method}({arg})\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+        let defs = format!(
+            "pub struct String {{ pub n: i64 }}\nimpl String {{ fn {method}(self: &String, p: &str) i64 = self.n }}\n"
+        );
+        let std = format!("fn f() bool = \"abc\".{method}(\"a\")\n");
+        assert_eq!(all(&[("app", "main", &std), ("app", "m", &defs)]), NONE);
+        let custom = format!("import app.m\nfn f(s: m.String) i64 = s.{method}(\"a\")\n");
+        assert_eq!(
+            all(&[("app", "main", &custom), ("app", "m", &defs)]),
+            ["E1505"]
+        );
+    }
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
