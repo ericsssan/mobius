@@ -517,6 +517,20 @@ fn usage_errors_exit_2() {
     );
 }
 
+#[test]
+fn a_package_name_cannot_escape_target() {
+    let dir = package("escape", &[("main.mob", "pub fn main() {}\n")]);
+    std::fs::write(
+        dir.join("mobius.toml"),
+        "[package]\nname = \"../escaped\"\n",
+    )
+    .unwrap();
+    let out = mobius(&dir, &["build"]);
+    let code = out.status.code();
+    assert!(matches!(code, Some(1 | 2)), "{code:?}");
+    assert!(!dir.join("escaped").exists());
+}
+
 /// The eval references are libraries graded by `mobius check` (no `main`,
 /// and they use lists and floats): they still check clean, and building
 /// one reports why it cannot be built yet instead of compiling it.

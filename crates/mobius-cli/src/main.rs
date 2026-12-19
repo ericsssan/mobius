@@ -341,6 +341,22 @@ fn build_package(b: &BuildArgs) -> Result<std::path::PathBuf, ExitCode> {
         .find(|p| !p.contains('.'))
         .unwrap_or("main")
         .to_string();
+    // The name becomes a file name under target/: it must not be able to
+    // point anywhere else.
+    let valid = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid {
+        eprintln!(
+            "mobius: package name `{}` in mobius.toml is not an identifier; it names the executable in target/",
+            shown(&name)
+        );
+        return Err(ExitCode::from(2));
+    }
     let target = dir.join("target");
     if let Err(e) = std::fs::create_dir_all(&target) {
         eprintln!(
