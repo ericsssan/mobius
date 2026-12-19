@@ -1678,6 +1678,32 @@ fn list_position_requires_a_resolved_standard_predicate_call() {
 }
 
 #[test]
+fn collection_is_empty_infers_bool_only_for_resolved_zero_argument_calls() {
+    for receiver in ["List<i64>", "Map<String, i64>", "&Map<String, i64>"] {
+        for (args, ret, expected) in [
+            ("", "bool", NONE.as_slice()),
+            ("", "i64", &["E0401"][..]),
+            ("1", "i64", NONE.as_slice()),
+            ("...[]", "i64", NONE.as_slice()),
+        ] {
+            let main = format!("fn f(xs: {receiver}) {ret} = xs.isEmpty({args})\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+    let unknown = "fn f(xs: Set<i64>) i64 = xs.isEmpty()\n";
+    assert_eq!(all(&[("app", "main", unknown)]), NONE);
+
+    let defs = "pub struct Bag { pub n: i64 }\nimpl Bag { fn isEmpty(self: &Bag) i64 = self.n }\n";
+    let std = "fn f(xs: &Map<String, i64>) bool {\n let alias = xs\n alias.isEmpty()\n}\n";
+    assert_eq!(all(&[("app", "main", std), ("app", "m", defs)]), NONE);
+    let custom = "import app.m\nfn f(xs: m.Bag) i64 = xs.isEmpty()\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
