@@ -1,0 +1,989 @@
+//! Modules and imports (spec §15): one failing and one passing package per
+//! case. A package is a list of (package, module, source).
+
+use crate::{ModuleSource, check_package};
+
+fn pkg(files: &[(&str, &str, &str)]) -> Vec<ModuleSource> {
+    files
+        .iter()
+        .map(|(p, n, s)| ModuleSource {
+            path: format!("{n}.mob"),
+            package: p.to_string(),
+            name: n.to_string(),
+            src: s.to_string(),
+        })
+        .collect()
+}
+
+/// Codes per module, in order.
+fn codes(files: &[(&str, &str, &str)]) -> Vec<Vec<&'static str>> {
+    check_package(&pkg(files))
+        .iter()
+        .map(|r| r.diagnostics.iter().map(|d| d.code).collect())
+        .collect()
+}
+
+/// Every code of the package, flattened.
+fn all(files: &[(&str, &str, &str)]) -> Vec<&'static str> {
+    codes(files).into_iter().flatten().collect()
+}
+
+const NONE: [&str; 0] = [];
+
+const USERS: &str = "pub struct User {
+    pub name: String
+    pub age: i64 = 0
+}
+pub fn make(name: String) User = User { name }
+pub fn age(u: &User) i64 = u.age
+fn secret() i64 = 1
+pub(pkg) fn internal() i64 = 2
+pub enum Color { Red, Green }
+pub error LoadError { Missing }
+pub fn load(n: i64) LoadError!i64 = n
+impl User {
+    pub fn greet(self: &User) {}
+    pub fn consume(self: User) {}
+    fn hidden(self: &User) {}
+}
+";
+
+fn with_users(main: &str) -> Vec<&'static str> {
+    all(&[("app", "main", main), ("app", "users", USERS)])
+}
+
+// ---- imports resolve ----
+
+#[test]
+fn import_of_package_module() {
+    assert_eq!(
+        with_users(
+            "import app.users\npub fn main() {\n    let u = users.make(\"a\".toString())\n    let n: i64 = users.age(&u)\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn import_as_renames() {
+    assert_eq!(
+        with_users("import app.users as u\nfn f() i64 = u.age(&u.make(\"a\".toString()))\n"),
+        NONE
+    );
+    // The original name is not bound by a renamed import.
+    assert_eq!(
+        with_users("import app.users as u\nfn f() i64 = users.age(&u.make(\"a\".toString()))\n"),
+        ["E0308"]
+    );
+}
+
+#[test]
+fn unknown_module_is_e1504() {
+    assert_eq!(with_users("import app.userz\n"), ["E1504"]);
+    assert_eq!(with_users("import other.users\n"), ["E1504"]);
+    assert_eq!(with_users("import app.users\n"), NONE);
+}
+
+#[test]
+fn package_import_is_e1504() {
+    let files = [
+        ("app", "main", "import app.net\n"),
+        ("app.net", "http", "pub fn get() i64 = 1\n"),
+    ];
+    assert_eq!(all(&files), ["E1504"]);
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.net.http\nfn f() i64 = http.get()\n",
+        ),
+        ("app.net", "http", "pub fn get() i64 = 1\n"),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn std_imports() {
+    assert_eq!(with_users("import std.json\n"), NONE);
+    assert_eq!(with_users("import std.jsn\n"), ["E1504"]);
+    assert_eq!(with_users("import std\n"), ["E1504"]);
+}
+
+#[test]
+fn single_file_resolves_only_std() {
+    let r = crate::check_source("import app.users\n");
+    let c: Vec<_> = r.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(c, ["E1504"]);
+    assert!(
+        crate::check_source("import std.fs\n")
+            .diagnostics
+            .is_empty()
+    );
+}
+
+#[test]
+fn import_twice_is_e1507() {
+    assert_eq!(
+        with_users("import app.users\nimport app.users as u\n"),
+        ["E1507"]
+    );
+    assert_eq!(with_users("import app.users as u\n"), NONE);
+}
+
+#[test]
+fn self_import_is_e1507() {
+    assert_eq!(all(&[("app", "main", "import app.main\n")]), ["E1507"]);
+    assert_eq!(all(&[("app", "main", "fn f() {}\n")]), NONE);
+}
+
+#[test]
+fn import_name_clash_is_e0302() {
+    assert_eq!(with_users("import app.users\nfn users() {}\n"), ["E0302"]);
+    assert_eq!(with_users("import app.users as u\nfn users() {}\n"), NONE);
+}
+
+#[test]
+fn module_is_not_a_value() {
+    assert_eq!(
+        with_users("import app.users\nfn f() {\n    let x = users\n}\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        with_users("import std.json\nfn f() {\n    let x = json\n}\n"),
+        ["E0308"]
+    );
+    // A local of the same name shadows the module.
+    assert_eq!(
+        with_users("import app.users\nfn f() {\n    let users = 1\n    let x = users\n}\n"),
+        NONE
+    );
+}
+
+// ---- module file names ----
+
+#[test]
+fn invalid_module_name_is_e1506() {
+    assert_eq!(all(&[("app", "user-store", "fn f() {}\n")]), ["E1506"]);
+    assert_eq!(all(&[("app", "match", "fn f() {}\n")]), ["E1506"]);
+    assert_eq!(all(&[("app", "userStore", "fn f() {}\n")]), NONE);
+}
+
+#[test]
+fn case_colliding_modules_are_e1506() {
+    assert_eq!(
+        all(&[
+            ("app", "users", "fn f() {}\n"),
+            ("app", "Users", "fn f() {}\n")
+        ]),
+        ["E1506"]
+    );
+    // The same name in two packages is fine.
+    assert_eq!(
+        all(&[
+            ("app", "users", "fn f() {}\n"),
+            ("app.x", "users", "fn f() {}\n")
+        ]),
+        NONE
+    );
+}
+
+// ---- cycles ----
+
+#[test]
+fn cycle_within_package_is_allowed() {
+    let files = [
+        (
+            "app",
+            "a",
+            "import app.b\npub fn fa() i64 = 1\nfn g() i64 = b.fb()\n",
+        ),
+        ("app", "b", "import app.a\npub fn fb() i64 = a.fa()\n"),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn cycle_between_packages_is_e1501() {
+    let files = [
+        ("app", "main", "import app.net.http\npub fn v() i64 = 1\n"),
+        ("app.net", "http", "import app.main\npub fn get() i64 = 1\n"),
+    ];
+    assert_eq!(codes(&files), [vec!["E1501"], vec!["E1501"]]);
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.net.http\npub fn v() i64 = http.get()\n",
+        ),
+        ("app.net", "http", "pub fn get() i64 = 1\n"),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn longer_package_cycle_is_e1501() {
+    let files = [
+        ("app", "main", "import app.a.x\n"),
+        ("app.a", "x", "import app.b.y\n"),
+        ("app.b", "y", "import app.main\n"),
+    ];
+    assert_eq!(all(&files), ["E1501", "E1501", "E1501"]);
+}
+
+// ---- visibility ----
+
+#[test]
+fn private_item_is_e1505() {
+    assert_eq!(
+        with_users("import app.users\nfn f() i64 = users.secret()\n"),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn pkg_item_visible_within_package() {
+    assert_eq!(
+        with_users("import app.users\nfn f() i64 = users.internal()\n"),
+        NONE
+    );
+}
+
+#[test]
+fn pkg_item_hidden_from_other_package() {
+    let files = [
+        ("app", "users", USERS),
+        (
+            "app.net",
+            "http",
+            "import app.users\nfn f() i64 = users.internal()\n",
+        ),
+    ];
+    assert_eq!(all(&files), ["E1505"]);
+    let files = [
+        ("app", "users", USERS),
+        (
+            "app.net",
+            "http",
+            "import app.users\nfn f() i64 = users.age(&users.make(\"a\".toString()))\n",
+        ),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn private_type_is_e1505() {
+    let files = [
+        ("app", "main", "import app.m\nfn f(x: m.Hidden) {}\n"),
+        (
+            "app",
+            "m",
+            "struct Hidden { a: i64 }\npub struct Shown { pub a: i64 }\n",
+        ),
+    ];
+    assert_eq!(all(&files), ["E1505"]);
+    let files = [
+        ("app", "main", "import app.m\nfn f(x: m.Shown) i64 = x.a\n"),
+        (
+            "app",
+            "m",
+            "struct Hidden { a: i64 }\npub struct Shown { pub a: i64 }\n",
+        ),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn unknown_member_is_e0308() {
+    assert_eq!(
+        with_users("import app.users\nfn f() i64 = users.agee(todo())\n"),
+        ["E0308"]
+    );
+    assert_eq!(
+        with_users("import app.users\nfn f(u: users.Usr) {}\n"),
+        ["E0308"]
+    );
+}
+
+#[test]
+fn private_field_is_e1505() {
+    let files = [
+        ("app", "main", "import app.m\nfn f(p: m.P) i64 = p.hidden\n"),
+        (
+            "app",
+            "m",
+            "pub struct P {\n    pub shown: i64\n    hidden: i64\n}\n",
+        ),
+    ];
+    assert_eq!(all(&files), ["E1505"]);
+    let files = [
+        ("app", "main", "import app.m\nfn f(p: m.P) i64 = p.shown\n"),
+        (
+            "app",
+            "m",
+            "pub struct P {\n    pub shown: i64\n    hidden: i64\n}\n",
+        ),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn private_field_visible_in_own_module() {
+    let files = [(
+        "app",
+        "m",
+        "pub struct P {\n    hidden: i64\n}\nfn f(p: &P) i64 = p.hidden\nfn g() P = P { hidden: 1 }\n",
+    )];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn literal_with_private_field_is_e1505() {
+    let m = "pub struct P {\n    pub shown: i64\n    hidden: i64 = 0\n}\npub fn make() P = P { shown: 1 }\n";
+    assert_eq!(
+        all(&[
+            (
+                "app",
+                "main",
+                "import app.m\nfn f() m.P = m.P { shown: 1 }\n"
+            ),
+            ("app", "m", m)
+        ]),
+        ["E1505"]
+    );
+    assert_eq!(
+        all(&[
+            ("app", "main", "import app.m\nfn f() m.P = m.make()\n"),
+            ("app", "m", m)
+        ]),
+        NONE
+    );
+}
+
+#[test]
+fn foreign_struct_literal_is_typed() {
+    assert_eq!(
+        with_users("import app.users\nfn f() users.User = users.User { name: \"a\".toString() }\n"),
+        NONE
+    );
+    assert_eq!(
+        with_users("import app.users\nfn f() users.User = users.User { name: 1 }\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        with_users("import app.users\nfn f() users.User = users.User { age: 1 }\n"),
+        ["E0404"]
+    );
+}
+
+#[test]
+fn private_method_is_e1505() {
+    assert_eq!(
+        with_users("import app.users\nfn f(u: users.User) {\n    u.hidden()\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_users("import app.users\nfn f(u: users.User) {\n    u.greet()\n}\n"),
+        NONE
+    );
+}
+
+// ---- types across modules ----
+
+#[test]
+fn foreign_types_are_distinct_by_module() {
+    // Two modules each declare `User`; they are different types.
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.users\nstruct User { name: String }\nfn f(u: users.User) User = u\n",
+        ),
+        ("app", "users", USERS),
+    ];
+    assert_eq!(all(&files), ["E0401"]);
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.users\nstruct User { name: String }\nfn f(u: users.User) users.User = u\n",
+        ),
+        ("app", "users", USERS),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn same_type_through_another_module() {
+    // `make` returns `users.User` as `users` writes it (`User`).
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.users as u\nfn f() u.User = u.make(\"a\".toString())\n",
+        ),
+        ("app", "users", USERS),
+    ];
+    assert_eq!(all(&files), NONE);
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.users as u\nfn f() i64 = u.make(\"a\".toString())\n",
+        ),
+        ("app", "users", USERS),
+    ];
+    assert_eq!(all(&files), ["E0401"]);
+}
+
+#[test]
+fn foreign_call_arguments_are_checked() {
+    let ret = "users.LoadError!i64";
+    assert_eq!(
+        with_users(&format!(
+            "import app.users\nfn f() {ret} = users.load(true)\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        with_users(&format!("import app.users\nfn f() {ret} = users.load()\n")),
+        ["E0309"]
+    );
+    assert_eq!(
+        with_users(&format!(
+            "import app.users\nfn f() {ret} = users.load(m: 1)\n"
+        )),
+        ["E0308"]
+    );
+    assert_eq!(
+        with_users(&format!(
+            "import app.users\nfn f() {ret} = users.load(n: 1)\n"
+        )),
+        NONE
+    );
+    // The error set is `users.LoadError`; a bare `LoadError` is unknown here.
+    assert_eq!(
+        with_users("import app.users\nfn f() LoadError!i64 = users.load(1)\n"),
+        ["E0308"]
+    );
+}
+
+#[test]
+fn foreign_enum_match() {
+    let ok = "import app.users\nfn f(c: users.Color) i64 = match c {\n    users.Color.Red => 1,\n    users.Color.Green => 2,\n}\n";
+    assert_eq!(with_users(ok), NONE);
+    let missing =
+        "import app.users\nfn f(c: users.Color) i64 = match c {\n    users.Color.Red => 1,\n}\n";
+    assert_eq!(with_users(missing), ["E0501"]);
+}
+
+#[test]
+fn foreign_cases_are_not_in_scope_bare() {
+    assert_eq!(
+        with_users("import app.users\nfn f() {\n    let c = Red\n}\n"),
+        ["E0308"]
+    );
+}
+
+#[test]
+fn private_enum_in_pattern_is_e1505() {
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.m\nfn f(x: i64) i64 = match x {\n    m.E.A => 1,\n    _ => 2,\n}\n",
+        ),
+        ("app", "m", "enum E { A }\n"),
+    ];
+    assert!(all(&files).contains(&"E1505"));
+}
+
+// ---- moves and borrows across modules ----
+
+#[test]
+fn foreign_method_moves_receiver() {
+    let src = "import app.users\nfn f(u: users.User) {\n    u.consume()\n    u.greet()\n}\n";
+    assert_eq!(with_users(src), ["E0701"]);
+    let src = "import app.users\nfn f(u: users.User) {\n    u.greet()\n    u.consume()\n}\n";
+    assert_eq!(with_users(src), NONE);
+}
+
+#[test]
+fn foreign_fn_argument_moves() {
+    let m = "pub struct B { pub s: String }\npub fn take(b: B) {}\npub fn look(b: &B) {}\n";
+    let src = "import app.m\nfn f(b: m.B) {\n    m.take(b)\n    m.look(&b)\n}\n";
+    assert_eq!(all(&[("app", "main", src), ("app", "m", m)]), ["E0701"]);
+    let src = "import app.m\nfn f(b: m.B) {\n    m.look(&b)\n    m.take(b)\n}\n";
+    assert_eq!(all(&[("app", "main", src), ("app", "m", m)]), NONE);
+}
+
+#[test]
+fn foreign_fn_returning_borrow_holds_argument() {
+    let m = "pub struct B { pub s: String }\npub fn first(b: &B) &str = b.s\n";
+    let src =
+        "import app.m\nfn f(b: m.B) {\n    let r = m.first(&b)\n    let c = b\n    let n = r\n}\n";
+    assert!(all(&[("app", "main", src), ("app", "m", m)]).contains(&"E0709"));
+    let src =
+        "import app.m\nfn f(b: m.B) {\n    let r = m.first(&b)\n    let n = r\n    let c = b\n}\n";
+    assert_eq!(all(&[("app", "main", src), ("app", "m", m)]), NONE);
+}
+
+#[test]
+fn errors_stay_in_their_module() {
+    // An error in `m` is reported once, in `m`, not in its importers.
+    let files = [
+        ("app", "main", "import app.m\nfn f() i64 = m.g()\n"),
+        ("app", "m", "pub fn g() i64 = true\n"),
+    ];
+    assert_eq!(codes(&files), [vec![], vec!["E0401"]]);
+}
+
+#[test]
+fn foreign_generic_enum() {
+    let m = "pub enum Pair<A, B> { Both(a: A, b: B), Neither }\npub fn none() Pair<i64, bool> = Neither\n";
+    let ok = "import app.m\nfn f() m.Pair<i64, bool> = m.none()\n";
+    assert_eq!(all(&[("app", "main", ok), ("app", "m", m)]), NONE);
+    let bad = "import app.m\nfn f() m.Pair<bool, bool> = m.none()\n";
+    assert_eq!(all(&[("app", "main", bad), ("app", "m", m)]), ["E0401"]);
+    let arity = "import app.m\nfn f(p: m.Pair<i64>) {}\n";
+    assert_eq!(all(&[("app", "main", arity), ("app", "m", m)]), ["E0309"]);
+}
+
+#[test]
+fn types_through_a_third_module() {
+    // `b.wrap` returns an `a.Inner` as `b` names it; `main` names it `a.Inner`.
+    let a = "pub struct Inner { pub n: i64 }\n";
+    let b = "import app.a\npub struct Outer { pub inner: a.Inner }\npub fn get(o: Outer) a.Inner = o.inner\n";
+    let ok = "import app.a\nimport app.b\nfn f(o: b.Outer) a.Inner = b.get(o)\nfn g(o: b.Outer) i64 = o.inner.n\n";
+    assert_eq!(
+        all(&[("app", "main", ok), ("app", "a", a), ("app", "b", b)]),
+        NONE
+    );
+    let bad = "import app.b\nfn f(o: b.Outer) b.Outer = b.get(o)\n";
+    assert_eq!(
+        all(&[("app", "main", bad), ("app", "a", a), ("app", "b", b)]),
+        ["E0401"]
+    );
+}
+
+// ---- visibility through borrows and unknown receiver types ----
+
+const PM: &str = "pub struct P {\n    pub x: i64\n    y: i64\n}\nimpl P {\n    fn private(self: &P) {}\n    pub fn open(self: &P) {}\n}\npub fn mk() P = P { x: 1, y: 2 }\n";
+
+fn with_p(main: &str) -> Vec<&'static str> {
+    all(&[("app", "main", main), ("app", "m", PM)])
+}
+
+#[test]
+fn hidden_field_through_borrow_is_e1505() {
+    assert_eq!(with_p("import app.m\nfn f(p: &m.P) i64 = p.y\n"), ["E1505"]);
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &mut m.P) i64 = p.y\n"),
+        ["E1505"]
+    );
+    assert_eq!(with_p("import app.m\nfn f(p: &m.P) i64 = p.x\n"), NONE);
+}
+
+#[test]
+fn hidden_method_through_borrow_is_e1505() {
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &m.P) {\n    p.private()\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &mut m.P) {\n    p.private()\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f(p: &m.P) {\n    p.open()\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn hidden_field_through_local_borrow_is_e1505() {
+    assert_eq!(
+        with_p("import app.m\nfn f() i64 {\n    let p = m.mk()\n    let r = &p\n    r.y\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f() i64 {\n    let p = m.mk()\n    let r = &p\n    r.x\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn hidden_field_of_loop_element_is_e1505() {
+    assert_eq!(
+        with_p("import app.m\nfn f() {\n    for p in [m.mk()] {\n        let v = p.y\n    }\n}\n"),
+        ["E1505"]
+    );
+    assert_eq!(
+        with_p("import app.m\nfn f() {\n    for p in [m.mk()] {\n        let v = p.x\n    }\n}\n"),
+        NONE
+    );
+}
+
+#[test]
+fn own_struct_with_same_field_does_not_unlock_it() {
+    // With the type unknown, a hidden candidate is enough: declaring a
+    // struct with a visible `y` must not unlock `m.P`'s private `y`.
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f() {\n    for p in [m.mk()] {\n        let v = p.y\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    // Annotated, the binding's type decides.
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f(d: Dummy) i64 = d.y\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn own_struct_with_same_method_does_not_unlock_it() {
+    let main = "import app.m\nstruct Dummy { a: i64 }\nimpl Dummy {\n    fn private(self: &Dummy) {}\n}\nfn f() {\n    for p in [m.mk()] {\n        p.private()\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nstruct Dummy { a: i64 }\nimpl Dummy {\n    fn private(self: &Dummy) {}\n}\nfn f(d: Dummy) {\n    d.private()\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn copy_fact_comes_from_the_known_struct() {
+    // `r` borrows `p`, a `m.P`: `x` is its `i64`, read twice as two copies,
+    // even though another struct has a `String` field `x`.
+    let main = "import app.m\nstruct S { x: String }\nfn f() {\n    let p = m.mk()\n    let r = &p\n    let a = r.x\n    let b = r.x\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn copy_fact_of_unknown_receiver_needs_agreement() {
+    // Truly unknown receiver: the candidates are the package's structs
+    // only. With one candidate (`m.P.x: i64`) the read copies.
+    let main = "import app.m\nfn f() {\n    for p in todo() {\n        let a = p.x\n        let b = p.x\n    }\n}\n";
+    assert_eq!(with_p(main), NONE);
+    // Candidates disagree (`i64` and `String`): nothing is assumed.
+    let main = "import app.m\nstruct S { x: String }\nfn f(r: &S) {}\nfn g() {\n    for p in todo() {\n        let r = &p\n        let a = r.x\n    }\n}\n";
+    assert_eq!(with_p(main), ["E0702"]);
+}
+
+// ---- E1508 ----
+
+#[test]
+fn private_type_in_pub_signature_is_e1508() {
+    let m = "struct Hidden { a: i64 }\npub fn f() Hidden = Hidden { a: 1 }\n";
+    assert_eq!(all(&[("app", "m", m)]), ["E1508"]);
+    let m = "pub struct Shown { a: i64 }\npub fn f(s: &Shown) {}\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+    let m = "struct Hidden { a: i64 }\nfn f() Hidden = Hidden { a: 1 }\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+}
+
+#[test]
+fn private_type_in_pub_field_or_case_is_e1508() {
+    assert_eq!(
+        all(&[(
+            "app",
+            "m",
+            "struct H { a: i64 }\npub struct S { pub h: H }\n"
+        )]),
+        ["E1508"]
+    );
+    // A private field may hold a private type.
+    assert_eq!(
+        all(&[("app", "m", "struct H { a: i64 }\npub struct S { h: H }\n")]),
+        NONE
+    );
+    assert_eq!(
+        all(&[("app", "m", "struct H { a: i64 }\npub enum E { A(h: H) }\n")]),
+        ["E1508"]
+    );
+}
+
+#[test]
+fn pkg_type_in_pub_signature_is_e1508() {
+    let m = "pub(pkg) struct T { a: i64 }\npub fn f(t: Option<T>) {}\n";
+    assert_eq!(all(&[("app", "m", m)]), ["E1508"]);
+    let m = "pub(pkg) struct T { a: i64 }\npub(pkg) fn f(t: Option<T>) {}\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+    // A `pub(pkg)` type of another module in a `pub` signature.
+    let files = [
+        ("app", "main", "import app.m\npub fn g(t: m.T) {}\n"),
+        ("app", "m", "pub(pkg) struct T { a: i64 }\n"),
+    ];
+    assert_eq!(all(&files), ["E1508"]);
+}
+
+#[test]
+fn invalid_directory_name_is_e1506() {
+    assert_eq!(all(&[("app.my-net", "http", "fn f() {}\n")]), ["E1506"]);
+    assert_eq!(all(&[("app.net", "http", "fn f() {}\n")]), NONE);
+}
+
+// ---- known receivers skip the by-name fallback ----
+
+const LEN: &str = "pub struct P {\n    len: i64\n}\nimpl P {\n    fn count(self: &P) i64 = 1\n}\n";
+
+#[test]
+fn std_element_method_is_not_flagged() {
+    // `app.a.P` has a private `len`; a `String` element's `len()` is std.
+    let main = "import app.a\nfn f(xs: List<String>) {\n    for s in xs {\n        let n = s.len()\n    }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+    let main =
+        "import app.a\nfn f(xs: []String) {\n    for s in xs {\n        let n = s.len\n    }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+    let main = "import app.a\nfn f() {\n    for i in 0..3 {\n        let n = i.len\n    }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+}
+
+#[test]
+fn borrow_of_std_local_is_not_flagged() {
+    let main = "import app.a\nfn f() {\n    let s: String = \"a\".toString()\n    let r = &s\n    let n = r.len()\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "a", LEN)]), NONE);
+}
+
+#[test]
+fn element_of_known_struct_list_is_checked_on_it() {
+    let main =
+        "import app.m\nfn f(xs: List<m.P>) {\n    for p in xs {\n        let v = p.y\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main =
+        "import app.m\nfn f(xs: List<m.P>) {\n    for p in xs {\n        let v = p.x\n    }\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn dummy_struct_does_not_unlock_known_receiver() {
+    // The Security bypass: a same-named visible field elsewhere.
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f(p: &m.P) i64 = p.y\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nstruct Dummy { y: i64 }\nfn f() i64 {\n    let p = m.mk()\n    let r = &p\n    r.y\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+}
+
+#[test]
+fn all_hiding_candidates_are_named() {
+    let a = "pub struct A {\n    k: i64\n}\n";
+    let b = "pub struct B {\n    k: i64\n}\n";
+    let main = "import app.a\nimport app.b\nfn f(xs: List<i64>) {\n    for p in todo() {\n        let v = p.k\n    }\n}\n";
+    let r = crate::check_package(&pkg(&[
+        ("app", "main", main),
+        ("app", "a", a),
+        ("app", "b", b),
+    ]));
+    let d = &r[0].diagnostics;
+    assert_eq!(
+        d.len(),
+        1,
+        "{:?}",
+        d.iter().map(|x| &x.message).collect::<Vec<_>>()
+    );
+    assert!(d[0].message.contains("`app.a.A`") && d[0].message.contains("`app.b.B`"));
+}
+
+#[test]
+fn generic_params_are_not_leaks() {
+    let m = "struct P { a: i64 }\npub fn id<P>(v: P) P = v\n";
+    assert_eq!(all(&[("app", "m", m)]), NONE);
+    let m = "struct P { a: i64 }\npub fn id(v: P) P = v\n";
+    assert_eq!(all(&[("app", "m", m)]), ["E1508", "E1508"]);
+}
+
+// ---- receivers typed through lambdas, method results and fields ----
+
+/// Another module with private members named like common ones.
+const PRIV: &str = "pub struct H {\n    price: f64\n    qty: i64\n    len: i64\n    name: String\n    names: List<String>\n}\n";
+
+fn with_priv(main: &str) -> Vec<&'static str> {
+    all(&[("app", "main", main), ("app", "h", PRIV)])
+}
+
+#[test]
+fn lambda_param_takes_element_type() {
+    let main = "struct Item {\n    price: f64\n    qty: i64\n}\nfn total(items: List<Item>) f64 = items.iter().map(i => i.price * (i.qty as f64)).sum()\n";
+    assert_eq!(with_priv(main), NONE);
+    let main = "struct Item { price: f64 }\nfn f(items: List<Item>) bool = items.iter().any(i => i.price > 1.0)\n";
+    assert_eq!(with_priv(main), NONE);
+    // Without a typed iterable, the strict fallback still refuses.
+    let main = "fn f() f64 = todo().map(i => i.price).sum()\n";
+    assert_eq!(with_priv(main), ["E1505"]);
+}
+
+#[test]
+fn for_over_method_result_takes_element_type() {
+    let main = "struct Item { price: f64 }\nfn f(xs: List<Item>) {\n    for i in xs.iter() {\n        let p = i.price\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+    let main = "fn f(text: &str) {\n    for line in text.lines() {\n        let n = line.len()\n    }\n    for w in text.split(\",\") {\n        let n = w.len()\n    }\n    for c in text.chars() {\n        let n = c.len\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+}
+
+#[test]
+fn nested_for_takes_inner_element_type() {
+    let main = "struct Item { price: f64 }\nfn f(grid: List<List<Item>>) {\n    for row in grid {\n        for i in row {\n            let p = i.price\n        }\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+}
+
+#[test]
+fn field_of_known_struct_takes_its_written_type() {
+    let main = "struct W {\n    name: String\n    names: List<String>\n}\nfn f(w: &W) {\n    let a = w.name.len()\n    let r = &w.names\n    let n = r.len()\n    for s in &w.names {\n        let k = s.len()\n    }\n}\n";
+    assert_eq!(with_priv(main), NONE);
+}
+
+#[test]
+fn std_method_result_types_local() {
+    let main = "fn f(text: String) {\n    let s = \"a\".toString()\n    let n = s.len()\n    let c = text.clone()\n    let k = c.len()\n}\n";
+    assert_eq!(with_priv(main), NONE);
+    // The by-name fallback still applies to a truly unknown local.
+    let main = "fn f() {\n    let s = todo()\n    let n = s.len\n}\n";
+    assert_eq!(with_priv(main), ["E1505"]);
+}
+
+// ---- std-named methods never type a receiver as std by name alone ----
+
+#[test]
+fn clone_keeps_the_struct_type() {
+    let main = "import app.m\nfn f(p: &m.P) i64 {\n    let c = p.clone()\n    c.y\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nfn f() {\n    for p in todo() {\n        let c = p.clone()\n        let v = c.y\n    }\n}\n";
+    assert_eq!(with_p(main), ["E1505"]);
+    let main = "import app.m\nfn f(p: &m.P) i64 {\n    let c = p.clone()\n    c.x\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn package_method_named_like_std_is_not_std() {
+    // `Doc.lines()` returns `m.P`s; on an unknown receiver the loop binding
+    // must not be typed as a std string.
+    let doc = "import app.m\npub struct Doc { a: i64 }\nimpl Doc {\n    pub fn lines(self: &Doc) List<m.P> = todo()\n    pub fn iter(self: &Doc) List<m.P> = todo()\n    pub fn split(self: &Doc) List<m.P> = todo()\n    pub fn len(self: &Doc) m.P = todo()\n}\n";
+    for m in ["lines", "iter", "split"] {
+        let main = format!(
+            "fn f() {{\n    for d in todo() {{\n        for p in d.{m}() {{\n            let v = p.y\n        }}\n    }}\n}}\n"
+        );
+        let r = all(&[
+            ("app", "main", &main),
+            ("app", "m", PM),
+            ("app", "doc", doc),
+        ]);
+        assert_eq!(r, ["E1505"], "{m}");
+    }
+    let main =
+        "fn f() {\n    for d in todo() {\n        let p = d.len()\n        let v = p.y\n    }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "m", PM), ("app", "doc", doc)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn package_enum_method_is_not_std() {
+    let e = "import app.m\npub enum E { A }\nimpl E {\n    pub fn lines(self: &E) List<m.P> = todo()\n}\n";
+    let main =
+        "import app.e\nfn f(x: e.E) {\n    for p in x.lines() {\n        let v = p.y\n    }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "m", PM), ("app", "e", e)]),
+        ["E1505"]
+    );
+}
+
+// ---- round 4: maps, options, string-only methods, lambdas ----
+
+/// A module whose `O` has a private `qty`.
+const OM: &str = "pub struct O {\n    pub id: i64\n    qty: i64\n}\n";
+
+fn with_o(main: &str) -> Vec<&'static str> {
+    all(&[("app", "main", main), ("app", "om", OM)])
+}
+
+#[test]
+fn map_values_carry_the_value_type() {
+    let main = "import app.om\nfn f(m: Map<String, om.O>) {\n    for o in m.values() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(m: Map<String, om.O>) i64 = m.values().map(o => o.qty).sum()\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(m: Map<String, om.O>) i64 = m.values().map(o => o.id).sum()\n";
+    assert_eq!(with_o(main), NONE);
+    let main = "import app.om\nfn f(m: Map<om.O, i64>) {\n    for k in m.keys() {\n        let q = k.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn string_methods_need_a_string_receiver() {
+    // `xs` is a list, not a string: `lines()` is not a std string method.
+    let main = "import app.om\nfn f(xs: List<om.O>) {\n    for p in xs.lines() {\n        let q = p.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn element_results_are_options_of_the_element() {
+    let main = "import app.om\nfn f(xs: List<om.O>) i64 = xs.first()!.qty\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(xs: List<om.O>) i64 = xs.get(0)!.id\n";
+    assert_eq!(with_o(main), NONE);
+    let main = "import app.om\nfn f(xs: List<om.O>) i64 = match xs.first() {\n    Some(o) => o.qty,\n    None => 0,\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn f(xs: List<om.O>) {\n    if let Some(o) = xs.last() {\n        let i = o.id\n    }\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn map_result_carries_the_lambda_body() {
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let i = o.id\n    }\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn fold_and_reduce_lambdas_are_typed() {
+    let main =
+        "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main =
+        "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.id)\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn lambda_to_user_fn_takes_written_param_type() {
+    let main = "import app.om\nfn apply(f: fn(om.O) i64, o: om.O) i64 = f(o)\nfn g(o: om.O) i64 = apply(x => x.qty, o)\n";
+    assert_eq!(with_o(main), ["E1505"]);
+    let main = "import app.om\nfn apply(f: fn(om.O) i64, o: om.O) i64 = f(o)\nfn g(o: om.O) i64 = apply(x => x.id, o)\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+// ---- std hints only for the real std types ----
+
+#[test]
+fn package_struct_named_map_is_not_std() {
+    let main = "import app.om\nstruct Map<K, V> { k: K }\nfn f(m: Map<String, om.O>) {\n    for o in m.values() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn package_struct_named_list_is_not_std() {
+    let main =
+        "import app.om\nstruct List<T> { t: T }\nfn f(xs: List<om.O>) i64 = xs.first()!.qty\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn package_struct_named_iter_is_not_std() {
+    let main = "import app.om\nstruct Iter<T> { t: T }\nfn f(xs: Iter<om.O>) {\n    for o in xs.iter() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn imported_struct_named_like_std_is_not_std() {
+    let c = "import app.om\npub struct List { pub a: i64 }\n";
+    let main = "import app.c\nfn f(xs: c.List) {\n    for o in xs.iter() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "om", OM), ("app", "c", c)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn generic_receiver_is_not_std() {
+    let main = "import app.om\nfn f<T>(xs: T) {\n    for o in xs.iter() {\n        let q = o.qty\n    }\n    let v = xs.first()!.qty\n}\n";
+    assert_eq!(with_o(main), ["E1505", "E1505"]);
+}
+
+#[test]
+fn package_struct_named_string_is_not_std() {
+    let main = "import app.om\nstruct String { a: i64 }\nfn f(s: String) {\n    for o in s.lines() {\n        let q = o.qty\n    }\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}

@@ -6,6 +6,7 @@
 //! ints/bools/strings (`typeck`), then move and borrow checking (`moves`,
 //! spec §7.1–§7.6).
 
+mod modules;
 mod moves;
 mod typeck;
 
@@ -22,23 +23,162 @@ pub struct CheckResult {
     pub dropped: usize,
 }
 
-/// Check one source file.
+pub use modules::ModuleSource;
+
+/// Check one source file on its own: only std imports resolve.
 pub fn check_source(src: &str) -> CheckResult {
     let parse = mobius_syntax::parse(src);
     let root = parse.syntax();
     let counts = count(&root);
     let mut diagnostics = parse.diagnostics;
     if diagnostics.is_empty() && parse.dropped == 0 {
-        let (mut d, facts) = typeck::check(&root);
-        d.extend(moves::check(&root, &facts));
-        diagnostics = d;
-        diagnostics.sort_by_key(|d| (d.span.start, d.span.end));
+        let source = ModuleSource {
+            path: String::new(),
+            package: String::new(),
+            name: String::new(),
+            src: String::new(),
+        };
+        let (pkg, mut imports) = modules::resolve(std::slice::from_ref(&source), &[root]);
+        // A lone file has no module name of its own to validate.
+        imports[0].retain(|d| d.code != "E1506");
+        diagnostics = check_module(&pkg, 0, std::mem::take(&mut imports[0]));
     }
     CheckResult {
         diagnostics,
         counts,
         dropped: parse.dropped,
     }
+}
+
+/// Check every module of a package (spec §15). Results are in the order of
+/// `sources`. A module with syntax errors gets only those; the others are
+/// checked against what its declarations say.
+pub fn check_package(sources: &[ModuleSource]) -> Vec<CheckResult> {
+    let parses: Vec<_> = sources
+        .iter()
+        .map(|s| mobius_syntax::parse(&s.src))
+        .collect();
+    let roots: Vec<SyntaxNode> = parses.iter().map(|p| p.syntax()).collect();
+    let (pkg, imports) = modules::resolve(sources, &roots);
+    parses
+        .into_iter()
+        .zip(imports)
+        .enumerate()
+        .map(|(i, (parse, imports))| {
+            let counts = count(&roots[i]);
+            let mut diagnostics = parse.diagnostics;
+            if diagnostics.is_empty() && parse.dropped == 0 {
+                diagnostics = check_module(&pkg, i, imports);
+            }
+            CheckResult {
+                diagnostics,
+                counts,
+                dropped: parse.dropped,
+            }
+        })
+        .collect()
+}
+
+fn check_module(pkg: &modules::Pkg, i: usize, mut d: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let (t, facts) = typeck::check_module(pkg, i);
+    // A move error on exactly a member access reported as E1505 adds
+    // nothing: the access itself is the error.
+    d.extend(t);
+    d.extend(
+        moves::check(pkg, i, &facts)
+            .into_iter()
+            .filter(|m| !facts.hidden_exprs.contains(&m.span)),
+    );
+    d.sort_by_key(|d| (d.span.start, d.span.end));
+    d
+}
+
+/// Read a package from its directory: the name from `mobius.toml`'s
+/// `[package]` table, and every `.mob` file under `src/`, in path order.
+pub fn load_package(dir: &std::path::Path) -> Result<Vec<ModuleSource>, String> {
+    let manifest = dir.join("mobius.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+    let name = manifest_name(&text)
+        .ok_or_else(|| format!("{}: no `name` in `[package]`", manifest.display()))?;
+    let src = dir.join("src");
+    let mut out = Vec::new();
+    walk(&src, &name, &mut out)?;
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// `name = "..."` in the `[package]` table.
+fn manifest_name(text: &str) -> Option<String> {
+    let mut in_pkg = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            in_pkg = line == "[package]";
+        } else if in_pkg {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "name" {
+                    let v = v.trim();
+                    return v
+                        .strip_prefix('"')
+                        .and_then(|v| v.strip_suffix('"'))
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Larger source files are refused.
+const MAX_FILE_BYTES: u64 = 16 << 20;
+
+fn walk(dir: &std::path::Path, package: &str, out: &mut Vec<ModuleSource>) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        // Symlinks are not followed: a package is the files under `src/`.
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if ft.is_dir() {
+            // A `.` in a directory name would read as a package separator;
+            // keep it visible as an invalid name (E1506).
+            walk(
+                &path,
+                &format!("{package}.{}", fname.replace('.', "-")),
+                out,
+            )?;
+        } else if ft.is_file() {
+            let Some(name) = fname.strip_suffix(".mob") else {
+                continue;
+            };
+            let meta = entry
+                .metadata()
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            if meta.len() > MAX_FILE_BYTES {
+                return Err(format!(
+                    "{} is larger than {} MiB",
+                    path.display(),
+                    MAX_FILE_BYTES >> 20
+                ));
+            }
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let src = String::from_utf8(bytes)
+                .map_err(|_| format!("{} is not UTF-8 (spec §1.1)", path.display()))?;
+            out.push(ModuleSource {
+                path: path.display().to_string(),
+                package: package.to_string(),
+                name: name.to_string(),
+                src,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Panic sites (`!` unwraps and calls of `panic`, `todo`, `unimplemented`)
@@ -66,6 +206,8 @@ fn count(root: &SyntaxNode) -> Counts {
 
 #[cfg(test)]
 mod borrows_tests;
+#[cfg(test)]
+mod modules_tests;
 #[cfg(test)]
 mod moves_tests;
 #[cfg(test)]

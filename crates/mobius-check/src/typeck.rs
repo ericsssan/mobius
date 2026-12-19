@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
+use crate::modules::{Pkg, Vis, vis_of};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
     I8,
@@ -468,11 +470,16 @@ struct Field {
     name: String,
     ty: Ty,
     has_default: bool,
+    vis: Vis,
+    /// The written type's hint, for members of values held in the field.
+    hint: Hint,
 }
 
 struct StructDef {
     name: String,
     fields: Vec<Field>,
+    /// The module that declares the struct.
+    module: usize,
 }
 
 /// A single case (variant) of an enum.
@@ -498,6 +505,8 @@ struct EnumDef {
     generic: Option<(u32, Vec<Ty>)>,
     /// Declared with `error` (an error set, §8.1).
     error_set: bool,
+    /// Declared in another module: its cases are not in scope bare.
+    foreign: bool,
 }
 
 /// An error union `E!T` (§8.2). `set` lists the error sets of `E` (sorted
@@ -524,6 +533,8 @@ struct GenericEnum {
     /// it is when its type is a bare parameter (`Some(value: T)`), for
     /// inferring the arguments from a construction.
     cases: Vec<(String, Vec<CaseField>)>,
+    /// The declaring module when it is another module of the package.
+    module: Option<usize>,
 }
 
 struct Local {
@@ -534,10 +545,128 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
+    /// For a binding of unknown type: the struct or std type it holds or
+    /// borrows, for member visibility and copy facts.
+    hint: Hint,
 }
 
-struct Checker {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hint {
+    None,
+    Struct(u32),
+    /// A known type that is not a struct of the package (std, primitives).
+    Std,
+    /// A std collection or iterator whose elements have hint
+    /// `hint_elems[i]`.
+    Coll(u32),
+    /// `String` or `&str`.
+    Str,
+    /// `Option` of `hint_elems[i]`.
+    Opt(u32),
+    /// `Map<K, V>`: `map_colls[i]` holds the hints of its keys and values
+    /// as collections.
+    Map(u32),
+}
+
+impl Hint {
+    /// A known std value: no struct of the package applies.
+    fn is_std(self) -> bool {
+        matches!(
+            self,
+            Hint::Std | Hint::Coll(_) | Hint::Str | Hint::Opt(_) | Hint::Map(_)
+        )
+    }
+}
+
+/// Std methods that keep a collection's elements (`xs.iter()`).
+const SAME_ELEMS: &[&str] = &[
+    "iter",
+    "iterMut",
+    "intoIter",
+    "rev",
+    "reversed",
+    "filter",
+    "take",
+    "skip",
+    "takeWhile",
+    "skipWhile",
+    "sorted",
+    "sortedBy",
+    "toList",
+    "collect",
+    "clone",
+];
+/// Std methods that return one element of a collection, as an `Option`.
+const ELEM_RESULT: &[&str] = &["get", "getMut", "first", "last", "find", "min", "max"];
+/// Std string methods that return a string.
+const STR_RESULT: &[&str] = &[
+    "toString", "trim", "toUpper", "toLower", "replace", "repeat",
+];
+/// Std methods whose result is a std value (§7.1, §18).
+const STD_RESULT: &[&str] = &[
+    "toString",
+    "len",
+    "count",
+    "isEmpty",
+    "contains",
+    "containsKey",
+    "startsWith",
+    "endsWith",
+    "trim",
+    "toUpper",
+    "toLower",
+    "sum",
+    "join",
+    "indexOf",
+    "any",
+    "all",
+    "position",
+    "parse",
+    "replace",
+    "repeat",
+    "abs",
+];
+/// Std methods that pass each element to their lambda argument.
+const ELEM_LAMBDA: &[&str] = &[
+    "map",
+    "filter",
+    "forEach",
+    "any",
+    "all",
+    "find",
+    "position",
+    "flatMap",
+    "takeWhile",
+    "skipWhile",
+    "sortedBy",
+    "minBy",
+    "maxBy",
+    "count",
+    "filterMap",
+    "fold",
+    "reduce",
+];
+
+struct Checker<'a> {
     diags: Vec<Diagnostic>,
+    pkg: &'a Pkg,
+    /// The module being checked.
+    me: usize,
+    /// While collecting another module's items: that module, whose names
+    /// resolve in its own scope.
+    cur: Option<usize>,
+    /// (resolved type name, method) -> declaring module and visibility.
+    method_vis: HashMap<(String, String), (usize, Vis)>,
+    hidden_exprs: std::collections::HashSet<Span>,
+    /// Element hints of `Hint::Coll`; index 0 is a collection of std values.
+    hint_elems: Vec<Hint>,
+    /// Lambda parameters (their name token) that take a collection's
+    /// elements, with the element hint.
+    lambda_hints: HashMap<Span, Hint>,
+    /// Key and value collection hints of `Hint::Map`.
+    map_colls: Vec<(Hint, Hint)>,
+    /// Result hints of `xs.map(f)` calls, from the lambda body.
+    call_hints: HashMap<Span, Hint>,
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
@@ -607,12 +736,25 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Expressions whose type is an error union.
     pub union_exprs: std::collections::HashSet<Span>,
+    /// Member accesses reported as E1505 (the whole `x.f` span).
+    pub hidden_exprs: std::collections::HashSet<Span>,
 }
 
 /// Check one parsed file. Run only on files without syntax errors.
-pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
+/// Check module `me` of `pkg`. Run only on modules without syntax errors.
+pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
+    let root = &pkg.mods[me].root;
     let mut c = Checker {
         diags: Vec::new(),
+        pkg,
+        me,
+        cur: None,
+        method_vis: HashMap::new(),
+        hidden_exprs: std::collections::HashSet::new(),
+        hint_elems: vec![Hint::Std, Hint::Str],
+        lambda_hints: HashMap::new(),
+        map_colls: Vec::new(),
+        call_hints: HashMap::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
         structs: Vec::new(),
@@ -645,8 +787,22 @@ pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
         bind_copy: HashMap::new(),
         expr_owner: HashMap::new(),
     };
-    c.collect(root);
+    c.collect_names(root);
+    for m in 0..pkg.mods.len() {
+        if m != me {
+            c.foreign(m, |c, r| c.collect_names(r));
+        }
+    }
+    c.prelude();
+    for m in 0..pkg.mods.len() {
+        if m != me {
+            c.foreign(m, |c, r| c.collect_types(r));
+        }
+    }
+    c.reported.clear();
+    c.collect_types(root);
     c.type_names(root);
+    c.leaks(root);
     c.inferred_sets(root);
     for item in root.children() {
         c.item(&item);
@@ -656,12 +812,287 @@ pub fn check(root: &SyntaxNode) -> (Vec<Diagnostic>, Facts) {
         bind_copy: c.bind_copy,
         expr_owner: c.expr_owner,
         union_exprs: c.union_exprs,
+        hidden_exprs: c.hidden_exprs,
     };
     (c.diags, facts)
 }
 
-impl Checker {
-    fn collect(&mut self, root: &SyntaxNode) {
+impl Checker<'_> {
+    /// Run `f` over module `m`'s tree with names resolving in its scope and
+    /// its diagnostics dropped (they are reported when `m` is checked).
+    fn foreign(&mut self, m: usize, f: impl FnOnce(&mut Self, &SyntaxNode)) {
+        let saved = self.cur.replace(m);
+        let n = self.diags.len();
+        let root = self.pkg.mods[m].root.clone();
+        f(self, &root);
+        self.diags.truncate(n);
+        self.cur = saved;
+    }
+
+    /// The table key of an item named `name` declared in the module being
+    /// read: the bare name in the checked module, `package.module.name` in
+    /// another.
+    fn key(&self, name: &str) -> String {
+        match self.cur {
+            Some(m) => format!("{}.{name}", self.pkg.mods[m].id),
+            None => name.to_string(),
+        }
+    }
+
+    /// A span in the module being read, kept only for the checked module.
+    fn here(&self, s: Span) -> Option<Span> {
+        self.cur.is_none().then_some(s)
+    }
+
+    /// The module whose scope names resolve in.
+    fn scope_mod(&self) -> usize {
+        self.cur.unwrap_or(self.me)
+    }
+
+    /// Resolve a written path (`User`, `u.User`, `u.Color.Red`) to its table
+    /// key: an import alias of the scope module becomes the target module's
+    /// prefix, and in another module's tree a bare name it declares gets
+    /// its prefix. Anything else is returned as written.
+    fn canon(&self, text: &str) -> String {
+        let m = self.scope_mod();
+        if let Some((head, rest)) = text.split_once('.') {
+            if let Some(&t) = self.pkg.mods[m].aliases.get(head) {
+                if self.cur.is_some() || self.lookup(head).is_none() {
+                    return self.qualify(t, rest);
+                }
+            }
+            return text.to_string();
+        }
+        if m != self.me && self.pkg.item(m, text).is_some() {
+            return self.qualify(m, text);
+        }
+        text.to_string()
+    }
+
+    fn qualify(&self, t: usize, rest: &str) -> String {
+        if t == self.me {
+            rest.to_string()
+        } else {
+            format!("{}.{rest}", self.pkg.mods[t].id)
+        }
+    }
+
+    /// The module an alias names in the checked module, when no local
+    /// binding shadows it.
+    fn module_alias(&self, name: &str) -> Option<usize> {
+        if self.cur.is_some() || self.lookup(name).is_some() {
+            return None;
+        }
+        self.pkg.mods[self.me].aliases.get(name).copied()
+    }
+
+    /// `alias.member` in the checked module: the member must be an item of
+    /// the module (E0308) visible here (E1505). Returns the member's key.
+    fn module_member(&mut self, t: usize, tok: &SyntaxToken) -> Option<String> {
+        let name = tok.text();
+        let Some(item) = self.pkg.item(t, name) else {
+            let candidates: Vec<String> = self.pkg.mods[t]
+                .root
+                .children()
+                .filter(|i| self.pkg.visible(self.me, t, vis_of(i)))
+                .filter_map(|i| crate::modules::item_name(&i))
+                .map(|t| t.text().to_string())
+                .collect();
+            let best = closest(name, candidates.iter().map(String::as_str));
+            let d = Diagnostic::error(
+                "E0308",
+                format!("module `{}` has no item `{name}`", self.pkg.mods[t].id),
+                tspan(tok),
+            );
+            let d = with_suggestion(d, tok, best);
+            if self.reported.insert(("E0308", tspan(tok))) {
+                self.diags.push(d);
+            }
+            return None;
+        };
+        let vis = vis_of(&item);
+        if !self.pkg.visible(self.me, t, vis) {
+            let d = Diagnostic::error("E1505", format!("`{name}` is not visible here"), tspan(tok))
+                .with_note(self.pkg.hidden_note(t, vis));
+            if self.reported.insert(("E1505", tspan(tok))) {
+                self.diags.push(d);
+            }
+        }
+        Some(self.qualify(t, name))
+    }
+
+    /// Check a written multi-segment path whose head is a module alias
+    /// (types and patterns). Returns false when the path is not resolved.
+    fn check_qualified(&mut self, path: &SyntaxNode) -> bool {
+        let toks: Vec<SyntaxToken> = path
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| t.kind() == K::IDENT)
+            .collect();
+        let [head, member, ..] = toks.as_slice() else {
+            return true;
+        };
+        let Some(t) = self.module_alias(head.text()) else {
+            return true;
+        };
+        self.module_member(t, member).is_some()
+    }
+
+    /// E1508: a type in an item's signature less visible than the item.
+    fn leaks(&mut self, root: &SyntaxNode) {
+        fn rank(v: Vis) -> u8 {
+            match v {
+                Vis::Private => 0,
+                Vis::Pkg => 1,
+                Vis::Pub => 2,
+            }
+        }
+        let min = |a: Vis, b: Vis| if rank(a) <= rank(b) { a } else { b };
+        // (item visibility, type nodes of its signature)
+        let mut sigs: Vec<(Vis, Vec<SyntaxNode>, Vec<String>)> = Vec::new();
+        // Names bound by an item's own generic parameter list.
+        let generics = |n: &SyntaxNode| -> Vec<String> {
+            child(n, K::GENERIC_PARAMS)
+                .into_iter()
+                .flat_map(|g| g.children().filter(|c| c.kind() == K::GENERIC_PARAM))
+                .filter_map(|p| first_token(&p, K::IDENT).map(|t| t.text().to_string()))
+                .collect()
+        };
+        let types_of = |n: &SyntaxNode| -> Vec<SyntaxNode> {
+            n.children().filter(|c| is_type(c.kind())).collect()
+        };
+        let fn_types = |f: &SyntaxNode| -> Vec<SyntaxNode> {
+            let mut out = Vec::new();
+            if let Some(l) = child(f, K::PARAM_LIST) {
+                for p in l.children() {
+                    out.extend(types_of(&p));
+                }
+            }
+            if let Some(r) = child(f, K::RET_TYPE) {
+                out.extend(types_of(&r));
+            }
+            out
+        };
+        for item in root.children() {
+            let vis = vis_of(&item);
+            match item.kind() {
+                K::FN_DECL => sigs.push((vis, fn_types(&item), generics(&item))),
+                K::IMPL_DECL => {
+                    for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
+                        for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
+                            let mut g = generics(&item);
+                            g.extend(generics(&f));
+                            sigs.push((vis_of(&f), fn_types(&f), g));
+                        }
+                    }
+                }
+                K::STRUCT_DECL => {
+                    for f in child(&item, K::FIELD_LIST)
+                        .into_iter()
+                        .flat_map(|l| l.children().filter(|c| c.kind() == K::FIELD))
+                    {
+                        sigs.push((min(vis, vis_of(&f)), types_of(&f), generics(&item)));
+                    }
+                }
+                K::ENUM_DECL | K::ERROR_DECL => {
+                    for f in item.descendants().filter(|c| c.kind() == K::FIELD) {
+                        sigs.push((vis, types_of(&f), generics(&item)));
+                    }
+                }
+                K::TYPE_ALIAS | K::CONST_DECL => sigs.push((vis, types_of(&item), generics(&item))),
+                _ => {}
+            }
+        }
+        for (vis, tys, bound) in sigs {
+            if vis == Vis::Private {
+                continue;
+            }
+            for t in tys {
+                for pt in t.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
+                    let Some(path) = child(&pt, K::PATH) else {
+                        continue;
+                    };
+                    let text = path.text().to_string();
+                    let text = text.split('<').next().unwrap_or("").trim().to_string();
+                    if bound.contains(&text) {
+                        continue;
+                    }
+                    let Some((m, tvis)) = self.type_vis(&text) else {
+                        continue;
+                    };
+                    if rank(tvis) >= rank(vis) {
+                        continue;
+                    }
+                    let what = match tvis {
+                        Vis::Private => "private".to_string(),
+                        _ => format!("`pub(pkg)` (package `{}`)", self.pkg.mods[m].package),
+                    };
+                    let item = if vis == Vis::Pub {
+                        "`pub`"
+                    } else {
+                        "`pub(pkg)`"
+                    };
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E1508",
+                            format!("type `{text}` is {what} but appears in a {item} signature"),
+                            span(&pt),
+                        )
+                        .with_note("a type in an item's signature must be at least as visible as the item, so its users can name it (spec §15)"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The declaring module and visibility of the item a written type
+    /// path names, when it names an item of a package module.
+    fn type_vis(&self, text: &str) -> Option<(usize, Vis)> {
+        let key = self.canon(text);
+        if !key.contains('.') {
+            return Some((self.me, vis_of(&self.pkg.item(self.me, &key)?)));
+        }
+        let (prefix, name) = key.rsplit_once('.')?;
+        let m = self.pkg.mods.iter().position(|x| x.id == prefix)?;
+        Some((m, vis_of(&self.pkg.item(m, name)?)))
+    }
+
+    /// Whether `name` is an import's name in the checked module.
+    fn is_module_name(&self, name: &str) -> bool {
+        let m = &self.pkg.mods[self.me];
+        m.aliases.contains_key(name) || m.std_aliases.iter().any(|a| a == name)
+    }
+
+    /// `alias.f` as a callee: the resolved name of the imported function.
+    fn module_callee(&self, c: &SyntaxNode) -> Option<String> {
+        if c.kind() != K::FIELD_EXPR {
+            return None;
+        }
+        let head = c.children().find(|x| is_expr(x.kind()))?;
+        let t = self.module_alias(single_ident(&head)?.text())?;
+        let name = first_token(c, K::IDENT)?;
+        let item = self.pkg.item(t, name.text())?;
+        if !self.pkg.visible(self.me, t, vis_of(&item)) {
+            return None;
+        }
+        let key = self.qualify(t, name.text());
+        self.fns.contains_key(&key).then_some(key)
+    }
+
+    fn prelude(&mut self) {
+        // The prelude, unless the file declares a name of its own.
+        let prelude = self.prelude_root.clone();
+        for item in prelude.children().filter(|c| c.kind() == K::ENUM_DECL) {
+            let Some(name) = first_token(&item, K::IDENT) else {
+                continue;
+            };
+            if !self.items.contains_key(name.text()) {
+                self.add_generic(name.text().to_string(), None, &item);
+            }
+        }
+    }
+
+    fn collect_names(&mut self, root: &SyntaxNode) {
         for item in root.children() {
             let name = match item.kind() {
                 K::FN_DECL
@@ -671,16 +1102,14 @@ impl Checker {
                 | K::TRAIT_DECL
                 | K::CONST_DECL
                 | K::TYPE_ALIAS => first_token(&item, K::IDENT),
-                K::IMPORT => child(&item, K::PATH).and_then(|p| {
-                    p.descendants_with_tokens()
-                        .filter_map(|e| e.into_token())
-                        .filter(|t| t.kind() == K::IDENT)
-                        .last()
-                }),
+                K::IMPORT => crate::modules::import_parts(&item).map(|(_, alias)| alias),
                 _ => None,
             };
             let Some(name) = name else { continue };
-            let text = name.text().to_string();
+            if item.kind() == K::IMPORT && self.cur.is_some() {
+                continue;
+            }
+            let text = self.key(name.text());
             if let Some(prev) = self.items.get(&text) {
                 self.diags.push(
                     Diagnostic::error(
@@ -700,34 +1129,29 @@ impl Checker {
                 self.structs.push(StructDef {
                     name: text.clone(),
                     fields: Vec::new(),
+                    module: self.scope_mod(),
                 });
             }
             if matches!(item.kind(), K::ENUM_DECL | K::ERROR_DECL) {
                 if item.kind() == K::ENUM_DECL && child(&item, K::GENERIC_PARAMS).is_some() {
-                    self.add_generic(text, Some(tspan(&name)), &item);
+                    self.add_generic(text, self.here(tspan(&name)), &item);
                 } else if child(&item, K::GENERIC_PARAMS).is_none() {
                     self.enum_ids.insert(text.clone(), self.enums.len() as u32);
                     self.enums.push(EnumDef {
                         display: text.clone(),
                         name: text,
-                        name_span: Some(tspan(&name)),
+                        name_span: self.here(tspan(&name)),
                         cases: Vec::new(),
                         generic: None,
                         error_set: item.kind() == K::ERROR_DECL,
+                        foreign: self.cur.is_some(),
                     });
                 }
             }
         }
-        // The prelude, unless the file declares a name of its own.
-        let prelude = self.prelude_root.clone();
-        for item in prelude.children().filter(|c| c.kind() == K::ENUM_DECL) {
-            let Some(name) = first_token(&item, K::IDENT) else {
-                continue;
-            };
-            if !self.items.contains_key(name.text()) {
-                self.add_generic(name.text().to_string(), None, &item);
-            }
-        }
+    }
+
+    fn collect_types(&mut self, root: &SyntaxNode) {
         // Signatures and field types may name any struct of the file. Enum
         // and error cases come first: an error union's sets need them.
         let items: Vec<SyntaxNode> = root
@@ -745,25 +1169,26 @@ impl Checker {
             let Some(name) = first_token(&item, K::IDENT) else {
                 continue;
             };
+            let key = self.key(name.text());
             match item.kind() {
-                K::FN_DECL if !self.fns.contains_key(name.text()) => {
+                K::FN_DECL if !self.fns.contains_key(&key) => {
                     let sig = self.signature(&item);
-                    self.fns.insert(name.text().to_string(), sig);
+                    self.fns.insert(key, sig);
                 }
                 K::STRUCT_DECL => {
-                    if let Some(&id) = self.struct_ids.get(name.text()) {
-                        if self.items.get(name.text()) == Some(&tspan(&name)) {
+                    if let Some(&id) = self.struct_ids.get(&key) {
+                        if self.items.get(&key) == Some(&tspan(&name)) {
                             self.struct_fields(&item, id);
                         }
                     }
                 }
                 K::ENUM_DECL | K::ERROR_DECL => {
-                    if self.items.get(name.text()) != Some(&tspan(&name)) {
+                    if self.items.get(&key) != Some(&tspan(&name)) {
                         continue;
                     }
-                    if let Some(&id) = self.enum_ids.get(name.text()) {
+                    if let Some(&id) = self.enum_ids.get(&key) {
                         self.enums[id as usize].cases = self.enum_cases(&item, true);
-                    } else if let Some(&g) = self.generic_ids.get(name.text()) {
+                    } else if let Some(&g) = self.generic_ids.get(&key) {
                         // Report repeated cases once, on the declaration.
                         let params = self.generics[g as usize].params.clone();
                         let saved = std::mem::replace(
@@ -823,11 +1248,14 @@ impl Checker {
                     );
                 }
             }
-            let ty = tnode.map_or(Ty::Unknown, |t| self.lower(&t));
+            let ty = tnode.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
+            let hint = tnode.as_ref().map_or(Hint::None, |t| self.type_hints(t));
             fields.push(Field {
+                hint,
                 name: text,
                 ty,
                 has_default: first_token(&f, K::EQ).is_some(),
+                vis: vis_of(&f),
             });
         }
         self.structs[id as usize].fields = fields;
@@ -871,6 +1299,7 @@ impl Checker {
             params,
             decl: decl.clone(),
             cases,
+            module: self.cur,
         });
     }
 
@@ -887,6 +1316,7 @@ impl Checker {
         let id = self.enums.len() as u32;
         let def = &self.generics[g as usize];
         let (name, name_span, decl) = (def.name.clone(), def.name_span.clone(), def.decl.clone());
+        let module = def.module;
         let env: Vec<(String, Ty)> = def
             .params
             .iter()
@@ -905,11 +1335,22 @@ impl Checker {
             cases: Vec::new(),
             generic: Some((g, args.clone())),
             error_set: false,
+            foreign: module.is_some(),
         });
         self.instances.insert((g, args), id);
         let saved = std::mem::replace(&mut self.env, env);
         self.depth += 1;
-        let cases = self.enum_cases(&decl, false);
+        let cases = match module {
+            Some(m) => {
+                let saved_cur = self.cur.replace(m);
+                let n = self.diags.len();
+                let cases = self.enum_cases(&decl, false);
+                self.diags.truncate(n);
+                self.cur = saved_cur;
+                cases
+            }
+            None => self.enum_cases(&decl, false),
+        };
         self.depth -= 1;
         self.env = saved;
         self.enums[id as usize].cases = cases;
@@ -927,6 +1368,14 @@ impl Checker {
                 if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
                     return t;
                 }
+                if self.cur.is_none() {
+                    if let Some(p) = child(n, K::PATH) {
+                        if !self.check_qualified(&p) {
+                            return Ty::Unknown;
+                        }
+                    }
+                }
+                let text = &*self.canon(text);
                 if let Some(ga) = child(n, K::GENERIC_ARGS) {
                     let Some(&g) = self.generic_ids.get(text) else {
                         return Ty::Unknown;
@@ -1313,6 +1762,7 @@ impl Checker {
             cases,
             generic: None,
             error_set: false,
+            foreign: false,
         });
         self.union_enums.insert(u, id);
         id
@@ -1389,7 +1839,8 @@ impl Checker {
             return cases;
         };
         // The prelude is not part of the file: its spans mean nothing there.
-        let has_spans = decl.ancestors().last() != Some(self.prelude_root.clone());
+        let has_spans =
+            self.cur.is_none() && decl.ancestors().last() != Some(self.prelude_root.clone());
         for case_node in list.children().filter(|c| c.kind() == K::CASE) {
             let Some(name_tok) = first_token(&case_node, K::IDENT) else {
                 continue;
@@ -1557,7 +2008,12 @@ impl Checker {
                 .iter()
                 .copied()
                 .chain(STD_TYPES.iter().copied())
-                .chain(self.items.keys().map(String::as_str))
+                .chain(
+                    self.items
+                        .keys()
+                        .filter(|k| !k.contains('.'))
+                        .map(String::as_str),
+                )
                 .map(|c| (edit_distance(name, c), c))
                 .filter(|&(d, _)| d <= limit)
                 .min()
@@ -1702,10 +2158,20 @@ impl Checker {
         let Some(sname) = child(&target, K::PATH).and_then(|p| first_token(&p, K::IDENT)) else {
             return;
         };
-        let sname = sname.text().to_string();
+        let bare = sname.text().to_string();
+        let sname = self.key(&bare);
+        for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
+            for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
+                if let Some(name) = first_token(&f, K::IDENT) {
+                    self.method_vis.insert(
+                        (sname.clone(), name.text().to_string()),
+                        (self.scope_mod(), vis_of(&f)),
+                    );
+                }
+            }
+        }
         let Some(decl) = root.children().find(|d| {
-            d.kind() == K::STRUCT_DECL
-                && first_token(d, K::IDENT).is_some_and(|t| t.text() == sname)
+            d.kind() == K::STRUCT_DECL && first_token(d, K::IDENT).is_some_and(|t| t.text() == bare)
         }) else {
             return;
         };
@@ -1818,6 +2284,11 @@ impl Checker {
         if let Some(list) = child(f, K::PARAM_LIST) {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
+                let written = p.children().find(|c| is_type(c.kind()));
+                let hint = match &written {
+                    Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
+                    _ => Hint::None,
+                };
                 for t in idents_of_pat(&p) {
                     scope.insert(
                         t.text().to_string(),
@@ -1826,6 +2297,7 @@ impl Checker {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
+                            hint,
                         },
                     );
                 }
@@ -2001,6 +2473,7 @@ impl Checker {
                         ty,
                         let_kw: None,
                         untyped_err,
+                        hint: Hint::None,
                     },
                 );
             }
@@ -2130,6 +2603,14 @@ impl Checker {
                 let single = pat.kind() == K::IDENT_PAT;
                 let mutable = first_token(&pat, K::VAR_KW).is_some();
                 for t in idents_of_pat(&pat) {
+                    let hint = if single {
+                        self.lambda_hints
+                            .get(&tspan(&t))
+                            .copied()
+                            .unwrap_or_else(|| self.hint_of_ty(ty))
+                    } else {
+                        Hint::None
+                    };
                     self.declare(
                         t.text(),
                         Local {
@@ -2137,6 +2618,7 @@ impl Checker {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
+                            hint,
                         },
                     );
                 }
@@ -2354,6 +2836,21 @@ impl Checker {
             }
             self.scopes.pop();
         }
+        let mut hint = Hint::None;
+        if single {
+            let written = s.children().find(|c| is_type(c.kind()));
+            if let Some(w) = &written {
+                hint = self.type_hints(w);
+            }
+            if let Some(e) = &init {
+                if hint == Hint::None {
+                    hint = self.expr_hint(e);
+                }
+                if hint == Hint::None {
+                    hint = self.hint_of_ty(ty);
+                }
+            }
+        }
         for p in &pats {
             for t in idents_of_pat(p) {
                 self.declare(
@@ -2363,6 +2860,7 @@ impl Checker {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
+                        hint,
                     },
                 );
             }
@@ -2616,7 +3114,11 @@ impl Checker {
 
     fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
         let copy = self.copy_of(t);
-        self.expr_copy.insert(span(e), copy);
+        // A copy fact already found for an expression of unknown type (a
+        // field through a borrow) is kept.
+        if copy.is_some() || !self.expr_copy.contains_key(&span(e)) {
+            self.expr_copy.insert(span(e), copy);
+        }
         let owner = match t {
             Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
             Ty::Enum(id) => Some(Owner::Named(match &self.enums[id as usize].generic {
@@ -2825,6 +3327,7 @@ impl Checker {
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
+                            hint: Hint::None,
                         },
                     );
                 }
@@ -2839,6 +3342,7 @@ impl Checker {
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
+                                hint: Hint::None,
                             },
                         );
                     }
@@ -2858,6 +3362,11 @@ impl Checker {
                     .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
                 {
                     self.declare_pattern(&p, ty);
+                    let scrut = c
+                        .children()
+                        .find(|x| is_expr(x.kind()))
+                        .map_or(Hint::None, |x| self.expr_hint(&x));
+                    self.hint_pattern(&p, scrut);
                 }
             } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
                 // A range yields integers (copy); other iterables are not
@@ -2873,6 +3382,18 @@ impl Checker {
                 }
             } else if is_expr(c.kind()) {
                 self.expr(&c);
+                // `for p in xs`: `p` holds an element of `xs`.
+                let iterable = e.kind() == K::FOR_EXPR
+                    && e.children().find(|x| is_expr(x.kind())).as_ref() == Some(&c);
+                if iterable {
+                    let h = self.expr_elem(&c);
+                    let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
+                    if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
+                        if let Some(l) = scope.get_mut(n.text()) {
+                            l.hint = h;
+                        }
+                    }
+                }
             } else {
                 self.walk(&c);
             }
@@ -3217,6 +3738,23 @@ impl Checker {
         }
         let name = first.text();
         let simple = single_ident(e).is_some();
+        if self.lookup(name).is_none() && self.is_module_name(name) {
+            let receiver = e.parent().is_some_and(|p| {
+                p.kind() == K::FIELD_EXPR
+                    && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
+            });
+            if !receiver {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0308",
+                        format!("`{name}` is a module, not a value"),
+                        tspan(&first),
+                    )
+                    .with_note("use one of its items: `module.item` (spec §15)"),
+                );
+            }
+            return Ty::Unknown;
+        }
         if let Some(l) = self.lookup(name) {
             if l.untyped_err {
                 self.diags.push(
@@ -3294,7 +3832,39 @@ impl Checker {
             .as_ref()
             .and_then(single_ident)
             .filter(|t| self.lookup(t.text()).is_none())
-            .and_then(|t| self.struct_ids.get(t.text()).copied());
+            .and_then(|t| self.struct_ids.get(t.text()).copied())
+            .or_else(|| {
+                // `alias.S { ... }`: a struct of an imported module.
+                let p = path.as_ref().filter(|p| p.kind() == K::FIELD_EXPR)?;
+                let head = p.children().find(|c| is_expr(c.kind()))?;
+                let t = self.module_alias(single_ident(&head)?.text())?;
+                let name = first_token(p, K::IDENT)?;
+                self.struct_ids.get(&self.qualify(t, name.text())).copied()
+            });
+        if let (Some(id), Some(p)) = (id, &path) {
+            let def = &self.structs[id as usize];
+            if let Some(f) = def
+                .fields
+                .iter()
+                .find(|f| !self.pkg.visible(self.me, def.module, f.vis))
+            {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!(
+                        "cannot build `{}` here: field `{}` is not visible",
+                        def.name, f.name
+                    ),
+                    span(p),
+                )
+                .with_note(self.pkg.hidden_note(def.module, f.vis))
+                .with_note("a struct literal needs every field visible; call a constructor function of its module instead (spec §15)");
+                self.diags.push(d);
+                for c in e.children().filter(|c| c.kind() != K::FIELD_EXPR) {
+                    self.walk(&c);
+                }
+                return Ty::Struct(id);
+            }
+        }
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut spread = false;
         for c in e.children() {
@@ -3393,6 +3963,22 @@ impl Checker {
     /// method resolution, a later slice.
     fn field(&mut self, e: &SyntaxNode) -> Ty {
         let recv = e.children().find(|c| is_expr(c.kind()));
+        if let Some(t) = recv
+            .as_ref()
+            .and_then(single_ident)
+            .and_then(|h| self.module_alias(h.text()))
+        {
+            let Some(tok) = first_token(e, K::IDENT) else {
+                return Ty::Unknown;
+            };
+            let Some(key) = self.module_member(t, &tok) else {
+                return Ty::Unknown;
+            };
+            if self.fns.contains_key(&key) {
+                return self.fn_value(&key);
+            }
+            return Ty::Unknown;
+        }
         let rt = recv.as_ref().map_or(Ty::Unknown, |r| self.expr(r));
         let callee = e.parent().is_some_and(|p| {
             p.kind() == K::CALL_EXPR && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
@@ -3400,12 +3986,68 @@ impl Checker {
         if let Some(t) = recv.as_ref().and_then(|r| self.error_case_value(r, e)) {
             return t;
         }
-        let Ty::Struct(id) = rt else {
-            return Ty::Unknown;
-        };
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        let Ty::Struct(id) = rt else {
+            // The type is not known (a borrow, a loop element): check
+            // visibility through the written type, else by name.
+            let hint = recv.as_ref().map_or(Hint::None, |r| self.expr_hint(r));
+            let known = match hint {
+                Hint::Struct(id) => Some(id),
+                _ => recv.as_ref().and_then(|r| self.written_struct(r)),
+            };
+            if hint.is_std() {
+                // A std or primitive receiver: no struct's members apply.
+                return Ty::Unknown;
+            }
+            let tys: Vec<Ty> = match known {
+                Some(id) => {
+                    if !self.member_visible(id, &tok, callee) {
+                        self.hidden_exprs.insert(span(e));
+                    }
+                    self.structs[id as usize]
+                        .fields
+                        .iter()
+                        .filter(|f| f.name == tok.text())
+                        .map(|f| f.ty)
+                        .collect()
+                }
+                None => {
+                    if !self.member_visible_by_name(&tok) {
+                        self.hidden_exprs.insert(span(e));
+                    }
+                    self.structs
+                        .iter()
+                        .flat_map(|d| {
+                            d.fields
+                                .iter()
+                                .filter(|f| f.name == tok.text())
+                                .map(|f| f.ty)
+                                .collect::<Vec<_>>()
+                        })
+                        .collect()
+                }
+            };
+            // Whether the field copies, when every candidate agrees: the
+            // move checker needs it to read a field through a borrow. The
+            // candidates are the package's structs only (std types are not
+            // in the table), so a std receiver with a field of the same
+            // name could disagree; that is accepted until borrows are typed.
+            let copies: Vec<Option<bool>> = tys.iter().map(|&t| self.copy_of(t)).collect();
+            if !callee {
+                if let Some(&Some(c)) = copies.first() {
+                    if copies.iter().all(|&x| x == Some(c)) {
+                        self.expr_copy.insert(span(e), Some(c));
+                    }
+                }
+            }
+            return Ty::Unknown;
+        };
+        if !self.member_visible(id, &tok, callee) {
+            self.hidden_exprs.insert(span(e));
+            return Ty::Unknown;
+        }
         let def = &self.structs[id as usize];
         // `s.f(x)` calls a fn-typed field (§3); any other call through a
         // field is a method call, which is not typed yet.
@@ -3450,6 +4092,498 @@ impl Checker {
         Ty::Unknown
     }
 
+    /// E1505 for a field or method of struct `id` hidden from here.
+    fn member_visible(&mut self, id: u32, tok: &SyntaxToken, callee: bool) -> bool {
+        let def = &self.structs[id as usize];
+        if let Some(&(m, vis)) = self
+            .method_vis
+            .get(&(def.name.clone(), tok.text().to_string()))
+        {
+            if callee && !self.pkg.visible(self.me, m, vis) {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!(
+                        "method `{}` of `{}` is not visible here",
+                        tok.text(),
+                        def.name
+                    ),
+                    tspan(tok),
+                )
+                .with_note(self.pkg.hidden_note(m, vis));
+                self.diags.push(d);
+                return false;
+            }
+        }
+        if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
+            if !self.pkg.visible(self.me, def.module, f.vis) {
+                let d = Diagnostic::error(
+                    "E1505",
+                    format!("field `{}` of `{}` is not visible here", f.name, def.name),
+                    tspan(tok),
+                )
+                .with_note(self.pkg.hidden_note(def.module, f.vis));
+                self.diags.push(d);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// With the receiver's type unknown: E1505 when `tok` names a field or
+    /// method hidden from here on a struct of another module and visible on
+    /// no struct this module can see.
+    fn member_visible_by_name(&mut self, tok: &SyntaxToken) -> bool {
+        let n = tok.text();
+        let mut hidden: Option<(String, usize, Vis)> = None;
+        let mut names: Vec<String> = Vec::new();
+        for def in &self.structs {
+            let mut found = def
+                .fields
+                .iter()
+                .filter(|f| f.name == n)
+                .map(|f| (def.module, f.vis))
+                .collect::<Vec<_>>();
+            if let Some(&mv) = self.method_vis.get(&(def.name.clone(), n.to_string())) {
+                found.push(mv);
+            }
+            for (m, vis) in found {
+                if !self.pkg.visible(self.me, m, vis) {
+                    if hidden.is_none() {
+                        hidden = Some((def.name.clone(), m, vis));
+                    }
+                    if !names.contains(&def.name) {
+                        names.push(def.name.clone());
+                    }
+                }
+            }
+        }
+        // Strict: one candidate that hides the member is enough. Another
+        // struct with a visible member of the same name must not unlock it
+        // (declaring `struct Dummy { secret: i64 }` would).
+        if let Some((_, m, vis)) = hidden {
+            let d = Diagnostic::error(
+                "E1505",
+                format!(
+                    "`{n}` is not visible here: it is hidden on {}",
+                    names
+                        .iter()
+                        .map(|x| format!("`{x}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                tspan(tok),
+            )
+            .with_note(self.pkg.hidden_note(m, vis))
+            .with_note("the receiver's type is not known here, and a struct of another module hides this member; annotate the binding with its type (`let p: m.P = ...`) so the member is checked on that type");
+            self.diags.push(d);
+            return false;
+        }
+        true
+    }
+
+    /// The struct a receiver names through its written type: a parameter
+    /// declared `p: &m.P`, `p: &mut m.P` or `p: m.P`.
+    fn written_struct(&mut self, recv: &SyntaxNode) -> Option<u32> {
+        let name = single_ident(recv)?;
+        self.lookup(name.text())?;
+        let f = recv
+            .ancestors()
+            .find(|a| matches!(a.kind(), K::FN_DECL | K::LAMBDA))?;
+        if f.kind() != K::FN_DECL {
+            return None;
+        }
+        // Rebound in the body: the parameter's type may not apply.
+        let binds = f
+            .descendants()
+            .filter(|d| d.kind() == K::IDENT_PAT)
+            .filter(|d| first_token(d, K::IDENT).is_some_and(|t| t.text() == name.text()))
+            .count();
+        if binds != 1 {
+            return None;
+        }
+        let list = child(&f, K::PARAM_LIST)?;
+        let p = list.children().filter(|p| p.kind() == K::PARAM).find(|p| {
+            child(p, K::IDENT_PAT)
+                .and_then(|i| first_token(&i, K::IDENT))
+                .is_some_and(|t| t.text() == name.text())
+        })?;
+        let mut t = p.children().find(|c| is_type(c.kind()))?;
+        while t.kind() == K::REF_TYPE {
+            t = t.children().find(|c| is_type(c.kind()))?;
+        }
+        match self.lower(&t) {
+            Ty::Struct(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn hint_of_ty(&self, t: Ty) -> Hint {
+        match t {
+            Ty::Struct(id) => Hint::Struct(id),
+            // A package enum may have methods of any name: not std.
+            Ty::Unknown | Ty::Never | Ty::Enum(_) => Hint::None,
+            // `String` is std only while no package item takes the name.
+            Ty::String | Ty::Str if self.items.contains_key("String") => Hint::None,
+            Ty::String | Ty::Str => Hint::Str,
+            _ => Hint::Std,
+        }
+    }
+
+    fn coll(&mut self, elem: Hint) -> Hint {
+        let i = match self.hint_elems.iter().position(|&h| h == elem) {
+            Some(i) => i,
+            None => {
+                self.hint_elems.push(elem);
+                self.hint_elems.len() - 1
+            }
+        };
+        Hint::Coll(i as u32)
+    }
+
+    /// The hint of a written type, through `&`/`&mut`.
+    fn type_hints(&mut self, t: &SyntaxNode) -> Hint {
+        let mut t = t.clone();
+        while t.kind() == K::REF_TYPE {
+            match t.children().find(|c| is_type(c.kind())) {
+                Some(i) => t = i,
+                None => return Hint::None,
+            }
+        }
+        // A std hint only for the real std types: a name that resolves to
+        // a package item (a struct `Map`, an alias), an import or a generic
+        // parameter never gets one.
+        if t.kind() == K::PATH_TYPE {
+            let base = child(&t, K::PATH).map_or_else(String::new, |p| p.text().to_string());
+            let base = base.split('<').next().unwrap_or("").trim().to_string();
+            let key = self.canon(&base);
+            if key.contains('.') || self.items.contains_key(&key) || generic_in_scope(&t, &key) {
+                return match self.lower(&t) {
+                    Ty::Struct(id) => Hint::Struct(id),
+                    _ => Hint::None,
+                };
+            }
+        }
+        let elem = match t.kind() {
+            K::SLICE_TYPE | K::ARRAY_TYPE => t
+                .children()
+                .find(|c| is_type(c.kind()))
+                .map(|i| self.type_hints(&i)),
+            K::PATH_TYPE => {
+                let base = child(&t, K::PATH).map(|p| p.text().to_string());
+                let args = t
+                    .descendants()
+                    .find(|d| d.kind() == K::GENERIC_ARGS)
+                    .map(|g| {
+                        g.children()
+                            .filter(|c| is_type(c.kind()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                match base
+                    .as_deref()
+                    .map(|b| b.split('<').next().unwrap_or("").trim())
+                {
+                    Some("List" | "Set" | "Iter") if args.len() == 1 => {
+                        Some(self.type_hints(&args[0]))
+                    }
+                    Some("Map") if args.len() == 2 => {
+                        let k = self.type_hints(&args[0]);
+                        let v = self.type_hints(&args[1]);
+                        let (k, v) = (self.coll(k), self.coll(v));
+                        self.map_colls.push((k, v));
+                        return Hint::Map(self.map_colls.len() as u32 - 1);
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(e) = elem {
+            return self.coll(e);
+        }
+        let ty = self.lower(&t);
+        self.hint_of_ty(ty)
+    }
+
+    /// What an expression holds or borrows, for receivers of unknown type.
+    fn expr_hint(&self, e: &SyntaxNode) -> Hint {
+        let e = match e.kind() {
+            K::PAREN_EXPR => match e.children().find(|c| is_expr(c.kind())) {
+                Some(i) => i,
+                None => return Hint::None,
+            },
+            _ => e.clone(),
+        };
+        if let Some(t) = single_ident(&e) {
+            if let Some(l) = self.lookup(t.text()) {
+                return match l.hint {
+                    Hint::None => self.hint_of_ty(l.ty),
+                    h => h,
+                };
+            }
+        }
+        if e.kind() == K::PREFIX_EXPR
+            && (first_token(&e, K::AMP).is_some() || first_token(&e, K::AMP_MUT).is_some())
+        {
+            if let Some(i) = e.children().find(|c| is_expr(c.kind())) {
+                return self.expr_hint(&i);
+            }
+        }
+        if e.kind() == K::LITERAL && first_token(&e, K::STRING).is_some() {
+            return Hint::Str;
+        }
+        // `x!` on an `Option` of known payload.
+        if e.kind() == K::UNWRAP_EXPR {
+            if let Some(Hint::Opt(i)) = e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map(|i| self.expr_hint(&i))
+            {
+                return self.hint_elems[i as usize];
+            }
+            return Hint::None;
+        }
+        // `w.names`: the field's written type on a known struct.
+        if e.kind() == K::FIELD_EXPR {
+            if let (Some(r), Some(tok)) = (
+                e.children().find(|c| is_expr(c.kind())),
+                first_token(&e, K::IDENT),
+            ) {
+                if let Hint::Struct(id) = self.expr_hint(&r) {
+                    if let Some(f) = self.structs[id as usize]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == tok.text())
+                    {
+                        if f.hint != Hint::None {
+                            return f.hint;
+                        }
+                    }
+                }
+            }
+        }
+        // `xs.iter()`, `text.lines()`, `s.toString()`: std method results.
+        if e.kind() == K::CALL_EXPR {
+            if let Some(h) = self.method_result_hint(&e) {
+                return h;
+            }
+        }
+        match self.expr_owner.get(&span(&e)) {
+            Some(Owner::Named(n)) => self
+                .struct_ids
+                .get(n)
+                .map_or(Hint::None, |&id| Hint::Struct(id)),
+            Some(Owner::Std) if !self.items.contains_key("String") => Hint::Std,
+            _ => Hint::None,
+        }
+    }
+
+    /// `xs.map(x => ...)` on a collection of known elements: the lambda's
+    /// parameter takes the element hint.
+    fn elem_lambdas(&mut self, e: &SyntaxNode, callee: Option<&SyntaxNode>) {
+        let Some(c) = callee.filter(|c| c.kind() == K::FIELD_EXPR) else {
+            return;
+        };
+        let Some(m) = first_token(c, K::IDENT) else {
+            return;
+        };
+        if !ELEM_LAMBDA.contains(&m.text()) {
+            return;
+        }
+        let Some(recv) = c.children().find(|x| is_expr(x.kind())) else {
+            return;
+        };
+        let Hint::Coll(i) = self.expr_hint(&recv) else {
+            return;
+        };
+        let elem = self.hint_elems[i as usize];
+        let list = child(e, K::ARG_LIST);
+        for l in e.descendants().filter(|d| d.kind() == K::LAMBDA) {
+            if l.parent().and_then(|a| a.parent()) != list {
+                continue;
+            }
+            let params: Vec<Option<SyntaxToken>> = l
+                .descendants()
+                .filter(|d| d.kind() == K::LAMBDA_PARAM)
+                .map(|p| child(&p, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT)))
+                .collect();
+            // `fold(init, (acc, x) => ...)`: the accumulator has the type of
+            // `init`; `reduce((a, b) => ...)`: both are elements.
+            let hints: Vec<Hint> = match m.text() {
+                "fold" => {
+                    let init = list
+                        .iter()
+                        .flat_map(|a| a.children().filter(|c| c.kind() == K::ARG))
+                        .next()
+                        .and_then(|a| a.children().find(|c| is_expr(c.kind())))
+                        .map_or(Hint::None, |x| self.expr_hint(&x));
+                    vec![init, elem]
+                }
+                "reduce" => vec![elem, elem],
+                _ => vec![elem],
+            };
+            for (p, h) in params.iter().zip(hints) {
+                if let Some(t) = p {
+                    self.lambda_hints.insert(tspan(t), h);
+                }
+            }
+        }
+    }
+
+    /// After `xs.map(x => body)` is typed: the result's elements have the
+    /// body's hint, with `x` taking the element hint.
+    fn map_result(&mut self, e: &SyntaxNode, callee: Option<&SyntaxNode>) {
+        let Some(c) = callee.filter(|c| c.kind() == K::FIELD_EXPR) else {
+            return;
+        };
+        if first_token(c, K::IDENT).is_none_or(|m| m.text() != "map") {
+            return;
+        }
+        let Some(Hint::Coll(i)) = c
+            .children()
+            .find(|x| is_expr(x.kind()))
+            .map(|r| self.expr_hint(&r))
+        else {
+            return;
+        };
+        let Some(l) = child(e, K::ARG_LIST)
+            .and_then(|a| a.children().find(|c| c.kind() == K::ARG))
+            .and_then(|a| a.children().find(|c| c.kind() == K::LAMBDA))
+        else {
+            return;
+        };
+        let Some(body) = l.children().filter(|c| is_expr(c.kind())).last() else {
+            return;
+        };
+        let param = l
+            .descendants()
+            .find(|d| d.kind() == K::LAMBDA_PARAM)
+            .and_then(|p| child(&p, K::IDENT_PAT))
+            .and_then(|p| first_token(&p, K::IDENT));
+        let mut scope = HashMap::new();
+        if let Some(t) = param {
+            scope.insert(
+                t.text().to_string(),
+                Local {
+                    mutable: false,
+                    ty: Ty::Unknown,
+                    let_kw: None,
+                    untyped_err: false,
+                    hint: self.hint_elems[i as usize],
+                },
+            );
+        }
+        self.scopes.push(scope);
+        let h = self.expr_hint(&body);
+        self.scopes.pop();
+        if h != Hint::None {
+            let h = self.coll(h);
+            self.call_hints.insert(span(e), h);
+        }
+    }
+
+    /// `Some(p)` matched against an `Option` of known payload: `p` takes it.
+    fn hint_pattern(&mut self, pat: &SyntaxNode, scrut: Hint) {
+        let Hint::Opt(i) = scrut else { return };
+        if pat.kind() != K::CASE_PAT || case_name(pat).is_none_or(|t| t.text() != "Some") {
+            return;
+        }
+        let fields = case_fields(pat);
+        let [f] = fields.as_slice() else { return };
+        let Some(t) = (f.kind() == K::IDENT_PAT)
+            .then(|| first_token(f, K::IDENT))
+            .flatten()
+        else {
+            return;
+        };
+        let h = self.hint_elems[i as usize];
+        if let Some(l) = self.scopes.last_mut().and_then(|s| s.get_mut(t.text())) {
+            l.hint = h;
+        }
+    }
+
+    /// The hint of a std method call's result, from its receiver.
+    fn method_result_hint(&self, e: &SyntaxNode) -> Option<Hint> {
+        let callee = e.children().find(|c| is_expr(c.kind()))?;
+        if callee.kind() != K::FIELD_EXPR {
+            return None;
+        }
+        let recv = callee.children().find(|c| is_expr(c.kind()))?;
+        if single_ident(&recv).is_some_and(|h| self.module_alias(h.text()).is_some()) {
+            return None;
+        }
+        let m = first_token(&callee, K::IDENT)?;
+        let m = m.text();
+        let rh = self.expr_hint(&recv);
+        if m == "clone" {
+            return Some(rh);
+        }
+        // A package type may declare a method of any name: a std result
+        // applies to a known std receiver, or to an unknown one only when
+        // no package type declares a method of that name.
+        let declared = self.method_vis.keys().any(|(_, x)| x == m);
+        match rh {
+            Hint::Struct(_) => None,
+            Hint::None => (!declared && matches!(m, "toString" | "len" | "count" | "isEmpty"))
+                .then_some(Hint::Std),
+            Hint::Map(i) => {
+                let (k, v) = self.map_colls[i as usize];
+                match m {
+                    "keys" => Some(k),
+                    "values" => Some(v),
+                    "get" | "getMut" => match v {
+                        Hint::Coll(j) => Some(Hint::Opt(j)),
+                        _ => None,
+                    },
+                    _ if STD_RESULT.contains(&m) => Some(Hint::Std),
+                    _ => None,
+                }
+            }
+            Hint::Coll(i) => {
+                if SAME_ELEMS.contains(&m) {
+                    Some(rh)
+                } else if ELEM_RESULT.contains(&m) {
+                    Some(Hint::Opt(i))
+                } else if m == "map" {
+                    self.call_hints.get(&span(e)).copied()
+                } else {
+                    STD_RESULT.contains(&m).then_some(Hint::Std)
+                }
+            }
+            Hint::Str => match m {
+                "lines" | "split" | "splitWhitespace" => Some(Hint::Coll(1)),
+                "chars" | "bytes" => Some(Hint::Coll(0)),
+                _ if STR_RESULT.contains(&m) => Some(Hint::Str),
+                _ => STD_RESULT.contains(&m).then_some(Hint::Std),
+            },
+            Hint::Std | Hint::Opt(_) => STD_RESULT.contains(&m).then_some(Hint::Std),
+        }
+    }
+
+    /// The hint of the elements an expression iterates over.
+    fn expr_elem(&self, e: &SyntaxNode) -> Hint {
+        match e.kind() {
+            K::RANGE_EXPR => Hint::Std,
+            K::PAREN_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Hint::None, |i| self.expr_elem(&i)),
+            K::PREFIX_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Hint::None, |i| self.expr_elem(&i)),
+            K::LIST_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Hint::None, |i| self.expr_hint(&i)),
+            // A map iterates over pairs, which are not hinted.
+            _ => match self.expr_hint(e) {
+                Hint::Coll(i) => self.hint_elems[i as usize],
+                _ => Hint::None,
+            },
+        }
+    }
+
     /// `Set.Case` naming a unit case of error set `Set`: a value of the set.
     fn error_case_value(&mut self, recv: &SyntaxNode, e: &SyntaxNode) -> Option<Ty> {
         let set = single_ident(recv)?;
@@ -3473,7 +4607,7 @@ impl Checker {
             .scopes
             .iter()
             .flat_map(|s| s.keys())
-            .chain(self.items.keys())
+            .chain(self.items.keys().filter(|k| !k.contains('.')))
             .map(String::as_str)
             .chain(BUILTIN_FNS.iter().copied())
             .chain(AMBIENT_FNS.iter().copied());
@@ -3677,6 +4811,11 @@ impl Checker {
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
                     self.declare_pattern(&pat, scrut_ty);
+                    let scrut = e
+                        .children()
+                        .find(|c| is_expr(c.kind()))
+                        .map_or(Hint::None, |x| self.expr_hint(&x));
+                    self.hint_pattern(&pat, scrut);
                 }
                 for c in arm.children() {
                     if c.kind() == K::MATCH_GUARD {
@@ -3885,6 +5024,7 @@ impl Checker {
                 ty,
                 let_kw: None,
                 untyped_err: false,
+                hint: Hint::None,
             },
         );
     }
@@ -3896,7 +5036,7 @@ impl Checker {
             .enums
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.generic.is_none())
+            .filter(|(_, d)| d.generic.is_none() && !d.foreign)
             .filter_map(|(i, d)| Some((i, d.cases.iter().find(|c| c.name == name)?)));
         let (i, case) = owners.next()?;
         if owners.next().is_some() || !case.payload.is_empty() {
@@ -3910,14 +5050,16 @@ impl Checker {
     fn generic_case(&self, name: &str) -> Option<(u32, usize)> {
         if self.lookup(name).is_some()
             || self.fns.contains_key(name)
-            || self
-                .enums
-                .iter()
-                .any(|d| d.generic.is_none() && d.cases.iter().any(|c| c.name == name))
+            || self.enums.iter().any(|d| {
+                d.generic.is_none() && !d.foreign && d.cases.iter().any(|c| c.name == name)
+            })
         {
             return None;
         }
         self.generics.iter().enumerate().find_map(|(g, d)| {
+            if d.module.is_some() {
+                return None;
+            }
             let c = d.cases.iter().position(|(n, _)| n == name)?;
             Some((g as u32, c))
         })
@@ -4256,6 +5398,11 @@ impl Checker {
                 }
             }
             K::CASE_PAT => {
+                if let Some(p) = child(pat, K::PATH) {
+                    if !self.check_qualified(&p) {
+                        return None;
+                    }
+                }
                 let fields = case_fields(pat);
                 let Some(id) = on_enum else {
                     if ty != Ty::Unknown {
@@ -4273,7 +5420,18 @@ impl Checker {
                 let tok = case_name(pat)?;
                 if let Some(q) = case_qualifier(pat) {
                     let name = self.enums[id as usize].name.clone();
-                    if q.text() != name {
+                    let ids = path_idents(pat);
+                    let written = ids[..ids.len() - 1]
+                        .iter()
+                        .map(|t| t.text())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let generic_name = self.enums[id as usize]
+                        .generic
+                        .as_ref()
+                        .map(|(g, _)| self.generics[*g as usize].name.clone());
+                    let resolved = self.canon(&written);
+                    if resolved != name && Some(&resolved) != generic_name.as_ref() {
                         self.diags.push(Diagnostic::error(
                             "E0501",
                             format!(
@@ -4777,10 +5935,12 @@ impl Checker {
         let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
             .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
             .unwrap_or_default();
+        let module_fn = callee.as_ref().and_then(|c| self.module_callee(c));
         let name = callee
             .as_ref()
             .and_then(single_ident)
-            .map(|t| t.text().to_string());
+            .map(|t| t.text().to_string())
+            .or(module_fn);
         let callee_ty = callee.as_ref().map_or(Ty::Unknown, |c| self.expr(c));
         let local_shadows = name.as_deref().is_some_and(|n| self.lookup(n).is_some());
         let mut sig = name
@@ -4827,6 +5987,7 @@ impl Checker {
                 }
             }
         }
+        self.elem_lambdas(e, callee.as_ref());
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
         let mut arg_tys = Vec::new();
@@ -4855,6 +6016,7 @@ impl Checker {
                 }
             }
         }
+        self.map_result(e, callee.as_ref());
         if let Some(n) = name.as_deref() {
             if BUILTIN_FNS.contains(&n)
                 && n != "assert"

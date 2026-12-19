@@ -381,6 +381,59 @@ the body runs while its block exits, so the inner defer has nothing left to guar
 cleanup directly (spec §8.5).",
     },
     CodeInfo {
+        code: "E1501",
+        title: "import cycle between packages",
+        explain: "Modules of one package (one directory) may import each other in a cycle, but \
+packages may not: if package `app` imports a module of `app.net`, no module of `app.net` (or of a \
+package it imports) may import a module of `app`. Move the items both sides need into one package \
+(spec §15).",
+    },
+    CodeInfo {
+        code: "E1504",
+        title: "unknown module in import",
+        explain: "An import names `std.module` (a std module of spec §18) or `package.module`, where \
+the package is the manifest name for `src/` plus one segment per subdirectory and the module is a \
+`.mob` file in that directory: `import app.users` reads `src/users.mob` of package `app`. A package \
+itself cannot be imported, only its modules. Dependencies listed in `mobius.toml` are not fetched \
+yet, so their modules do not resolve. A single file checked on its own resolves only std imports; \
+check the package directory instead. The import path of a module in a subdirectory \
+(`app.net.http` for `src/net/http.mob`) is the current rule of spec §15.",
+    },
+    CodeInfo {
+        code: "E1505",
+        title: "item, field or method not visible here",
+        explain: "Items, struct fields and methods are private to their module unless marked. \
+`pub(pkg)` makes one visible to the other modules of its package (directory); `pub` makes it \
+visible everywhere. A struct from another module can be built with a literal only when every one of \
+its fields is visible, so a module with private fields controls how its values are made; call a \
+constructor function the module exports instead (spec §4.5, §15).",
+    },
+    CodeInfo {
+        code: "E1506",
+        title: "invalid module file or directory name",
+        explain: "A module's name is its file name without `.mob`, so the file name must be an \
+identifier that is not a keyword (`user_store.mob`, not `user-store.mob`), and two modules of one \
+package may not differ only in case (`Users.mob` and `users.mob` collide on case-insensitive file \
+systems). A directory under `src/` is a package named by its path, so its name follows the same \
+rule. Rename the file or directory (spec §15).",
+    },
+    CodeInfo {
+        code: "E1507",
+        title: "module imported twice or importing itself",
+        explain: "Each module is imported once, under one name: a second import of the same module \
+is rejected, even under another `as` name. A module's own items are in scope without an import, so \
+a module may not import itself (spec §15).",
+    },
+    CodeInfo {
+        code: "E1508",
+        title: "type less visible than the item using it",
+        explain: "A type named in an item's signature must be at least as visible as the item: a \
+`pub fn` may not take or return a private or `pub(pkg)` type, a `pub` field may not have a private \
+type, and a `pub` enum case may not carry one. Otherwise code outside the module would hold values \
+of a type it cannot name. Make the type as visible as the item, or the item as private as the type \
+(spec §15).",
+    },
+    CodeInfo {
         code: "W0502",
         title: "unreachable match arm",
         explain: "A match arm comes after one that already matches all remaining cases. The later \

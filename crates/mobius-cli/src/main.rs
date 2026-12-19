@@ -13,7 +13,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> String {
     format!(
-        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <file> [--json]    report syntax, name and type errors\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n\nNot yet implemented: build, run, test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
+        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <path> [--json]    report syntax, name and type errors of a file, or\n                           of a package directory (with mobius.toml)\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n\nNot yet implemented: build, run, test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
         mobius_syntax::COMPONENT,
         mobius_check::COMPONENT,
         mobius_ir::COMPONENT,
@@ -74,6 +74,9 @@ fn check(args: &[String]) -> ExitCode {
         return usage_error("`check` needs a file");
     };
     let shown_path = shown(&path);
+    if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return check_package(&path, json);
+    }
     match std::fs::metadata(&path) {
         Ok(m) if m.len() > MAX_FILE_BYTES => {
             eprintln!(
@@ -153,6 +156,61 @@ fn check(args: &[String]) -> ExitCode {
         if errors > 0 {
             let s = if errors == 1 { "" } else { "s" };
             let _ = writeln!(out, "mobius: {shown_path}: {errors} error{s}");
+        }
+        let _ = out.flush();
+    }
+    if errors > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// `mobius check <dir>`: every module of the package (spec §15).
+fn check_package(dir: &str, json: bool) -> ExitCode {
+    let sources = match mobius_check::load_package(std::path::Path::new(dir)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mobius: {}", shown(&e));
+            return ExitCode::from(2);
+        }
+    };
+    let results = mobius_check::check_package(&sources);
+    let mut counts = mobius_diagnostics::Counts::default();
+    let mut errors = 0;
+    for r in &results {
+        counts.panic_sites += r.counts.panic_sites;
+        counts.catch_sites += r.counts.catch_sites;
+        counts.native_calls += r.counts.native_calls;
+        errors += r
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+            + r.dropped;
+    }
+    let fds: Vec<FileDiagnostics> = sources
+        .iter()
+        .zip(&results)
+        .map(|(s, r)| FileDiagnostics {
+            path: &s.path,
+            src: &s.src,
+            diagnostics: &r.diagnostics,
+            dropped: r.dropped,
+        })
+        .collect();
+    if json {
+        println!("{}", mobius_diagnostics::to_json(&fds, counts));
+    } else {
+        let stderr = std::io::stderr();
+        let color = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        let mut out = std::io::BufWriter::new(stderr.lock());
+        for fd in &fds {
+            let _ = mobius_diagnostics::render_human(fd, color, &mut out);
+        }
+        if errors > 0 {
+            let s = if errors == 1 { "" } else { "s" };
+            let _ = writeln!(out, "mobius: {}: {errors} error{s}", shown(dir));
         }
         let _ = out.flush();
     }

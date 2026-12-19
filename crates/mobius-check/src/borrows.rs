@@ -550,6 +550,10 @@ impl Mover<'_> {
             return Vec::new();
         };
         match callee.kind() {
+            K::FIELD_EXPR if self.module_fn(&callee).is_some() => {
+                let name = self.module_fn(&callee).unwrap_or_default();
+                self.fn_call_srcs(&name, e)
+            }
             K::FIELD_EXPR => {
                 let Some(recv) = exprs(&callee).next() else {
                     return Vec::new();
@@ -587,7 +591,17 @@ impl Mover<'_> {
             }
             K::PATH_EXPR if self.place(&callee).is_none() => {
                 let name = callee.text().to_string().trim().to_string();
-                match self.sigs.get(&name) {
+                self.fn_call_srcs(&name, e)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a call of the named function `name` holds.
+    fn fn_call_srcs(&self, name: &str, e: &SyntaxNode) -> Vec<Src> {
+        {
+            {
+                match self.sigs.get(name) {
                     Some(sig) if !sig.ret_carry => Vec::new(),
                     // A function returning a borrow is tied to its borrow
                     // argument (§7.3); a constructor such as `Some(&x)`
@@ -616,7 +630,6 @@ impl Mover<'_> {
                     None => self.args_srcs(e),
                 }
             }
-            _ => Vec::new(),
         }
     }
 

@@ -865,6 +865,17 @@ sqlite = { git = "https://github.com/x/sqlite.mob", tag = "v1.2.0" }   # a nativ
 - Builds are reproducible: the same sources, lock and toolchain version produce bit-identical output (no timestamps, absolute paths or randomness in artefacts).
 - `mobius audit` [M2] checks every locked Mobius package and Rust crate against an advisory database (OSV) and exits 1 on a known vulnerability.
 - Entry point: `src/main.mob` with `pub fn main`. Package root is `src/`.
+- Import errors: a path that names neither a std module (§18) nor a module of the package is E1504 (importing a package rather than one of its modules included); a file name that is not an identifier, is a keyword, or differs only in case from another module of its package is E1506; importing a module twice (under any names) or a module importing itself is E1507. Naming an item, field or method that its visibility hides is E1505; `alias.name` where the module has no such item is E0308, and a module name used as a value is E0308.
+- Packages are directories: `src/` is the package named in `mobius.toml`, and each subdirectory is its own package named by its path (`src/net/http.mob` is module `http` of package `app.net`, imported as `app.net.http`). `pub(pkg)` is per directory, so a parent and child directory are different packages. Directory names follow the module-name rule (E1506).
+- A struct literal of another module's struct needs every field visible to the importer (E1505). Defaults and `...old` spreads do not fill hidden fields from outside the module; such a struct is built through a function its module exports.
+- A type in an item's signature must be at least as visible as the item (E1508): a `pub fn` may not take or return a private or `pub(pkg)` type, a `pub` field may not have a private type, and a `pub` enum case may not carry one. Otherwise importers could hold values of a type they cannot name.
+- Member visibility is checked on the receiver's type. A binding that borrows a local (`let r = &p`), a parameter of type `&T`/`&mut T`, a `for` binding over a typed collection (`List<T>`, `[]T`, `[N]T`, a list literal, a range, or a std method result such as `xs.iter()`, `text.lines()` or `text.chars()`), a lambda parameter of `map`, `filter`, `forEach`, `any`, `all`, `find`, `fold`, `reduce` and similar on such a collection (and of a lambda passed where a written `fn(T)` type is expected), the keys or values of a `Map<K, V>` (`keys()`, `values()`), the payload of an `Option` element result (`first()`, `get(i)`) through `x!`, `if let Some(p)` or a match arm, the elements of `xs.map(f)` (from `f`'s body), a field of a known struct (its written type), and a local bound from a std method with a known result (`toString`, `len`, `clone`, ...) count as having that type, and a std receiver never meets a struct's members. A type counts as std only when its name resolves to the std type: a package or imported type with a std name (a struct `Map`, `List`, `Iter` or `String`), a type alias or a generic parameter does not. When the type is still unknown, visibility is checked by name across the package's structs: the access is refused (E1505) if any candidate hides the member from here, even when another struct has a visible member of that name; annotate the binding (`let p: m.P = ...`). A field read's copy fact comes from the receiver's struct when known, and otherwise from the candidates only when they all agree.
+- Known gaps in the M1 checker:
+  - For a receiver of unknown type, the visibility and copy results depend on which struct names other modules of the package declare, so adding a struct elsewhere can change them; annotating the binding avoids this. When the candidates disagree on whether the field copies, nothing is assumed, so reading it through a borrow is E0702.
+  - Receivers still checked by name (the strict fallback): results of user methods (method signatures are not typed yet), pairs from iterating a `Map` directly, results of `flatMap`, `filterMap` and other std methods outside the lists the checker knows, parameters of lambdas passed to user functions whose written type is a borrow (`fn(&T)`), `Option` payloads bound other than by `x!`, `if let Some(p)` or a `Some(p)` match arm, and the parameters after the first of a lambda passed to `map` (or another element method except `fold` and `reduce`), which get no hint.
+  - Dependencies in `mobius.toml` are not fetched or resolved, so an import of a dependency's module is E1504, and E1503 is not emitted.
+  - `mobius check` does not require the entry point (`src/main.mob` with `pub fn main`); a library package has none, and the spec does not say how one is declared.
+  - Items of std modules (`json.parse`) are not resolved or typed yet.
 
 ---
 
@@ -956,7 +967,7 @@ One binary, `mobius`:
 | `mobius build [--release]` | compile to a native executable via Cranelift into `target/` |
 | `mobius run [--no-sandbox] [--watch] [-- args]` | build and run in the OS sandbox (§10); opting out needs the trust file. `--watch` [M2]: dev hot reload (below) |
 | `mobius test [--no-sandbox] [filter]` | build and run tests in the OS sandbox (§10) |
-| `mobius check [--json] [--release]` | type/borrow check without codegen; also lists approved crates containing `unsafe` (§16) |
+| `mobius check [<file|dir>] [--json] [--release]` | type/borrow check without codegen; a directory is a package (§15), and a lone file resolves only std imports; also lists approved crates containing `unsafe` (§16) |
 | `mobius audit` [M2] | check locked packages and crates against OSV advisories |
 | `mobius check --explain E0701` | long-form explanation of an error code (case-insensitive) |
 | `mobius query type-at FILE:LINE:COL` / `defs NAME` / `callers NAME` | semantic queries (M1: `type-at`; rest M2) |
@@ -1007,7 +1018,10 @@ Security-relevant codes (this table lists security codes only):
 | E1301 | generic body uses an operation not provided by its bounds (incl. sending `T` without `T: Sendable`) |
 | E1302 | borrow-carrying generic type argument (except std iterator item types, §7.7) |
 | E1403 | comptime code does I/O, uses a capability, calls native code or a process operation |
+| E1501 | import cycle between packages (§15) |
 | E1503 | dependency content hash differs from `mobius.lock` |
+| E1505 | item, field or method not visible here (§15); encapsulation is a security boundary, since a module's private fields and constructors guard its invariants |
+| E1508 | type in an item's signature is less visible than the item (§15) |
 | E1701 | native package or Rust crate not approved by the trust file, or lock/trust mismatch |
 | E1702 | build script or procedural macro in a dependency |
 | E1703 | `todo()`/`unimplemented()` present in a release check or build (§21) |
@@ -1051,6 +1065,9 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0713 | borrow of a temporary used after its statement (§7.2) | bind the temporary to a local |
 | E0805 | `catch` on a value that is not an error union, incl. `try a catch b` (§8.4) | remove `try` (when present) |
 | E1004 | `Net` or `Exec` used in a deterministic test (§17) | fake the dependency or drop `deterministic` |
+| E1504 | import names no std module or module of the package (§15) | |
+| E1506 | module file or directory name is not an identifier, is a keyword, or differs only in case from another module (§15) | |
+| E1507 | module imported twice, or a module importing itself (§15) | |
 | E1801 | `mobius publish` of a breaking API change without a major bump (§19) | bump the major version |
 | E1802 | file differs from `mobius fmt` output (§19) | apply the formatted text |
 | E1803 | live upgrade of a stateful process, or one whose message type changed, without `migrate` (§12.5) | add `migrate` / `migrateMsg` |
