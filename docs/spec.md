@@ -387,6 +387,8 @@ Indexing a shared borrow of a resolved list with a known integer type also retai
 
 Copy-field reads through an immutable, single-name shared struct parameter or a direct shared borrow use the resolved field type. Unannotated immutable bindings such as `let r = &value` and `let alias = r` retain the pointee for these reads. Rebindable and destructured bindings can leave the pointee unresolved. Non-copy field values still follow the borrow rules in §7.1–§7.4, and method results through inferred shared struct aliases still use the existing fallback.
 
+Direct `self.field` reads inside a concrete inherent struct impl use the impl's struct for field types and visibility when the method takes that struct by value or shared reference. Grouping `self` preserves the field lookup. A non-copy field read through shared `self` follows the same borrow rules as other shared struct field reads.
+
 On a resolved list of `T` or its typed iterator, `min()` and `max()` yield `Option<T>`. The payload retains `T` through a local binding and unwrap, including when the iterator came from a shared alias.
 
 On a list or typed iterator with a resolved element type `T`, `flatMap(f)` uses the result's element type when the single positional callback has type `fn(T) List<U>`. The checker represents the resulting iterator as a list of `U`. An unresolved receiver or callback keeps the existing fallback.

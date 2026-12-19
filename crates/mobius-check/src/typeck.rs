@@ -4867,20 +4867,22 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
-        let shared_struct = if rt == Ty::Unknown && !callee {
-            recv.as_ref()
-                .map_or(Ty::Unknown, |r| self.shared_pointee(r))
+        let (rt, through_shared) = if rt != Ty::Unknown {
+            (rt, false)
+        } else if callee {
+            (
+                recv.as_ref()
+                    .map_or(rt, |r| self.shared_method_receiver(r, tok.text())),
+                false,
+            )
         } else {
-            Ty::Unknown
-        };
-        let through_shared = matches!(shared_struct, Ty::Struct(_));
-        let rt = if rt == Ty::Unknown && callee {
-            recv.as_ref()
-                .map_or(rt, |r| self.shared_method_receiver(r, tok.text()))
-        } else if through_shared {
-            shared_struct
-        } else {
-            rt
+            match recv.as_ref().and_then(|r| self.self_field_receiver(r)) {
+                Some((owner, shared)) => (Ty::Struct(owner), shared),
+                None => match recv.as_ref().map_or(rt, |r| self.shared_pointee(r)) {
+                    t @ Ty::Struct(_) => (t, true),
+                    _ => (rt, false),
+                },
+            }
         };
         if callee {
             if matches!(rt, Ty::String | Ty::Str)
@@ -5028,6 +5030,60 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// Resolve a direct `self` field receiver in a concrete inherent impl.
+    /// The method's general signature still follows the existing checks.
+    fn self_field_receiver(&self, recv: &SyntaxNode) -> Option<(u32, bool)> {
+        let mut recv = recv.clone();
+        while recv.kind() == K::PAREN_EXPR {
+            recv = recv.children().find(|c| is_expr(c.kind()))?;
+        }
+        if self.in_default || recv.kind() != K::PATH_EXPR {
+            return None;
+        }
+        let mut tokens = recv
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| !t.kind().is_trivia());
+        if tokens.next()?.kind() != K::SELF_KW || tokens.next().is_some() {
+            return None;
+        }
+        let function = recv.ancestors().find(|n| n.kind() == K::FN_DECL)?;
+        let imp = function.parent()?.parent()?;
+        if imp.kind() != K::IMPL_DECL
+            || first_token(&imp, K::FOR_KW).is_some()
+            || child(&imp, K::GENERIC_PARAMS).is_some()
+        {
+            return None;
+        }
+        let target = imp.children().find(|c| is_type(c.kind()))?;
+        let name = single_ident(&child(&target, K::PATH)?)?;
+        if child(&target, K::GENERIC_ARGS).is_some() {
+            return None;
+        }
+        let owner = *self.struct_ids.get(name.text())?;
+        let param = child(&function, K::PARAM_LIST)?.children().next()?;
+        if param.kind() != K::SELF_PARAM || first_token(&param, K::VAR_KW).is_some() {
+            return None;
+        }
+        let Some(mut written) = param.children().find(|c| is_type(c.kind())) else {
+            return Some((owner, true));
+        };
+        let shared = written.kind() == K::REF_TYPE;
+        if shared {
+            if first_token(&written, K::AMP_MUT).is_some() {
+                return None;
+            }
+            written = written.children().find(|c| is_type(c.kind()))?;
+        }
+        if child(&written, K::GENERIC_ARGS).is_some() {
+            return None;
+        }
+        let path = child(&written, K::PATH)?;
+        let matches_owner =
+            path.text() == "Self" || single_ident(&path).is_some_and(|t| t.text() == name.text());
+        matches_owner.then_some((owner, shared))
     }
 
     /// The pointee of a shared collection borrow or an immutable alias.
