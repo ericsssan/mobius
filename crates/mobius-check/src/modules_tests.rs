@@ -668,6 +668,64 @@ fn shared_struct_copy_fields_use_the_resolved_type() {
 }
 
 #[test]
+fn self_field_reads_resolve_the_inherent_struct_owner() {
+    let foreign = "pub struct P { x: String }\n";
+    for receiver in ["self: P", "self: Self", "self: &P", "self: &Self", "self"] {
+        for (ret, expected) in [("i64", NONE.as_slice()), ("bool", &["E0401"][..])] {
+            let main = format!(
+                "import app.m\nstruct P {{ x: i64 }}\nimpl P {{ fn read({receiver}) {ret} = (self).x }}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", foreign)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn self_field_resolution_preserves_privacy_and_fallback() {
+    let foreign = "pub struct P { x: i64 }\n";
+    let local = "struct P { other: i64 }\nimpl P { fn read(self: &Self) bool = self.x == 0 }\n";
+    assert_eq!(
+        all(&[("app", "main", local), ("app", "m", foreign)]),
+        ["E0308"]
+    );
+    // An ordinary binding keeps its own identity inside the method.
+    let shadowed = "import app.m\nstruct P { x: i64 }\nimpl P {\n fn read(self: &Self, p: P) i64 {\n {\n let p: m.P = todo()\n p.x\n }\n }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", shadowed), ("app", "m", foreign)]),
+        ["E1505"]
+    );
+    let unresolved = "struct P<T> { x: T }\nimpl<T> P<T> { fn read(self: &Self) i64 = self.x }\n";
+    assert_eq!(
+        all(&[("app", "main", unresolved), ("app", "m", foreign)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn self_field_reads_keep_owned_and_borrowed_field_move_rules() {
+    let foreign = "pub struct Q { x: i64 }\n";
+    for (receiver, ret, expected) in [
+        ("self", "String", NONE.as_slice()),
+        ("self", "i64", &["E0401"][..]),
+        ("self: Self", "String", NONE.as_slice()),
+        ("self: &Self", "String", &["E0702"][..]),
+    ] {
+        let main = format!(
+            "import app.m\nstruct P {{ x: String }}\nimpl P {{ fn read({receiver}) {ret} = self.x }}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", foreign)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
 fn shared_struct_alias_copy_fields_use_the_resolved_type() {
     for (param, binding) in [("p: &m.P", "let r = p"), ("p: m.P", "let r = &p")] {
         for (ret, field, expected) in [

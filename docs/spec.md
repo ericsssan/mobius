@@ -387,6 +387,8 @@ Indexing a shared borrow of a resolved list with a known integer type also retai
 
 Copy-field reads through an immutable, single-name shared struct parameter or a direct shared borrow use the resolved field type. Unannotated immutable bindings such as `let r = &value` and `let alias = r` retain the pointee for these reads. Rebindable and destructured bindings can leave the pointee unresolved. Non-copy field values still follow the borrow rules in §7.1–§7.4, and method results through inferred shared struct aliases still use the existing fallback.
 
+Direct `self.field` reads inside a concrete inherent struct impl use the impl's struct for field types and visibility when the method takes that struct by value or shared reference. Grouping `self` preserves the field lookup. A non-copy field read through shared `self` follows the same borrow rules as other shared struct field reads.
+
 On a resolved list of `T` or its typed iterator, `min()` and `max()` yield `Option<T>`. The payload retains `T` through a local binding and unwrap, including when the iterator came from a shared alias.
 
 On a list or typed iterator with a resolved element type `T`, `flatMap(f)` uses the result's element type when the single positional callback has type `fn(T) List<U>`. The checker represents the resulting iterator as a list of `U`. An unresolved receiver or callback keeps the existing fallback.
@@ -464,18 +466,18 @@ Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and
 ## 6. Traits and methods [M1 for methods; traits M2 except built-ins]
 
 ### 6.1 Methods
-Methods live in `impl Type { ... }` blocks in the **same module** as the type. The receiver is the first parameter named `self` with type `Self`, `&Self`, or `&mut Self`; the type may be omitted (`self` = `&Self`, `var self`/`mut self` not allowed—write `self: &mut Self`).
+Methods live in `impl Type { ... }` blocks in the **same module** as the type. The receiver is the first parameter named `self` with type `Self`, `&Self`, or `&mut Self`. A bare `self` takes the receiver by value, like `self: Self`. Use `self: &mut Self` for exclusive borrowing. The forms `var self` and `mut self` are invalid.
 ```
 impl User {
     pub fn new(name: String) User = User { name, email: None }
-    pub fn greet(self) String = "Hi ${self.name}"        // template: String
+    pub fn greet(self: &Self) String = "Hi ${self.name}" // template: String
     pub fn rename(self: &mut Self, n: String) { self.name = n }   // no return type: void
     pub fn intoName(self: Self) String = self.name      // consumes
 }
 u.greet()
 u.rename("Bo".toString())
 ```
-Method calls auto-borrow the receiver (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
+Methods with a reference receiver auto-borrow it (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
 
 ### 6.2 Traits
 ```
