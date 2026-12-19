@@ -4847,7 +4847,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         };
         let through_shared = matches!(shared_struct, Ty::Struct(_));
         let rt = if rt == Ty::Unknown && callee {
-            recv.as_ref().map_or(rt, |r| self.shared_method_receiver(r))
+            recv.as_ref()
+                .map_or(rt, |r| self.shared_method_receiver(r, tok.text()))
         } else if through_shared {
             shared_struct
         } else {
@@ -5009,7 +5010,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
-    fn shared_method_receiver(&self, e: &SyntaxNode) -> Ty {
+    fn shared_method_receiver(&self, e: &SyntaxNode, method: &str) -> Ty {
         match e.kind() {
             K::PATH_EXPR => {
                 single_ident(e)
@@ -5022,9 +5023,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             K::PAREN_EXPR => match e
                 .children()
                 .find(|c| is_expr(c.kind()))
-                .map_or(Ty::Unknown, |inner| self.shared_method_receiver(&inner))
-            {
+                .map_or(Ty::Unknown, |inner| {
+                    self.shared_method_receiver(&inner, method)
+                }) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
+                t if matches!(method, "isSome" | "isNone")
+                    && self.prelude_option_payload(t).is_some() =>
+                {
+                    t
+                }
                 _ => Ty::Unknown,
             },
             _ => self.shared_collection(e),

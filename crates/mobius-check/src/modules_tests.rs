@@ -1202,6 +1202,33 @@ fn option_predicates_type_only_resolved_zero_argument_calls() {
 }
 
 #[test]
+fn grouped_shared_option_predicates_keep_resolved_prelude_identity() {
+    for method in ["isSome", "isNone"] {
+        for (param, call, ret, expected) in [
+            ("&Option<i64>", "o", "i64", &["E0401"][..]),
+            ("&Option<i64>", "((o))", "i64", &["E0401"][..]),
+            ("&Option<i64>", "((o))", "bool", NONE.as_slice()),
+            ("&Set<i64>", "(o)", "i64", NONE.as_slice()),
+        ] {
+            let main = format!("fn f(o: {param}) {ret} = {call}.{method}()\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+        let unsupported = format!("fn f(o: &Option<i64>) i64 = (o).{method}(0)\n");
+        assert_eq!(all(&[("app", "main", &unsupported)]), NONE);
+        let defs = format!(
+            "pub struct Option {{ pub n: i64 }}\nimpl Option {{ fn {method}(self: &Option) i64 = self.n }}\n"
+        );
+        let std = format!("fn f(o: &Option<i64>) bool = (o).{method}()\n");
+        assert_eq!(all(&[("app", "main", &std), ("app", "m", &defs)]), NONE);
+        let custom = format!("import app.m\nfn f(o: &m.Option) i64 = (o).{method}()\n");
+        assert_eq!(
+            all(&[("app", "main", &custom), ("app", "m", &defs)]),
+            ["E1505"]
+        );
+    }
+}
+
+#[test]
 fn option_predicates_distinguish_or_else_callback_shapes() {
     let defs = "fn stop() never = todo()\nfn pick(n: i64) Option<i64> = Some(n)\n";
     for (callback, expected) in [
