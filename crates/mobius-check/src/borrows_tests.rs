@@ -286,6 +286,23 @@ fn copied_borrow_keeps_the_loan() {
 }
 
 #[test]
+fn shared_list_iteration_keeps_the_alias_loan() {
+    let setup = "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n";
+    assert_eq!(
+        body(&format!(
+            "{setup}    for n in alias {{\n        xs.push(n)\n    }}"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!(
+            "{setup}    for n in alias {{\n        print(n)\n    }}\n    xs.push(3)"
+        )),
+        NONE
+    );
+}
+
+#[test]
 fn collection_extrema_keep_the_shared_alias_loan() {
     for method in ["min", "max"] {
         let setup = format!(

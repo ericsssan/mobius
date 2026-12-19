@@ -818,6 +818,56 @@ fn nested_for_takes_inner_element_type() {
 }
 
 #[test]
+fn shared_list_iteration_checks_the_resolved_element_type() {
+    for (param, setup, iterable) in [
+        ("xs: &List<i64>", "", "xs"),
+        ("xs: &List<i64>", "let alias = xs", "(alias)"),
+        ("xs: List<i64>", "", "(&xs)"),
+    ] {
+        for (ty, expected) in [("i64", NONE.as_slice()), ("bool", &["E0401"])] {
+            let src = format!(
+                "fn f({param}) {{\n {setup}\n for n in {iterable} {{\n let copy: {ty} = n\n }}\n}}\n"
+            );
+            assert_eq!(with_p(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn shared_nested_list_iteration_keeps_field_visibility() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"])] {
+        let src = format!(
+            "import app.m\nfn f(input: List<List<m.{ty}>>) {{\n let r = &input\n let alias = r\n for row in alias {{\n for p in row {{\n let n = p.n\n }}\n }}\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &src), ("app", "m", defs)]),
+            expected,
+            "{ty}"
+        );
+    }
+    let src = "fn f() {\n let xs = []\n for p in &xs {\n let n = p.y\n }\n}\n";
+    assert_eq!(with_p(src), ["E1505"]);
+}
+
+#[test]
+fn unresolved_iterables_keep_written_element_visibility() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for collection in ["Set", "Iter"] {
+        for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"])] {
+            let src = format!(
+                "import app.m\nfn f(xs: {collection}<m.{ty}>) {{\n for p in xs {{\n let n = p.n\n }}\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &src), ("app", "m", defs)]),
+                expected,
+                "{src}"
+            );
+        }
+    }
+}
+
+#[test]
 fn field_of_known_struct_takes_its_written_type() {
     let main = "struct W {\n    name: String\n    names: List<String>\n}\nfn f(w: &W) {\n    let a = w.name.len()\n    let r = &w.names\n    let n = r.len()\n    for s in &w.names {\n        let k = s.len()\n    }\n}\n";
     assert_eq!(with_priv(main), NONE);
