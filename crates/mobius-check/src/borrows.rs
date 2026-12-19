@@ -95,7 +95,7 @@ const OWNED_RESULT: &[&str] = &[
 ];
 
 /// Std methods that mutate their receiver.
-const STD_MUTATING: &[&str] = &[
+pub(super) const STD_MUTATING: &[&str] = &[
     "push", "pop", "insert", "remove", "iterMut", "getMut", "clear", "sort", "reverse", "append",
     "extend", "truncate", "set", "swap", "retain",
 ];

@@ -685,3 +685,21 @@ fn mutating_method_needs_var() {
     );
     assert_eq!(body("    let u = mk()\n    u.greet()"), NONE);
 }
+
+#[test]
+fn mutating_std_methods_borrow_not_move() {
+    assert_eq!(body("    let ys = ints()\n    ys.sort()"), ["E0301"]);
+    assert_eq!(
+        body("    var ys = ints()\n    ys.sort()\n    ys.clear()\n    let n = ys.len()"),
+        NONE
+    );
+    assert_eq!(
+        body("    var ys = ints()\n    let r = &ys\n    ys.clear()\n    print(r.len())"),
+        ["E0709"]
+    );
+}
+
+#[test]
+fn escaping_fn_elements_are_owned() {
+    assert_eq!(codes("fn g(fs: List<escaping fn(i32) i32>) {}\n"), NONE);
+}

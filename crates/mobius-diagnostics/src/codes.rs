@@ -241,9 +241,11 @@ lambda may run more than once, so its body cannot give a captured value away. Fi
     CodeInfo {
         code: "E0703",
         title: "borrow in a field or element",
-        explain: "A struct field or a `List`, `Map` or `Set` element owns its value, so its type \
-cannot be or contain a borrow (`&T`, `&mut T`, `[]T`, `&str`, an iterator or a non-escaping \
-`fn`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
+        explain: "A struct field, a `List`, `Map` or `Set` element, or a `const` owns its value, so \
+its type cannot be or contain a borrow (`&T`, `&mut T`, `[]T`, `&str`, an iterator or a \
+non-escaping `fn`); a `const` may hold only a `&str` string literal. Store an owned type such as \
+`String` or `List<T>`, and for a function element use `escaping fn(..)`, which owns its captures \
+(spec §7.2).",
     },
     CodeInfo {
         code: "E0705",

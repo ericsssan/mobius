@@ -1640,7 +1640,7 @@ impl Mover<'_> {
     }
 
     fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
-        let std_m = STD_BORROWING.contains(&m);
+        let std_m = STD_BORROWING.contains(&m) || borrows::STD_MUTATING.contains(&m);
         match self.recv_owner(recv) {
             Some(Owner::Std) => !std_m,
             Some(Owner::Named(t)) => match self.typed_methods.get(&(t, m.to_string())) {
