@@ -668,6 +668,33 @@ fn shared_struct_copy_fields_use_the_resolved_type() {
 }
 
 #[test]
+fn shared_struct_alias_copy_fields_use_the_resolved_type() {
+    for (param, binding) in [("p: &m.P", "let r = p"), ("p: m.P", "let r = &p")] {
+        for (ret, field, expected) in [
+            ("i64", "x", NONE.as_slice()),
+            ("bool", "x", &["E0401"]),
+            ("i64", "y", &["E1505"]),
+        ] {
+            let main = format!(
+                "import app.m\nfn f({param}) {ret} {{\n {binding}\n let alias = (r)\n alias.{field}\n}}\n"
+            );
+            assert_eq!(with_p(&main), expected, "{main}");
+        }
+    }
+    let rebindable =
+        "import app.m\nfn f(p: &m.P) bool {\n var r = p\n let alias = r\n alias.x\n}\n";
+    assert_eq!(with_p(rebindable), NONE);
+    let unresolved = "fn f<T>(p: &T) bool {\n let alias = p\n alias.y == 0\n}\n";
+    assert_eq!(with_p(unresolved), ["E1505"]);
+}
+
+#[test]
+fn shared_struct_alias_method_results_stay_unresolved() {
+    let main = "struct P { n: i64 }\nimpl P { fn clone(self: &P) bool = true }\nfn f(p: &P) bool {\n let alias = p\n alias.clone()\n}\n";
+    assert_eq!(all(&[("app", "main", main)]), NONE);
+}
+
+#[test]
 fn copy_fact_of_unknown_receiver_needs_agreement() {
     // Truly unknown receiver: the candidates are the package's structs
     // only. With one candidate (`m.P.x: i64`) the read copies.

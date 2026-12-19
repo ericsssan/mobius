@@ -300,6 +300,21 @@ fn copied_borrow_keeps_the_loan() {
 }
 
 #[test]
+fn shared_struct_alias_copy_read_keeps_the_loan_until_use() {
+    let setup = "    var v = mk()\n    let r = &v\n    let alias = r\n";
+    assert_eq!(
+        body(&format!("{setup}    v.age = 2\n    let n = alias.age")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!(
+            "{setup}    let n = alias.age\n    v.age = 2\n    use(n)"
+        )),
+        NONE
+    );
+}
+
+#[test]
 fn shared_list_iteration_keeps_the_alias_loan() {
     let setup = "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n";
     assert_eq!(
