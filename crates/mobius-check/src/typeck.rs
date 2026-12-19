@@ -634,6 +634,7 @@ struct FnSig {
     /// Parameters without a default value.
     required: usize,
     ret: Ty,
+    returns_std_iter: bool,
 }
 
 /// A function type (§2 `type`, §7.6). `escaping` is kept for display;
@@ -727,6 +728,8 @@ struct Local {
     pointee: SharedPointee,
     /// Item type of an immutable local holding a resolved string iterator.
     string_item: Option<Ty>,
+    /// Ownership identity from a written iterator return, without its item type.
+    std_iter: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -952,6 +955,8 @@ struct Checker<'a> {
 pub enum Owner {
     Named(String),
     Std,
+    /// A standard iterator resolved from a written function result.
+    StdIter,
     /// A std capability or `Caps` (§10): its methods neither move nor
     /// mutate the receiver.
     Cap,
@@ -2738,7 +2743,23 @@ impl Checker<'_> {
             defaults,
             required,
             ret,
+            returns_std_iter: child(f, K::RET_TYPE)
+                .and_then(|r| r.children().find(|c| is_type(c.kind())))
+                .is_some_and(|t| self.is_written_std_iter(&t)),
         }
+    }
+
+    fn is_written_std_iter(&self, t: &SyntaxNode) -> bool {
+        let module = self.scope_mod();
+        let scope = &self.pkg.mods[module];
+        t.kind() == K::PATH_TYPE
+            && child(t, K::PATH).is_some_and(|p| p.text() == "Iter")
+            && child(t, K::GENERIC_ARGS)
+                .is_some_and(|a| a.children().filter(|c| is_type(c.kind())).count() == 1)
+            && self.pkg.item(module, "Iter").is_none()
+            && !scope.aliases.contains_key("Iter")
+            && !scope.std_aliases.iter().any(|(name, _)| name == "Iter")
+            && !generic_in_scope(t, "Iter")
     }
 
     /// E0302 for a method named like a field of its struct: `s.f(x)`
@@ -2934,6 +2955,7 @@ impl Checker<'_> {
                             untyped_err: false,
                             pointee,
                             string_item: None,
+                            std_iter: false,
                             hint,
                         },
                     );
@@ -3112,6 +3134,7 @@ impl Checker<'_> {
                         untyped_err,
                         pointee: SharedPointee::Unknown,
                         string_item: None,
+                        std_iter: false,
                         hint: Hint::None,
                     },
                 );
@@ -3268,6 +3291,7 @@ impl Checker<'_> {
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
                             string_item: None,
+                            std_iter: false,
                             hint,
                         },
                     );
@@ -3507,6 +3531,10 @@ impl Checker<'_> {
         } else {
             None
         };
+        let std_iter = inferred_immutable
+            && init
+                .as_ref()
+                .is_some_and(|e| self.expr_owner.get(&span(e)) == Some(&Owner::StdIter));
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
             let written = s.children().find(|c| is_type(c.kind()));
@@ -3536,6 +3564,7 @@ impl Checker<'_> {
                         untyped_err: false,
                         pointee,
                         string_item,
+                        std_iter,
                         hint,
                     },
                 );
@@ -3846,6 +3875,15 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             })),
             Ty::String | Ty::Str | Ty::List(_) | Ty::Map(_) => Some(Owner::Std),
             Ty::Cap(_) | Ty::Caps => Some(Owner::Cap),
+            Ty::Unknown if e.kind() == K::PATH_EXPR => single_ident(e)
+                .and_then(|name| self.lookup(name.text()))
+                .and_then(|local| local.std_iter.then_some(Owner::StdIter)),
+            Ty::Unknown if e.kind() == K::PAREN_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .and_then(|inner| self.expr_owner.get(&span(&inner)))
+                .filter(|owner| **owner == Owner::StdIter)
+                .cloned(),
             _ => None,
         };
         if let Some(o) = owner {
@@ -4117,6 +4155,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
                             string_item: None,
+                            std_iter: false,
                             hint: Hint::None,
                         },
                     );
@@ -4134,6 +4173,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 untyped_err: false,
                                 pointee: SharedPointee::Unknown,
                                 string_item: None,
+                                std_iter: false,
                                 hint: Hint::None,
                             },
                         );
@@ -4885,6 +4925,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
         };
         if callee {
+            if recv
+                .as_ref()
+                .is_some_and(|r| self.expr_owner.get(&span(r)) == Some(&Owner::StdIter))
+            {
+                return Ty::Unknown;
+            }
             if matches!(rt, Ty::String | Ty::Str)
                 && matches!(
                     tok.text(),
@@ -6163,6 +6209,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     untyped_err: false,
                     pointee: SharedPointee::Unknown,
                     string_item: None,
+                    std_iter: false,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -6772,6 +6819,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 untyped_err: false,
                 pointee: SharedPointee::Unknown,
                 string_item: None,
+                std_iter: false,
                 hint: Hint::None,
             },
         );
@@ -7784,19 +7832,24 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .or(module_fn);
         let callee_ty = callee.as_ref().map_or(Ty::Unknown, |c| self.expr(c));
         let local_shadows = name.as_deref().is_some_and(|n| self.lookup(n).is_some());
-        let mut sig = name
+        let named_sig = name
             .as_deref()
             .filter(|_| !local_shadows)
-            .and_then(|n| self.fns.get(n))
-            .map(|s| {
-                (
-                    s.params.clone(),
-                    s.names.clone(),
-                    s.defaults.clone(),
-                    s.required,
-                    s.ret,
-                )
-            });
+            .and_then(|n| self.fns.get(n));
+        let std_iter =
+            named_sig.is_some_and(|s| s.returns_std_iter && has_positional_args(e, s.params.len()));
+        let mut sig = named_sig.map(|s| {
+            (
+                s.params.clone(),
+                s.names.clone(),
+                s.defaults.clone(),
+                s.required,
+                s.ret,
+            )
+        });
+        if std_iter {
+            self.expr_owner.insert(span(e), Owner::StdIter);
+        }
         // A function value (§3): its type has no parameter names or
         // defaults, so every argument is positional and required.
         let is_value = sig.is_none() && matches!(callee_ty, Ty::Func(_));

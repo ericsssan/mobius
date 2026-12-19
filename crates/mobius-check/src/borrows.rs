@@ -693,7 +693,7 @@ impl Mover<'_> {
     pub(super) fn method_info(&self, recv: &SyntaxNode, m: &str) -> Option<MethodInfo> {
         match self.recv_owner(recv) {
             Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).copied(),
-            Some(Owner::Std) => None,
+            Some(Owner::Std | Owner::StdIter) => None,
             Some(Owner::Cap) => Some(MethodInfo {
                 mode: SelfMode::Value,
                 ret_carry: false,

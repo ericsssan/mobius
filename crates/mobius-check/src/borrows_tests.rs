@@ -295,6 +295,26 @@ fn inferred_map_receiver_preserves_result_loans() {
 }
 
 #[test]
+fn written_iterator_return_keeps_source_loan_through_adapter_aliases() {
+    let setup = "fn makeIter(xs: &List<i64>) Iter<&i64> = xs.iter()\nfn f() {\n var xs = [1, 2]\n let it = makeIter(&xs)\n let alias = it\n";
+    for adapter in ["map(x => x)", "filter(x => true)"] {
+        let setup = format!(
+            "{setup} let adapted = alias.{adapter}\n let saved = adapted\n print(alias.count())\n"
+        );
+        assert_eq!(
+            codes(&format!("{setup} xs.push(3)\n print(saved.count())\n}}\n")),
+            ["E0709"],
+            "{adapter}"
+        );
+        assert_eq!(
+            codes(&format!("{setup} print(saved.count())\n xs.push(3)\n}}\n")),
+            NONE,
+            "{adapter}"
+        );
+    }
+}
+
+#[test]
 fn returned_borrow_ties_the_argument() {
     assert_eq!(
         codes(
