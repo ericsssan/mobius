@@ -1100,6 +1100,47 @@ fn inferred_values_binding_keeps_payload_type() {
 }
 
 #[test]
+fn inferred_shared_collection_receivers_keep_payload_types() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"])] {
+        for (input, selected) in [
+            (format!("List<m.{ty}>"), "(alias).find(p => true)"),
+            (format!("Map<String, m.{ty}>"), "alias.values().first()"),
+        ] {
+            let main = format!(
+                "import app.m\nfn f(input: {input}) {{\n let r = (&input)\n let alias = r\n let selected = {selected}\n let n = selected!.n\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inferred_shared_collection_lambda_checks_the_element_type() {
+    let main = "import app.om\nfn f(o: om.O) {\n let xs = [o]\n let r = &xs\n let found = r.find(p => p.id == true)\n}\n";
+    assert_eq!(with_o(main), ["E0401"]);
+}
+
+#[test]
+fn unresolved_shared_collection_receivers_keep_the_visibility_fallback() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (binding, input) in [("let r = &input", "[]"), ("var r = &input", "[p]")] {
+        let main = format!(
+            "import app.m\nfn f(p: m.P) {{\n let input = {input}\n {binding}\n let n = r.first()!.n\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            ["E1505"],
+            "{binding} with {input}"
+        );
+    }
+}
+
+#[test]
 fn inferred_list_binding_types_predicate_and_reuse() {
     let main = "import app.om\nfn f(o: om.O) {\n    let values = [o]\n    let found = values.any(x => x.id == 1)\n    let again = values.any(x => x.id == 2)\n}\n";
     assert_eq!(with_o(main), NONE);

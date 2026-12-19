@@ -878,6 +878,8 @@ struct Checker<'a> {
     in_test: bool,
     /// `Map<K, V>` key and value types.
     maps: Vec<(Ty, Ty)>,
+    /// Pointee types recorded when a shared collection borrow is checked.
+    shared_collections: HashMap<Span, Ty>,
     /// Generic structs (declaration, type parameters), by name, and their
     /// instances by (name, arguments), with display names.
     generic_structs: HashMap<String, (SyntaxNode, Vec<String>)>,
@@ -990,6 +992,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         in_test: false,
         tparams: Vec::new(),
         maps: Vec::new(),
+        shared_collections: HashMap::new(),
         generic_structs: HashMap::new(),
         struct_instances: HashMap::new(),
         struct_display: HashMap::new(),
@@ -3421,6 +3424,14 @@ impl Checker<'_> {
             }
             self.scopes.pop();
         }
+        // Keep the pointee separate from the value type: `r` is a borrow,
+        // but method calls through it can use the collection's type.
+        let deref = if single && !mutable && declared.is_none() {
+            init.as_ref()
+                .map_or(Ty::Unknown, |e| self.shared_collection(e))
+        } else {
+            Ty::Unknown
+        };
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
             let written = s.children().find(|c| is_type(c.kind()));
@@ -3448,7 +3459,7 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
-                        deref: Ty::Unknown,
+                        deref,
                         hint,
                     },
                 );
@@ -4746,14 +4757,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
-        let rt = match (
-            rt,
-            recv.as_ref()
-                .filter(|r| r.kind() == K::PATH_EXPR)
-                .and_then(single_ident),
-        ) {
-            (Ty::Unknown, Some(n)) if callee => self.lookup(n.text()).map_or(rt, |l| l.deref),
-            _ => rt,
+        let rt = if rt == Ty::Unknown && callee {
+            recv.as_ref().map_or(rt, |r| {
+                if r.kind() == K::PATH_EXPR {
+                    single_ident(r)
+                        .and_then(|n| self.lookup(n.text()))
+                        .map_or(rt, |l| l.deref)
+                } else {
+                    self.shared_collection(r)
+                }
+            })
+        } else {
+            rt
         };
         if callee {
             if matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::Enum(_)) {
@@ -4865,6 +4880,29 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// The pointee of a shared collection borrow or an immutable alias.
+    fn shared_collection(&self, e: &SyntaxNode) -> Ty {
+        let t = match e.kind() {
+            K::PAREN_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .map_or(Ty::Unknown, |inner| self.shared_collection(&inner)),
+            K::PATH_EXPR => single_ident(e)
+                .and_then(|n| self.lookup(n.text()))
+                .map_or(Ty::Unknown, |l| l.deref),
+            K::PREFIX_EXPR => self
+                .shared_collections
+                .get(&span(e))
+                .copied()
+                .unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        };
+        match t {
+            Ty::List(_) | Ty::Map(_) => t,
+            _ => Ty::Unknown,
+        }
     }
 
     /// `T` of a written `&T` (not `&str`), lowered.
@@ -5901,6 +5939,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     Ty::Unknown
                 }
             }
+        } else if first_token(e, K::AMP).is_some() {
+            self.shared_collections.insert(span(e), t);
+            Ty::Unknown
         } else {
             Ty::Unknown
         }
