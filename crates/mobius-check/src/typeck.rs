@@ -4867,13 +4867,20 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return None;
         }
         let is_list = matches!(rt, Ty::List(_));
+        // `unwrapOrElse` and `fold` give back their lambda's value as the
+        // element or accumulator: the body must have that type.
+        let mut ret = Ty::Unknown;
         let params = match m.as_str() {
             "filter" | "find" | "map" | "flatMap" | "any" | "all" | "position" | "takeWhile"
             | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
             "andThen" if !is_list => vec![el],
-            "unwrapOrElse" if !is_list => vec![],
+            "unwrapOrElse" if !is_list => {
+                ret = el;
+                vec![]
+            }
             "fold" if is_list && prev.len() == 1 && prev[0] != Ty::Unknown => {
-                vec![prev[0].defaulted(), el]
+                ret = prev[0].defaulted();
+                vec![ret, el]
             }
             _ => return None,
         };
@@ -4885,7 +4892,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             .iter()
             .filter(|c| c.kind() == K::LAMBDA_PARAM)
             .count();
-        (n == params.len()).then(|| self.fn_ty(params, Ty::Unknown, false))
+        (n == params.len()).then(|| self.fn_ty(params, ret, false))
     }
 
     /// The result of a std method whose type follows the receiver and its

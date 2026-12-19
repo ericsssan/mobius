@@ -1051,3 +1051,26 @@ fn typed_std_methods_keep_capabilities_apart() {
         NONE
     );
 }
+
+#[test]
+fn lambda_results_are_checked_where_they_become_the_value() {
+    let u = "fn use(fs: Fs) {}\n";
+    assert!(
+        codes(&format!(
+            "{u}fn f(o: Option<Fs>, e: Env) {{\n    use(o.unwrapOrElse(() => e))\n}}\n"
+        ))
+        .contains(&"E0401")
+    );
+    assert!(
+        codes(&format!(
+            "{u}fn f(xs: List<i64>, fs: Fs, e: Env) {{\n    use(xs.fold(fs, (acc, x) => e))\n}}\n"
+        ))
+        .contains(&"E0401")
+    );
+    assert_eq!(
+        codes(&format!(
+            "{u}fn f(o: Option<Fs>, fs: Fs) {{\n    use(o.unwrapOrElse(() => fs))\n}}\n"
+        )),
+        NONE
+    );
+}
