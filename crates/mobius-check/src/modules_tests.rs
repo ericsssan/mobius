@@ -2193,6 +2193,24 @@ fn string_chars_infers_char_for_direct_for_bindings() {
 }
 
 #[test]
+fn for_iterable_resolves_before_loop_and_body_bindings() {
+    for (head, body) in [
+        ("for s in s.chars()", "let value: u32 = s"),
+        ("for c in s.chars()", "let s = false\n let value: u32 = c"),
+        ("for xs in xs", "let value: bool = xs"),
+        ("for n in xs", "let xs = false\n let value: bool = n"),
+        ("for (i, xs) in xs.enumerate()", "let value: bool = xs"),
+    ] {
+        let main = format!("fn f(s: String, xs: List<i64>) {{\n {head} {{ {body} }}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+    }
+    let main = "fn f(s: String) {\n for s in s.chars() { let ch: char = s }\n}\n";
+    assert_eq!(all(&[("app", "main", main)]), NONE);
+    let bad_iterable = "fn f() { for n in [true + 1] {} }\n";
+    assert_eq!(all(&[("app", "main", bad_iterable)]), ["E0401"]);
+}
+
+#[test]
 fn immutable_string_iterator_aliases_retain_items_from_their_initializer() {
     for (method, ty) in [("bytes", "u8"), ("chars", "char"), ("lines", "&str")] {
         let setup = format!("let r = &s\n let it = ((r).{method}())\n let alias = (it)");

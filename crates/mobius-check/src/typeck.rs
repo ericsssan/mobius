@@ -4068,9 +4068,28 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         let iterable = (e.kind() == K::FOR_EXPR)
             .then(|| e.children().find(|c| is_expr(c.kind())))
             .flatten();
-        // The iterable names live in the enclosing scope, even when the
-        // loop pattern or a binding in its body uses the same name.
-        let local_item = iterable.as_ref().and_then(|c| self.string_iterator_item(c));
+        self.loose += 1;
+        // Check the iterable before introducing the loop and body bindings.
+        // Resolve element hints here as well, while the same names are visible.
+        let iterable_types = iterable.as_ref().map(|c| {
+            let it = self.expr(c);
+            let it = if it == Ty::Unknown {
+                self.shared_collection(c)
+            } else {
+                it
+            };
+            let string_item = self.string_iterator_item(c);
+            let el = match it {
+                Ty::List(l) => self.lists[l as usize],
+                _ => string_item.unwrap_or(Ty::Unknown),
+            };
+            let hint = if el == Ty::Unknown {
+                self.expr_elem(c)
+            } else {
+                Hint::None
+            };
+            (el, hint, string_item)
+        });
         self.scopes.push(HashMap::new());
         for d in e.descendants() {
             if d.kind() == K::IDENT_PAT || d.kind() == K::LAMBDA_PARAM {
@@ -4108,7 +4127,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
             }
         }
-        self.loose += 1;
         for c in e.children() {
             if c.kind() == K::LET_COND {
                 // `if let pat = s`: the pattern takes the scrutinee's type.
@@ -4129,34 +4147,16 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
             } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
                 // A range yields integers (copy).
-                let range = e
-                    .children()
-                    .find(|x| is_expr(x.kind()))
-                    .is_some_and(|x| x.kind() == K::RANGE_EXPR);
+                let range = iterable.as_ref().is_some_and(|x| x.kind() == K::RANGE_EXPR);
                 if range {
                     if let Some(t) = first_token(&c, K::IDENT) {
                         self.bind_copy.insert(tspan(&t), Some(true));
                     }
                 }
             } else if is_expr(c.kind()) {
-                let it = self.expr(&c);
-                // `for p in xs`: `p` holds an element of `xs`.
-                if iterable.as_ref() == Some(&c) {
-                    let it = if it == Ty::Unknown {
-                        self.shared_collection(&c)
-                    } else {
-                        it
-                    };
-                    let string_item = local_item.or_else(|| self.string_iterator_item(&c));
-                    let el = match it {
-                        Ty::List(l) => self.lists[l as usize],
-                        _ => string_item.unwrap_or(Ty::Unknown),
-                    };
-                    let h = if el == Ty::Unknown {
-                        self.expr_elem(&c)
-                    } else {
-                        Hint::None
-                    };
+                if let Some((el, hint, string_item)) =
+                    iterable_types.filter(|_| iterable.as_ref() == Some(&c))
+                {
                     // `for (i, v) in xs.enumerate()`: an index and an element.
                     if let Some(&et) = self.enumerated.get(&span(&c)) {
                         if let Some(tp) = child(e, K::TUPLE_PAT) {
@@ -4186,10 +4186,12 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                     if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
                         if let Some(l) = scope.get_mut(n.text()) {
-                            l.hint = h;
+                            l.hint = hint;
                             l.ty = el;
                         }
                     }
+                } else {
+                    self.expr(&c);
                 }
             } else {
                 self.walk(&c);
