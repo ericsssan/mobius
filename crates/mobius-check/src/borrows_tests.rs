@@ -939,6 +939,16 @@ fn enumerate_element_keeps_its_borrowed_source() {
     );
 }
 
+#[test]
+fn explicit_user_clone_preserves_result_loans() {
+    let setup = "struct P { n: i64 }\nimpl P { fn clone(self: &P) &i64 = &self.n }\nfn see(n: &i64) {}\nfn f(var p: P) {\n let result = p.clone()\n";
+    assert_eq!(
+        codes(&format!("{setup} p.n = 2\n see(result)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(codes(&format!("{setup} see(result)\n p.n = 2\n}}\n")), NONE);
+}
+
 // ---- branches and loops ----
 
 #[test]
