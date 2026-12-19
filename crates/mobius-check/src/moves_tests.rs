@@ -696,6 +696,12 @@ fn package_types_named_like_std_stay_strict() {
     assert_has_e0701(codes(&format!(
         "{list}fn f() List<i64> {{\n    let xs: List<i64> = mklist()\n    let t = xs.find()\n    xs\n}}\n"
     )));
+    let data = "struct Data {\n    n: i64\n}\nstruct String {\n    buf: Data\n}\nimpl String {\n    fn get(self) Data = self.buf\n    fn clone(self) Data = self.buf\n}\nfn use(s: String) {}\n";
+    for m in ["get", "clone"] {
+        assert_has_e0701(codes(&format!(
+            "{data}fn f(s: String) {{\n    let a = s.{m}()\n    use(s)\n}}\n"
+        )));
+    }
     // A generic parameter named like a std type is not std either.
     assert_has_e0701(codes(
         "fn f<String>(s: String) String {\n    let t = s.trim()\n    s\n}\n",

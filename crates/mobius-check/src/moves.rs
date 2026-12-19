@@ -1803,6 +1803,11 @@ impl Mover<'_> {
     /// receiver, like a value of unknown type (a copy receiver is unaffected).
     fn recv_owner(&self, recv: &SyntaxNode) -> Option<Owner> {
         let mut owner = self.facts.expr_owner.get(&span(recv)).cloned();
+        // The type checker names std types by spelling (#55): with a std
+        // name declared in the package, its `Std` is not trusted.
+        if matches!(owner, Some(Owner::Std)) && !self.shadowed.is_empty() {
+            owner = None;
+        }
         if owner.is_none() {
             if let Some((v, f)) = self.place(recv) {
                 if f.is_empty() {
