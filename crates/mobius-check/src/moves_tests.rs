@@ -558,6 +558,21 @@ fn list_and_map_index_element_type() {
 }
 
 #[test]
+fn indexing_shared_list_alias_copies_only_copy_elements() {
+    assert_eq!(
+        codes(
+            "fn f(xs: List<i64>) i64 {\n let r = &xs\n let alias = r\n let n = alias[0]\n n\n}\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f(xs: List<User>) User {\n let r = &xs\n let alias = r\n alias[0]\n}\n"),
+        ["E0702"]
+    );
+    assert_eq!(codes("fn f(xs: List<i64>) i64 = (&xs)[0]\n"), NONE);
+}
+
+#[test]
 fn not_on_bool_param_reads() {
     assert_eq!(
         codes("fn f(b: bool) bool {\n    let c = !b\n    !b && c\n}\n"),

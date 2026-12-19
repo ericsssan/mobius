@@ -723,8 +723,8 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
-    /// Pointee type of a shared borrow, used for supported method calls
-    /// and list iteration.
+    /// Pointee type of a shared borrow, used for supported method calls,
+    /// list iteration and integer indexing.
     deref: Ty,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
@@ -3960,10 +3960,19 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::MATCH_EXPR => self.match_expr(e, Ty::Unknown),
             K::INDEX_EXPR => {
                 let mut it = e.children().filter(|c| is_expr(c.kind()));
-                let base = it.next().map_or(Ty::Unknown, |b| self.expr(&b));
+                let Some(b) = it.next() else {
+                    return Ty::Unknown;
+                };
+                let base = self.expr(&b);
+                let mut index = Ty::Unknown;
                 for i in it {
-                    self.expr(&i);
+                    index = self.expr(&i);
                 }
+                let base = if base == Ty::Unknown && index.is_int() {
+                    self.shared_collection(&b)
+                } else {
+                    base
+                };
                 match base {
                     Ty::List(i) => self.lists[i as usize],
                     _ => Ty::Unknown,

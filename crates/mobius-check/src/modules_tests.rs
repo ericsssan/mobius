@@ -1053,6 +1053,27 @@ fn indexed_element_of_an_imported_struct() {
 }
 
 #[test]
+fn indexing_shared_lists_checks_resolved_element_fields() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, result, tail, expected) in [
+        ("P", "i64", "(alias)[i][0].n", NONE.as_slice()),
+        ("P", "bool", "(alias)[i][0].n", &["E0401"]),
+        ("Hidden", "bool", "(alias)[i][0].n != 0", &["E1505"]),
+    ] {
+        let main = format!(
+            "import app.m\nfn f(xs: &List<List<m.{ty}>>, i: i64) {result} {{\n let alias = xs\n {tail}\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+    let unresolved = "fn f() i64 {\n let xs = []\n let r = &xs\n r[0].y\n}\n";
+    assert_eq!(with_p(unresolved), ["E1505"]);
+}
+
+#[test]
 fn imported_struct_named_string_stays_strict() {
     let m = "pub struct String {\n    pub n: i64\n}\nimpl String {\n    pub fn trim(self) i64 = self.n\n}\npub struct Bag {\n    pub s: String\n}\n";
     let main = "import app.m\nfn f(bs: &[]m.Bag) i64 = bs[0].s.trim()\n";
