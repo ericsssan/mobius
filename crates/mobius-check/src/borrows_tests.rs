@@ -627,6 +627,26 @@ fn to_string_retains_the_view_loan_until_the_call() {
     );
 }
 
+#[test]
+fn string_boundary_predicates_keep_input_loans_until_the_call() {
+    let setup = "fn view(s: &String) &str = todo()\nfn f(input: String, prefix: String) {\n var s = input\n var p = prefix\n let r = view(&s)\n let needle = view(&p)\n";
+    for method in ["startsWith", "endsWith"] {
+        let call = format!(" let hit = r.{method}(needle)\n");
+        for mutation in [" s.push(\"x\")\n", " p.push(\"x\")\n"] {
+            assert_eq!(
+                codes(&format!("{setup}{mutation}{call} print(hit)\n}}\n")),
+                ["E0709"]
+            );
+        }
+        assert_eq!(
+            codes(&format!(
+                "{setup}{call} s.push(\"x\")\n p.push(\"x\")\n print(hit)\n print(hit)\n}}\n"
+            )),
+            NONE
+        );
+    }
+}
+
 // ---- branches and loops ----
 
 #[test]
