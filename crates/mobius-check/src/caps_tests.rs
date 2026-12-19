@@ -1074,3 +1074,9 @@ fn lambda_results_are_checked_where_they_become_the_value() {
         NONE
     );
 }
+
+#[test]
+fn var_borrow_binding_is_not_typed_through() {
+    let src = "fn use(fs: Fs) {}\nfn f(var xs: &List<Fs>, ys: List<i64>) {\n    xs = ys.handle()\n    use(xs.first().unwrap())\n}\n";
+    assert!(codes(src).contains(&"E0401"), "{:?}", codes(src));
+}

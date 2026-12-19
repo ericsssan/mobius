@@ -2822,7 +2822,12 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                let deref = self.deref_of(written.as_ref());
+                // A `var` binding can be rebound to an unverified borrow.
+                let deref = if mutable {
+                    Ty::Unknown
+                } else {
+                    self.deref_of(written.as_ref())
+                };
                 let hint = match &written {
                     Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
                     _ => Hint::None,
