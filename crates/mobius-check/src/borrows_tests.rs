@@ -350,6 +350,56 @@ fn returned_borrow_ties_the_argument() {
 }
 
 #[test]
+fn returned_reborrow_uses_the_named_parameter_slot() {
+    let setup = "fn first(xs: &mut List<i64>, tag: i64) &i64 = &xs[0]\nfn f() {\n var xs = [1, 2]\n let holder = &mut xs\n";
+    for call in [
+        "first(holder, 0)",
+        "first(xs: holder, tag: 0)",
+        "first(tag: 0, xs: holder)",
+    ] {
+        let setup = format!("{setup} let result = {call}\n");
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(holder.len())\n print(result)\n}}\n"
+            )),
+            ["E0708"],
+            "{call}"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(result)\n print(holder.len())\n}}\n"
+            )),
+            NONE,
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn named_return_reborrow_keeps_checked_slots_when_an_argument_warns() {
+    let setup = "enum Tag { A, B }\nfn first(xs: &mut List<i64>, tag: i64) &i64 = &xs[0]\nfn f(tag: Tag) {\n var xs = [1, 2]\n let holder = &mut xs\n let result = first(tag: match tag { _ => 0, Tag.A => 1 }, xs: holder)\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} print(holder.len())\n print(result)\n}}\n"
+        )),
+        ["W0502", "E0708"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} print(result)\n print(holder.len())\n}}\n"
+        )),
+        ["W0502"]
+    );
+    let invalid = setup.replace("match tag { _ => 0, Tag.A => 1 }", "true");
+    assert_eq!(
+        codes(&format!(
+            "{invalid} print(holder.len())\n print(result)\n}}\n"
+        )),
+        ["E0401"]
+    );
+}
+
+#[test]
 fn copied_borrow_keeps_the_loan() {
     assert_eq!(
         body("    var v = [1]\n    let r = &v\n    let r2 = r\n    v.push(1)\n    print(r2)"),
