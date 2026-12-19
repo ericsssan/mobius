@@ -468,7 +468,6 @@ struct Field {
     name: String,
     ty: Ty,
     has_default: bool,
-    span: Span,
 }
 
 struct StructDef {
@@ -793,7 +792,6 @@ impl Checker {
             }
             let ty = tnode.map_or(Ty::Unknown, |t| self.lower(&t));
             fields.push(Field {
-                span: tspan(&name),
                 name: text,
                 ty,
                 has_default: first_token(&f, K::EQ).is_some(),
