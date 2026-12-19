@@ -43,8 +43,9 @@ pub fn json_panics(command: String) {
         let _ = std::io::stdout().flush();
         std::process::exit(101);
     }));
-    // Lets the tests reach the hook; debug builds only.
-    if cfg!(debug_assertions) && std::env::var_os("MOBIUS_TEST_INTERNAL_PANIC").is_some() {
+    // Lets the tests reach the hook; not compiled into release builds at all.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOBIUS_TEST_INTERNAL_PANIC").is_some() {
         panic!("forced by MOBIUS_TEST_INTERNAL_PANIC");
     }
 }
