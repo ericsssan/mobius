@@ -3844,7 +3844,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 Some((g, _)) => self.generics[*g as usize].name.clone(),
                 None => self.enums[id as usize].name.clone(),
             })),
-            Ty::String | Ty::Str | Ty::List(_) => Some(Owner::Std),
+            Ty::String | Ty::Str | Ty::List(_) | Ty::Map(_) => Some(Owner::Std),
             Ty::Cap(_) | Ty::Caps => Some(Owner::Cap),
             _ => None,
         };
