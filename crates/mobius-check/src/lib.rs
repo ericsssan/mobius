@@ -207,6 +207,8 @@ fn count(root: &SyntaxNode) -> Counts {
 #[cfg(test)]
 mod borrows_tests;
 #[cfg(test)]
+mod caps_tests;
+#[cfg(test)]
 mod modules_tests;
 #[cfg(test)]
 mod moves_tests;

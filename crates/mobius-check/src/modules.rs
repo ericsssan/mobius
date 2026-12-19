@@ -53,8 +53,9 @@ pub(crate) struct ModInfo {
     pub root: SyntaxNode,
     /// Import alias -> module index, for imports of package modules.
     pub aliases: HashMap<String, usize>,
-    /// Aliases of std imports; their items are not typed yet.
-    pub std_aliases: Vec<String>,
+    /// Aliases of std imports, with the std module each names (`fs` for
+    /// `import std.fs`); their items are not typed yet.
+    pub std_aliases: Vec<(String, String)>,
 }
 
 /// Every module of the package being checked, parsed.
@@ -245,7 +246,8 @@ pub(crate) fn resolve(
             targets.insert(full.clone(), at.clone());
             if path.first() == Some(&"std") {
                 if path.len() == 2 && STD_MODULES.contains(&path[1]) {
-                    m.std_aliases.push(alias.text().to_string());
+                    m.std_aliases
+                        .push((alias.text().to_string(), path[1].to_string()));
                     continue;
                 }
                 let d = Diagnostic::error("E1504", format!("there is no std module `{full}`"), at)

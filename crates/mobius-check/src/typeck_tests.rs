@@ -87,13 +87,13 @@ fn e0308_unknown_name_with_suggestion() {
 
 #[test]
 fn names_resolve_in_other_constructs() {
-    let src = r#"import std.io
+    let src = r#"import std.json
 struct User { name: String }
 fn f(xs: i32) {
     let g = (x: i32) => x
     for i in xs { log(i) }
     match xs { n => n }
-    io.print("a")
+    json.parse("a")
     let s = xs |> trim() |> pad(xs)
     todo()
 }

@@ -103,8 +103,154 @@ pub enum Ty {
     /// Lists are outside the typed subset and fit anything; the element
     /// type is kept only so a list literal's elements expect `T`.
     List(u32),
+    /// A std capability (§10). It fits only the same capability.
+    Cap(Cap),
+    /// The std `Caps` struct `main` and tests receive (§10, §17).
+    Caps,
+    /// The std `Map<K, V>` by index into the checker's map table.
+    Map(u32),
+    /// A type parameter of a generic function, by index into the
+    /// checker's table of (declaring function, name) (§13). It fits only
+    /// itself; a call site substitutes it from the argument types.
+    Param(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
+}
+
+/// The std capability types (§10). Only the runtime creates them (E1001).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cap {
+    Fs,
+    Env,
+    Clock,
+    Stdio,
+    Spawn,
+    Exec,
+    Random,
+    Net,
+    /// Handles a capability hands out (§18): not capabilities themselves
+    /// (no `Caps` field), but unforgeable the same way.
+    File,
+    Reader,
+    Writer,
+}
+
+/// What a capability method returns, when it is a capability or handle:
+/// the kind, and whether it comes as an error union (`FsError!File`).
+type CapRet = Option<(Cap, bool)>;
+
+impl Cap {
+    const ALL: [Cap; 8] = [
+        Cap::Fs,
+        Cap::Env,
+        Cap::Clock,
+        Cap::Stdio,
+        Cap::Spawn,
+        Cap::Exec,
+        Cap::Random,
+        Cap::Net,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Cap::Fs => "Fs",
+            Cap::Env => "Env",
+            Cap::Clock => "Clock",
+            Cap::Stdio => "Stdio",
+            Cap::Spawn => "Spawn",
+            Cap::Exec => "Exec",
+            Cap::Random => "Random",
+            Cap::Net => "Net",
+            Cap::File => "File",
+            Cap::Reader => "Reader",
+            Cap::Writer => "Writer",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Cap> {
+        Cap::ALL
+            .into_iter()
+            .chain([Cap::File, Cap::Reader, Cap::Writer])
+            .find(|c| c.name() == name)
+    }
+
+    /// The field of `Caps` that holds it.
+    fn field(self) -> &'static str {
+        match self {
+            Cap::Fs => "fs",
+            Cap::Env => "env",
+            Cap::Clock => "clock",
+            Cap::Stdio => "stdio",
+            Cap::Spawn => "spawn",
+            Cap::Exec => "exec",
+            Cap::Random => "random",
+            Cap::Net => "net",
+            Cap::File | Cap::Reader | Cap::Writer => "",
+        }
+    }
+
+    /// The std module that declares it (§18); `Caps` is in the prelude.
+    fn module(self) -> &'static str {
+        match self {
+            Cap::Fs => "fs",
+            Cap::Env => "env",
+            Cap::Clock => "time",
+            Cap::Stdio => "io",
+            Cap::Spawn => "process",
+            Cap::Exec => "os",
+            Cap::Random => "random",
+            Cap::Net => "net",
+            Cap::File => "fs",
+            Cap::Reader | Cap::Writer => "io",
+        }
+    }
+
+    /// The methods std gives it in M1 (§10, §18), with the capability or
+    /// handle each returns. `None` for the types whose API is not typed
+    /// yet (M2 capabilities, `Reader`, `Writer`).
+    fn methods(self) -> Option<&'static [(&'static str, CapRet)]> {
+        Some(match self {
+            Cap::Fs => &[
+                ("open", Some((Cap::File, true))),
+                ("create", Some((Cap::File, true))),
+                ("readToString", None),
+                ("writeString", None),
+                ("listDir", None),
+                ("remove", None),
+                ("subdir", Some((Cap::Fs, false))),
+                ("readOnly", Some((Cap::Fs, false))),
+            ],
+            Cap::Env => &[("get", None), ("args", None)],
+            Cap::Clock => &[("now", None)],
+            Cap::Stdio => &[
+                ("stdout", Some((Cap::Writer, false))),
+                ("stderr", Some((Cap::Writer, false))),
+                ("stdin", Some((Cap::Reader, false))),
+            ],
+            Cap::File => &[("read", None), ("write", None), ("close", None)],
+            _ => return None,
+        })
+    }
+}
+
+/// Std types that carry authority: the capabilities, `Caps`, and the
+/// handles only a capability hands out (`File` from `Fs.open`, `Reader`
+/// and `Writer` from `Stdio`). User code cannot build any of them (E1001).
+const AUTHORITY_TYPES: &[&str] = &[
+    "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net", "Caps", "File", "Reader",
+    "Writer",
+];
+
+/// Members of the std I/O modules (§18): their types only. Std I/O has no
+/// free functions; it is reached through a capability value.
+fn std_io_members(module: &str) -> Option<&'static [&'static str]> {
+    Some(match module {
+        "fs" => &["Fs", "File", "FsError"],
+        "io" => &["Reader", "Writer", "Stdio"],
+        "env" => &["Env"],
+        "time" => &["Clock", "Instant", "Duration"],
+        _ => return None,
+    })
 }
 
 impl Ty {
@@ -122,6 +268,10 @@ impl Ty {
             Ty::Enum(_) => "an enum",
             Ty::Union(_) => "an error union",
             Ty::List(_) => "a list",
+            Ty::Cap(c) => c.name(),
+            Ty::Caps => "Caps",
+            Ty::Param(_) => "a type parameter",
+            Ty::Map(_) => "a map",
             Ty::Unknown => "_",
         }
     }
@@ -143,6 +293,10 @@ impl Ty {
 /// Whether a value of type `found` may be used where `expected` is required.
 fn fits(expected: Ty, found: Ty) -> bool {
     match (expected, found) {
+        // A type parameter fits only itself (unknown values are checked by
+        // `expect`), and only an unknown expectation takes one.
+        (Ty::Param(a), f) => f == Ty::Param(a) || f == Ty::Never,
+        (e, Ty::Param(_)) => e == Ty::Unknown,
         (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) | (_, Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
         (a, b) => a == b,
@@ -152,6 +306,11 @@ fn fits(expected: Ty, found: Ty) -> bool {
 /// The common type of two operands that must be identical (§4.2).
 fn join(a: Ty, b: Ty) -> Option<Ty> {
     match (a, b) {
+        (Ty::Param(x), Ty::Param(y)) => (x == y).then_some(a),
+        (Ty::Param(_), Ty::Never) | (Ty::Never, Ty::Param(_)) => {
+            Some(if a == Ty::Never { b } else { a })
+        }
+        (Ty::Param(_), _) | (_, Ty::Param(_)) => None,
         (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) => Some(Ty::Unknown),
         (Ty::Never, t) | (t, Ty::Never) => Some(t),
         (Ty::IntLit, t) | (t, Ty::IntLit) if t.is_int() => Some(t),
@@ -195,9 +354,21 @@ const PRIM_NAMES: &[&str] = &[
 /// Std types usable without an import (spec §4.9, §10, §18). Typed by later
 /// slices; until then they are opaque.
 const STD_TYPES: &[&str] = &[
-    "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net",
+    "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net", "Caps",
     "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set", "Iter",
 ];
+
+/// The type parameter names a declaration introduces itself.
+fn own_generics(f: &SyntaxNode) -> Vec<String> {
+    child(f, K::GENERIC_PARAMS)
+        .map(|g| {
+            g.children()
+                .filter_map(|p| first_token(&p, K::IDENT))
+                .map(|t| t.text().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
     n.ancestors().any(|a| {
@@ -545,6 +716,9 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
+    /// For a `&T` binding (borrows are not typed yet): `T`, so std methods
+    /// called through it are typed.
+    deref: Ty,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -688,6 +862,31 @@ struct Checker<'a> {
     /// (code, span) of diagnostics reported from code that runs more than
     /// once over the same node, such as type lowering.
     reported: std::collections::HashSet<(&'static str, Span)>,
+    /// Callees `fs.subdir`, `fs.readOnly`: the capability their call
+    /// returns (narrowing keeps the kind, §10).
+    cap_rets: HashMap<Span, Ty>,
+    /// Checking a default argument (outside any lambda in it).
+    in_default: bool,
+    /// `Map<K, V>` key and value types.
+    maps: Vec<(Ty, Ty)>,
+    /// Generic structs (declaration, type parameters), by name, and their
+    /// instances by (name, arguments), with display names.
+    generic_structs: HashMap<String, (SyntaxNode, Vec<String>)>,
+    struct_instances: HashMap<(String, Vec<Ty>), u32>,
+    struct_display: HashMap<u32, String>,
+    instance_of: HashMap<u32, String>,
+    /// Callees `xs.m`: the receiver type of a std method call, and the
+    /// argument types of each call, for results that depend on a lambda.
+    method_recv: HashMap<Span, Ty>,
+    call_args: HashMap<Span, Vec<Ty>>,
+    /// `xs.enumerate()` calls on a list: the element type, for `for (i, v)`.
+    enumerated: HashMap<Span, Ty>,
+    /// Break values of the enclosing `loop`s.
+    breaks: Vec<Vec<(Ty, SyntaxNode)>>,
+    /// Type parameters: their declaring function and name (§13).
+    tparams: Vec<(SyntaxNode, String)>,
+    /// The function whose body is being checked.
+    cur_fn: Option<SyntaxNode>,
     prelude_root: SyntaxNode,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
@@ -726,6 +925,9 @@ struct Checker<'a> {
 pub enum Owner {
     Named(String),
     Std,
+    /// A std capability or `Caps` (§10): its methods neither move nor
+    /// mutate the receiver.
+    Cap,
 }
 
 /// What the move checker needs from type checking.
@@ -769,6 +971,19 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         instance_count: 0,
         loose: 0,
         reported: std::collections::HashSet::new(),
+        cap_rets: HashMap::new(),
+        in_default: false,
+        tparams: Vec::new(),
+        maps: Vec::new(),
+        generic_structs: HashMap::new(),
+        struct_instances: HashMap::new(),
+        struct_display: HashMap::new(),
+        instance_of: HashMap::new(),
+        breaks: Vec::new(),
+        method_recv: HashMap::new(),
+        call_args: HashMap::new(),
+        enumerated: HashMap::new(),
+        cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
@@ -847,6 +1062,265 @@ impl Checker<'_> {
     /// The module whose scope names resolve in.
     fn scope_mod(&self) -> usize {
         self.cur.unwrap_or(self.me)
+    }
+
+    /// The std module a std import alias names in the scope module, when no
+    /// local binding shadows it (`fs` for `import std.fs`).
+    fn std_alias(&self, name: &str) -> Option<&str> {
+        if self.cur.is_none() && self.lookup(name).is_some() {
+            return None;
+        }
+        self.pkg.mods[self.scope_mod()]
+            .std_aliases
+            .iter()
+            .find(|(a, _)| a == name)
+            .map(|(_, m)| m.as_str())
+    }
+
+    /// The std authority type a resolved name denotes at `n` (spec §10):
+    /// `Fs`, `Caps`, ... when no item, import or generic parameter of that
+    /// name shadows the prelude, or `fs.Fs` through an import of its std
+    /// module. A package type named `Fs` is not the capability.
+    fn std_authority(&self, n: &SyntaxNode, text: &str) -> Option<&'static str> {
+        let name = match text.split_once('.') {
+            Some((head, rest)) => {
+                let m = self.std_alias(head)?;
+                std_io_members(m)?.iter().find(|&&x| x == rest)?;
+                rest
+            }
+            None => {
+                if (self.cur.is_none() && self.items.contains_key(text))
+                    || self.generic_ids.contains_key(text)
+                    || generic_in_scope(n, text)
+                {
+                    return None;
+                }
+                text
+            }
+        };
+        AUTHORITY_TYPES.iter().copied().find(|&x| x == name)
+    }
+
+    /// The std `Map<K, V>` (no package type named `Map`).
+    fn std_map(&mut self, ga: &SyntaxNode, text: &str) -> Option<Ty> {
+        if text != "Map" || (self.cur.is_none() && self.items.contains_key("Map")) {
+            return None;
+        }
+        let args: Vec<SyntaxNode> = ga.children().filter(|c| is_type(c.kind())).collect();
+        let [k, v] = args.as_slice() else {
+            return None;
+        };
+        let (k, v) = (self.lower(k), self.lower(v));
+        let i = match self.maps.iter().position(|&m| m == (k, v)) {
+            Some(i) => i,
+            None => {
+                self.maps.push((k, v));
+                self.maps.len() - 1
+            }
+        };
+        Some(Ty::Map(i as u32))
+    }
+
+    /// The instance of generic struct `name` with type arguments `args`:
+    /// its fields with the parameters substituted (§13).
+    fn struct_instance(&mut self, name: &str, args: Vec<Ty>) -> Option<u32> {
+        let key = (name.to_string(), args.clone());
+        if let Some(&id) = self.struct_instances.get(&key) {
+            return Some(id);
+        }
+        let (decl, params) = self.generic_structs.get(name)?.clone();
+        if params.len() != args.len() || self.structs.len() > MAX_INSTANCES {
+            return None;
+        }
+        let id = self.structs.len() as u32;
+        self.structs.push(StructDef {
+            name: name.to_string(),
+            fields: Vec::new(),
+            module: self.scope_mod(),
+        });
+        self.struct_instances.insert(key, id);
+        let shown: Vec<String> = args.iter().map(|&a| self.tn(a)).collect();
+        self.struct_display
+            .insert(id, format!("{name}<{}>", shown.join(", ")));
+        self.instance_of.insert(id, name.to_string());
+        let env = params.into_iter().zip(args).collect();
+        let saved = std::mem::replace(&mut self.env, env);
+        // Declaration errors are reported once, not per instance.
+        let n = self.diags.len();
+        self.struct_fields(&decl, id);
+        self.diags.truncate(n);
+        self.env = saved;
+        Some(id)
+    }
+
+    /// The list type with elements `el`.
+    fn list_of(&mut self, el: Ty) -> Ty {
+        let i = match self.lists.iter().position(|&t| t == el) {
+            Some(i) => i,
+            None => {
+                self.lists.push(el);
+                self.lists.len() - 1
+            }
+        };
+        Ty::List(i as u32)
+    }
+
+    /// `T` written inside a generic function that declares it (§13).
+    fn type_param(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        if child(n, K::GENERIC_ARGS).is_some() || text.contains('.') {
+            return None;
+        }
+        let owner = n
+            .ancestors()
+            .find(|a| a.kind() == K::FN_DECL && own_generics(a).iter().any(|g| g == text))?;
+        let i = match self
+            .tparams
+            .iter()
+            .position(|(o, name)| *o == owner && name == text)
+        {
+            Some(i) => i,
+            None => {
+                self.tparams.push((owner, text.to_string()));
+                self.tparams.len() - 1
+            }
+        };
+        Some(Ty::Param(i as u32))
+    }
+
+    /// The std `List<X>` (no package type named `List`): a list of `X`.
+    fn std_list(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        if text != "List" || (self.cur.is_none() && self.items.contains_key("List")) {
+            return None;
+        }
+        let ga = child(n, K::GENERIC_ARGS)?;
+        let args: Vec<SyntaxNode> = ga.children().filter(|c| is_type(c.kind())).collect();
+        let [a] = args.as_slice() else {
+            return None;
+        };
+        let el = self.lower(a);
+        Some(self.list_of(el))
+    }
+
+    /// Whether `t` mentions a type parameter in `ps`.
+    fn mentions_params(&self, t: Ty, ps: &[u32]) -> bool {
+        match t {
+            Ty::Param(p) => ps.contains(&p),
+            Ty::Enum(i) => self.enums[i as usize]
+                .generic
+                .as_ref()
+                .is_some_and(|(_, args)| args.iter().any(|&a| self.mentions_params(a, ps))),
+            Ty::Union(u) => self.mentions_params(self.unions[u as usize].ok, ps),
+            Ty::List(l) => self.mentions_params(self.lists[l as usize], ps),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                self.mentions_params(k, ps) || self.mentions_params(v, ps)
+            }
+            Ty::Struct(i) => self.struct_instances.iter().any(|((_, args), &id)| {
+                id == i && args.iter().any(|&a| self.mentions_params(a, ps))
+            }),
+            Ty::Func(f) => {
+                let d = &self.fn_tys[f as usize];
+                d.params.iter().any(|&p| self.mentions_params(p, ps))
+                    || self.mentions_params(d.ret, ps)
+            }
+            _ => false,
+        }
+    }
+
+    /// The type parameters in `ts` that the function being checked does
+    /// not declare: a callee's, substituted at the call (§13).
+    fn foreign_params(&self, ts: &[Ty]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for i in 0..self.tparams.len() as u32 {
+            if Some(&self.tparams[i as usize].0) != self.cur_fn.as_ref()
+                && ts.iter().any(|&t| self.mentions_params(t, &[i]))
+            {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// `t` with each type parameter in `ps` replaced by its type in `map`,
+    /// or the unknown type when it has none.
+    fn subst(&mut self, t: Ty, ps: &[u32], map: &HashMap<u32, Ty>) -> Ty {
+        if !self.mentions_params(t, ps) {
+            return t;
+        }
+        match t {
+            Ty::Param(p) => map.get(&p).copied().unwrap_or(Ty::Unknown),
+            Ty::Enum(i) => {
+                let Some((g, args)) = self.enums[i as usize].generic.clone() else {
+                    return t;
+                };
+                let args: Vec<Ty> = args.into_iter().map(|a| self.subst(a, ps, map)).collect();
+                if args.contains(&Ty::Unknown) {
+                    return Ty::Unknown;
+                }
+                self.instantiate(g, args).map_or(Ty::Unknown, Ty::Enum)
+            }
+            Ty::Union(u) => {
+                let (set, ok) = (
+                    self.unions[u as usize].set.clone(),
+                    self.unions[u as usize].ok,
+                );
+                let ok = self.subst(ok, ps, map);
+                Ty::Union(self.union(set, ok))
+            }
+            Ty::List(l) => {
+                let el = self.lists[l as usize];
+                let el = self.subst(el, ps, map);
+                self.list_of(el)
+            }
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                let (k, v) = (self.subst(k, ps, map), self.subst(v, ps, map));
+                let i = match self.maps.iter().position(|&x| x == (k, v)) {
+                    Some(i) => i,
+                    None => {
+                        self.maps.push((k, v));
+                        self.maps.len() - 1
+                    }
+                };
+                Ty::Map(i as u32)
+            }
+            Ty::Struct(i) => {
+                let Some(((name, args), _)) = self
+                    .struct_instances
+                    .iter()
+                    .find(|(_, id)| **id == i)
+                    .map(|(k, v)| (k.clone(), *v))
+                else {
+                    return t;
+                };
+                let args: Vec<Ty> = args.into_iter().map(|a| self.subst(a, ps, map)).collect();
+                if args.contains(&Ty::Unknown) {
+                    return Ty::Unknown;
+                }
+                self.struct_instance(&name, args)
+                    .map_or(Ty::Unknown, Ty::Struct)
+            }
+            Ty::Func(f) => {
+                let (params, ret, esc) = {
+                    let d = &self.fn_tys[f as usize];
+                    (d.params.clone(), d.ret, d.escaping)
+                };
+                let params = params.into_iter().map(|p| self.subst(p, ps, map)).collect();
+                let ret = self.subst(ret, ps, map);
+                self.fn_ty(params, ret, esc)
+            }
+            _ => t,
+        }
+    }
+
+    /// The capability type a resolved type name denotes (see
+    /// `std_authority`).
+    fn std_cap_type(&self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        let name = self.std_authority(n, text)?;
+        if name == "Caps" {
+            return Some(Ty::Caps);
+        }
+        Cap::from_name(name).map(Ty::Cap)
     }
 
     /// Resolve a written path (`User`, `u.User`, `u.Color.Red`) to its table
@@ -1060,7 +1534,7 @@ impl Checker<'_> {
     /// Whether `name` is an import's name in the checked module.
     fn is_module_name(&self, name: &str) -> bool {
         let m = &self.pkg.mods[self.me];
-        m.aliases.contains_key(name) || m.std_aliases.iter().any(|a| a == name)
+        m.aliases.contains_key(name) || m.std_aliases.iter().any(|(a, _)| a == name)
     }
 
     /// `alias.f` as a callee: the resolved name of the imported function.
@@ -1123,6 +1597,11 @@ impl Checker<'_> {
                 continue;
             }
             self.items.insert(text.clone(), tspan(&name));
+            if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_some() {
+                let params = own_generics(&item);
+                self.generic_structs
+                    .insert(text.clone(), (item.clone(), params));
+            }
             if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_none() {
                 self.struct_ids
                     .insert(text.clone(), self.structs.len() as u32);
@@ -1368,6 +1847,12 @@ impl Checker<'_> {
                 if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
                     return t;
                 }
+                if let Some(t) = self.type_param(n, text) {
+                    return t;
+                }
+                if let Some(t) = self.std_list(n, text) {
+                    return t;
+                }
                 if self.cur.is_none() {
                     if let Some(p) = child(n, K::PATH) {
                         if !self.check_qualified(&p) {
@@ -1377,6 +1862,19 @@ impl Checker<'_> {
                 }
                 let text = &*self.canon(text);
                 if let Some(ga) = child(n, K::GENERIC_ARGS) {
+                    if let Some(t) = self.std_map(&ga, text) {
+                        return t;
+                    }
+                    if self.generic_structs.contains_key(text) {
+                        let args: Vec<Ty> = ga
+                            .children()
+                            .filter(|c| is_type(c.kind()))
+                            .map(|a| self.lower(&a))
+                            .collect();
+                        return self
+                            .struct_instance(text, args)
+                            .map_or(Ty::Unknown, Ty::Struct);
+                    }
                     let Some(&g) = self.generic_ids.get(text) else {
                         return Ty::Unknown;
                     };
@@ -1431,6 +1929,7 @@ impl Checker<'_> {
                 prim(text)
                     .or_else(|| self.struct_ids.get(text).map(|&i| Ty::Struct(i)))
                     .or_else(|| self.enum_ids.get(text).map(|&i| Ty::Enum(i)))
+                    .or_else(|| self.std_cap_type(n, text))
                     .unwrap_or(Ty::Unknown)
             }
             K::REF_TYPE => {
@@ -1465,14 +1964,7 @@ impl Checker<'_> {
                     .children()
                     .find(|c| is_type(c.kind()))
                     .map_or(Ty::Unknown, |t| self.lower(&t));
-                let i = match self.lists.iter().position(|&t| t == el) {
-                    Some(i) => i,
-                    None => {
-                        self.lists.push(el);
-                        self.lists.len() - 1
-                    }
-                };
-                Ty::List(i as u32)
+                self.list_of(el)
             }
             _ => Ty::Unknown,
         }
@@ -1782,6 +2274,16 @@ impl Checker<'_> {
     /// (wrapped as success), a value of one of its error sets (an error
     /// return) or a union whose sets are a subset of its own.
     fn fits(&self, expected: Ty, found: Ty) -> bool {
+        // Two lists fit when their elements do, so a list of `Env` is not
+        // a list of `Fs`.
+        if let (Ty::List(a), Ty::List(b)) = (expected, found) {
+            let (a, b) = (self.lists[a as usize], self.lists[b as usize]);
+            return a == b || self.fits(a, b);
+        }
+        if let (Ty::Map(a), Ty::Map(b)) = (expected, found) {
+            let ((ak, av), (bk, bv)) = (self.maps[a as usize], self.maps[b as usize]);
+            return self.fits(ak, bk) && self.fits(av, bv);
+        }
         if fits(expected, found) {
             return true;
         }
@@ -1897,6 +2399,15 @@ impl Checker<'_> {
     /// A type's name for messages.
     fn tn(&self, t: Ty) -> String {
         match t {
+            Ty::Param(p) => self.tparams[p as usize].1.clone(),
+            Ty::List(l) => format!("List<{}>", self.tn(self.lists[l as usize])),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                format!("Map<{}, {}>", self.tn(k), self.tn(v))
+            }
+            Ty::Struct(i) if self.struct_display.contains_key(&i) => {
+                self.struct_display[&i].clone()
+            }
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
             Ty::Enum(i) => self.enums[i as usize].display.clone(),
             Ty::Union(u) => {
@@ -1946,7 +2457,17 @@ impl Checker<'_> {
         let Some(sig) = self.fns.get(name) else {
             return Ty::Unknown;
         };
-        let (params, ret) = (sig.params.clone(), sig.ret);
+        let (mut params, mut ret) = (sig.params.clone(), sig.ret);
+        let mut all = params.clone();
+        all.push(ret);
+        let foreign = self.foreign_params(&all);
+        if !foreign.is_empty() {
+            let none = HashMap::new();
+            for p in params.iter_mut() {
+                *p = self.subst(*p, &foreign, &none);
+            }
+            ret = self.subst(ret, &foreign, &none);
+        }
         self.fn_ty(params, ret, false)
     }
 
@@ -2254,8 +2775,20 @@ impl Checker<'_> {
             K::CONST_DECL | K::TEST_DECL => {
                 self.scopes.push(HashMap::new());
                 self.ret = Ty::Unknown;
+                if item.kind() == K::TEST_DECL {
+                    // A test body has `caps: Caps` in scope (§17).
+                    self.bind("caps", Ty::Caps);
+                }
+                let mut values = Vec::new();
                 for c in item.children().filter(|c| is_expr(c.kind())) {
-                    self.expr(&c);
+                    let t = self.expr(&c);
+                    values.push((c, t));
+                }
+                if item.kind() == K::CONST_DECL && !self.const_type(item) {
+                    if let Some((c, t)) = values.into_iter().find(|&(_, t)| self.holds_authority(t))
+                    {
+                        self.comptime_cap(&c, t);
+                    }
                 }
                 self.scopes.pop();
             }
@@ -2264,7 +2797,9 @@ impl Checker<'_> {
     }
 
     fn function(&mut self, f: &SyntaxNode) {
+        self.cur_fn = Some(f.clone());
         let sig = self.signature(f);
+        self.main_signature(f, &sig.params);
         // A default is evaluated at each call, before the callee runs (§2.4),
         // so it sees items but not the other parameters.
         self.ret = Ty::Unknown;
@@ -2273,7 +2808,9 @@ impl Checker<'_> {
                 if let Some(d) = p.children().find(|c| is_expr(c.kind())) {
                     self.leaves_default(&d);
                     self.scopes.push(HashMap::new());
+                    self.in_default = true;
                     let t = self.expr_as(&d, ty);
+                    self.in_default = false;
                     self.expect(ty, t, &d);
                     self.scopes.pop();
                 }
@@ -2285,6 +2822,12 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
+                // A `var` binding can be rebound to an unverified borrow.
+                let deref = if mutable {
+                    Ty::Unknown
+                } else {
+                    self.deref_of(written.as_ref())
+                };
                 let hint = match &written {
                     Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
                     _ => Hint::None,
@@ -2297,6 +2840,7 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
+                            deref,
                             hint,
                         },
                     );
@@ -2473,6 +3017,7 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
+                        deref: Ty::Unknown,
                         hint: Hint::None,
                     },
                 );
@@ -2531,6 +3076,15 @@ impl Checker<'_> {
     /// the body's type. Captured locals keep their types; the move and
     /// borrow rules for captures are left to the ownership slices.
     fn lambda(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
+        // A lambda used as a default is its own function (§3): its body
+        // may use the capabilities its caller passes it.
+        let outer = std::mem::replace(&mut self.in_default, false);
+        let t = self.lambda_inner(e, want);
+        self.in_default = outer;
+        t
+    }
+
+    fn lambda_inner(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let expected = match want {
             Ty::Func(f) => Some(self.fn_tys[f as usize].clone()),
             _ => None,
@@ -2618,6 +3172,7 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
+                            deref: Ty::Unknown,
                             hint,
                         },
                     );
@@ -2860,6 +3415,7 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
+                        deref: Ty::Unknown,
                         hint,
                     },
                 );
@@ -2962,6 +3518,9 @@ impl Checker<'_> {
 
     /// Report E0401 if `found` cannot be used as `expected`.
     fn expect(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
+        if self.untyped_authority(expected, found, at) {
+            return;
+        }
         if self.fits(expected, found) {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
@@ -3091,13 +3650,36 @@ impl Checker<'_> {
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
         self.note_union(e, t);
+        self.default_cap(e, t);
         t
     }
 
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
         self.note_union(e, t);
+        self.default_cap(e, t);
         t
+    }
+
+    /// E0307 for a value that holds a capability inside a default
+    /// argument: a default is evaluated at the call site and must be pure,
+    /// so it may not use capabilities (§3, §3.1).
+    fn default_cap(&mut self, e: &SyntaxNode, t: Ty) {
+        if !self.in_default || !self.holds_authority(t) {
+            return;
+        }
+        let d = Diagnostic::error(
+            "E0307",
+            format!("a default argument uses a capability (`{}`)", self.tn(t)),
+            span(e),
+        )
+        .with_note(
+            "a default is evaluated at each call and must be pure; take the capability as a \
+parameter without a default and let the caller pass it (spec §3, §10)",
+        );
+        if self.reported.insert(("E0307", span(e))) {
+            self.diags.push(d);
+        }
     }
 
     /// Whether values of `t` are copied rather than moved (§4.9), or `None`
@@ -3108,6 +3690,8 @@ impl Checker<'_> {
             Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Str | Ty::Void | Ty::Never => Some(true),
             Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
+            Ty::Cap(_) => Some(true),
+            Ty::Caps | Ty::Param(_) | Ty::Map(_) => Some(false),
             Ty::List(_) | Ty::Unknown => None,
         }
     }
@@ -3126,6 +3710,7 @@ impl Checker<'_> {
                 None => self.enums[id as usize].name.clone(),
             })),
             Ty::String | Ty::Str | Ty::List(_) => Some(Owner::Std),
+            Ty::Cap(_) | Ty::Caps => Some(Owner::Cap),
             _ => None,
         };
         if let Some(o) = owner {
@@ -3145,6 +3730,7 @@ impl Checker<'_> {
             K::BLOCK => self.block_as(e, want).0,
             K::IF_EXPR => self.if_expr(e, want),
             K::MATCH_EXPR => self.match_expr(e, want),
+            K::STRUCT_LIT => self.struct_lit(e, want),
             K::CATCH_EXPR => self.catch_expr(e, want),
             K::ERROR_EXPR => self.error_expr(e, want),
             K::OK_EXPR => self.ok_expr(e, want),
@@ -3204,14 +3790,9 @@ impl Checker<'_> {
             K::BLOCK => self.block(e).0,
             K::PREFIX_EXPR => self.prefix(e),
             K::BIN_EXPR => self.binary(e),
-            K::CAST_EXPR => {
-                self.walk(e);
-                e.children()
-                    .find(|c| is_type(c.kind()))
-                    .map_or(Ty::Unknown, |t| self.lower(&t))
-            }
+            K::CAST_EXPR => self.cast(e),
             K::CALL_EXPR => self.call(e),
-            K::STRUCT_LIT => self.struct_lit(e),
+            K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
                 let t = match e.children().find(|c| is_expr(c.kind())) {
@@ -3220,6 +3801,10 @@ impl Checker<'_> {
                 };
                 if let Ty::Union(u) = t {
                     return self.unions[u as usize].ok;
+                }
+                // `o!` unwraps an `Option` too (§9).
+                if let Some(p) = self.std_method_ret(t, "unwrap") {
+                    return p;
                 }
                 if !matches!(t, Ty::Unknown | Ty::Never) {
                     self.diags.push(Diagnostic::error(
@@ -3255,8 +3840,55 @@ impl Checker<'_> {
                 Ty::Never
             }
             K::BREAK_EXPR | K::CONTINUE_EXPR => {
-                self.walk(e);
+                let v = e.children().find(|c| is_expr(c.kind()));
+                // `break v` in a `loop` gives the loop its value.
+                let in_loop = e
+                    .ancestors()
+                    .skip(1)
+                    .find(|a| {
+                        matches!(
+                            a.kind(),
+                            K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR | K::LAMBDA
+                        )
+                    })
+                    .is_some_and(|a| a.kind() == K::LOOP_EXPR);
+                match v {
+                    Some(v) if e.kind() == K::BREAK_EXPR && in_loop && !self.breaks.is_empty() => {
+                        let t = self.expr(&v);
+                        if let Some(b) = self.breaks.last_mut() {
+                            b.push((t, v));
+                        }
+                    }
+                    _ => self.walk(e),
+                }
                 Ty::Never
+            }
+            K::LOOP_EXPR => {
+                self.breaks.push(Vec::new());
+                self.walk(e);
+                let vals = self.breaks.pop().unwrap_or_default();
+                let mut ty = Ty::Never;
+                for (t, v) in vals {
+                    match join(ty, t) {
+                        Some(j) => ty = j,
+                        None => {
+                            let msg = format!(
+                                "mismatched types: `break` values are {} and {}",
+                                self.tn(ty),
+                                self.tn(t)
+                            );
+                            self.diags.push(Diagnostic::error("E0401", msg, span(&v)));
+                            ty = Ty::Unknown;
+                        }
+                    }
+                }
+                if ty == Ty::Never && !e.descendants().any(|d| d.kind() == K::BREAK_EXPR) {
+                    Ty::Never
+                } else if ty == Ty::Never {
+                    Ty::Void
+                } else {
+                    ty
+                }
             }
             K::IF_EXPR => self.if_expr(e, Ty::Unknown),
             K::WHILE_EXPR => {
@@ -3327,6 +3959,7 @@ impl Checker<'_> {
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
+                            deref: Ty::Unknown,
                             hint: Hint::None,
                         },
                     );
@@ -3342,6 +3975,7 @@ impl Checker<'_> {
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
+                                deref: Ty::Unknown,
                                 hint: Hint::None,
                             },
                         );
@@ -3381,16 +4015,40 @@ impl Checker<'_> {
                     }
                 }
             } else if is_expr(c.kind()) {
-                self.expr(&c);
+                let it = self.expr(&c);
                 // `for p in xs`: `p` holds an element of `xs`.
                 let iterable = e.kind() == K::FOR_EXPR
                     && e.children().find(|x| is_expr(x.kind())).as_ref() == Some(&c);
                 if iterable {
                     let h = self.expr_elem(&c);
+                    let el = match it {
+                        Ty::List(l) => self.lists[l as usize],
+                        _ => Ty::Unknown,
+                    };
+                    // `for (i, v) in xs.enumerate()`: an index and an element.
+                    if let Some(&et) = self.enumerated.get(&span(&c)) {
+                        if let Some(tp) = child(e, K::TUPLE_PAT) {
+                            let names: Vec<_> = tp
+                                .children()
+                                .filter(|p| p.kind() == K::IDENT_PAT)
+                                .filter_map(|p| first_token(&p, K::IDENT))
+                                .collect();
+                            if names.len() == 2 && tp.children().count() == 2 {
+                                if let Some(scope) = self.scopes.last_mut() {
+                                    for (n, t) in names.iter().zip([Ty::Int(Int::I64), et]) {
+                                        if let Some(l) = scope.get_mut(n.text()) {
+                                            l.ty = t;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
                     if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
                         if let Some(l) = scope.get_mut(n.text()) {
                             l.hint = h;
+                            l.ty = el;
                         }
                     }
                 }
@@ -3786,8 +4444,36 @@ impl Checker<'_> {
         {
             return Ty::Unknown;
         }
+        if let Some(t) = self.std_authority(e, name) {
+            self.forged(t, &first);
+            return Ty::Unknown;
+        }
         self.unknown_name(&first);
         Ty::Unknown
+    }
+
+    /// E1001 for a std authority type `t` named as a value at `tok`: a
+    /// literal, a call or a static member of it would make a capability
+    /// (or a handle one hands out) out of nothing (spec §10).
+    fn forged(&mut self, t: &str, tok: &SyntaxToken) {
+        let what = match t {
+            "Caps" => "`Caps` holds the program's capabilities",
+            "File" | "Reader" | "Writer" => "only a capability hands out this handle",
+            _ => "it is a capability",
+        };
+        let d = Diagnostic::error(
+            "E1001",
+            format!("user code cannot create or name `{t}` as a value: {what}"),
+            tspan(tok),
+        )
+        .with_note(
+            "only the runtime creates capabilities: `main(caps: Caps)` and tests receive them; \
+pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToString(path)`) \
+(spec §10)",
+        );
+        if self.reported.insert(("E1001", tspan(tok))) {
+            self.diags.push(d);
+        }
     }
 
     fn unknown_name(&mut self, tok: &SyntaxToken) {
@@ -3823,7 +4509,7 @@ impl Checker<'_> {
     /// `S { f: v, g, ...old }` (§4.5): every field named once, each value of
     /// its field's type, and every field without a default given unless a
     /// spread fills the rest.
-    fn struct_lit(&mut self, e: &SyntaxNode) -> Ty {
+    fn struct_lit(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let path = e.children().find(|c| is_expr(c.kind()));
         if let Some(p) = &path {
             self.expr(p);
@@ -3832,7 +4518,21 @@ impl Checker<'_> {
             .as_ref()
             .and_then(single_ident)
             .filter(|t| self.lookup(t.text()).is_none())
-            .and_then(|t| self.struct_ids.get(t.text()).copied())
+            .and_then(|t| {
+                self.struct_ids
+                    .get(t.text())
+                    .copied()
+                    .or_else(|| match want {
+                        // A generic struct takes its type arguments from the
+                        // expected type (§13).
+                        Ty::Struct(i)
+                            if self.instance_of.get(&i).map(String::as_str) == Some(t.text()) =>
+                        {
+                            Some(i)
+                        }
+                        _ => None,
+                    })
+            })
             .or_else(|| {
                 // `alias.S { ... }`: a struct of an imported module.
                 let p = path.as_ref().filter(|p| p.kind() == K::FIELD_EXPR)?;
@@ -3963,6 +4663,12 @@ impl Checker<'_> {
     /// method resolution, a later slice.
     fn field(&mut self, e: &SyntaxNode) -> Ty {
         let recv = e.children().find(|c| is_expr(c.kind()));
+        if let Some(head) = recv.as_ref().and_then(single_ident) {
+            if let Some(m) = self.std_alias(head.text()).map(str::to_string) {
+                self.std_member(&m, e);
+                return Ty::Unknown;
+            }
+        }
         if let Some(t) = recv
             .as_ref()
             .and_then(single_ident)
@@ -3989,6 +4695,27 @@ impl Checker<'_> {
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        if matches!(rt, Ty::Cap(_) | Ty::Caps) {
+            return self.cap_member(rt, &tok, e, callee);
+        }
+        let rt = match (
+            rt,
+            recv.as_ref()
+                .filter(|r| r.kind() == K::PATH_EXPR)
+                .and_then(single_ident),
+        ) {
+            (Ty::Unknown, Some(n)) if callee => self.lookup(n.text()).map_or(rt, |l| l.deref),
+            _ => rt,
+        };
+        if callee {
+            if matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::Enum(_)) {
+                self.method_recv.insert(span(e), rt);
+            }
+            if let Some(r) = self.std_method_ret(rt, tok.text()) {
+                self.cap_rets.insert(span(e), r);
+                return Ty::Unknown;
+            }
+        }
         let Ty::Struct(id) = rt else {
             // The type is not known (a borrow, a loop element): check
             // visibility through the written type, else by name.
@@ -4090,6 +4817,488 @@ impl Checker<'_> {
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// `T` of a written `&T` (not `&str`), lowered.
+    fn deref_of(&mut self, t: Option<&SyntaxNode>) -> Ty {
+        match t {
+            Some(r) if r.kind() == K::REF_TYPE && first_token(r, K::AMP_MUT).is_none() => r
+                .children()
+                .find(|c| is_type(c.kind()))
+                .map_or(Ty::Unknown, |i| self.lower(&i)),
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// The receiver type and method name of a std method callee.
+    fn std_callee(&self, callee: Option<&SyntaxNode>) -> Option<(Ty, String)> {
+        let c = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
+        let rt = *self.method_recv.get(&span(c))?;
+        Some((rt, first_token(c, K::IDENT)?.text().to_string()))
+    }
+
+    fn option_of(&mut self, t: Ty) -> Option<Ty> {
+        if t == Ty::Unknown {
+            return None;
+        }
+        let g = *self.generic_ids.get("Option")?;
+        self.instantiate(g, vec![t]).map(Ty::Enum)
+    }
+
+    /// `T` of an `Option<T>`.
+    fn option_payload(&self, t: Ty) -> Option<Ty> {
+        let Ty::Enum(i) = t else { return None };
+        let (g, args) = self.enums[i as usize].generic.as_ref()?;
+        (self.generics[*g as usize].name == "Option" && args.len() == 1).then(|| args[0])
+    }
+
+    /// The function type a lambda passed to a std method takes: its
+    /// parameters are the receiver's elements (`xs.map(x => ...)`), so its
+    /// body is typed and the result can follow it (§18). Only a lambda
+    /// with the matching number of parameters gets one.
+    fn lambda_want(
+        &mut self,
+        callee: Option<&SyntaxNode>,
+        arg: Option<&SyntaxNode>,
+        prev: &[Ty],
+    ) -> Option<Ty> {
+        let arg = arg.filter(|a| a.kind() == K::LAMBDA)?;
+        let (rt, m) = self.std_callee(callee)?;
+        let el = match rt {
+            Ty::List(l) => self.lists[l as usize],
+            t => self.option_payload(t)?,
+        };
+        if el == Ty::Unknown {
+            return None;
+        }
+        let is_list = matches!(rt, Ty::List(_));
+        // `unwrapOrElse` and `fold` give back their lambda's value as the
+        // element or accumulator: the body must have that type.
+        let mut ret = Ty::Unknown;
+        let params = match m.as_str() {
+            "filter" | "find" | "map" | "flatMap" | "any" | "all" | "position" | "takeWhile"
+            | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
+            "andThen" if !is_list => vec![el],
+            "unwrapOrElse" if !is_list => {
+                ret = el;
+                vec![]
+            }
+            "fold" if is_list && prev.len() == 1 && prev[0] != Ty::Unknown => {
+                ret = prev[0].defaulted();
+                vec![ret, el]
+            }
+            _ => return None,
+        };
+        let n = child(arg, K::PARAM_LIST)
+            .map_or_else(
+                || arg.children().collect::<Vec<_>>(),
+                |l| l.children().collect(),
+            )
+            .iter()
+            .filter(|c| c.kind() == K::LAMBDA_PARAM)
+            .count();
+        (n == params.len()).then(|| self.fn_ty(params, ret, false))
+    }
+
+    /// The result of a std method whose type follows the receiver and its
+    /// arguments (§18): list adapters keep or map the element type,
+    /// `Option` combinators follow their lambda, and `Map` gives lists of
+    /// its keys and values.
+    fn lambda_method_ret(&mut self, e: &SyntaxNode, c: &SyntaxNode) -> Option<Ty> {
+        let (rt, m) = self.std_callee(Some(c))?;
+        let args = self.call_args.get(&span(e)).cloned().unwrap_or_default();
+        let fn_ret = |me: &Self, i: usize| match args.get(i) {
+            Some(Ty::Func(f)) => Some(me.fn_tys[*f as usize].ret),
+            _ => None,
+        };
+        match rt {
+            Ty::List(l) => {
+                let el = self.lists[l as usize];
+                match m.as_str() {
+                    "filter" | "sorted" | "sortedBy" | "reversed" | "rev" | "dedup" | "take"
+                    | "skip" | "takeWhile" | "skipWhile" | "iter" | "iterMut" | "intoIter"
+                    | "copied" | "cloned" | "collect" | "toList" | "inspect" => Some(rt),
+                    "map" => {
+                        let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
+                        Some(self.list_of(r))
+                    }
+                    "find" => self.option_of(el),
+                    "fold" => args
+                        .first()
+                        .copied()
+                        .filter(|&t| t != Ty::Unknown)
+                        .map(Ty::defaulted),
+                    "enumerate" => {
+                        self.enumerated.insert(span(e), el);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Ty::Map(i) => {
+                let (k, v) = self.maps[i as usize];
+                match m.as_str() {
+                    "values" if v != Ty::Unknown => Some(self.list_of(v)),
+                    "keys" if k != Ty::Unknown => Some(self.list_of(k)),
+                    _ => None,
+                }
+            }
+            t => {
+                let p = self.option_payload(t)?;
+                match m.as_str() {
+                    "map" => {
+                        let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
+                        self.option_of(r)
+                    }
+                    "andThen" => fn_ret(self, 0).filter(|&r| self.option_payload(r).is_some()),
+                    "unwrapOrElse" => Some(p),
+                    "filter" => Some(t),
+                    "okOr" => {
+                        let set = match args.first() {
+                            Some(Ty::Enum(i)) if self.enums[*i as usize].error_set => {
+                                Some(vec![*i])
+                            }
+                            _ => None,
+                        };
+                        Some(Ty::Union(self.union(set, p)))
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// The result of the std methods that hand out an element: `unwrap`
+    /// and `expect` on `Option<T>` give `T`; `first`, `last` and `get` on
+    /// a list of `T` give `Option<T>` (§9, §18). Other methods are not
+    /// typed yet.
+    fn std_method_ret(&mut self, rt: Ty, m: &str) -> Option<Ty> {
+        match rt {
+            t if m == "clone" && !matches!(t, Ty::Unknown | Ty::Never) => Some(t),
+            Ty::Map(i) if m == "get" => {
+                let v = self.maps[i as usize].1;
+                if v == Ty::Unknown {
+                    return None;
+                }
+                let g = *self.generic_ids.get("Option")?;
+                self.instantiate(g, vec![v]).map(Ty::Enum)
+            }
+            Ty::Enum(i) if matches!(m, "unwrap" | "expect" | "unwrapOr") => {
+                let (g, args) = self.enums[i as usize].generic.clone()?;
+                (self.generics[g as usize].name == "Option" && args.len() == 1).then(|| args[0])
+            }
+            Ty::List(_) if matches!(m, "iter" | "intoIter") => Some(rt),
+            Ty::List(l) if matches!(m, "first" | "last" | "get") => {
+                let el = self.lists[l as usize];
+                if el == Ty::Unknown {
+                    return None;
+                }
+                let g = *self.generic_ids.get("Option")?;
+                self.instantiate(g, vec![el]).map(Ty::Enum)
+            }
+            _ => None,
+        }
+    }
+
+    /// `caps.fs` and `fs.readToString(...)` (§10, §18): `Caps` has one
+    /// field per capability and no methods; a capability has no fields,
+    /// and the M1 capabilities have exactly the std methods (narrowing
+    /// ones return the same capability). Anything else is E0308.
+    fn cap_member(&mut self, rt: Ty, tok: &SyntaxToken, e: &SyntaxNode, callee: bool) -> Ty {
+        let name = tok.text();
+        let (found, known): (Option<Ty>, Vec<&str>) = match rt {
+            Ty::Caps if !callee => (
+                Cap::ALL
+                    .into_iter()
+                    .find(|c| c.field() == name)
+                    .map(Ty::Cap),
+                Cap::ALL.iter().map(|c| c.field()).collect(),
+            ),
+            Ty::Cap(c) if callee => {
+                let Some(methods) = c.methods() else {
+                    // Spawn, Exec, Random and Net: their APIs are M2 and
+                    // later, not typed yet.
+                    return Ty::Unknown;
+                };
+                let m = methods.iter().find(|(m, _)| *m == name);
+                if let Some(&(_, Some((k, fallible)))) = m {
+                    let t = if fallible {
+                        Ty::Union(self.union(None, Ty::Cap(k)))
+                    } else {
+                        Ty::Cap(k)
+                    };
+                    self.cap_rets.insert(span(e), t);
+                }
+                (
+                    m.map(|_| Ty::Unknown),
+                    methods.iter().map(|(m, _)| *m).collect(),
+                )
+            }
+            _ => (None, Vec::new()),
+        };
+        if let Some(t) = found {
+            return t;
+        }
+        let what = if callee { "method" } else { "field" };
+        let d = Diagnostic::error(
+            "E0308",
+            format!("no {what} `{name}` on type `{}`", rt.name()),
+            tspan(tok),
+        );
+        let d = with_suggestion(d, tok, closest(name, known.into_iter()));
+        self.diags.push(d);
+        Ty::Unknown
+    }
+
+    /// Whether values of `t` hold a capability or `Caps`, directly or in a
+    /// struct field or enum payload (§3.1 lists the places).
+    fn holds_authority(&self, t: Ty) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.holds_authority_in(t, &mut seen)
+    }
+
+    fn holds_authority_in(&self, t: Ty, seen: &mut std::collections::HashSet<Ty>) -> bool {
+        if !seen.insert(t) {
+            return false;
+        }
+        match t {
+            Ty::Cap(_) | Ty::Caps => true,
+            Ty::Struct(i) => self.structs[i as usize]
+                .fields
+                .iter()
+                .any(|f| self.holds_authority_in(f.ty, seen)),
+            Ty::Enum(i) => self.enums[i as usize]
+                .cases
+                .iter()
+                .any(|c| c.payload.iter().any(|&p| self.holds_authority_in(p, seen))),
+            Ty::Union(u) => self.holds_authority_in(self.unions[u as usize].ok, seen),
+            Ty::List(l) => self.holds_authority_in(self.lists[l as usize], seen),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                self.holds_authority_in(k, seen) || self.holds_authority_in(v, seen)
+            }
+            // A function value that takes or returns a capability holds
+            // none; a lambda that captures one cannot be built at comptime.
+            _ => false,
+        }
+    }
+
+    /// E1403 for a `const` whose written type names a capability or `Caps`
+    /// anywhere (`List<Fs>`, `Option<Caps>`) or holds one in a field: a
+    /// const is evaluated at comptime, which has no capabilities (§14).
+    /// Returns whether it reported.
+    fn const_type(&mut self, item: &SyntaxNode) -> bool {
+        let Some(ty) = item.children().find(|c| is_type(c.kind())) else {
+            return false;
+        };
+        for t in ty
+            .descendants()
+            .filter(|n| n.kind() == K::PATH_TYPE)
+            .filter(|n| !n.ancestors().any(|a| a.kind() == K::FN_TYPE))
+            .collect::<Vec<_>>()
+        {
+            let Some(path) = child(&t, K::PATH) else {
+                continue;
+            };
+            let text = self.canon(path.text().to_string().trim());
+            if self.std_authority(&t, &text).is_some() {
+                let d = self.comptime_cap_diag(&t, &text);
+                self.report_once(&t, d);
+                return true;
+            }
+        }
+        let lowered = self.lower(&ty);
+        if self.holds_authority(lowered) {
+            self.comptime_cap(&ty, lowered);
+            return true;
+        }
+        false
+    }
+
+    fn comptime_cap(&mut self, at: &SyntaxNode, t: Ty) {
+        let d = self.comptime_cap_diag(at, &self.tn(t));
+        self.report_once(at, d);
+    }
+
+    fn comptime_cap_diag(&self, at: &SyntaxNode, what: &str) -> Diagnostic {
+        Diagnostic::error(
+            "E1403",
+            format!("a `const` cannot hold a capability (`{what}`)"),
+            span(at),
+        )
+        .with_note(
+            "a const is evaluated at compile time, which has no capabilities; pass the \
+capability as a parameter or store it in a struct value at run time (spec §10, §14)",
+        )
+    }
+
+    /// E0401 for a value of unknown type where a capability, `Caps` or a
+    /// handle is expected (§10): only a value whose type resolves to it
+    /// fits, so nothing untyped can stand in for one. A diverging
+    /// expression (`todo()`, `return`) fits; a binding of type `never`
+    /// does not. Returns whether it reported.
+    fn untyped_authority(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) -> bool {
+        // Also through `Option<Fs>`, `E!Fs`, lists and struct fields; and
+        // a type parameter, which nothing untyped may become (§13).
+        let all: Vec<u32> = (0..self.tparams.len() as u32).collect();
+        if !self.holds_authority(expected) && !self.mentions_params(expected, &all) {
+            return false;
+        }
+        let coll = found == Ty::Unknown
+            && matches!(self.expr_hint(at), Hint::Coll(_) | Hint::Map(_) | Hint::Str);
+        if (matches!(found, Ty::List(_)) || coll) && !matches!(expected, Ty::List(_)) {
+            // A list is never a capability: a plain mismatch.
+            let shown = if matches!(found, Ty::List(_)) {
+                self.tn(found)
+            } else {
+                "a list".to_string()
+            };
+            let msg = format!(
+                "mismatched types: expected {}, found {shown}",
+                self.tn(expected)
+            );
+            if self.reported.insert(("E0401", span(at))) {
+                self.diags.push(Diagnostic::error("E0401", msg, span(at)));
+            }
+            return true;
+        }
+        let untyped = match found {
+            // A list of capabilities passed as one: checked by `fits`.
+            Ty::List(_) => false,
+            Ty::Unknown => true,
+            Ty::Never => matches!(at.kind(), K::PATH_EXPR | K::FIELD_EXPR),
+            _ => false,
+        };
+        if !untyped {
+            return false;
+        }
+        // A forged capability (E1001) or a mismatch (E0401) inside it is
+        // reported already.
+        let at_span = span(at);
+        if self
+            .reported
+            .iter()
+            .any(|(c, sp)| *c == "E1001" && at_span.start <= sp.start && sp.end <= at_span.end)
+            || self.diags.iter().any(|d| {
+                d.code == "E0401" && at_span.start <= d.span.start && d.span.end <= at_span.end
+            })
+        {
+            return true;
+        }
+        let d = Diagnostic::error(
+            "E0401",
+            format!(
+                "mismatched types: expected {}, found a value whose type is not known",
+                self.tn(expected)
+            ),
+            span(at),
+        )
+        .with_note(format!(
+            "only a value whose type is `{0}` fits a `{0}`: pass on the one you were given, \
+or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
+            self.tn(expected)
+        ));
+        if self.reported.insert(("E0401", span(at))) {
+            self.diags.push(d);
+        }
+        true
+    }
+
+    /// E1002 for a top-level `main` that takes anything but nothing or one
+    /// `Caps` (§10): the runtime builds only `Caps`, and a `main` taking a
+    /// lone capability would ask for authority outside it.
+    fn main_signature(&mut self, f: &SyntaxNode, params: &[Ty]) {
+        if f.parent().is_none_or(|p| p.kind() != K::SOURCE_FILE)
+            || first_token(f, K::IDENT).is_none_or(|t| t.text() != "main")
+        {
+            return;
+        }
+        if params.is_empty() || (params.len() == 1 && params[0] == Ty::Caps) {
+            return;
+        }
+        let at = child(f, K::PARAM_LIST).map_or_else(|| span(f), |l| span(&l));
+        let found: Vec<String> = params.iter().map(|&t| self.tn(t)).collect();
+        self.diags.push(
+            Diagnostic::error(
+                "E1002",
+                format!(
+                    "`main` takes no parameters or one `Caps`, found ({})",
+                    found.join(", ")
+                ),
+                at,
+            )
+            .with_note(
+                "the runtime builds only `Caps`: write `fn main(caps: Caps)` and pass \
+`caps.fs` and the others on (spec §10)",
+            ),
+        );
+    }
+
+    /// `v as T` (§4.2). Casts between other types are not typed yet, but
+    /// a capability or `Caps` never converts to or from anything: that
+    /// would forge one from a number, or leak one as data (E0401).
+    fn cast(&mut self, e: &SyntaxNode) -> Ty {
+        let from = e
+            .children()
+            .find(|c| is_expr(c.kind()))
+            .map_or(Ty::Unknown, |v| self.expr(&v));
+        let to = match e.children().find(|c| is_type(c.kind())) {
+            Some(t) => {
+                self.walk(&t);
+                self.lower(&t)
+            }
+            None => Ty::Unknown,
+        };
+        let cap = |t: Ty| matches!(t, Ty::Cap(_) | Ty::Caps);
+        if (cap(from) || cap(to)) && from != to && from != Ty::Never {
+            let msg = format!("cannot cast {} to {}", self.tn(from), self.tn(to));
+            self.diags
+                .push(Diagnostic::error("E0401", msg, span(e)).with_note(
+                    "a capability is not data: no cast makes one or turns one into \
+another type (spec §10)",
+                ));
+            return if cap(to) { Ty::Unknown } else { to };
+        }
+        to
+    }
+
+    /// `alias.member` for an import of std module `m` used as a value. The
+    /// std I/O modules (§18) export only types, so a member that is not one
+    /// of them is E0308 and a capability type used as a value is E1001;
+    /// other std modules are not typed yet.
+    fn std_member(&mut self, m: &str, e: &SyntaxNode) {
+        let Some(members) = std_io_members(m) else {
+            return;
+        };
+        let Some(tok) = first_token(e, K::IDENT) else {
+            return;
+        };
+        let name = tok.text();
+        if AUTHORITY_TYPES.contains(&name) && members.contains(&name) {
+            self.forged(name, &tok);
+            return;
+        }
+        if members.contains(&name) {
+            return;
+        }
+        let cap = Cap::ALL
+            .into_iter()
+            .find(|c| c.module() == m)
+            .unwrap_or(Cap::Fs);
+        let d = Diagnostic::error(
+            "E0308",
+            format!("cannot find `{name}` in `std.{m}`"),
+            tspan(&tok),
+        )
+        .with_note(format!(
+            "`std.{m}` has no free functions; its I/O is reached through a capability value, \
+such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
+            cap.field(),
+            cap.name()
+        ));
+        if self.reported.insert(("E0308", tspan(&tok))) {
+            self.diags.push(d);
+        }
     }
 
     /// E1505 for a field or method of struct `id` hidden from here.
@@ -4374,6 +5583,7 @@ impl Checker<'_> {
                 .get(n)
                 .map_or(Hint::None, |&id| Hint::Struct(id)),
             Some(Owner::Std) if !self.items.contains_key("String") => Hint::Std,
+            Some(Owner::Cap) => Hint::Std,
             _ => Hint::None,
         }
     }
@@ -4469,6 +5679,7 @@ impl Checker<'_> {
                     ty: Ty::Unknown,
                     let_kw: None,
                     untyped_err: false,
+                    deref: Ty::Unknown,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -5024,6 +6235,7 @@ impl Checker<'_> {
                 ty,
                 let_kw: None,
                 untyped_err: false,
+                deref: Ty::Unknown,
                 hint: Hint::None,
             },
         );
@@ -5355,6 +6567,13 @@ impl Checker<'_> {
     /// exhaustiveness check, reporting (E0501) a pattern that cannot match
     /// a value of an enum. `None` after an error.
     fn lower_pattern(&mut self, pat: &SyntaxNode, ty: Ty) -> Option<Pat> {
+        // List patterns are not typed yet: a list is matched like a value
+        // of unknown type.
+        let ty = if matches!(ty, Ty::List(_)) {
+            Ty::Unknown
+        } else {
+            ty
+        };
         let ty = match ty {
             Ty::Union(u) => Ty::Enum(self.union_enum(u)),
             t => t,
@@ -5931,6 +7150,17 @@ impl Checker<'_> {
     }
 
     fn call(&mut self, e: &SyntaxNode) -> Ty {
+        let t = self.call_inner(e);
+        let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
+            return t;
+        };
+        if let Some(&r) = self.cap_rets.get(&span(&c)) {
+            return r;
+        }
+        self.lambda_method_ret(e, &c).unwrap_or(t)
+    }
+
+    fn call_inner(&mut self, e: &SyntaxNode) -> Ty {
         let callee = e.children().find(|c| is_expr(c.kind()));
         let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
             .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
@@ -5990,24 +7220,88 @@ impl Checker<'_> {
         self.elem_lambdas(e, callee.as_ref());
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
+        // A generic callee's type parameters (§13): open while the
+        // arguments are checked, then fixed from the arguments passed for
+        // a bare `T`. All of them must have one known type, or `T` stays
+        // unknown; `T` never comes from the expected type.
+        let foreign = sig.as_ref().map_or_else(Vec::new, |(params, .., ret)| {
+            let mut all = params.clone();
+            all.push(*ret);
+            self.foreign_params(&all)
+        });
         let mut arg_tys = Vec::new();
+        let mut slots = Vec::new();
         let mut nth = 0;
         for a in &args {
             let v = a.children().find(|c| is_expr(c.kind()));
             // The parameter this argument fills, for its expected type.
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
-            let want = sig.as_ref().map_or(Ty::Unknown, |(params, names, ..)| {
-                let slot = match &label {
-                    Some(l) => names.iter().position(|n| n.as_deref() == Some(l.text())),
-                    None => {
-                        nth += 1;
-                        Some(nth - 1)
-                    }
-                };
-                slot.and_then(|i| params.get(i).copied())
-                    .unwrap_or(Ty::Unknown)
+            let slot = sig.as_ref().and_then(|(_, names, ..)| match &label {
+                Some(l) => names.iter().position(|n| n.as_deref() == Some(l.text())),
+                None => {
+                    nth += 1;
+                    Some(nth - 1)
+                }
             });
-            arg_tys.push(v.as_ref().map(|v| (self.expr_as(v, want), v.clone())));
+            let raw = slot
+                .and_then(|i| sig.as_ref().and_then(|(params, ..)| params.get(i).copied()))
+                .unwrap_or(Ty::Unknown);
+            let mut want = if foreign.is_empty() {
+                raw
+            } else {
+                self.subst(raw, &foreign, &HashMap::new())
+            };
+            if sig.is_none() {
+                let prev: Vec<Ty> = arg_tys
+                    .iter()
+                    .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
+                    .collect();
+                if let Some(w) = self.lambda_want(callee.as_ref(), v.as_ref(), &prev) {
+                    want = w;
+                }
+            }
+            let t = v.as_ref().map(|v| (self.expr_as(v, want), v.clone()));
+            if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
+                slots.push((p, *ty));
+            }
+            arg_tys.push(t);
+        }
+        self.call_args.insert(
+            span(e),
+            arg_tys
+                .iter()
+                .map(|t| t.as_ref().map_or(Ty::Unknown, |x| x.0))
+                .collect(),
+        );
+        if !foreign.is_empty() {
+            let mut map: HashMap<u32, Ty> = HashMap::new();
+            let mut poisoned = Vec::new();
+            for &(p, t) in &slots {
+                if !foreign.contains(&p) {
+                    continue;
+                }
+                match t {
+                    Ty::Unknown => poisoned.push(p),
+                    Ty::Never => {}
+                    t => {
+                        map.entry(p).or_insert(t.defaulted());
+                    }
+                }
+            }
+            for p in poisoned {
+                map.remove(&p);
+            }
+            // Spread arguments are not matched to parameters: `T` stays
+            // unknown rather than taken from the others.
+            if spread {
+                map.clear();
+            }
+            if let Some((params, _, _, _, ret)) = sig.as_mut() {
+                for x in params.iter_mut() {
+                    *x = self.subst(*x, &foreign, &map);
+                }
+                *ret = self.subst(*ret, &foreign, &map);
+            }
         }
         if spread {
             for s in child(e, K::ARG_LIST).iter().flat_map(|l| l.children()) {
