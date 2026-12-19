@@ -979,7 +979,8 @@ fn imported_struct_named_like_std_is_not_std() {
 #[test]
 fn generic_receiver_is_not_std() {
     let main = "import app.om\nfn f<T>(xs: T) {\n    for o in xs.iter() {\n        let q = o.qty\n    }\n    let v = xs.first()!.qty\n}\n";
-    assert_eq!(with_o(main), ["E1505", "E1505"]);
+    // iter moves the unresolved generic receiver before first uses it.
+    assert_eq!(with_o(main), ["E1505", "E0701", "E1505"]);
 }
 
 #[test]
@@ -1050,4 +1051,29 @@ fn declared_string_cannot_be_assigned_to_std_string_in_another_module() {
         codes(&[("app", "a", a), ("app", "b", &b)]),
         [vec![], vec!["E0701"]]
     );
+}
+
+#[test]
+fn inferred_std_reads_ignore_unrelated_shadows_and_module_aliases() {
+    let shadow = "pub struct String {\n    pub n: i64\n}\npub struct List {\n    pub n: i64\n}\n";
+    let factory = "pub fn make() String = \"hello\".toString()\n";
+    for import in ["import app.factory", "import app.factory as List"] {
+        let alias = if import.ends_with("List") {
+            "List"
+        } else {
+            "factory"
+        };
+        let main = format!(
+            "{import}\nfn f() String {{\n    let s = {alias}.make()\n    let n = s.len()\n    let t = s.trim()\n    s\n}}\n"
+        );
+        assert_eq!(
+            all(&[
+                ("app", "main", &main),
+                ("app", "factory", factory),
+                ("app", "shadow", shadow)
+            ]),
+            NONE,
+            "{import}"
+        );
+    }
 }

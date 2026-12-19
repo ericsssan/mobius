@@ -354,9 +354,6 @@ struct Mover<'a> {
     /// Top-level functions: per parameter, its name and whether it is a
     /// non-escaping function type.
     fns: HashMap<String, Vec<(Option<String>, bool)>>,
-    /// Method names declared in an `impl`: whether some declaration takes
-    /// `self` by value. A method not declared here moves its receiver.
-    methods: HashMap<String, bool>,
     /// (impl target, method) -> takes `self` by value.
     typed_methods: HashMap<(String, String), bool>,
     /// Struct name -> field name -> written field type copies.
@@ -400,7 +397,6 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         lambdas: Vec::new(),
         in_defer: 0,
         fns: HashMap::new(),
-        methods: HashMap::new(),
         typed_methods: HashMap::new(),
         fields: HashMap::new(),
         field_tys: HashMap::new(),
@@ -422,11 +418,6 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
         }
     }
     m.prefix = None;
-    for a in pkg.mods[me].aliases.keys() {
-        if STD_TYPES.contains(&a.as_str()) {
-            m.shadowed.entry(None).or_default().insert(a.clone());
-        }
-    }
     for item in root.children() {
         m.item(&item);
     }
@@ -535,7 +526,6 @@ impl Mover<'_> {
                                     && first_token(&s, K::AMP_MUT).is_none()
                             });
                         if let Some(n) = first_token(&f, K::IDENT) {
-                            *self.methods.entry(n.text().to_string()).or_insert(false) |= by_value;
                             let info = MethodInfo {
                                 mode: borrows::self_mode(&f).unwrap_or(borrows::SelfMode::Value),
                                 ret_carry: borrows::ret_type(&f)
@@ -1806,16 +1796,9 @@ impl Mover<'_> {
         }
     }
 
-    /// Whether calling method `m` on `recv` moves it. With the receiver's
-    /// type known, only that type's methods (or the std ones) apply; with
-    /// it unknown, methods match by name. A method found nowhere moves its
-    /// receiver, like a value of unknown type (a copy receiver is unaffected).
+    /// The resolved receiver owner, falling back to its written binding type.
     fn recv_owner(&self, recv: &SyntaxNode) -> Option<Owner> {
         let mut owner = self.facts.expr_owner.get(&span(recv)).cloned();
-        // The type checker names std types by spelling (#55).
-        if matches!(owner, Some(Owner::Std)) && !self.std_fact_trusted(recv) {
-            owner = None;
-        }
         if owner.is_none() {
             if let Some((v, f)) = self.place(recv) {
                 if f.is_empty() {
@@ -1831,6 +1814,8 @@ impl Mover<'_> {
         owner
     }
 
+    /// Unknown receivers move; a named type uses its own implementation,
+    /// with only implicit clone borrowing when no implementation is declared.
     fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
         let std_m = STD_BORROWING.contains(&m) || borrows::STD_MUTATING.contains(&m);
         if self.std_collection(recv) {
@@ -1841,12 +1826,9 @@ impl Mover<'_> {
             Some(Owner::Cap) => false,
             Some(Owner::Named(t)) => match self.typed_methods.get(&(t, m.to_string())) {
                 Some(&by_value) => by_value,
-                None => !std_m,
+                None => m != "clone",
             },
-            None => match self.methods.get(m) {
-                Some(&by_value) => by_value,
-                None => !std_m,
-            },
+            None => true,
         }
     }
 
@@ -1858,18 +1840,6 @@ impl Mover<'_> {
         }
         // The type checker gives `Std` only for `String`, `str` and lists.
         matches!(self.facts.expr_owner.get(&span(recv)), Some(Owner::Std))
-            && self.std_fact_trusted(recv)
-    }
-
-    /// Whether the type checker's `Std` fact for `recv` can be trusted: it
-    /// resolves std names by spelling (#55). With a written type, that type
-    /// decides in the module it is written in; without one, the fact holds
-    /// only when no module of the package declares a std name.
-    fn std_fact_trusted(&self, recv: &SyntaxNode) -> bool {
-        match self.written_ty(recv) {
-            Some((t, p)) => std_type(&t, self.shadow(p.as_deref())),
-            None => self.shadowed.values().all(HashSet::is_empty),
-        }
     }
 
     /// The std names shadowed in the module with resolved-name prefix `p`.

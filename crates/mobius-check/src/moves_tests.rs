@@ -733,3 +733,39 @@ fn generic_bound_mentioning_a_std_name_is_not_a_shadow() {
         NONE
     );
 }
+
+#[test]
+fn unknown_receivers_move_even_for_std_names() {
+    for method in ["len", "clone", "get", "trim"] {
+        assert_eq!(
+            codes(&format!(
+                "fn f() {{\n    let x = (mk(), mk())\n    let y = x.{method}()\n    let z = x\n}}\n"
+            )),
+            ["E0701"],
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn named_missing_methods_move_except_implicit_clone() {
+    for method in ["len", "get", "trim"] {
+        assert_eq!(
+            codes(&format!(
+                "fn f(x: User) {{\n    let y = x.{method}()\n    take(x)\n}}\n"
+            )),
+            ["E0701"],
+            "{method}"
+        );
+    }
+    assert_eq!(
+        codes("fn f(x: User) {\n    let y = x.clone()\n    take(x)\n}\n"),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "impl User {\n    fn clone(self) User = self\n}\nfn f(x: User) {\n    let y = x.clone()\n    take(x)\n}\n"
+        ),
+        ["E0701"]
+    );
+}
