@@ -390,6 +390,19 @@ fn reduce_result_preserves_the_shared_iterator_loan_through_unwrap() {
 }
 
 #[test]
+fn grouped_callback_preserves_the_shared_iterator_loan() {
+    let setup = "    var xs = [1, 2]\n    let alias = &xs\n    let total = alias.iter().reduce(((a, b) => a + b))\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n    use(total!)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    use(total!)\n    xs.push(3)")),
+        NONE
+    );
+}
+
+#[test]
 fn filter_map_result_preserves_iterator_loans() {
     let setup = "    var xs = [1, 2]\n    let r = &xs\n    let alias = r\n    let items = alias.iter().filterMap(n => Some(n))\n";
     assert_eq!(
