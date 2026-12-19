@@ -23,7 +23,7 @@ const PRELUDE: &str = "struct User {
     name: String
     age: i64 = 0
 }
-fn mk() User = User { name: \"a\".toString() }
+fn mk() User = todo()
 fn take(u: User) {}
 fn show(u: &User) {}
 ";
