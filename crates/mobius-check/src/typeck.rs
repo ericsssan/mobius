@@ -3953,8 +3953,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
             }
             K::LIST_EXPR => {
-                // `List<T>` is typed by a later slice. A bare `None` element
-                // expects the first known element type, or stays untyped.
+                // Infer the element type locally, including deferred enum cases.
+                // An empty list retains an unknown element type.
                 let mut first = Ty::Unknown;
                 let mut late = Vec::new();
                 for c in e.children() {
@@ -3973,7 +3973,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     let t = self.deferred(&c, first);
                     self.expect(first.defaulted(), t, &c);
                 }
-                Ty::Unknown
+                self.list_of(first.defaulted())
             }
             _ => {
                 self.walk(e);

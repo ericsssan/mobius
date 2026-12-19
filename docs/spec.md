@@ -363,7 +363,7 @@ Enums may take type parameters [M1; generic structs and functions are M2]: `enum
 `type UserId = u64` is a transparent alias. For a distinct type use a one-field struct or a refined type (§4.10).
 
 ### 4.8 Type inference
-Local, bidirectional, within a function body (unification; no inference across function signatures). Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions.
+Local, bidirectional, within a function body (unification; no inference across function signatures). A nonempty list literal retains its first known element type in an inferred local binding; loops, method lambdas and element results use that type. Read methods such as `any` preserve the list for reuse. An empty literal retains an unknown element type. Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions.
 
 ### 4.9 Copy vs move
 Copy types: all primitives and refined number types (§4.10), `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). No user type is copy; there is no opt-in.

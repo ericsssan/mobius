@@ -1092,3 +1092,27 @@ fn list_module_alias_does_not_shadow_std_list_receiver() {
         NONE
     );
 }
+
+#[test]
+fn inferred_values_binding_keeps_payload_type() {
+    let main = "import app.om\nfn f(m: Map<String, om.O>) {\n    let values = m.values()\n    let selected = values.find(o => o.id == 1)\n    let q = selected!.qty\n}\n";
+    assert_eq!(with_o(main), ["E1505"]);
+}
+
+#[test]
+fn inferred_list_binding_types_predicate_and_reuse() {
+    let main = "import app.om\nfn f(o: om.O) {\n    let values = [o]\n    let found = values.any(x => x.id == 1)\n    let again = values.any(x => x.id == 2)\n}\n";
+    assert_eq!(with_o(main), NONE);
+}
+
+#[test]
+fn inferred_list_binding_keeps_loop_and_find_payload() {
+    for body in [
+        "for x in values { let q = x.qty }",
+        "let selected = values.find(x => x.id == 1)\n    let q = selected!.qty",
+    ] {
+        let main =
+            format!("import app.om\nfn f(o: om.O) {{\n    let values = [o]\n    {body}\n}}\n");
+        assert_eq!(with_o(&main), ["E1505"], "{body}");
+    }
+}
