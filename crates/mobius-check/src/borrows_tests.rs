@@ -689,6 +689,23 @@ fn trim_retains_the_receiver_loan_until_the_result_is_last_used() {
 }
 
 #[test]
+fn as_str_keeps_the_receiver_borrowed_until_last_use() {
+    let setup = "fn f(input: String) {\n var s = input\n let text = s.asStr()\n";
+    assert_eq!(
+        codes(&format!("{setup} s.push(\"x\")\n print(text)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!("{setup} print(text)\n s.push(\"x\")\n}}\n")),
+        NONE
+    );
+    assert_eq!(
+        codes("fn f() {\n let text = \"x\".toString().asStr()\n print(text)\n}\n"),
+        ["E0713"]
+    );
+}
+
+#[test]
 fn string_bytes_borrows_through_the_loop_but_the_byte_can_outlive_it() {
     let setup = "fn f(input: String) {\n var s = input\n var saved: u8 = 0\n";
     assert_eq!(

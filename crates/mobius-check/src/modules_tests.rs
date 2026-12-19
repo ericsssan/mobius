@@ -1960,6 +1960,34 @@ fn trim_infers_a_borrowed_string_for_resolved_zero_argument_calls() {
 }
 
 #[test]
+fn as_str_infers_a_view_for_resolved_owned_string_receivers() {
+    for (receiver, args, ret, expected) in [
+        ("&String", "", "&str", NONE.as_slice()),
+        ("&String", "", "String", &["E0401"][..]),
+        ("String", "", "i64", &["E0401"][..]),
+        ("String", "0", "i64", NONE.as_slice()),
+        ("String", "mode: 0", "i64", NONE.as_slice()),
+        ("String", "...[]", "i64", NONE.as_slice()),
+        ("&str", "", "i64", NONE.as_slice()),
+        ("Set<i64>", "", "i64", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(s: {receiver}) {ret} = s.asStr({args})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct String { pub value: i64 }\nimpl String { fn asStr(self: &String) i64 = self.value }\n";
+    let chained = "import app.m\nfn f(s: String) bool = s.asStr().len()\n";
+    assert_eq!(
+        all(&[("app", "main", chained), ("app", "m", defs)]),
+        ["E0401"]
+    );
+    let custom = "import app.m\nfn f(s: m.String) i64 = s.asStr()\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn string_bytes_infers_u8_for_direct_for_bindings() {
     for (receiver, iterable, binding, expected) in [
         ("String", "s.bytes()", "u8", NONE.as_slice()),
