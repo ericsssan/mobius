@@ -709,6 +709,9 @@ struct Local {
     untyped_err: bool,
     /// Bound with a bare type parameter type in a generic body (§13).
     tparam: bool,
+    /// Holds a value known not to be of a type parameter (a method result
+    /// or element of a concrete list), for the generic-body check.
+    not_t: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -865,6 +868,8 @@ struct Checker<'a> {
     /// In a generic body: names bound with a bare type parameter type, and
     /// expressions known to have one.
     t_exprs: std::collections::HashSet<Span>,
+    /// Paths to bindings with `not_t`.
+    nt_exprs: std::collections::HashSet<Span>,
     /// The current function returns a bare type parameter.
     gen_ret: bool,
     prelude_root: SyntaxNode,
@@ -956,6 +961,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         generic_rets: HashMap::new(),
         expr_tys: HashMap::new(),
         t_exprs: std::collections::HashSet::new(),
+        nt_exprs: std::collections::HashSet::new(),
         gen_ret: false,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
@@ -2559,7 +2565,9 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                let tparam = written.as_ref().is_some_and(|w| self.is_type_param(w));
+                let tparam = written
+                    .as_ref()
+                    .is_some_and(|w| self.mentions_type_param(w));
                 let hint = match &written {
                     Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
                     _ => Hint::None,
@@ -2573,6 +2581,7 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             tparam,
+                            not_t: false,
                             hint,
                         },
                     );
@@ -2759,6 +2768,7 @@ impl Checker<'_> {
                         let_kw: None,
                         untyped_err,
                         tparam: false,
+                        not_t: false,
                         hint: Hint::None,
                     },
                 );
@@ -2916,6 +2926,7 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             tparam: false,
+                            not_t: false,
                             hint,
                         },
                     );
@@ -3101,8 +3112,18 @@ impl Checker<'_> {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
         });
         let written = s.children().find(|c| is_type(c.kind()));
-        let tparam_let = written.as_ref().is_some_and(|w| self.is_type_param(w));
-        if tparam_let {
+        let mut tparam_let = written
+            .as_ref()
+            .is_some_and(|w| self.mentions_type_param(w));
+        let not_t_let = written.is_none() && init.as_ref().is_some_and(|e| self.not_t(e));
+        if written.is_none()
+            && init
+                .as_ref()
+                .is_some_and(|e| self.t_exprs.contains(&span(e)))
+        {
+            tparam_let = true;
+        }
+        if written.as_ref().is_some_and(|w| self.is_type_param(w)) {
             if let Some(e) = &init {
                 self.expect_type_param(found, e);
             }
@@ -3166,6 +3187,7 @@ impl Checker<'_> {
                         let_kw: let_kw.clone(),
                         untyped_err: false,
                         tparam: tparam_let,
+                        not_t: not_t_let,
                         hint,
                     },
                 );
@@ -3400,6 +3422,9 @@ impl Checker<'_> {
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
         self.expr_tys.insert(span(e), t);
+        if matches!(e.kind(), K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR) && self.not_t(e) {
+            self.nt_exprs.insert(span(e));
+        }
         self.note_union(e, t);
         self.default_cap(e, t);
         t
@@ -3408,6 +3433,9 @@ impl Checker<'_> {
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
         self.expr_tys.insert(span(e), t);
+        if matches!(e.kind(), K::INDEX_EXPR | K::CALL_EXPR | K::PAREN_EXPR) && self.not_t(e) {
+            self.nt_exprs.insert(span(e));
+        }
         self.note_union(e, t);
         self.default_cap(e, t);
         t
@@ -3663,6 +3691,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             let_kw: None,
                             untyped_err: false,
                             tparam: false,
+                            not_t: false,
                             hint: Hint::None,
                         },
                     );
@@ -3679,6 +3708,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 let_kw: None,
                                 untyped_err: false,
                                 tparam: false,
+                                not_t: false,
                                 hint: Hint::None,
                             },
                         );
@@ -4106,9 +4136,12 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 );
                 return Ty::Unknown;
             }
-            let ty = l.ty;
-            if simple && l.tparam {
+            let (ty, tparam, not_t) = (l.ty, l.tparam, l.not_t);
+            if simple && tparam {
                 self.t_exprs.insert(span(e));
+            }
+            if simple && not_t {
+                self.nt_exprs.insert(span(e));
             }
             return if simple { ty } else { Ty::Unknown };
         }
@@ -4696,6 +4729,53 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
         own_generics(f).contains(&name).then_some(name)
     }
 
+    /// Whether written type `t` mentions a type parameter of its function
+    /// (`T`, `Option<T>`, `List<T>`, `[N]T`, `fn(T) T`).
+    fn mentions_type_param(&self, t: &SyntaxNode) -> bool {
+        std::iter::once(t.clone())
+            .chain(t.descendants())
+            .filter(|n| n.kind() == K::PATH_TYPE)
+            .any(|n| self.is_type_param(&n))
+    }
+
+    /// Whether `e` is known not to be a value of a type parameter: a method
+    /// result or element of a receiver whose type mentions none (a
+    /// `List<i64>`, a list literal), or a binding of such a value. Values
+    /// of unknown origin are given the benefit of the doubt (§13).
+    fn not_t(&self, e: &SyntaxNode) -> bool {
+        if self.nt_exprs.contains(&span(e)) {
+            return true;
+        }
+        let recv = match e.kind() {
+            K::PAREN_EXPR => {
+                return e
+                    .children()
+                    .find(|c| is_expr(c.kind()))
+                    .is_some_and(|i| self.not_t(&i));
+            }
+            K::INDEX_EXPR => e.children().find(|c| is_expr(c.kind())),
+            K::CALL_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .filter(|c| c.kind() == K::FIELD_EXPR)
+                .and_then(|f| f.children().find(|c| is_expr(c.kind()))),
+            _ => None,
+        };
+        let Some(r) = recv else {
+            return false;
+        };
+        if r.kind() == K::LIST_EXPR {
+            return true;
+        }
+        let Some(name) = single_ident(&r).filter(|_| r.kind() == K::PATH_EXPR) else {
+            return false;
+        };
+        // A local whose type mentions no type parameter and is not itself
+        // a `T`: its methods and elements are concrete.
+        self.lookup(name.text())
+            .is_some_and(|l| !l.tparam && !self.t_exprs.contains(&span(&r)))
+    }
+
     /// Whether written type `t` is a bare type parameter in scope there.
     fn is_type_param(&self, t: &SyntaxNode) -> bool {
         type_param_name(t).is_some_and(|n| {
@@ -4710,7 +4790,10 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
     /// parameter or binding of type `T`, or a generic call on one) fits,
     /// so nothing untyped becomes a `T` its caller picks (§13).
     fn expect_type_param(&mut self, found: Ty, at: &SyntaxNode) {
-        if found != Ty::Unknown || self.t_exprs.contains(&span(at)) {
+        // A type parameter lowers to the unknown type, so a concrete value
+        // (`1`, a `String`) would fit it unchecked: it is not a `T` either.
+        let concrete = !matches!(found, Ty::Unknown | Ty::Never);
+        if self.t_exprs.contains(&span(at)) || !(concrete || self.not_t(at)) {
             return;
         }
         let d = Diagnostic::error(
@@ -5173,6 +5256,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     let_kw: None,
                     untyped_err: false,
                     tparam: false,
+                    not_t: false,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -5729,6 +5813,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 let_kw: None,
                 untyped_err: false,
                 tparam: false,
+                not_t: false,
                 hint: Hint::None,
             },
         );

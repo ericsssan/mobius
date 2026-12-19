@@ -762,3 +762,24 @@ fn shadowed_type_parameter_binding() {
         ["E0401"]
     );
 }
+
+#[test]
+fn ordinary_generic_code_is_clean() {
+    for src in [
+        "fn f<T>(a: T) T {\n    let b = a\n    b\n}\n",
+        "fn pick<T>(c: bool, a: T, b: T) T = if c { a } else { b }\n",
+        "fn un<T>(o: Option<T>) T = o.unwrap()\n",
+        "fn un<T>(o: Option<T>, d: T) T {\n    match o {\n        Some(x) => x,\n        None => d,\n    }\n}\n",
+        "fn un<T>(o: Option<T>, d: T) T {\n    if let Some(x) = o { return x }\n    d\n}\n",
+        "fn ap<T>(f: fn(T) T, x: T) T = f(x)\n",
+    ] {
+        assert_eq!(codes(src), NONE, "{src}");
+    }
+    // Indexing moves a `T` out of the list (E0702, §7.1), but it is a `T`.
+    assert_eq!(codes("fn first<T>(xs: List<T>) T = xs[0]\n"), ["E0702"]);
+    // mobius-syntax tests/fixtures/ok/items.mob line 53.
+    assert_eq!(
+        codes("fn sum<T: Add, comptime N: usize>(xs: [N]T) T = xs[0]\n"),
+        ["E0702"]
+    );
+}
