@@ -240,9 +240,67 @@ lambda may run more than once, so its body cannot give a captured value away. Fi
     },
     CodeInfo {
         code: "E0703",
-        title: "borrow in a field",
-        explain: "A struct field owns its value, so its type cannot be or contain a borrow (`&T`, \
-`&mut T`, `[]T`, `&str`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
+        title: "borrow in a field or element",
+        explain: "A struct field or a `List`, `Map` or `Set` element owns its value, so its type \
+cannot be or contain a borrow (`&T`, `&mut T`, `[]T`, `&str`, an iterator or a non-escaping \
+`fn`). Store an owned type such as `String` or `List<T>` (spec §7.2).",
+    },
+    CodeInfo {
+        code: "E0705",
+        title: "escaping lambda captures a borrow",
+        explain: "A lambda that escapes its function (returned, also inside a returned iterator \
+adapter, stored in a struct field, or passed to an `escaping fn` parameter) owns its captures, so \
+it cannot capture a borrow of a local, borrow a local with `&`, or capture a non-escaping function. \
+The only borrow it may carry is the parameter the function's result is tied to (spec §7.6). \
+Fix: copy or clone the value into the lambda, or keep the lambda local.",
+    },
+    CodeInfo {
+        code: "E0706",
+        title: "returned borrow has no single source",
+        explain: "A function may return a borrow-carrying type (`&T`, `[]T`, `&str`, `Iter<..>`, a \
+non-escaping `fn`) only if it has exactly one borrow-carrying parameter, counting `self`; the \
+result is tied to it. With none, it may return `&str` only if every returned value is a string \
+literal (spec §7.3). Fix: return an owned type such as `String` or `List<T>`.",
+    },
+    CodeInfo {
+        code: "E0707",
+        title: "borrow outlives its owner",
+        explain: "A borrow of a local (or of a temporary) cannot leave the local's scope: returning \
+`&u` for a local `u`, returning `xs.get(0)` for a local list, or keeping a borrow in an outer \
+binding that is used after the borrowed binding's block ends (spec §7.3, §7.5). Fix: return an \
+owned value, borrow from a parameter, or declare the owner in the outer scope.",
+    },
+    CodeInfo {
+        code: "E0708",
+        title: "place used while mutably borrowed",
+        explain: "While a `&mut` borrow of a place is live, the place cannot be read, written, moved \
+or borrowed again, also not through another `&mut` (spec §7.4). A borrow is live from where it is \
+made to its last use, also on a later loop iteration. Method results such as `xs.getMut(0)` and \
+`xs.iterMut()` borrow their receiver mutably. Fix: finish using the borrow first.",
+    },
+    CodeInfo {
+        code: "E0709",
+        title: "place mutated or moved while borrowed",
+        explain: "While a `&` borrow of a place is live, the place cannot be assigned, mutated (by \
+a method taking `&mut self`, such as `push`), borrowed `&mut` or moved (spec §7.4). Results of \
+`iter`, `get`, `first` and similar methods borrow their receiver, so `let r = xs.get(0)` keeps \
+`xs` borrowed while `r` is used. Disjoint fields may be borrowed independently; an index borrows \
+the whole collection. Fix: finish using the borrow first, or clone the value.",
+    },
+    CodeInfo {
+        code: "E0712",
+        title: "owned value passed to a borrow parameter",
+        explain: "A parameter of type `&T` or `&mut T` must be passed an explicit borrow: \
+`total(&prices)`, `addTax(&mut prices)` (spec §7.2). Only a method receiver is borrowed \
+implicitly. A value that is already a borrow is passed as is. The fix inserts `&` or `&mut`.",
+    },
+    CodeInfo {
+        code: "E0713",
+        title: "borrow of a temporary used after its statement",
+        explain: "`&` applied to a temporary (`&make()`), or a method that borrows a temporary \
+receiver (`makeList().iter()`, `makeUser().name()`), borrows it only until the end of the \
+statement; there is no lifetime extension (spec §7.2). Fix: bind the temporary to a local first, \
+then borrow the local.",
     },
     CodeInfo {
         code: "E0801",

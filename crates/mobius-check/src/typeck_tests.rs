@@ -2042,7 +2042,7 @@ fn untyped_lambda_needs_a_type() {
     assert_eq!(f("let f = x => x\n    let s = S { f: f }"), ["E0401"]);
     assert_eq!(f("let f = () => try load(1)"), ["E0401"]);
     assert_eq!(
-        with_load("fn g() fn(i32) bool {\n    let f = x => x\n    f\n}\n"),
+        with_load("fn g() escaping fn(i32) bool {\n    let f = x => x\n    f\n}\n"),
         ["E0401"]
     );
     // Typed parameters: the result comes from the body.
@@ -2107,7 +2107,8 @@ fn list_literal_argument_takes_the_parameter_element_type() {
 
 #[test]
 fn list_literal_result_takes_the_return_element_type() {
-    assert!(codes("fn t() []fn(i32) i32 = [x => x]\n").is_empty());
+    // A slice is a borrow, so it needs a borrow parameter to return (§7.3).
+    assert!(codes("fn t(_: &i32) []fn(i32) i32 = [x => x]\n").is_empty());
 }
 
 #[test]

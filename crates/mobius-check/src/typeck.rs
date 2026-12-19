@@ -194,7 +194,7 @@ const PRIM_NAMES: &[&str] = &[
 /// slices; until then they are opaque.
 const STD_TYPES: &[&str] = &[
     "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net",
-    "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set",
+    "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set", "Iter",
 ];
 
 fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {

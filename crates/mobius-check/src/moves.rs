@@ -1,5 +1,6 @@
 //! Move checking (spec §7.1, §4.9): use after move (E0701) and moves out of
-//! a borrow (E0702), flow-sensitive within each function body.
+//! a borrow (E0702), flow-sensitive within each function body. The borrow
+//! checker (`borrows`, §7.2–§7.6) rides on the same walk.
 //!
 //! The pass runs after type checking and reads, per expression, whether its
 //! type is copy (`typeck::Facts`). When the type is not known the value is
@@ -12,6 +13,10 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::typeck::{Facts, Owner};
+
+#[path = "borrows.rs"]
+mod borrows;
+use borrows::{Acc, Borrows, FnSig, MethodInfo};
 
 const PRIMS: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "int", "isize", "usize",
@@ -170,6 +175,8 @@ struct State {
     slots: HashMap<usize, Slot>,
     /// No path reaches here (after `return`, `break`, `continue`).
     dead: bool,
+    /// Per binding, the loans it holds (§7.4).
+    holds: HashMap<usize, Vec<usize>>,
 }
 
 fn joined(slot: Slot) -> Slot {
@@ -197,6 +204,14 @@ fn join(a: State, b: State) -> State {
         return a;
     }
     let mut out = a;
+    for (k, ls) in &b.holds {
+        let e = out.holds.entry(*k).or_default();
+        for l in ls {
+            if !e.contains(l) {
+                e.push(*l);
+            }
+        }
+    }
     let only_a: Vec<usize> = out
         .slots
         .keys()
@@ -240,6 +255,16 @@ struct Var {
     /// For a written list, slice, array or map type: whether its element
     /// (map value) type copies, and the element's struct name.
     elem: Option<(Option<bool>, Option<String>)>,
+    /// A parameter of the function.
+    param: bool,
+    /// Declared `var` or `&mut` (may be borrowed `&mut`).
+    mutable: bool,
+    /// Its value carries a borrow (from its type or its initializer).
+    carry: bool,
+    /// Where it is declared.
+    decl: Span,
+    /// A non-escaping function parameter (borrow-carrying, §7.6).
+    fn_nonesc: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -259,6 +284,8 @@ struct LambdaCtx {
     /// Bindings with a smaller id belong outside the lambda.
     var_base: usize,
     escaping: bool,
+    /// Escapes the function: may not capture borrows (E0705).
+    strict: bool,
     outer: State,
     captures: Vec<(usize, Mv)>,
 }
@@ -298,6 +325,14 @@ struct Mover<'a> {
     /// Enum case name -> per payload field, whether its written type copies
     /// (`None` for the whole case when enums disagree).
     cases: HashMap<String, Option<Vec<Option<bool>>>>,
+    /// Borrow records of the function being checked.
+    bw: Borrows,
+    /// Top-level function signatures.
+    sigs: HashMap<String, FnSig>,
+    /// (impl target, method) -> self mode and whether it returns a borrow.
+    method_infos: HashMap<(String, String), MethodInfo>,
+    /// Method name -> every declaration's info.
+    method_names: HashMap<String, Vec<MethodInfo>>,
 }
 
 pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
@@ -318,11 +353,21 @@ pub fn check(root: &SyntaxNode, facts: &Facts) -> Vec<Diagnostic> {
         fields: HashMap::new(),
         impl_self: None,
         cases: HashMap::new(),
+        bw: Borrows::default(),
+        sigs: HashMap::new(),
+        method_infos: HashMap::new(),
+        method_names: HashMap::new(),
     };
     m.collect(root);
     for item in root.children() {
         m.item(&item);
     }
+    for f in root.descendants().filter(|d| d.kind() == K::FN_DECL) {
+        if let Some(d) = borrows::check_signature(&f) {
+            m.diags.push(d);
+        }
+    }
+    m.diags.extend(borrows::check_elem_types(root));
     m.diags
 }
 
@@ -356,6 +401,8 @@ impl Mover<'_> {
                         })
                         .unwrap_or_default();
                     self.fns.insert(name.text().to_string(), params);
+                    self.sigs
+                        .insert(name.text().to_string(), borrows::fn_sig(&item));
                 }
                 K::IMPL_DECL | K::TRAIT_DECL => {
                     for f in item.descendants().filter(|d| d.kind() == K::FN_DECL) {
@@ -368,7 +415,18 @@ impl Mover<'_> {
                             });
                         if let Some(n) = first_token(&f, K::IDENT) {
                             *self.methods.entry(n.text().to_string()).or_insert(false) |= by_value;
+                            let info = MethodInfo {
+                                mode: borrows::self_mode(&f).unwrap_or(borrows::SelfMode::Value),
+                                ret_carry: borrows::ret_type(&f)
+                                    .is_some_and(|t| borrows::carrying(&t)),
+                            };
+                            self.method_names
+                                .entry(n.text().to_string())
+                                .or_default()
+                                .push(info);
                             if let Some(target) = impl_target(&item) {
+                                self.method_infos
+                                    .insert((target.clone(), n.text().to_string()), info);
                                 self.typed_methods
                                     .insert((target, n.text().to_string()), by_value);
                             }
@@ -439,6 +497,7 @@ impl Mover<'_> {
                 for c in exprs(item) {
                     self.expr(&c, Mode::Move);
                 }
+                self.finish_borrows();
             }
             _ => {}
         }
@@ -450,25 +509,47 @@ impl Mover<'_> {
         self.state = State::default();
         self.cx = FnCtx::default();
         self.lambdas.clear();
+        self.bw = Borrows::default();
     }
 
     fn function(&mut self, f: &SyntaxNode) {
         self.begin_fn();
+        self.begin_returns(f);
         if let Some(list) = child(f, K::PARAM_LIST) {
             for p in list.children() {
+                let first = self.vars.len();
                 match p.kind() {
                     K::SELF_PARAM => {
                         let borrow = p.children().any(|c| c.kind() == K::REF_TYPE)
                             || first_token(&p, K::AMP).is_some()
                             || first_token(&p, K::AMP_MUT).is_some();
                         let ty_name = self.impl_self.clone();
-                        self.declare("self", borrow, Some(borrow), ty_name);
+                        let id = self.declare("self", borrow, Some(borrow), ty_name);
+                        self.vars[id].decl = span(&p);
+                        self.vars[id].mutable = borrows::self_mode(f)
+                            == Some(borrows::SelfMode::Mut)
+                            || first_token(&p, K::VAR_KW).is_some();
                     }
                     K::PARAM => {
                         let t = param_type(&p);
                         self.declare_pattern_vars(&p, t.as_ref());
+                        let mutable = t
+                            .as_ref()
+                            .is_some_and(|t| first_token(t, K::AMP_MUT).is_some());
+                        let carry = t.as_ref().is_some_and(borrows::carrying);
+                        let nonesc = t.as_ref().is_some_and(|t| {
+                            t.kind() == K::FN_TYPE && first_token(t, K::ESCAPING_KW).is_none()
+                        });
+                        for v in &mut self.vars[first..] {
+                            v.mutable = mutable;
+                            v.carry |= carry;
+                            v.fn_nonesc = nonesc;
+                        }
                     }
                     _ => {}
+                }
+                for v in &mut self.vars[first..] {
+                    v.param = true;
                 }
             }
         }
@@ -481,6 +562,7 @@ impl Mover<'_> {
                 self.fn_exit(Some(e));
             }
         }
+        self.finish_borrows();
     }
 
     /// Function end: an `errdefer` runs if the value returned may be an
@@ -511,6 +593,11 @@ impl Mover<'_> {
             ty_name,
             std: false,
             elem: None,
+            param: false,
+            mutable: false,
+            carry: false,
+            decl: 0..0,
+            fn_nonesc: false,
         });
         self.state.slots.remove(&id);
         if let Some(s) = self.scopes.last_mut() {
@@ -541,13 +628,15 @@ impl Mover<'_> {
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
         for p in &pats {
             for t in binders(p) {
-                if single {
+                let id = if single {
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty);
+                    id
                 } else {
                     let c = self.binder_copy(&t);
-                    self.declare(t.text(), false, c, None);
-                }
+                    self.declare(t.text(), false, c, None)
+                };
+                self.vars[id].decl = tspan(&t);
             }
         }
     }
@@ -641,7 +730,10 @@ impl Mover<'_> {
         if !self.state.dead {
             self.run_frame(&frame);
         }
-        self.scopes.pop();
+        if let Some(scope) = self.scopes.pop() {
+            let inner: Vec<usize> = scope.iter().map(|x| x.1).collect();
+            self.scope_end(&inner, span(b).end);
+        }
         tail
     }
 
@@ -717,6 +809,7 @@ impl Mover<'_> {
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
         let mut borrow_init = false;
         let mut ty_name = ty.as_ref().and_then(type_name);
+        let srcs = init.as_ref().map(|e| self.srcs(e)).unwrap_or_default();
         if let Some(e) = &init {
             let e = strip_parens(e);
             if e.kind() == K::PREFIX_EXPR
@@ -747,10 +840,21 @@ impl Mover<'_> {
                 _ => self.expr(&e, Mode::Move),
             }
         }
+        // What the new bindings borrow: nothing when the written type
+        // carries no borrow.
+        let srcs = match (&init, &ty) {
+            (_, Some(t)) if !borrows::carrying(t) => Vec::new(),
+            (Some(_), _) => srcs,
+            _ => Vec::new(),
+        };
+        let var_kw = s.kind() == K::VAR_STMT;
+        let mut_ty = ty
+            .as_ref()
+            .is_some_and(|t| first_token(t, K::AMP_MUT).is_some());
         if let Some(p) = &pat {
             let single = p.kind() == K::IDENT_PAT;
             for t in binders(p) {
-                if single {
+                let id = if single {
                     let borrow = borrow_init
                         || ty
                             .as_ref()
@@ -758,10 +862,15 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
+                    id
                 } else {
                     let c = self.binder_copy(&t);
-                    self.declare(t.text(), false, c, None);
-                }
+                    self.declare(t.text(), false, c, None)
+                };
+                self.vars[id].decl = tspan(&t);
+                self.vars[id].mutable = var_kw || mut_ty;
+                self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
+                self.hold(id, &srcs, span(s), true);
             }
         }
     }
@@ -811,15 +920,22 @@ impl Mover<'_> {
             return;
         };
         let plain = first_token(s, K::EQ).is_some();
+        let srcs = value.as_ref().map(|v| self.srcs(v)).unwrap_or_default();
         if let Some(v) = &value {
             // `x += v` is arithmetic: `v` is read.
             self.expr(v, if plain { Mode::Move } else { Mode::Read });
         }
         let target = strip_parens(&target);
+        if let Some((v, fields)) = self.place(&target) {
+            self.access(v, fields, Acc::Write, &target);
+        }
         match self.place(&target) {
             Some((v, fields)) if plain => {
                 if fields.is_empty() {
                     self.state.slots.remove(&v);
+                    if !self.captured(v) {
+                        self.hold(v, &srcs, span(s), true);
+                    }
                 } else {
                     // Assigning a field restores it; the rest of the binding
                     // must still be there.
@@ -838,7 +954,12 @@ impl Mover<'_> {
                     self.check_use(v, parent, &target);
                 }
             }
-            _ => self.expr(&target, Mode::Read),
+            Some((v, f)) => self.check_use(v, &f, &target),
+            None => {
+                self.bw.next_acc = Some(Acc::Write);
+                self.expr(&target, Mode::Read);
+                self.bw.next_acc = None;
+            }
         }
     }
 
@@ -892,6 +1013,7 @@ impl Mover<'_> {
 
     /// E0701 if `v.fields` (or a part of it) was moved.
     fn check_use(&mut self, v: usize, fields: &[String], at: &SyntaxNode) {
+        self.holder_use(v, at);
         let slot = if self.captured(v) {
             self.lambdas
                 .last()
@@ -1063,11 +1185,18 @@ impl Mover<'_> {
     /// A use of a place: E0701 if moved; in move position, the move.
     fn use_place(&mut self, e: &SyntaxNode, v: usize, fields: Vec<String>, mode: Mode) {
         self.check_use(v, &fields, e);
-        if mode == Mode::Read {
-            return;
-        }
-        let copy = self.place_copy(e, v, &fields);
-        if copy == Some(true) {
+        let copy = if mode == Mode::Read {
+            None
+        } else {
+            self.place_copy(e, v, &fields)
+        };
+        let acc = match self.bw.next_acc.take() {
+            Some(a) => a,
+            None if mode == Mode::Read || copy == Some(true) => Acc::Read,
+            None => Acc::Move,
+        };
+        self.access(v, fields.clone(), acc, e);
+        if mode == Mode::Read || copy == Some(true) {
             return;
         }
         let unsure = copy.is_none();
@@ -1077,9 +1206,18 @@ impl Mover<'_> {
     // ---- expressions ----
 
     fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
+        let mut mode = mode;
+        if self.bw.returned.contains(&span(e)) {
+            self.check_return(e);
+            // A place returned as a borrow is borrowed, not moved (§4.3).
+            if self.bw.ret_carry {
+                mode = Mode::Read;
+            }
+        }
         if let Some((v, fields)) = self.place(e) {
             if self.captured(v) {
                 self.note_capture(e, v);
+                self.escaping_capture(v, e, false);
             }
             self.use_place(e, v, fields, mode);
             return;
@@ -1141,6 +1279,16 @@ impl Mover<'_> {
                 let inner = exprs(e).next();
                 if let Some(i) = &inner {
                     let tried = first_token(e, K::TRY_KW).is_some();
+                    if borrow {
+                        let mutable = first_token(e, K::AMP_MUT).is_some();
+                        if let Some((v, _)) = self.borrow_place(i) {
+                            if mutable {
+                                self.check_mut_borrow(v, e);
+                            }
+                            self.escaping_capture(v, e, !self.borrowish(v));
+                        }
+                        self.bw.next_acc = Some(if mutable { Acc::Mut } else { Acc::Shared });
+                    }
                     self.expr(
                         i,
                         if borrow || !tried {
@@ -1149,6 +1297,7 @@ impl Mover<'_> {
                             Mode::Move
                         },
                     );
+                    self.bw.next_acc = None;
                 }
                 if first_token(e, K::TRY_KW).is_some() {
                     // The error path runs every open defer and errdefer.
@@ -1218,6 +1367,11 @@ impl Mover<'_> {
                 for c in e.children() {
                     match c.kind() {
                         K::FIELD_INIT => {
+                            if let Some(x) = exprs(&c).next().map(|x| strip_parens(&x)) {
+                                if x.kind() == K::LAMBDA {
+                                    self.bw.escaping_lambdas.push(span(&x));
+                                }
+                            }
                             match exprs(&c).next() {
                                 Some(x) => self.expr(&x, Mode::Move),
                                 None => {
@@ -1392,12 +1546,21 @@ impl Mover<'_> {
                         .map(|t| t.text().to_string());
                     if let Some(recv) = exprs(&c).next() {
                         let consuming = method.as_ref().is_none_or(|m| self.consumes(&recv, m));
+                        if !consuming && method.as_ref().is_some_and(|m| self.mutates(&recv, m)) {
+                            if let Some((v, _)) = self.borrow_place(&recv) {
+                                if !self.borrowish(v) {
+                                    self.bw.next_acc = Some(Acc::Write);
+                                }
+                            }
+                        }
                         self.expr(&recv, if consuming { Mode::Move } else { Mode::Read });
+                        self.bw.next_acc = None;
                     }
                 }
                 _ => self.expr(&c, Mode::Move),
             }
         }
+        let sig = fn_name.as_ref().and_then(|n| self.sigs.get(n).cloned());
         let params = fn_name.and_then(|n| self.fns.get(&n).cloned());
         let Some(args) = child(e, K::ARG_LIST) else {
             return;
@@ -1418,8 +1581,33 @@ impl Mover<'_> {
                         .any(|(pn, ne)| *ne && pn.as_deref() == Some(n.text())),
                     None => ps.get(i).is_some_and(|(_, ne)| *ne),
                 });
+                let esc = sig.as_ref().is_some_and(|s| match &named {
+                    Some(n) => s
+                        .params
+                        .iter()
+                        .any(|(pn, _, e)| *e && pn.as_deref() == Some(n.text())),
+                    None => s.params.get(i).is_some_and(|p| p.2),
+                });
+                if esc {
+                    self.bw.escaping_lambdas.push(span(&x));
+                }
                 self.lambda(&x, nonesc);
             } else {
+                let named = a.children_with_tokens().any(|y| y.kind() == K::COLON);
+                let r = sig.as_ref().and_then(|s| {
+                    if named {
+                        let n = first_token(&a, K::IDENT)?;
+                        s.params
+                            .iter()
+                            .find(|p| p.0.as_deref() == Some(n.text()))?
+                            .1
+                    } else {
+                        s.params.get(i)?.1
+                    }
+                });
+                if let Some(m) = r {
+                    self.check_arg(&x, m);
+                }
                 self.expr(&x, Mode::Move);
             }
         }
@@ -1429,8 +1617,7 @@ impl Mover<'_> {
     /// type known, only that type's methods (or the std ones) apply; with
     /// it unknown, methods match by name. A method found nowhere moves its
     /// receiver, like a value of unknown type (a copy receiver is unaffected).
-    fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
-        let std_m = STD_BORROWING.contains(&m);
+    fn recv_owner(&self, recv: &SyntaxNode) -> Option<Owner> {
         let mut owner = self.facts.expr_owner.get(&span(recv)).cloned();
         if owner.is_none() {
             if let Some((v, f)) = self.place(recv) {
@@ -1444,7 +1631,12 @@ impl Mover<'_> {
                 }
             }
         }
-        match owner {
+        owner
+    }
+
+    fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
+        let std_m = STD_BORROWING.contains(&m);
+        match self.recv_owner(recv) {
             Some(Owner::Std) => !std_m,
             Some(Owner::Named(t)) => match self.typed_methods.get(&(t, m.to_string())) {
                 Some(&by_value) => by_value,
@@ -1463,9 +1655,11 @@ impl Mover<'_> {
     fn lambda(&mut self, e: &SyntaxNode, nonescaping: bool) {
         let outer = std::mem::take(&mut self.state);
         let cx = std::mem::take(&mut self.cx);
+        let strict = self.bw.escaping_lambdas.contains(&span(e));
         self.lambdas.push(LambdaCtx {
             var_base: self.vars.len(),
             escaping: !nonescaping,
+            strict,
             outer: outer.clone(),
             captures: Vec::new(),
         });
@@ -1544,19 +1738,25 @@ impl Mover<'_> {
         let pat = c
             .children()
             .find(|x| !is_expr(x.kind()) && !is_type(x.kind()));
+        let mut srcs = Vec::new();
         if let Some(s) = exprs(c).next() {
+            srcs = self.srcs(&s);
             let pats: Vec<_> = pat.iter().cloned().collect();
             self.scrutinee(&s, &pats);
         }
         if let Some(p) = pat {
-            self.declare_binders(&p);
+            self.declare_binders(&p, &srcs);
         }
     }
 
-    fn declare_binders(&mut self, p: &SyntaxNode) {
+    /// Declare a pattern's bindings; they hold what the matched value
+    /// borrows (a temporary lives through the whole `if`, `match` or `for`).
+    fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src]) {
         for t in binders(p) {
             let c = self.binder_copy(&t);
-            self.declare(t.text(), false, c, None);
+            let id = self.declare(t.text(), false, c, None);
+            self.vars[id].decl = tspan(&t);
+            self.hold(id, srcs, tspan(&t), false);
         }
     }
 
@@ -1604,7 +1804,9 @@ impl Mover<'_> {
                     .find(|c| !is_expr(c.kind()) && c.kind() != K::MATCH_GUARD)
             })
             .collect();
+        let mut srcs = Vec::new();
         if let Some(s) = exprs(e).next() {
+            srcs = self.srcs(&s);
             self.scrutinee(&s, &pats);
         }
         let start = self.state.clone();
@@ -1620,7 +1822,7 @@ impl Mover<'_> {
                 } else if is_expr(c.kind()) {
                     self.expr(&c, Mode::Move);
                 } else {
-                    self.declare_binders(&c);
+                    self.declare_binders(&c, &srcs);
                 }
             }
             self.scopes.pop();
@@ -1645,9 +1847,12 @@ impl Mover<'_> {
         } else {
             None
         };
-        // `for`: the iterable is evaluated once, by move.
+        // `for`: the iterable is evaluated once, by move. What it borrows
+        // stays borrowed through the whole loop.
+        let mut srcs = Vec::new();
         if e.kind() == K::FOR_EXPR {
             for h in &head {
+                srcs.extend(self.srcs(h));
                 self.expr(h, Mode::Move);
             }
         }
@@ -1669,8 +1874,20 @@ impl Mover<'_> {
                 });
             }
             self.scopes.push(Vec::new());
+            if !srcs.is_empty() {
+                if let Some(b) = &body {
+                    // The loop's iterator, used again at the end of the body.
+                    let it = self.declare("<for>", false, None, None);
+                    self.vars[it].decl = span(e).start..span(e).start;
+                    self.hold(it, &srcs, span(e), false);
+                    let end = span(b).end;
+                    self.bw
+                        .uses
+                        .push((it, end.saturating_sub(1)..end, b.clone()));
+                }
+            }
             if let Some(p) = &pat {
-                self.declare_binders(p);
+                self.declare_binders(p, &srcs);
             }
             if let Some(b) = &body {
                 self.block(b);
@@ -1700,8 +1917,18 @@ impl Mover<'_> {
         self.state = out.unwrap_or(State {
             slots: HashMap::new(),
             dead: true,
+            holds: HashMap::new(),
         });
     }
+}
+
+/// The last identifier of a node (a method name in `x.m`).
+fn last_ident(n: &SyntaxNode) -> Option<String> {
+    n.children_with_tokens()
+        .filter_map(|x| x.into_token())
+        .filter(|t| t.kind() == K::IDENT)
+        .last()
+        .map(|t| t.text().to_string())
 }
 
 fn strip_parens(e: &SyntaxNode) -> SyntaxNode {
