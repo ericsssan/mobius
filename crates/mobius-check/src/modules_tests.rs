@@ -2466,6 +2466,84 @@ fn unknown_match_arms_do_not_hide_known_list_conflicts() {
 }
 
 #[test]
+fn scalar_match_preserves_known_list_arm_shapes() {
+    for (a, b, tail, expected) in [
+        ("[1]", "false", "", &["E0401"][..]),
+        ("false", "[1]", "", &["E0401"][..]),
+        ("[[1]]", "[[false]]", "", &["E0401"][..]),
+        (
+            "[[1]]",
+            "[[2]]",
+            "let n: bool = items[0][0]",
+            &["E0401"][..],
+        ),
+        (
+            "[[1]]",
+            "[[2]]",
+            "let n: i64 = items[0][0]",
+            NONE.as_slice(),
+        ),
+        ("[1]", "todo()", "let n: i64 = items[0]", NONE.as_slice()),
+        ("todo()", "[1]", "let n: bool = items[0]", &["E0401"][..]),
+        ("[]", "[1]", "let n: bool = items", NONE.as_slice()),
+        ("[1]", "[]", "let n: bool = items", NONE.as_slice()),
+        ("[]", "[]", "", NONE.as_slice()),
+        (
+            "opaque.value()",
+            "[1]",
+            "let n: bool = items",
+            NONE.as_slice(),
+        ),
+        ("1", "false", "let n: String = items", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "fn f(b: bool, opaque: Set<i64>) {{\n let items = match b {{ true => {a}, false => {b} }}\n {tail}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
+fn scalar_match_list_conflicts_survive_opaque_guarded_arms() {
+    for (a, b) in [("[1]", "false"), ("[[1]]", "[[false]]")] {
+        for unknown in ["[]", "opaque.value()", "unknown"] {
+            for [x, y, z] in [
+                [a, unknown, b],
+                [b, unknown, a],
+                [unknown, a, b],
+                [unknown, b, a],
+                [a, b, unknown],
+                [b, a, unknown],
+            ] {
+                // A partially known nested list agrees in shape with the
+                // nested lists, so it must not erase their item conflict.
+                if unknown == "unknown" && a == "[1]" {
+                    continue;
+                }
+                let main = format!(
+                    "fn f(n: i64, b: bool, opaque: Set<i64>, unknown: List<List<Set<i64>>>) {{\n let items = match n {{ 0 if b => {x}, 1 => {y}, _ => {z} }}\n}}\n"
+                );
+                assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_match_list_join_preserves_pattern_and_union_checks() {
+    let invalid = "fn f(b: bool) {\n let items = match b { Some(n) => [1], _ => false }\n}\n";
+    assert_eq!(all(&[("app", "main", invalid)]), ["E0501"]);
+    let partial =
+        "fn f(b: bool) {\n let items = match b { true => [1] }\n let n: i64 = items[0]\n}\n";
+    assert_eq!(all(&[("app", "main", partial)]), NONE);
+    let opaque =
+        "fn f(s: Set<i64>) {\n let items = match s.value() { _ => [1] }\n let n: bool = items\n}\n";
+    assert_eq!(all(&[("app", "main", opaque)]), NONE);
+    let expected = "error E { Bad }\nfn f(b: bool, x: E!List<i64>) E!List<i64> = match b { true => x, false => [1] }\n";
+    assert_eq!(all(&[("app", "main", expected)]), NONE);
+}
+
+#[test]
 fn agreeing_list_branches_preserve_element_visibility() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
