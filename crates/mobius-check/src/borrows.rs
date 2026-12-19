@@ -561,7 +561,8 @@ impl Mover<'_> {
                 let Some(m) = super::last_ident(&callee) else {
                     return Vec::new();
                 };
-                if let Some(info) = self.method_info(&recv, &m) {
+                let pass_through = self.facts.pass_through_calls.contains(&span(e));
+                if let Some(info) = self.method_info(&recv, &m).filter(|_| !pass_through) {
                     if !info.ret_carry {
                         return Vec::new();
                     }
@@ -577,7 +578,7 @@ impl Mover<'_> {
                     let mutable = matches!(m.as_str(), "iterMut" | "getMut");
                     return self.borrow_of(&recv, mutable);
                 }
-                if PASS_THROUGH.contains(&m.as_str()) {
+                if pass_through || PASS_THROUGH.contains(&m.as_str()) {
                     let mut out = self.srcs(&recv);
                     out.extend(self.args_srcs(e));
                     return out;

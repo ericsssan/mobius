@@ -1060,6 +1060,61 @@ fn flat_map_result_requires_a_resolved_std_receiver_and_callback() {
 }
 
 #[test]
+fn filter_map_result_retains_the_option_payload_type() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, result, tail, expected) in [
+        ("P", "i64", "items.first()!.n", NONE.as_slice()),
+        ("P", "bool", "items.first()!.n", &["E0401"]),
+        ("Hidden", "bool", "items.first()!.n == 0", &["E1505"]),
+    ] {
+        let main = format!(
+            "import app.m\nfn f(xs: List<m.{ty}>) {result} {{\n let items = xs.iter().filterMap(x => Some(x))\n {tail}\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn filter_map_result_requires_a_resolved_std_option_callback() {
+    let prefix = "fn pick(n: i64) Option<i64> = Some(n)\n";
+    for (receiver, arg, expected) in [
+        ("List<i64>", "pick", &["E0401"][..]),
+        ("List<i64>", "n => todo()", NONE.as_slice()),
+        ("List<i64>", "n => n", NONE.as_slice()),
+        ("List<i64>", "callback: pick", NONE.as_slice()),
+        ("List<i64>", "pick, ...[]", NONE.as_slice()),
+        ("List<bool>", "pick", NONE.as_slice()),
+        ("Set<i64>", "pick", NONE.as_slice()),
+    ] {
+        let main = format!("{prefix}fn f(xs: {receiver}) bool = xs.filterMap({arg})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let main = "enum Option<T> { Value(v: T) }\nfn pick(n: i64) Option<i64> = Value(n)\nfn f(xs: List<i64>) bool = xs.filterMap(pick)\n";
+    assert_eq!(all(&[("app", "main", main)]), NONE);
+    let main = format!(
+        "{prefix}struct S {{ n: i64 }}\nimpl S {{\n fn filterMap(self: &S, f: fn(i64) Option<i64>) i64 = self.n\n}}\nfn f(s: &S) bool = s.filterMap(pick)\n"
+    );
+    assert_eq!(all(&[("app", "main", &main)]), NONE);
+}
+
+#[test]
+fn filter_map_contextually_types_only_a_single_positional_lambda() {
+    for (arg, expected) in [
+        ("n => Some(n == true)", &["E0401"][..]),
+        ("callback: n => Some(n == true)", NONE.as_slice()),
+        ("n => Some(n == true), ...[]", NONE.as_slice()),
+        ("n => Some(n == true), 0", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(xs: List<i64>) {{\n let items = xs.filterMap({arg})\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
 fn fold_and_reduce_lambdas_are_typed() {
     let main =
         "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";
