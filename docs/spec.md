@@ -316,6 +316,7 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Iteration: `for c in s.chars()` (chars), `s.bytes()` (u8). `s[i]` is E0402 (no char indexing; fix suggests `s.chars().nth(i)` or `s.bytes()[i]`).
 - Zero-argument `toString()` on a resolved standard string, integer, or boolean produces an owned `String`. Native lowering supports the string and boolean forms and integers supported by the backend (§19). Other receiver types and argument forms keep the existing checker fallback.
 - On a resolved standard string receiver, `startsWith(pattern)` and `endsWith(pattern)` check for a prefix or suffix and infer an owned `bool` for a single positional `&str` pattern. This includes a resolved `&String` pattern through the coercion above. Unresolved receivers or patterns and other argument forms keep the existing checker fallback. Both predicates are checker-only in M1 (§19).
+- Zero-argument `toUpper()` and `toLower()` on resolved standard string receivers produce owned `String` values. Unresolved receivers and other argument forms keep the existing checker fallback. M1 supports these conversions in the checker only (§19).
 - `str` in a type position is an alias for `&str`, so a struct field typed `str` is a borrow field (E0703); use `String` for owned fields (`&str` is canonical; `str` is only an alias).
 - Concatenation uses templates or `String.push(&str)`; `+` is not defined on strings.
 
