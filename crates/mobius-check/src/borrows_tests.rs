@@ -385,6 +385,20 @@ fn filter_map_result_preserves_iterator_loans() {
     );
 }
 
+#[test]
+fn filter_map_fallback_keeps_the_receiver_loan() {
+    let setup =
+        "    var xs = [1, 2]\n    let items = xs.iter().filterMap(callback: n => Some(true))\n";
+    assert_eq!(
+        body(&format!("{setup}    xs.push(3)\n    print(items)")),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(&format!("{setup}    print(items)\n    xs.push(3)")),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

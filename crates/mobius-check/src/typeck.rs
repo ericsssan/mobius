@@ -5009,6 +5009,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// with the matching number of parameters gets one.
     fn lambda_want(
         &mut self,
+        call: &SyntaxNode,
         callee: Option<&SyntaxNode>,
         arg: Option<&SyntaxNode>,
         prev: &[Ty],
@@ -5029,7 +5030,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let params = match m.as_str() {
             "filter" | "find" | "map" | "flatMap" | "any" | "all" | "position" | "takeWhile"
             | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
-            "filterMap" if is_list => vec![el],
+            "filterMap" if is_list && has_single_positional_arg(call) => vec![el],
             "andThen" if !is_list => vec![el],
             "unwrapOrElse" if !is_list => {
                 ret = el;
@@ -5078,13 +5079,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         let [Ty::Func(f)] = args.as_slice() else {
                             return None;
                         };
-                        let arg_list = child(e, K::ARG_LIST)?;
-                        let mut slots = arg_list.children();
-                        let arg = slots.next()?;
                         let f = &self.fn_tys[*f as usize];
-                        if arg.kind() != K::ARG
-                            || first_token(&arg, K::COLON).is_some()
-                            || slots.next().is_some()
+                        if !has_single_positional_arg(e)
                             || el == Ty::Unknown
                             || f.params.as_slice() != [el]
                         {
@@ -7487,7 +7483,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     .iter()
                     .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
                     .collect();
-                if let Some(w) = self.lambda_want(callee.as_ref(), v.as_ref(), &prev) {
+                if let Some(w) = self.lambda_want(e, callee.as_ref(), v.as_ref(), &prev) {
                     want = w;
                 }
             }
@@ -7739,6 +7735,16 @@ fn plural(n: usize) -> String {
     } else {
         format!("{n} arguments")
     }
+}
+
+fn has_single_positional_arg(call: &SyntaxNode) -> bool {
+    child(call, K::ARG_LIST).is_some_and(|args| {
+        let mut slots = args.children();
+        slots
+            .next()
+            .is_some_and(|arg| arg.kind() == K::ARG && first_token(&arg, K::COLON).is_none())
+            && slots.next().is_none()
+    })
 }
 
 fn single_ident(e: &SyntaxNode) -> Option<SyntaxToken> {

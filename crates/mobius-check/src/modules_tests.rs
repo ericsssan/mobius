@@ -1102,6 +1102,19 @@ fn filter_map_result_requires_a_resolved_std_option_callback() {
 }
 
 #[test]
+fn filter_map_contextually_types_only_a_single_positional_lambda() {
+    for (arg, expected) in [
+        ("n => Some(n == true)", &["E0401"][..]),
+        ("callback: n => Some(n == true)", NONE.as_slice()),
+        ("n => Some(n == true), ...[]", NONE.as_slice()),
+        ("n => Some(n == true), 0", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(xs: List<i64>) {{\n let items = xs.filterMap({arg})\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
 fn fold_and_reduce_lambdas_are_typed() {
     let main =
         "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";
