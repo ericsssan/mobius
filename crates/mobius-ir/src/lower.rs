@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mobius_diagnostics::Diagnostic;
-use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
+use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, test_name, unescape};
 
 use crate::*;
 
@@ -13,6 +13,47 @@ mod body;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuildOptions {
     pub release: bool,
+    /// Build the test at this index of [`discover_tests`] as the entry
+    /// point instead of `main` (`mobius test`, spec §17).
+    pub test: Option<usize>,
+}
+
+/// A `test` block of the package (spec §17).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestDecl {
+    /// Index of its module in the slice given to [`discover_tests`].
+    pub module: usize,
+    pub name: String,
+    pub span: Span,
+}
+
+fn test_nodes(roots: &[SyntaxNode]) -> Vec<(usize, SyntaxNode)> {
+    roots
+        .iter()
+        .enumerate()
+        .flat_map(|(m, r)| {
+            r.children()
+                .filter(|c| c.kind() == K::TEST_DECL)
+                .map(move |c| (m, c))
+        })
+        .collect()
+}
+
+/// The package's tests, in module order and then source order. `modules`
+/// is as for [`lower_package`].
+pub fn discover_tests(modules: &[(String, String, String, String)]) -> Vec<TestDecl> {
+    let roots: Vec<SyntaxNode> = modules
+        .iter()
+        .map(|(_, _, _, src)| mobius_syntax::parse(src).syntax())
+        .collect();
+    test_nodes(&roots)
+        .into_iter()
+        .map(|(module, n)| TestDecl {
+            module,
+            name: test_name(&n),
+            span: span(&n),
+        })
+        .collect()
 }
 
 /// One module of the package: its import path pieces and its parsed root.
@@ -130,7 +171,7 @@ pub fn lower_package(modules: &[(String, String, String, String)], opts: BuildOp
         release: opts.release,
         self_ty_hint: None,
     };
-    l.run()
+    l.run(opts.test)
 }
 
 struct Lower {
@@ -320,42 +361,6 @@ fn parse_int(text: &str) -> Option<i128> {
         .and_then(|v| i128::try_from(v).ok())
 }
 
-/// The text of a string literal piece, escapes decoded.
-fn unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('0') => out.push('\0'),
-            Some('u') => {
-                let mut hex = String::new();
-                if it.peek() == Some(&'{') {
-                    it.next();
-                    for h in it.by_ref() {
-                        if h == '}' {
-                            break;
-                        }
-                        hex.push(h);
-                    }
-                }
-                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(ch);
-                }
-            }
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
-}
-
 /// A literal whose integer type comes from context.
 fn untyped_int(n: &SyntaxNode) -> bool {
     match n.kind() {
@@ -413,7 +418,7 @@ impl Lower {
         self.diags.push((self.module, d));
     }
 
-    fn run(mut self) -> Lowered {
+    fn run(mut self, test: Option<usize>) -> Lowered {
         let mut cases = Vec::new();
         for c in FS_ERROR {
             self.error_cases.push(CaseDef {
@@ -433,7 +438,11 @@ impl Lower {
         if !self.diags.is_empty() {
             return Err(self.diags);
         }
-        let Some(main) = self.find_main() else {
+        let entry = match test {
+            Some(i) => self.test_entry(i),
+            None => self.find_main(),
+        };
+        let Some(main) = entry else {
             return Err(self.diags);
         };
         let main_takes_caps = !self.sigs[main as usize].params.is_empty();
@@ -482,6 +491,44 @@ impl Lower {
                 }
             }
         }
+    }
+
+    /// A test body as the entry point: a function `(caps: Caps) !void`
+    /// (spec §17).
+    fn test_entry(&mut self, i: usize) -> Option<FnId> {
+        let roots: Vec<SyntaxNode> = self.mods.iter().map(|m| m.root.clone()).collect();
+        let (m, node) = test_nodes(&roots).into_iter().nth(i)?;
+        self.module = m;
+        if token(&node, K::FOR_KW).is_some() {
+            self.unsupported(
+                &node,
+                "a property test (`test \"..\" for (..)`, spec §17, M3)",
+            );
+            return None;
+        }
+        if idents(&node).iter().any(|t| t.text() == "deterministic") {
+            self.unsupported(&node, "a deterministic simulation test (spec §17, M2)");
+            return None;
+        }
+        let id = self.sigs.len() as FnId;
+        self.sigs.push(Sig {
+            module: m,
+            params: vec![Param {
+                name: "caps".into(),
+                ty: Ty::Cap,
+                default: None,
+            }],
+            ret: Some(Ty::Union(Box::new(Ty::Void), None)),
+            has_self: false,
+            node,
+            self_ty: None,
+        });
+        self.bodies.push(None);
+        self.fns.push(format!(
+            "{}.{}.test${i}",
+            self.mods[m].package, self.mods[m].name
+        ));
+        Some(id)
     }
 
     fn find_main(&mut self) -> Option<FnId> {

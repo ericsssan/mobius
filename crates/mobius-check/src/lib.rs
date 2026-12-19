@@ -60,7 +60,8 @@ pub fn check_package(sources: &[ModuleSource]) -> Vec<CheckResult> {
         .collect();
     let roots: Vec<SyntaxNode> = parses.iter().map(|p| p.syntax()).collect();
     let (pkg, imports) = modules::resolve(sources, &roots);
-    parses
+    let mut dups = duplicate_tests(sources, &roots);
+    let mut results: Vec<CheckResult> = parses
         .into_iter()
         .zip(imports)
         .enumerate()
@@ -76,7 +77,53 @@ pub fn check_package(sources: &[ModuleSource]) -> Vec<CheckResult> {
                 dropped: parse.dropped,
             }
         })
-        .collect()
+        .collect();
+    for (i, d) in dups.drain(..) {
+        results[i].diagnostics.push(d);
+        results[i]
+            .diagnostics
+            .sort_by_key(|d| (d.span.start, d.span.end));
+    }
+    results
+}
+
+/// E1807 on every `test` whose name an earlier test of the package already
+/// has (spec §17): `mobius test` selects and reports tests by name.
+fn duplicate_tests(sources: &[ModuleSource], roots: &[SyntaxNode]) -> Vec<(usize, Diagnostic)> {
+    use mobius_syntax::SyntaxKind as K;
+    let mut seen: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    let mut out = Vec::new();
+    for (i, root) in roots.iter().enumerate() {
+        for t in root.children().filter(|c| c.kind() == K::TEST_DECL) {
+            let Some(tok) = t
+                .children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .find(|t| matches!(t.kind(), K::STRING | K::RAW_STRING))
+            else {
+                continue;
+            };
+            // Compare decoded names: `"a"` and `"\u{61}"` are one name.
+            let name = format!("{:?}", mobius_syntax::test_name(&t));
+            let r = tok.text_range();
+            let span = usize::from(r.start())..usize::from(r.end());
+            match seen.get(&name) {
+                Some(&(m, line)) => out.push((
+                    i,
+                    Diagnostic::error("E1807", format!("two tests named {name}"), span).with_note(
+                        format!(
+                            "the first is at {}:{line}; test names must be unique in a package (spec §17)",
+                            sources[m].path
+                        ),
+                    ),
+                )),
+                None => {
+                    let line = sources[i].src[..span.start].matches('\n').count() + 1;
+                    seen.insert(name, (i, line));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn check_module(pkg: &modules::Pkg, i: usize, mut d: Vec<Diagnostic>) -> Vec<Diagnostic> {

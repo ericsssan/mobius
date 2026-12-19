@@ -525,6 +525,59 @@ impl Lower {
         Ok(mk(ExprKind::Template(pieces), Ty::Str, span(n)))
     }
 
+    /// `assertEq(a, b)`: each side evaluated once, then a panic showing
+    /// both when they differ (spec §17).
+    fn assert_eq(
+        &mut self,
+        fx: &mut Fx,
+        a: &SyntaxNode,
+        b: &SyntaxNode,
+        n: &SyntaxNode,
+    ) -> R<Expr> {
+        let sp = span(n);
+        let (le, re) = self.operands(fx, a, b, None)?;
+        if !matches!(le.ty, Ty::Int(_) | Ty::Bool | Ty::Str) || le.ty != re.ty {
+            self.unsupported(n, "`assertEq` of values of this type");
+            return Err(());
+        }
+        let ty = le.ty.clone();
+        let (tl, tr) = (fx.temp(ty.clone()), fx.temp(ty.clone()));
+        let local = |id| mk(ExprKind::Local(id), ty.clone(), sp.clone());
+        let ne = mk(
+            ExprKind::Binary(BinOp::Ne, Box::new(local(tl)), Box::new(local(tr))),
+            Ty::Bool,
+            sp.clone(),
+        );
+        let msg = mk(
+            ExprKind::Template(vec![
+                Piece::Lit("assertEq failed\n  left: ".into()),
+                Piece::Debug(local(tl)),
+                Piece::Lit("\n right: ".into()),
+                Piece::Debug(local(tr)),
+            ]),
+            Ty::Str,
+            sp.clone(),
+        );
+        let p = mk(ExprKind::Panic(Box::new(msg)), Ty::Never, sp.clone());
+        let check = mk(
+            ExprKind::If(Box::new(ne), Box::new(p), None),
+            Ty::Void,
+            sp.clone(),
+        );
+        Ok(mk(
+            ExprKind::Block(
+                vec![
+                    Stmt::Let(Pat::Bind(tl), le),
+                    Stmt::Let(Pat::Bind(tr), re),
+                    Stmt::Expr(check),
+                ],
+                None,
+            ),
+            Ty::Void,
+            sp,
+        ))
+    }
+
     fn formattable(&self, t: &Ty, debug: bool) -> bool {
         match t {
             Ty::Int(_) | Ty::Bool | Ty::Str => true,
@@ -989,6 +1042,14 @@ impl Lower {
                         };
                         let msg = mk(ExprKind::Str(text.into()), Ty::Str, sp.clone());
                         return Ok(mk(ExprKind::Panic(Box::new(msg)), Ty::Never, sp));
+                    }
+                    "skip" => {
+                        let mut vals = self.plain_args(fx, &args, piped, &[Ty::Str], n)?;
+                        let msg = vals.pop().ok_or(())?;
+                        return Ok(mk(ExprKind::Skip(Box::new(msg)), Ty::Never, sp));
+                    }
+                    "assertEq" if args.len() == 2 && piped.is_none() => {
+                        return self.assert_eq(fx, &args[0].1, &args[1].1, n);
                     }
                     "assert" if args.len() == 1 && piped.is_none() => {
                         let c = self.expr(fx, &args[0].1, Some(&Ty::Bool))?;

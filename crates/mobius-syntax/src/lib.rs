@@ -91,3 +91,66 @@ pub fn parse(src: &str) -> Parse {
 
 #[cfg(test)]
 mod tests;
+
+/// The text of a string literal piece, escapes decoded.
+pub fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('u') => {
+                let mut hex = String::new();
+                if it.peek() == Some(&'{') {
+                    it.next();
+                    for h in it.by_ref() {
+                        if h == '}' {
+                            break;
+                        }
+                        hex.push(h);
+                    }
+                }
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// The name of a `test` declaration, escapes decoded (spec §17).
+pub fn test_name(n: &SyntaxNode) -> String {
+    if let Some(t) = n
+        .children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| t.kind() == SyntaxKind::STRING)
+    {
+        let text = t.text();
+        return unescape(text.get(1..text.len().saturating_sub(1)).unwrap_or(""));
+    }
+    if let Some(t) = n
+        .children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| t.kind() == SyntaxKind::RAW_STRING)
+    {
+        let text = t.text().trim_start_matches('r');
+        let hashes = text.len() - text.trim_start_matches('#').len();
+        let inner = &text[hashes..text.len().saturating_sub(hashes)];
+        return inner
+            .strip_prefix('"')
+            .and_then(|i| i.strip_suffix('"'))
+            .unwrap_or(inner)
+            .to_string();
+    }
+    String::new()
+}

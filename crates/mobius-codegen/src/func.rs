@@ -302,6 +302,19 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.panic([v[0], v[1]], &l)?;
                 Vec::new()
             }
+            ExprKind::Skip(m) => {
+                let v = self.expr(m)?;
+                if m.ty.is_never() {
+                    return Ok(Vec::new());
+                }
+                self.c.helper("skip", &[v[0], v[1]]);
+                self.c
+                    .b
+                    .ins()
+                    .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+                self.c.dead();
+                Vec::new()
+            }
             ExprKind::Unary(op, x) => {
                 let v = self.expr(x)?;
                 if x.ty.is_never() {

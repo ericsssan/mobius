@@ -395,6 +395,20 @@ impl Codegen<'_> {
             Ok(())
         })?;
 
+        // skip(msg, len): a test ended with `skip`; never returns.
+        self.helper_fn("skip", &[PTR, i64t], &[], |c, p| {
+            let two = c.iconst(i32t, 2);
+            let [a, b] = c.str_const("skipped: ")?;
+            c.helper("write_all", &[two, a, b]);
+            c.helper("write_all", &[two, p[0], p[1]]);
+            let [a, b] = c.str_const("\n")?;
+            c.helper("write_all", &[two, a, b]);
+            let code = c.iconst(i32t, i64::from(mobius_ir::SKIP_EXIT));
+            c.libc("exit", &[code]);
+            c.b.ins().trap(TrapCode::unwrap_user(1));
+            Ok(())
+        })?;
+
         // buf_push(buf, src, n): append bytes to a string builder.
         self.helper_fn("buf_push", &[PTR, PTR, i64t], &[], |c, p| {
             let (buf, src, n) = (p[0], p[1], p[2]);

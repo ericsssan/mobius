@@ -474,6 +474,14 @@ of a type it cannot name. Make the type as visible as the item, or the item as p
 the missing code, or build without `--release` (spec §21).",
     },
     CodeInfo {
+        code: "E1707",
+        title: "skipped test not allowed by the trust file",
+        explain: "A test ended with `skip(\"reason\")`. Tests cannot be skipped silently: \
+`mobius test` exits 1 when any test is skipped, unless the trust file's \
+`[project.\"<path>\"] allowSkip` lists it (spec §16, §17). The trust file is not read before M2, \
+so in M1 every skipped test fails the run. Make the test pass, or remove it.",
+    },
+    CodeInfo {
         code: "E1805",
         title: "construct not supported by the code generator yet",
         explain: "The package passes `mobius check`, but it uses something the M1 code generator \
@@ -487,6 +495,13 @@ rather than compile it wrongly. Rewrite that part with supported constructs, or 
         explain: "`mobius build` and `mobius run` compile an executable, which starts at `main`: \
 `pub fn main()` or `pub fn main(caps: Caps)` (`pub` is optional), in `src/main.mob` (spec §10, §19). A package without one can \
 still be checked with `mobius check`.",
+    },
+    CodeInfo {
+        code: "E1807",
+        title: "two tests with the same name",
+        explain: "Two `test` blocks of one package have the same name. `mobius test [filter]` \
+selects and reports tests by name, so a repeated name would make its results ambiguous. Rename \
+one of them (spec §17).",
     },
     CodeInfo {
         code: "W0502",
