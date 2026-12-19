@@ -13,7 +13,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> String {
     format!(
-        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <path> [--json]    report syntax, name and type errors of a file, or\n                           of a package directory (with mobius.toml)\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n\nNot yet implemented: build, run, test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
+        "mobius {VERSION}\n\nUsage: mobius <command>\n\nCommands:\n  check <path> [--json]    report syntax, name and type errors of a file, or\n                           of a package directory (with mobius.toml)\n  check --explain <CODE>   explain a diagnostic code (case-insensitive, e.g. e0003)\n  build [<dir>] [--release]\n                           compile a package to target/<name>\n  run [<dir>] [--release] [-- <args>]\n                           build a package and run it\n\nNot yet implemented: test, query, fmt, doc, deps\n\nOptions:\n  --version  Print version\n  --help     Print help\n\nComponents: {}, {}, {}, {}, {}\n",
         mobius_syntax::COMPONENT,
         mobius_check::COMPONENT,
         mobius_ir::COMPONENT,
@@ -175,7 +175,16 @@ fn check_package(dir: &str, json: bool) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let results = mobius_check::check_package(&sources);
+    if report_package(dir, &sources, json) > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Check a package and print its diagnostics; returns the error count.
+fn report_package(dir: &str, sources: &[mobius_check::ModuleSource], json: bool) -> usize {
+    let results = mobius_check::check_package(sources);
     let mut counts = mobius_diagnostics::Counts::default();
     let mut errors = 0;
     for r in &results {
@@ -214,10 +223,180 @@ fn check_package(dir: &str, json: bool) -> ExitCode {
         }
         let _ = out.flush();
     }
-    if errors > 0 {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
+    errors
+}
+
+/// `mobius build` and `mobius run` options.
+struct BuildArgs {
+    dir: String,
+    release: bool,
+    run_args: Vec<String>,
+}
+
+fn build_args(cmd: &str, args: &[String]) -> Result<BuildArgs, ExitCode> {
+    let mut b = BuildArgs {
+        dir: ".".into(),
+        release: false,
+        run_args: Vec::new(),
+    };
+    let mut dir = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--release" => b.release = true,
+            // Nothing is sandboxed before M2 (spec §10), so there is
+            // nothing to turn off yet.
+            "--no-sandbox" if cmd == "run" => {}
+            "--" if cmd == "run" => {
+                b.run_args = it.by_ref().cloned().collect();
+            }
+            s if s.starts_with('-') => {
+                return Err(build_usage(cmd, &format!("unknown option `{s}`")));
+            }
+            s => {
+                if dir.is_some() {
+                    return Err(build_usage(
+                        cmd,
+                        &format!("`{cmd}` takes one package directory"),
+                    ));
+                }
+                dir = Some(s.to_string());
+            }
+        }
+    }
+    if let Some(d) = dir {
+        b.dir = d;
+    }
+    Ok(b)
+}
+
+fn build_usage(cmd: &str, msg: &str) -> ExitCode {
+    eprintln!(
+        "mobius: {}\n\nUsage: mobius {cmd} [<dir>] [--release]{}",
+        shown(msg),
+        if cmd == "run" { " [-- <args>]" } else { "" }
+    );
+    ExitCode::from(2)
+}
+
+/// Check, lower, compile and link a package; returns the executable.
+fn build_package(b: &BuildArgs) -> Result<std::path::PathBuf, ExitCode> {
+    let dir = std::path::Path::new(&b.dir);
+    let sources = match mobius_check::load_package(dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mobius: {}", shown(&e));
+            return Err(ExitCode::from(2));
+        }
+    };
+    // Only a package that checks with no errors is built.
+    if report_package(&b.dir, &sources, false) > 0 {
+        return Err(ExitCode::from(1));
+    }
+    let modules: Vec<(String, String, String, String)> = sources
+        .iter()
+        .map(|s| {
+            (
+                s.path.clone(),
+                s.package.clone(),
+                s.name.clone(),
+                s.src.clone(),
+            )
+        })
+        .collect();
+    let opts = mobius_ir::BuildOptions { release: b.release };
+    let prog = match mobius_ir::lower_package(&modules, opts) {
+        Ok(p) => p,
+        Err(diags) => {
+            let stderr = std::io::stderr();
+            let color = stderr.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            let mut out = std::io::BufWriter::new(stderr.lock());
+            for (i, s) in sources.iter().enumerate() {
+                let mine: Vec<Diagnostic> = diags
+                    .iter()
+                    .filter(|(m, _)| *m == i)
+                    .map(|(_, d)| d.clone())
+                    .collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                let fd = FileDiagnostics {
+                    path: &s.path,
+                    src: &s.src,
+                    diagnostics: &mine,
+                    dropped: 0,
+                };
+                let _ = mobius_diagnostics::render_human(&fd, color, &mut out);
+            }
+            let n = diags.len();
+            let s = if n == 1 { "" } else { "s" };
+            let _ = writeln!(out, "mobius: {}: {n} error{s}", shown(&b.dir));
+            let _ = out.flush();
+            return Err(ExitCode::from(1));
+        }
+    };
+    let name = sources
+        .iter()
+        .map(|s| s.package.as_str())
+        .find(|p| !p.contains('.'))
+        .unwrap_or("main")
+        .to_string();
+    let target = dir.join("target");
+    if let Err(e) = std::fs::create_dir_all(&target) {
+        eprintln!(
+            "mobius: cannot create {}: {}",
+            shown(&target.display().to_string()),
+            shown(&e.to_string())
+        );
+        return Err(ExitCode::from(1));
+    }
+    let obj = target.join(format!("{name}.o"));
+    let exe = target.join(&name);
+    let built =
+        mobius_codegen::compile(&prog, &obj).and_then(|()| mobius_codegen::link(&obj, &exe));
+    let _ = std::fs::remove_file(&obj);
+    if let Err(e) = built {
+        eprintln!("mobius: build failed: {}", shown(&e));
+        return Err(ExitCode::from(1));
+    }
+    Ok(exe)
+}
+
+fn build(args: &[String]) -> ExitCode {
+    let b = match build_args("build", args) {
+        Ok(b) => b,
+        Err(code) => return code,
+    };
+    match build_package(&b) {
+        Ok(exe) => {
+            eprintln!("mobius: built {}", shown(&exe.display().to_string()));
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+fn run(args: &[String]) -> ExitCode {
+    let b = match build_args("run", args) {
+        Ok(b) => b,
+        Err(code) => return code,
+    };
+    let exe = match build_package(&b) {
+        Ok(exe) => exe,
+        Err(code) => return code,
+    };
+    match std::process::Command::new(&exe).args(&b.run_args).status() {
+        // A program killed by a signal has no exit code; report it like a
+        // panic (spec §19).
+        Ok(st) => ExitCode::from(st.code().map_or(101, |c| c as u8)),
+        Err(e) => {
+            eprintln!(
+                "mobius: cannot run {}: {}",
+                shown(&exe.display().to_string()),
+                shown(&e.to_string())
+            );
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -278,6 +457,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check") => check(&args[1..]),
+        Some("build") => build(&args[1..]),
+        Some("run") => run(&args[1..]),
         Some(cmd) => {
             eprintln!("mobius: command `{}` is not implemented yet", shown(cmd));
             ExitCode::from(2)
