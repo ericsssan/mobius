@@ -647,6 +647,26 @@ fn string_boundary_predicates_keep_input_loans_until_the_call() {
     }
 }
 
+#[test]
+fn string_case_conversion_retains_the_view_loan_until_the_call() {
+    let setup = "fn view(s: &String) &str = todo()\nfn save(s: String) {}\nfn f(input: String) {\n var s = input\n let r = view(&s)\n";
+    for method in ["toUpper", "toLower"] {
+        let call = format!(" let text = r.{method}()\n");
+        assert_eq!(
+            codes(&format!("{setup} s.push(\"x\")\n{call} save(text)\n}}\n")),
+            ["E0709"]
+        );
+        assert_eq!(
+            codes(&format!("{setup}{call} s.push(\"x\")\n save(text)\n}}\n")),
+            NONE
+        );
+        assert_eq!(
+            codes(&format!("{setup}{call} save(text)\n save(text)\n}}\n")),
+            ["E0701"]
+        );
+    }
+}
+
 // ---- branches and loops ----
 
 #[test]

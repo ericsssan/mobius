@@ -4840,6 +4840,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 }
                 ("isEmpty", Ty::List(_) | Ty::Map(_) | Ty::String | Ty::Str) => Some(Ty::Bool),
                 ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
+                ("toUpper" | "toLower", Ty::String | Ty::Str) => Some(Ty::String),
                 ("toString", Ty::String | Ty::Str | Ty::Int(_) | Ty::IntLit | Ty::Bool) => {
                     Some(Ty::String)
                 }

@@ -1895,6 +1895,41 @@ fn string_boundary_predicates_infer_bool_for_a_resolved_pattern() {
 }
 
 #[test]
+fn string_case_conversion_infers_an_owned_string_for_zero_arguments() {
+    for method in ["toUpper", "toLower"] {
+        for (receiver, args, ret, expected) in [
+            ("String", "", "String", NONE.as_slice()),
+            ("String", "", "i64", &["E0401"][..]),
+            ("&str", "", "bool", &["E0401"][..]),
+            ("&String", "", "i64", &["E0401"][..]),
+            ("String", "1", "i64", NONE.as_slice()),
+            ("String", "mode: 1", "i64", NONE.as_slice()),
+            ("String", "...[]", "i64", NONE.as_slice()),
+            ("i64", "", "i64", NONE.as_slice()),
+            ("Set<i64>", "", "i64", NONE.as_slice()),
+        ] {
+            let main = format!("fn f(s: {receiver}) {ret} = s.{method}({args})\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+        let pipe = format!("fn f(s: String) i64 = 1 |> s.{method}()\n");
+        assert_eq!(all(&[("app", "main", &pipe)]), NONE);
+        let defs = format!(
+            "pub struct String {{ pub value: i64 }}\nimpl String {{ fn {method}(self: &String) i64 = self.value }}\n"
+        );
+        let std = format!("fn f() i64 = \"abc\".{method}()\n");
+        assert_eq!(
+            all(&[("app", "main", &std), ("app", "m", &defs)]),
+            ["E0401"]
+        );
+        let custom = format!("import app.m\nfn f(s: m.String) i64 = s.{method}()\n");
+        assert_eq!(
+            all(&[("app", "main", &custom), ("app", "m", &defs)]),
+            ["E1505"]
+        );
+    }
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",
