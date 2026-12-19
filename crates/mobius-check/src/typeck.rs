@@ -82,6 +82,7 @@ pub enum Ty {
     /// An integer literal whose type is not fixed yet (defaults to `int`).
     IntLit,
     Bool,
+    Char,
     /// `&str`
     Str,
     String,
@@ -259,6 +260,7 @@ impl Ty {
             Ty::Int(i) => i.name(),
             Ty::IntLit => "integer",
             Ty::Bool => "bool",
+            Ty::Char => "char",
             Ty::Str => "&str",
             Ty::String => "String",
             Ty::Void => "void",
@@ -335,6 +337,7 @@ fn prim(name: &str) -> Option<Ty> {
         "u128" => Ty::Int(U128),
         "usize" => Ty::Int(Usize),
         "bool" => Ty::Bool,
+        "char" => Ty::Char,
         "String" => Ty::String,
         "str" => Ty::Str,
         "void" => Ty::Void,
@@ -3771,7 +3774,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
     /// borrow-carrying (§7.6) and so copies like `&T`.
     fn copy_of(&self, t: Ty) -> Option<bool> {
         match t {
-            Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Str | Ty::Void | Ty::Never => Some(true),
+            Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Char | Ty::Str | Ty::Void | Ty::Never => {
+                Some(true)
+            }
             Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
             Ty::Cap(_) => Some(true),
@@ -3859,6 +3864,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     K::INT => Ty::IntLit,
                     K::STRING | K::RAW_STRING => Ty::Str,
                     K::TRUE_KW | K::FALSE_KW => Ty::Bool,
+                    K::CHAR => Ty::Char,
                     _ => Ty::Unknown,
                 }
             }
@@ -4154,7 +4160,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                     let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
                     if let (Some(n), Some(item)) = (name.as_ref(), string_item) {
-                        if item == Ty::Int(Int::U8) {
+                        if matches!(item, Ty::Int(Int::U8) | Ty::Char) {
                             self.owned_loop_items.insert(span(e));
                         }
                         self.bind_copy.insert(tspan(n), Some(true));
@@ -4829,7 +4835,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         };
         if callee {
             if matches!(rt, Ty::String | Ty::Str)
-                && matches!(tok.text(), "startsWith" | "endsWith" | "bytes" | "lines")
+                && matches!(
+                    tok.text(),
+                    "startsWith" | "endsWith" | "bytes" | "chars" | "lines"
+                )
             {
                 self.method_recv.insert(span(e), rt);
                 return Ty::Unknown;
@@ -5057,6 +5066,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             self.std_callee(call.children().find(|c| is_expr(c.kind())).as_ref())?;
         match (recv, method.as_str()) {
             (Ty::String | Ty::Str, "bytes") => Some(Ty::Int(Int::U8)),
+            (Ty::String | Ty::Str, "chars") => Some(Ty::Char),
             (Ty::String | Ty::Str, "lines") => Some(Ty::Str),
             _ => None,
         }
