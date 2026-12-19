@@ -1589,6 +1589,50 @@ fn inferred_list_binding_types_predicate_and_reuse() {
 }
 
 #[test]
+fn list_predicates_infer_owned_boolean_results() {
+    for method in ["any", "all"] {
+        for (ty, ret, expected) in [
+            ("P", "bool", NONE.as_slice()),
+            ("P", "i64", &["E0401"][..]),
+            ("Hidden", "bool", &["E1505"][..]),
+        ] {
+            let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+            let main = format!(
+                "import app.m\nfn f(xs: List<m.{ty}>) {ret} {{\n let hit = xs.{method}((p => p.n == 0))\n hit\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn list_predicate_results_require_a_resolved_compatible_callback() {
+    let defs = "fn testItem(n: i64) bool = n == 0\nfn stop(n: i64) never = todo()\nfn wrongReturn(n: i64) i64 = n\n";
+    for (receiver, args, ret, expected) in [
+        ("List<i64>", "testItem", "i64", &["E0401"][..]),
+        ("List<i64>", "stop", "i64", &["E0401"][..]),
+        ("List<i64>", "wrongReturn", "i64", NONE.as_slice()),
+        ("List<i64>", "n => n", "bool", &["E0401"][..]),
+        ("List<i64>", "n => s.len()", "i64", NONE.as_slice()),
+        ("List<i64>", "callback: n => n", "i64", NONE.as_slice()),
+        ("List<i64>", "testItem, ...[]", "i64", NONE.as_slice()),
+        ("List<bool>", "testItem", "i64", NONE.as_slice()),
+        ("Set<i64>", "testItem", "i64", NONE.as_slice()),
+    ] {
+        let main = format!("{defs}fn f(xs: {receiver}, s: String) {ret} = xs.any({args})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let custom = format!(
+        "{defs}struct Bag {{ n: i64 }}\nimpl Bag {{ fn any(self: &Bag, f: fn(i64) bool) i64 = self.n }}\nfn f(b: Bag) i64 = b.any(testItem)\n"
+    );
+    assert_eq!(all(&[("app", "main", &custom)]), NONE);
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",

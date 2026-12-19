@@ -466,6 +466,25 @@ fn option_predicate_does_not_carry_the_or_else_callback_loan() {
     );
 }
 
+#[test]
+fn list_predicate_result_ends_receiver_and_callback_loans() {
+    let setup = "    var xs = [1, 2]\n    var bound = 0\n    let r = &xs\n    let pick = (n: i64) => n > bound\n";
+    for method in ["any", "all"] {
+        assert_eq!(
+            body(&format!(
+                "{setup}    bound = 3\n    let hit = r.iter().{method}(pick)\n    print(hit)"
+            )),
+            ["E0709"]
+        );
+        assert_eq!(
+            body(&format!(
+                "{setup}    let hit = r.iter().{method}(pick)\n    xs.push(3)\n    bound = 3\n    print(hit)\n    print(hit)"
+            )),
+            NONE
+        );
+    }
+}
+
 // ---- branches and loops ----
 
 #[test]
