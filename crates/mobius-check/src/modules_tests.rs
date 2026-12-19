@@ -1704,6 +1704,31 @@ fn collection_is_empty_infers_bool_only_for_resolved_zero_argument_calls() {
 }
 
 #[test]
+fn map_contains_key_infers_bool_from_the_resolved_key_type() {
+    for (map, arg, ret, expected) in [
+        ("Map<String, i64>", "key", "bool", NONE.as_slice()),
+        ("Map<String, i64>", "key", "i64", &["E0401"][..]),
+        ("Map<i64, f64>", "1", "i64", &["E0401"][..]),
+        ("Map<String, i64>", "1", "i64", NONE.as_slice()),
+        ("Map<String, i64>", "key: key", "i64", NONE.as_slice()),
+        ("Map<String, i64>", "key, ...[]", "i64", NONE.as_slice()),
+        ("Map<f64, i64>", "1.0", "i64", NONE.as_slice()),
+        ("Set<String>", "key", "i64", NONE.as_slice()),
+    ] {
+        let main = format!("fn f(m: {map}, key: String) {ret} = m.containsKey({arg})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct Map { pub n: i64 }\nimpl Map { fn containsKey(self: &Map, k: i64) i64 = self.n }\n";
+    let standard = "fn f(xs: &Map<i64, i64>) bool {\n let alias = xs\n alias.containsKey(1)\n}\n";
+    assert_eq!(all(&[("app", "main", standard), ("app", "m", defs)]), NONE);
+    let custom = "import app.m\nfn f(xs: m.Map) i64 = xs.containsKey(1)\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn collection_is_empty_types_list_backed_iterators_and_aliases() {
     for method in ["iter", "intoIter"] {
         for (ret, expected) in [("bool", NONE.as_slice()), ("i64", &["E0401"][..])] {

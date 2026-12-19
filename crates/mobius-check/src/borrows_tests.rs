@@ -528,6 +528,24 @@ fn collection_is_empty_keeps_the_receiver_loan_until_the_call() {
 }
 
 #[test]
+fn map_contains_key_keeps_the_receiver_loan_until_the_call() {
+    let head = "fn f(input: Map<i64, i64>) {\n var xs: Map<i64, i64> = input\n let r = &xs\n let alias = r\n";
+    let call = " let contains = alias.containsKey(1)\n";
+    assert_eq!(
+        codes(&format!(
+            "{head} xs.insert(1, 2)\n{call} print(contains)\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{head}{call} xs.insert(1, 2)\n print(contains)\n print(contains)\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
 fn collection_is_empty_keeps_an_aliased_iterator_loan_until_the_call() {
     let setup = "    var xs = [1, 2]\n    let it = xs.iter()\n    let alias = it\n";
     let call = "    let empty = alias.isEmpty()\n";

@@ -5216,6 +5216,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 match m.as_str() {
                     "values" if v != Ty::Unknown => Some(self.list_of(v)),
                     "keys" if k != Ty::Unknown => Some(self.list_of(k)),
+                    "containsKey" if k != Ty::Unknown && has_single_positional_arg(e) => {
+                        let [key] = args.as_slice() else { return None };
+                        (key.defaulted() == k).then_some(Ty::Bool)
+                    }
                     _ => None,
                 }
             }
