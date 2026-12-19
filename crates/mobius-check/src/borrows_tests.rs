@@ -559,6 +559,22 @@ fn string_is_empty_keeps_a_string_view_loan_until_the_call() {
     );
 }
 
+#[test]
+fn string_len_preserves_the_view_loan_until_the_call() {
+    let head = "fn view(s: &String) &str = todo()\nfn f(input: String) {\n var s = input\n let r = view(&s)\n";
+    let call = " let length = r.len()\n";
+    assert_eq!(
+        codes(&format!("{head} s.push(\"x\")\n{call} use(length)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{head}{call} s.push(\"x\")\n use(length)\n use(length)\n}}\n"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

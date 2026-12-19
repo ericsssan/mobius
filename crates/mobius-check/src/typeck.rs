@@ -4829,20 +4829,21 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::Enum(_)) {
                 self.method_recv.insert(span(e), rt);
             }
-            let bool_predicate = match tok.text() {
-                "isSome" | "isNone" => self.prelude_option_payload(rt).is_some(),
-                "isEmpty" => matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::String | Ty::Str),
-                _ => false,
+            let zero_arg_ret = match (tok.text(), rt) {
+                ("isSome" | "isNone", _) if self.prelude_option_payload(rt).is_some() => {
+                    Some(Ty::Bool)
+                }
+                ("isEmpty", Ty::List(_) | Ty::Map(_) | Ty::String | Ty::Str) => Some(Ty::Bool),
+                ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
+                _ => None,
             };
-            let ret = if bool_predicate
-                && e.parent()
-                    .and_then(|p| child(&p, K::ARG_LIST))
-                    .is_some_and(|args| args.children().next().is_none())
-            {
-                Some(Ty::Bool)
-            } else {
-                self.std_method_ret(rt, tok.text())
-            };
+            let ret = zero_arg_ret
+                .filter(|_| {
+                    e.parent()
+                        .and_then(|p| child(&p, K::ARG_LIST))
+                        .is_some_and(|args| args.children().next().is_none())
+                })
+                .or_else(|| self.std_method_ret(rt, tok.text()));
             if let Some(r) = ret {
                 self.cap_rets.insert(span(e), r);
                 return Ty::Unknown;

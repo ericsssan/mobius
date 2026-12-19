@@ -333,6 +333,8 @@ fn shout(s: &str) String = "${s}!"
 pub fn main() {
     let name: &str = "Ada"
     let s = shout(name)
+    let byteCount: i64 = "é".len()
+    assertEq(byteCount, 2)
     print("${s}")
     print("len ${s.len()} empty ${"".isEmpty()} eq ${s == "Ada!".toString()} ne ${name != "Bo"}")
     print("tab[\t] quote[\"] dollar[\${x}] unicode[\u{e9}]")
