@@ -3893,6 +3893,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 },
             ) {
                 Some(t) => t,
+                None if e.kind() == K::CALL_EXPR && self.prelude_option_payload(want).is_some() => {
+                    self.call(e, want)
+                }
                 None => self.expr(e),
             },
         }
@@ -3928,7 +3931,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::PREFIX_EXPR => self.prefix(e),
             K::BIN_EXPR => self.binary(e),
             K::CAST_EXPR => self.cast(e),
-            K::CALL_EXPR => self.call(e),
+            K::CALL_EXPR => self.call(e, Ty::Unknown),
             K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
@@ -7645,8 +7648,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
     }
 
-    fn call(&mut self, e: &SyntaxNode) -> Ty {
-        let t = self.call_inner(e);
+    fn call(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
+        let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
@@ -7656,7 +7659,38 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.lambda_method_ret(e, &c).unwrap_or(t)
     }
 
-    fn call_inner(&mut self, e: &SyntaxNode) -> Ty {
+    /// A contextual prelude option can fix a deferred fold initializer
+    /// before the initializer type fixes the inline callback signature.
+    fn fold_seed_want(
+        &mut self,
+        call: &SyntaxNode,
+        callee: Option<&SyntaxNode>,
+        args: &[SyntaxNode],
+        expected: Ty,
+    ) -> Option<Ty> {
+        self.prelude_option_payload(expected)?;
+        let (Ty::List(_), method) = self.std_callee(callee)? else {
+            return None;
+        };
+        let [seed, callback] = args else {
+            return None;
+        };
+        if method != "fold"
+            || args.iter().any(|a| first_token(a, K::COLON).is_some())
+            || child(call, K::ARG_LIST)?.children().count() != args.len()
+        {
+            return None;
+        }
+        let seed = seed.children().find(|c| is_expr(c.kind()))?;
+        if !self.defers(&seed) {
+            return None;
+        }
+        let callback = callback.children().find(|c| is_expr(c.kind()));
+        self.lambda_want(call, callee, callback.as_ref(), &[expected])?;
+        Some(expected)
+    }
+
+    fn call_inner(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let callee = e.children().find(|c| is_expr(c.kind()));
         let args: Vec<SyntaxNode> = child(e, K::ARG_LIST)
             .map(|l| l.children().filter(|c| c.kind() == K::ARG).collect())
@@ -7728,7 +7762,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let mut arg_tys = Vec::new();
         let mut slots = Vec::new();
         let mut nth = 0;
-        for a in &args {
+        let seed_want = self.fold_seed_want(e, callee.as_ref(), &args, expected);
+        for (index, a) in args.iter().enumerate() {
             let v = a.children().find(|c| is_expr(c.kind()));
             // The parameter this argument fills, for its expected type.
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
@@ -7748,6 +7783,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.subst(raw, &foreign, &HashMap::new())
             };
             if sig.is_none() {
+                if let Some(seed) = seed_want.filter(|_| index == 0) {
+                    want = seed;
+                }
                 let prev: Vec<Ty> = arg_tys
                     .iter()
                     .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))

@@ -376,6 +376,8 @@ Resolved local bindings retain their type through supported typed method results
 
 Grouping parentheses around an inline method callback preserve its contextual parameter and result typing. Argument names, spreads, and additional arguments still follow the method's existing checks.
 
+On a resolved list, an expected prelude `Option<T>` can type a bare `None` initializer in `fold(None, (acc, item) => ...)`. This applies to two positional arguments and a two-parameter inline lambda. The typed initializer supplies the accumulator and callback result types as usual. Without an expected option type, use an explicitly typed initializer. For a `String` accumulator, use an owned seed such as `"".toString()` and a template for concatenation (§4.3). List `fold` remains outside native lowering (§19).
+
 An unannotated `let r = &collection` retains the resolved list or map type for method calls through `r`. Immutable aliases such as `let alias = r` retain the same pointee type. A supported method uses it to infer its lambda parameter types and result, so `alias.find(p => ...)` on a borrowed list of `P` yields `Option<P>`. Rebindable locals and unresolved pointees continue to use the existing receiver checks.
 
 A `for` binding over a shared borrow of a resolved list takes the list's element type. This applies to shared list parameters, direct borrows such as `for n in &xs`, and immutable aliases of those borrows. Nested loops retain inner list types. Written-type hints still support iterables without a resolved element type, such as `Set<T>` and `Iter<T>`.
