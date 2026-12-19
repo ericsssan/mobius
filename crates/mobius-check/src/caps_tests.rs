@@ -999,3 +999,55 @@ fn names_show_element_types() {
         r.diagnostics[0].message
     );
 }
+
+// ---- std methods typed from the receiver and the lambda (§18) ----
+
+#[test]
+fn std_methods_on_generic_receivers_are_typed() {
+    for src in [
+        "fn f<T>(xs: List<T>) List<T> = xs.filter(x => true)\n",
+        "fn f<T>(xs: List<T>) List<T> = xs.map(x => x)\n",
+        "fn f<T>(xs: List<T>) List<T> = xs.sorted()\n",
+        "fn f<T>(xs: List<T>) List<T> {\n    let ys = xs.sorted()\n    ys\n}\n",
+        "fn f<T>(xs: List<T>) List<T> = xs.reversed()\n",
+        "fn f<T>(o: Option<T>) Option<T> = o.map(x => x)\n",
+        "fn f<T>(o: Option<T>) Option<T> = o.andThen(x => Some(x))\n",
+        "fn f<K, V>(m: Map<K, V>) List<V> = m.values()\n",
+        "fn f<K, V>(m: Map<K, V>) List<K> = m.keys()\n",
+        // spec §7.7, made generic.
+        "fn g<T>(xs: &List<T>, p: fn(&T) bool) List<T> = xs.iter().filter(p).copied().collect()\n",
+        "struct Box<T> { v: List<T> }\nfn f<T>(b: Box<T>) List<T> = b.v.filter(x => true)\n",
+        "fn f<T>(xs: List<T>, init: T) T = xs.fold(init, (acc, x) => acc)\n",
+        "fn f<T>(xs: List<T>, d: T) T = xs.find(x => true).unwrapOr(d)\n",
+        // A lambda may not move a capture out (E0702), so it clones.
+        "fn f<T>(o: Option<T>, d: T) T = o.unwrapOrElse(() => d.clone())\n",
+        "fn f<T>(xs: List<T>, d: T) T {\n    for (i, v) in xs.enumerate() {\n        return v\n    }\n    d\n}\n",
+        "error E { A }\nfn f<T>(r: E!T, d: T) T = match r {\n    ok(v) => v,\n    error e => d,\n}\n",
+        "error E { A }\nfn f<T>(o: Option<T>, e: E) E!T = o.okOr(e)\n",
+    ] {
+        assert_eq!(codes(src), NONE, "{src}");
+    }
+}
+
+#[test]
+fn typed_std_methods_keep_capabilities_apart() {
+    let u = "fn use(fs: Fs) {}\n";
+    assert_eq!(
+        codes(&format!(
+            "{u}fn f(es: List<Env>) {{\n    use(es.filter(e => true).first().unwrap())\n}}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{u}fn f(o: Option<Fs>, e: Env) {{\n    use(o.map(x => e).unwrap())\n}}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{u}fn f(fss: List<Fs>) {{\n    use(fss.map(x => x).first().unwrap())\n}}\n"
+        )),
+        NONE
+    );
+}

@@ -716,6 +716,9 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
+    /// For a `&T` binding (borrows are not typed yet): `T`, so std methods
+    /// called through it are typed.
+    deref: Ty,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -872,6 +875,12 @@ struct Checker<'a> {
     struct_instances: HashMap<(String, Vec<Ty>), u32>,
     struct_display: HashMap<u32, String>,
     instance_of: HashMap<u32, String>,
+    /// Callees `xs.m`: the receiver type of a std method call, and the
+    /// argument types of each call, for results that depend on a lambda.
+    method_recv: HashMap<Span, Ty>,
+    call_args: HashMap<Span, Vec<Ty>>,
+    /// `xs.enumerate()` calls on a list: the element type, for `for (i, v)`.
+    enumerated: HashMap<Span, Ty>,
     /// Break values of the enclosing `loop`s.
     breaks: Vec<Vec<(Ty, SyntaxNode)>>,
     /// Type parameters: their declaring function and name (§13).
@@ -971,6 +980,9 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         struct_display: HashMap::new(),
         instance_of: HashMap::new(),
         breaks: Vec::new(),
+        method_recv: HashMap::new(),
+        call_args: HashMap::new(),
+        enumerated: HashMap::new(),
         cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
@@ -2810,6 +2822,7 @@ impl Checker<'_> {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
+                let deref = self.deref_of(written.as_ref());
                 let hint = match &written {
                     Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
                     _ => Hint::None,
@@ -2822,6 +2835,7 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
+                            deref,
                             hint,
                         },
                     );
@@ -2998,6 +3012,7 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
+                        deref: Ty::Unknown,
                         hint: Hint::None,
                     },
                 );
@@ -3152,6 +3167,7 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
+                            deref: Ty::Unknown,
                             hint,
                         },
                     );
@@ -3394,6 +3410,7 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
+                        deref: Ty::Unknown,
                         hint,
                     },
                 );
@@ -3937,6 +3954,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
+                            deref: Ty::Unknown,
                             hint: Hint::None,
                         },
                     );
@@ -3952,6 +3970,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
+                                deref: Ty::Unknown,
                                 hint: Hint::None,
                             },
                         );
@@ -4001,6 +4020,25 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         Ty::List(l) => self.lists[l as usize],
                         _ => Ty::Unknown,
                     };
+                    // `for (i, v) in xs.enumerate()`: an index and an element.
+                    if let Some(&et) = self.enumerated.get(&span(&c)) {
+                        if let Some(tp) = child(e, K::TUPLE_PAT) {
+                            let names: Vec<_> = tp
+                                .children()
+                                .filter(|p| p.kind() == K::IDENT_PAT)
+                                .filter_map(|p| first_token(&p, K::IDENT))
+                                .collect();
+                            if names.len() == 2 && tp.children().count() == 2 {
+                                if let Some(scope) = self.scopes.last_mut() {
+                                    for (n, t) in names.iter().zip([Ty::Int(Int::I64), et]) {
+                                        if let Some(l) = scope.get_mut(n.text()) {
+                                            l.ty = t;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
                     if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
                         if let Some(l) = scope.get_mut(n.text()) {
@@ -4655,7 +4693,19 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
+        let rt = match (
+            rt,
+            recv.as_ref()
+                .filter(|r| r.kind() == K::PATH_EXPR)
+                .and_then(single_ident),
+        ) {
+            (Ty::Unknown, Some(n)) if callee => self.lookup(n.text()).map_or(rt, |l| l.deref),
+            _ => rt,
+        };
         if callee {
+            if matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::Enum(_)) {
+                self.method_recv.insert(span(e), rt);
+            }
             if let Some(r) = self.std_method_ret(rt, tok.text()) {
                 self.cap_rets.insert(span(e), r);
                 return Ty::Unknown;
@@ -4762,6 +4812,148 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// `T` of a written `&T` (not `&str`), lowered.
+    fn deref_of(&mut self, t: Option<&SyntaxNode>) -> Ty {
+        match t {
+            Some(r) if r.kind() == K::REF_TYPE && first_token(r, K::AMP_MUT).is_none() => r
+                .children()
+                .find(|c| is_type(c.kind()))
+                .map_or(Ty::Unknown, |i| self.lower(&i)),
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// The receiver type and method name of a std method callee.
+    fn std_callee(&self, callee: Option<&SyntaxNode>) -> Option<(Ty, String)> {
+        let c = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
+        let rt = *self.method_recv.get(&span(c))?;
+        Some((rt, first_token(c, K::IDENT)?.text().to_string()))
+    }
+
+    fn option_of(&mut self, t: Ty) -> Option<Ty> {
+        if t == Ty::Unknown {
+            return None;
+        }
+        let g = *self.generic_ids.get("Option")?;
+        self.instantiate(g, vec![t]).map(Ty::Enum)
+    }
+
+    /// `T` of an `Option<T>`.
+    fn option_payload(&self, t: Ty) -> Option<Ty> {
+        let Ty::Enum(i) = t else { return None };
+        let (g, args) = self.enums[i as usize].generic.as_ref()?;
+        (self.generics[*g as usize].name == "Option" && args.len() == 1).then(|| args[0])
+    }
+
+    /// The function type a lambda passed to a std method takes: its
+    /// parameters are the receiver's elements (`xs.map(x => ...)`), so its
+    /// body is typed and the result can follow it (§18). Only a lambda
+    /// with the matching number of parameters gets one.
+    fn lambda_want(
+        &mut self,
+        callee: Option<&SyntaxNode>,
+        arg: Option<&SyntaxNode>,
+        prev: &[Ty],
+    ) -> Option<Ty> {
+        let arg = arg.filter(|a| a.kind() == K::LAMBDA)?;
+        let (rt, m) = self.std_callee(callee)?;
+        let el = match rt {
+            Ty::List(l) => self.lists[l as usize],
+            t => self.option_payload(t)?,
+        };
+        if el == Ty::Unknown {
+            return None;
+        }
+        let is_list = matches!(rt, Ty::List(_));
+        let params = match m.as_str() {
+            "filter" | "find" | "map" | "flatMap" | "any" | "all" | "position" | "takeWhile"
+            | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
+            "andThen" if !is_list => vec![el],
+            "unwrapOrElse" if !is_list => vec![],
+            "fold" if is_list && prev.len() == 1 && prev[0] != Ty::Unknown => {
+                vec![prev[0].defaulted(), el]
+            }
+            _ => return None,
+        };
+        let n = child(arg, K::PARAM_LIST)
+            .map_or_else(
+                || arg.children().collect::<Vec<_>>(),
+                |l| l.children().collect(),
+            )
+            .iter()
+            .filter(|c| c.kind() == K::LAMBDA_PARAM)
+            .count();
+        (n == params.len()).then(|| self.fn_ty(params, Ty::Unknown, false))
+    }
+
+    /// The result of a std method whose type follows the receiver and its
+    /// arguments (§18): list adapters keep or map the element type,
+    /// `Option` combinators follow their lambda, and `Map` gives lists of
+    /// its keys and values.
+    fn lambda_method_ret(&mut self, e: &SyntaxNode, c: &SyntaxNode) -> Option<Ty> {
+        let (rt, m) = self.std_callee(Some(c))?;
+        let args = self.call_args.get(&span(e)).cloned().unwrap_or_default();
+        let fn_ret = |me: &Self, i: usize| match args.get(i) {
+            Some(Ty::Func(f)) => Some(me.fn_tys[*f as usize].ret),
+            _ => None,
+        };
+        match rt {
+            Ty::List(l) => {
+                let el = self.lists[l as usize];
+                match m.as_str() {
+                    "filter" | "sorted" | "sortedBy" | "reversed" | "rev" | "dedup" | "take"
+                    | "skip" | "takeWhile" | "skipWhile" | "iter" | "iterMut" | "intoIter"
+                    | "copied" | "cloned" | "collect" | "toList" | "inspect" => Some(rt),
+                    "map" => {
+                        let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
+                        Some(self.list_of(r))
+                    }
+                    "find" => self.option_of(el),
+                    "fold" => args
+                        .first()
+                        .copied()
+                        .filter(|&t| t != Ty::Unknown)
+                        .map(Ty::defaulted),
+                    "enumerate" => {
+                        self.enumerated.insert(span(e), el);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Ty::Map(i) => {
+                let (k, v) = self.maps[i as usize];
+                match m.as_str() {
+                    "values" if v != Ty::Unknown => Some(self.list_of(v)),
+                    "keys" if k != Ty::Unknown => Some(self.list_of(k)),
+                    _ => None,
+                }
+            }
+            t => {
+                let p = self.option_payload(t)?;
+                match m.as_str() {
+                    "map" => {
+                        let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
+                        self.option_of(r)
+                    }
+                    "andThen" => fn_ret(self, 0).filter(|&r| self.option_payload(r).is_some()),
+                    "unwrapOrElse" => Some(p),
+                    "filter" => Some(t),
+                    "okOr" => {
+                        let set = match args.first() {
+                            Some(Ty::Enum(i)) if self.enums[*i as usize].error_set => {
+                                Some(vec![*i])
+                            }
+                            _ => None,
+                        };
+                        Some(Ty::Union(self.union(set, p)))
+                    }
+                    _ => None,
+                }
+            }
+        }
     }
 
     /// The result of the std methods that hand out an element: `unwrap`
@@ -5475,6 +5667,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ty: Ty::Unknown,
                     let_kw: None,
                     untyped_err: false,
+                    deref: Ty::Unknown,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -6030,6 +6223,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 ty,
                 let_kw: None,
                 untyped_err: false,
+                deref: Ty::Unknown,
                 hint: Hint::None,
             },
         );
@@ -6951,7 +7145,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if let Some(&r) = self.cap_rets.get(&span(&c)) {
             return r;
         }
-        t
+        self.lambda_method_ret(e, &c).unwrap_or(t)
     }
 
     fn call_inner(&mut self, e: &SyntaxNode) -> Ty {
@@ -7040,17 +7234,33 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             let raw = slot
                 .and_then(|i| sig.as_ref().and_then(|(params, ..)| params.get(i).copied()))
                 .unwrap_or(Ty::Unknown);
-            let want = if foreign.is_empty() {
+            let mut want = if foreign.is_empty() {
                 raw
             } else {
                 self.subst(raw, &foreign, &HashMap::new())
             };
+            if sig.is_none() {
+                let prev: Vec<Ty> = arg_tys
+                    .iter()
+                    .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
+                    .collect();
+                if let Some(w) = self.lambda_want(callee.as_ref(), v.as_ref(), &prev) {
+                    want = w;
+                }
+            }
             let t = v.as_ref().map(|v| (self.expr_as(v, want), v.clone()));
             if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
                 slots.push((p, *ty));
             }
             arg_tys.push(t);
         }
+        self.call_args.insert(
+            span(e),
+            arg_tys
+                .iter()
+                .map(|t| t.as_ref().map_or(Ty::Unknown, |x| x.0))
+                .collect(),
+        );
         if !foreign.is_empty() {
             let mut map: HashMap<u32, Ty> = HashMap::new();
             let mut poisoned = Vec::new();
