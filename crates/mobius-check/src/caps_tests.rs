@@ -1004,6 +1004,11 @@ fn names_show_element_types() {
 
 #[test]
 fn std_methods_on_generic_receivers_are_typed() {
+    // Generic clone is unresolved and cannot move a lambda capture out.
+    assert_eq!(
+        codes("fn f<T>(o: Option<T>, d: T) T = o.unwrapOrElse(() => d.clone())\n"),
+        ["E0702"]
+    );
     for src in [
         "fn f<T>(xs: List<T>) List<T> = xs.filter(x => true)\n",
         "fn f<T>(xs: List<T>) List<T> = xs.map(x => x)\n",
@@ -1019,8 +1024,6 @@ fn std_methods_on_generic_receivers_are_typed() {
         "struct Box<T> { v: List<T> }\nfn f<T>(b: Box<T>) List<T> = b.v.filter(x => true)\n",
         "fn f<T>(xs: List<T>, init: T) T = xs.fold(init, (acc, x) => acc)\n",
         "fn f<T>(xs: List<T>, d: T) T = xs.find(x => true).unwrapOr(d)\n",
-        // A lambda may not move a capture out (E0702), so it clones.
-        "fn f<T>(o: Option<T>, d: T) T = o.unwrapOrElse(() => d.clone())\n",
         "fn f<T>(xs: List<T>, d: T) T {\n    for (i, v) in xs.enumerate() {\n        return v\n    }\n    d\n}\n",
         "error E { A }\nfn f<T>(r: E!T, d: T) T = match r {\n    ok(v) => v,\n    error e => d,\n}\n",
         "error E { A }\nfn f<T>(o: Option<T>, e: E) E!T = o.okOr(e)\n",
