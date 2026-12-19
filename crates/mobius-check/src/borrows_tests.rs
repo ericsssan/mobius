@@ -688,6 +688,23 @@ fn trim_retains_the_receiver_loan_until_the_result_is_last_used() {
     );
 }
 
+#[test]
+fn string_bytes_borrows_through_the_loop_but_the_byte_can_outlive_it() {
+    let setup = "fn f(input: String) {\n var s = input\n var saved: u8 = 0\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} for byte in s.bytes() {{ saved = byte\n s.push(\"x\") }}\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} for byte in s.bytes() {{ saved = byte }}\n s.push(\"x\")\n print(saved)\n}}\n"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]

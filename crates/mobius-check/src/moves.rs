@@ -2095,7 +2095,12 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
-                self.declare_binders(p, &srcs);
+                let item_srcs = if self.facts.owned_loop_items.contains(&span(e)) {
+                    &[]
+                } else {
+                    srcs.as_slice()
+                };
+                self.declare_binders(p, item_srcs);
             }
             if let Some(b) = &body {
                 self.block(b);
