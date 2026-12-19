@@ -896,6 +896,8 @@ struct Checker<'a> {
     /// argument types of each call, for results that depend on a lambda.
     method_recv: HashMap<Span, Ty>,
     call_args: HashMap<Span, Vec<Ty>>,
+    /// Checked body types before the expected Option return type is applied.
+    option_lambda_bodies: HashMap<Span, Ty>,
     /// `xs.enumerate()` calls on a list: the element type, for `for (i, v)`.
     enumerated: HashMap<Span, Ty>,
     /// Break values of the enclosing `loop`s.
@@ -1009,6 +1011,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         breaks: Vec::new(),
         method_recv: HashMap::new(),
         call_args: HashMap::new(),
+        option_lambda_bodies: HashMap::new(),
         enumerated: HashMap::new(),
         cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
@@ -3292,6 +3295,9 @@ impl Checker<'_> {
         self.ret = saved;
         self.infer_ret = saved_infer;
         self.scopes.pop();
+        if self.prelude_option_payload(ret_want).is_some() {
+            self.option_lambda_bodies.insert(span(e), found);
+        }
         let ret = match ret_want {
             Ty::Unknown => found.defaulted(),
             r => r,
@@ -5003,6 +5009,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         (self.generics[*g as usize].name == "Option" && args.len() == 1).then(|| args[0])
     }
 
+    /// The resolved payload of the prelude's Option, which has no declaration span or module.
+    fn prelude_option_payload(&self, t: Ty) -> Option<Ty> {
+        let Ty::Enum(id) = t else { return None };
+        let (g, _) = self.enums[id as usize].generic.as_ref()?;
+        let def = &self.generics[*g as usize];
+        if def.name_span.is_some() || def.module.is_some() {
+            return None;
+        }
+        self.option_payload(t).filter(|&p| p != Ty::Unknown)
+    }
+
     /// The function type a lambda passed to a std method takes: its
     /// parameters are the receiver's elements (`xs.map(x => ...)`), so its
     /// body is typed and the result can follow it (§18). Only a lambda
@@ -5032,6 +5049,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
             "filterMap" if is_list && has_single_positional_arg(call) => vec![el],
             "andThen" if !is_list => vec![el],
+            "orElse"
+                if self.prelude_option_payload(rt).is_some() && has_single_positional_arg(call) =>
+            {
+                ret = rt;
+                vec![]
+            }
             "unwrapOrElse" if !is_list => {
                 ret = el;
                 vec![]
@@ -5089,14 +5112,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         if m == "flatMap" {
                             return matches!(f.ret, Ty::List(_)).then_some(f.ret);
                         }
-                        let Ty::Enum(id) = f.ret else { return None };
-                        let (g, _) = self.enums[id as usize].generic.as_ref()?;
-                        let def = &self.generics[*g as usize];
-                        // The prelude's Option has no declaration span or module.
-                        if def.name_span.is_some() || def.module.is_some() {
-                            return None;
-                        }
-                        let payload = self.option_payload(f.ret).filter(|&p| p != Ty::Unknown)?;
+                        let payload = self.prelude_option_payload(f.ret)?;
                         self.pass_through_calls.insert(span(e));
                         Some(self.list_of(payload))
                     }
@@ -5136,6 +5152,22 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         self.option_of(r)
                     }
                     "andThen" => fn_ret(self, 0).filter(|&r| self.option_payload(r).is_some()),
+                    "orElse"
+                        if self.prelude_option_payload(t).is_some()
+                            && has_single_positional_arg(e) =>
+                    {
+                        let [Ty::Func(f)] = args.as_slice() else {
+                            return None;
+                        };
+                        let f = &self.fn_tys[*f as usize];
+                        let ret = child(e, K::ARG_LIST)
+                            .and_then(|args| child(&args, K::ARG))
+                            .and_then(|arg| arg.children().find(|c| c.kind() == K::LAMBDA))
+                            .and_then(|lambda| self.option_lambda_bodies.get(&span(&lambda)))
+                            .copied()
+                            .unwrap_or(f.ret);
+                        (f.params.is_empty() && (ret == t || ret == Ty::Never)).then_some(t)
+                    }
                     "unwrapOrElse" => Some(p),
                     "filter" => Some(t),
                     "okOr" => {

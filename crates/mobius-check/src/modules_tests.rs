@@ -1115,6 +1115,60 @@ fn filter_map_contextually_types_only_a_single_positional_lambda() {
 }
 
 #[test]
+fn option_or_else_retains_the_payload_type() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    for (ty, result, tail, expected) in [
+        ("P", "i64", "item!.n", NONE.as_slice()),
+        ("P", "bool", "item!.n", &["E0401"]),
+        ("Hidden", "bool", "item!.n == 0", &["E1505"]),
+    ] {
+        let main = format!(
+            "import app.m\nfn f(xs: List<m.{ty}>) {result} {{\n let item = xs.first().orElse(() => None)\n {tail}\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn option_or_else_checks_a_single_positional_callback() {
+    let prefix = "fn spare() Option<i64> = Some(1)\n";
+    for (receiver, arg, ret, expected) in [
+        ("Option<i64>", "spare", "bool", &["E0401"][..]),
+        (
+            "Option<i64>",
+            "() => Some(true)",
+            "Option<i64>",
+            &["E0401"][..],
+        ),
+        (
+            "Option<i64>",
+            "fallback: () => Some(true)",
+            "bool",
+            NONE.as_slice(),
+        ),
+        (
+            "Option<i64>",
+            "() => Some(true), ...[]",
+            "bool",
+            NONE.as_slice(),
+        ),
+        ("Option<bool>", "spare", "bool", NONE.as_slice()),
+        ("Set<i64>", "spare", "bool", NONE.as_slice()),
+    ] {
+        let main = format!("{prefix}fn f(o: {receiver}) {ret} = o.orElse({arg})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let main = "enum Option<T> { Value(v: T) }\nfn spare() Option<i64> = Value(1)\nfn f(o: Option<i64>) bool = o.orElse(spare)\n";
+    assert_eq!(all(&[("app", "main", main)]), NONE);
+    let main = "fn f(o: Option<i64>, s: String) bool = o.orElse(() => s.len())\n";
+    assert_eq!(all(&[("app", "main", main)]), NONE);
+}
+
+#[test]
 fn fold_and_reduce_lambdas_are_typed() {
     let main =
         "import app.om\nfn f(xs: List<om.O>) i64 = xs.iter().fold(0, (acc, o) => acc + o.qty)\n";
