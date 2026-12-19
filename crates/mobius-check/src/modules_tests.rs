@@ -2155,6 +2155,44 @@ fn string_lines_infers_str_for_direct_for_bindings() {
 }
 
 #[test]
+fn string_chars_infers_char_for_direct_for_bindings() {
+    for (param, setup, iterable, ret, expected) in [
+        ("String", "", "s.chars()", "char", NONE.as_slice()),
+        ("String", "", "s.chars()", "u32", &["E0401"][..]),
+        ("&str", "", "(s.chars())", "u8", &["E0401"][..]),
+        ("&String", "", "s.chars()", "bool", &["E0401"][..]),
+        (
+            "String",
+            "let alias = &s",
+            "((alias).chars())",
+            "u32",
+            &["E0401"][..],
+        ),
+        ("String", "", "s.chars(0)", "u32", NONE.as_slice()),
+        ("String", "", "s.chars(mode: 0)", "u32", NONE.as_slice()),
+        ("String", "", "s.chars(...[])", "u32", NONE.as_slice()),
+        ("String", "let it = s.chars()", "it", "u32", NONE.as_slice()),
+        ("Set<i64>", "", "s.chars()", "u32", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "fn f(s: {param}) {{\n {setup}\n for c in {iterable} {{ let value: {ret} = c }}\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let defs = "pub struct String { pub n: i64 }\nimpl String { fn chars(self: &String) List<i64> = [self.n] }\n";
+    let literal = "fn f() { for c in \"é\".chars() { let n: u32 = c } }\n";
+    assert_eq!(
+        all(&[("app", "main", literal), ("app", "m", defs)]),
+        ["E0401"]
+    );
+    let custom = "import app.m\nfn f(s: m.String) { for c in s.chars() { let n: i64 = c } }\n";
+    assert_eq!(
+        all(&[("app", "main", custom), ("app", "m", defs)]),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn inferred_list_binding_keeps_loop_and_find_payload() {
     for body in [
         "for x in values { let q = x.qty }",

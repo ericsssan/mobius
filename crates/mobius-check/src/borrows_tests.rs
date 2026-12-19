@@ -785,6 +785,23 @@ fn string_lines_keep_the_source_borrowed_through_last_use() {
     );
 }
 
+#[test]
+fn string_chars_borrows_through_the_loop_but_yields_owned_copies() {
+    let setup = "fn useChar(c: char) {}\nfn f(input: String) {\n var s = input\n let alias = &s\n var saved: char = 'é'\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} for c in (alias).chars() {{ saved = c\n s.push(\"x\") }}\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} for c in (alias).chars() {{ useChar(c)\n useChar(c)\n saved = c }}\n s.push(\"x\")\n useChar(saved)\n}}\n"
+        )),
+        NONE
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
