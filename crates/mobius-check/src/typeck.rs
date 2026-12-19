@@ -727,6 +727,8 @@ struct Local {
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
     pointee: SharedPointee,
+    /// Item type of an immutable local holding a resolved string iterator.
+    string_item: Option<Ty>,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -2901,6 +2903,7 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             pointee,
+                            string_item: None,
                             hint,
                         },
                     );
@@ -3078,6 +3081,7 @@ impl Checker<'_> {
                         let_kw: None,
                         untyped_err,
                         pointee: SharedPointee::Unknown,
+                        string_item: None,
                         hint: Hint::None,
                     },
                 );
@@ -3233,6 +3237,7 @@ impl Checker<'_> {
                             let_kw: None,
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
+                            string_item: None,
                             hint,
                         },
                     );
@@ -3454,7 +3459,8 @@ impl Checker<'_> {
             self.scopes.pop();
         }
         // Keep the pointee separate from the borrow's value type.
-        let pointee = if single && !mutable && declared.is_none() {
+        let inferred_immutable = single && !mutable && declared.is_none();
+        let pointee = if inferred_immutable {
             match init
                 .as_ref()
                 .map_or(Ty::Unknown, |e| self.shared_pointee(e))
@@ -3465,6 +3471,11 @@ impl Checker<'_> {
             }
         } else {
             SharedPointee::Unknown
+        };
+        let string_item = if inferred_immutable {
+            init.as_ref().and_then(|e| self.string_iterator_item(e))
+        } else {
+            None
         };
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
@@ -3494,6 +3505,7 @@ impl Checker<'_> {
                         let_kw: let_kw.clone(),
                         untyped_err: false,
                         pointee,
+                        string_item,
                         hint,
                     },
                 );
@@ -4053,6 +4065,31 @@ parameter without a default and let the caller pass it (spec §3, §10)",
     /// Constructs outside the typed subset that bind names in patterns:
     /// their names are declared before their bodies are walked.
     fn scoped_with_patterns(&mut self, e: &SyntaxNode) {
+        let iterable = (e.kind() == K::FOR_EXPR)
+            .then(|| e.children().find(|c| is_expr(c.kind())))
+            .flatten();
+        self.loose += 1;
+        // Check the iterable before introducing the loop and body bindings.
+        // Resolve element hints here as well, while the same names are visible.
+        let iterable_types = iterable.as_ref().map(|c| {
+            let it = self.expr(c);
+            let it = if it == Ty::Unknown {
+                self.shared_collection(c)
+            } else {
+                it
+            };
+            let string_item = self.string_iterator_item(c);
+            let el = match it {
+                Ty::List(l) => self.lists[l as usize],
+                _ => string_item.unwrap_or(Ty::Unknown),
+            };
+            let hint = if el == Ty::Unknown {
+                self.expr_elem(c)
+            } else {
+                Hint::None
+            };
+            (el, hint, string_item)
+        });
         self.scopes.push(HashMap::new());
         for d in e.descendants() {
             if d.kind() == K::IDENT_PAT || d.kind() == K::LAMBDA_PARAM {
@@ -4065,6 +4102,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             let_kw: None,
                             untyped_err: false,
                             pointee: SharedPointee::Unknown,
+                            string_item: None,
                             hint: Hint::None,
                         },
                     );
@@ -4081,6 +4119,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 let_kw: None,
                                 untyped_err: false,
                                 pointee: SharedPointee::Unknown,
+                                string_item: None,
                                 hint: Hint::None,
                             },
                         );
@@ -4088,7 +4127,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
             }
         }
-        self.loose += 1;
         for c in e.children() {
             if c.kind() == K::LET_COND {
                 // `if let pat = s`: the pattern takes the scrutinee's type.
@@ -4109,36 +4147,16 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
             } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
                 // A range yields integers (copy).
-                let range = e
-                    .children()
-                    .find(|x| is_expr(x.kind()))
-                    .is_some_and(|x| x.kind() == K::RANGE_EXPR);
+                let range = iterable.as_ref().is_some_and(|x| x.kind() == K::RANGE_EXPR);
                 if range {
                     if let Some(t) = first_token(&c, K::IDENT) {
                         self.bind_copy.insert(tspan(&t), Some(true));
                     }
                 }
             } else if is_expr(c.kind()) {
-                let it = self.expr(&c);
-                // `for p in xs`: `p` holds an element of `xs`.
-                let iterable = e.kind() == K::FOR_EXPR
-                    && e.children().find(|x| is_expr(x.kind())).as_ref() == Some(&c);
-                if iterable {
-                    let it = if it == Ty::Unknown {
-                        self.shared_collection(&c)
-                    } else {
-                        it
-                    };
-                    let string_item = self.string_iterator_item(&c);
-                    let el = match it {
-                        Ty::List(l) => self.lists[l as usize],
-                        _ => string_item.unwrap_or(Ty::Unknown),
-                    };
-                    let h = if el == Ty::Unknown {
-                        self.expr_elem(&c)
-                    } else {
-                        Hint::None
-                    };
+                if let Some((el, hint, string_item)) =
+                    iterable_types.filter(|_| iterable.as_ref() == Some(&c))
+                {
                     // `for (i, v) in xs.enumerate()`: an index and an element.
                     if let Some(&et) = self.enumerated.get(&span(&c)) {
                         if let Some(tp) = child(e, K::TUPLE_PAT) {
@@ -4168,10 +4186,12 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                     if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
                         if let Some(l) = scope.get_mut(n.text()) {
-                            l.hint = h;
+                            l.hint = hint;
                             l.ty = el;
                         }
                     }
+                } else {
+                    self.expr(&c);
                 }
             } else {
                 self.walk(&c);
@@ -5058,6 +5078,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let mut call = iterable.clone();
         while call.kind() == K::PAREN_EXPR {
             call = call.children().find(|c| is_expr(c.kind()))?;
+        }
+        if call.kind() == K::PATH_EXPR {
+            return self.lookup(single_ident(&call)?.text())?.string_item;
         }
         if call.kind() != K::CALL_EXPR || child(&call, K::ARG_LIST)?.children().next().is_some() {
             return None;
@@ -6034,6 +6057,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     let_kw: None,
                     untyped_err: false,
                     pointee: SharedPointee::Unknown,
+                    string_item: None,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -6595,6 +6619,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 let_kw: None,
                 untyped_err: false,
                 pointee: SharedPointee::Unknown,
+                string_item: None,
                 hint: Hint::None,
             },
         );
