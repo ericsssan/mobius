@@ -707,6 +707,8 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
+    /// Bound with a bare type parameter type in a generic body (§13).
+    tparam: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -862,7 +864,6 @@ struct Checker<'a> {
     expr_tys: HashMap<Span, Ty>,
     /// In a generic body: names bound with a bare type parameter type, and
     /// expressions known to have one.
-    t_locals: Vec<String>,
     t_exprs: std::collections::HashSet<Span>,
     /// The current function returns a bare type parameter.
     gen_ret: bool,
@@ -954,7 +955,6 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize) -> (Vec<Diagnostic>, Facts) {
         in_default: false,
         generic_rets: HashMap::new(),
         expr_tys: HashMap::new(),
-        t_locals: Vec::new(),
         t_exprs: std::collections::HashSet::new(),
         gen_ret: false,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
@@ -2318,7 +2318,13 @@ impl Checker<'_> {
     }
 
     fn signature(&mut self, f: &SyntaxNode) -> FnSig {
-        if let (Some(name), Some(r)) = (first_token(f, K::IDENT), self.ret_type_param(f)) {
+        let name = first_token(f, K::IDENT);
+        let free = self.cur.is_none() && f.parent().is_some_and(|p| p.kind() == K::SOURCE_FILE);
+        if let (true, Some(n)) = (free, &name) {
+            // A later non-generic declaration must not keep a stale entry.
+            self.generic_rets.remove(n.text());
+        }
+        if let (true, Some(name), Some(r)) = (free, name, self.ret_type_param(f)) {
             let idx: Vec<usize> = child(f, K::PARAM_LIST)
                 .map(|l| {
                     l.children()
@@ -2548,17 +2554,12 @@ impl Checker<'_> {
         }
         self.ret = sig.ret;
         self.gen_ret = self.ret_type_param(f).is_some();
-        self.t_locals.clear();
         let mut scope = HashMap::new();
         if let Some(list) = child(f, K::PARAM_LIST) {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
-                if written.as_ref().is_some_and(|w| self.is_type_param(w)) {
-                    for t in idents_of_pat(&p) {
-                        self.t_locals.push(t.text().to_string());
-                    }
-                }
+                let tparam = written.as_ref().is_some_and(|w| self.is_type_param(w));
                 let hint = match &written {
                     Some(w) if idents_of_pat(&p).len() == 1 => self.type_hints(w),
                     _ => Hint::None,
@@ -2571,6 +2572,7 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
+                            tparam,
                             hint,
                         },
                     );
@@ -2756,6 +2758,7 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
+                        tparam: false,
                         hint: Hint::None,
                     },
                 );
@@ -2912,6 +2915,7 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
+                            tparam: false,
                             hint,
                         },
                     );
@@ -3097,14 +3101,10 @@ impl Checker<'_> {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
         });
         let written = s.children().find(|c| is_type(c.kind()));
-        if written.as_ref().is_some_and(|w| self.is_type_param(w)) {
+        let tparam_let = written.as_ref().is_some_and(|w| self.is_type_param(w));
+        if tparam_let {
             if let Some(e) = &init {
                 self.expect_type_param(found, e);
-            }
-            for p in s.children().filter(|c| c.kind() == K::IDENT_PAT) {
-                if let Some(t) = first_token(&p, K::IDENT) {
-                    self.t_locals.push(t.text().to_string());
-                }
             }
         }
         let ty = match (declared, &init) {
@@ -3165,6 +3165,7 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
+                        tparam: tparam_let,
                         hint,
                     },
                 );
@@ -3661,6 +3662,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
+                            tparam: false,
                             hint: Hint::None,
                         },
                     );
@@ -3676,6 +3678,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
+                                tparam: false,
                                 hint: Hint::None,
                             },
                         );
@@ -4104,7 +4107,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 return Ty::Unknown;
             }
             let ty = l.ty;
-            if simple && self.t_locals.iter().any(|x| x == name) {
+            if simple && l.tparam {
                 self.t_exprs.insert(span(e));
             }
             return if simple { ty } else { Ty::Unknown };
@@ -5169,6 +5172,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ty: Ty::Unknown,
                     let_kw: None,
                     untyped_err: false,
+                    tparam: false,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -5724,6 +5728,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 ty,
                 let_kw: None,
                 untyped_err: false,
+                tparam: false,
                 hint: Hint::None,
             },
         );
@@ -6655,23 +6660,46 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .children()
             .filter(|c| c.kind() == K::ARG)
             .collect();
+        let names = self.fns.get(name.text())?.names.clone();
+        // Every argument passed for `T`, positional or named, must agree:
+        // one known type for all of them, or the result stays unknown.
+        let (mut found, mut all_t, mut any, mut some_t) = (None, true, false, false);
         for (i, a) in args.iter().enumerate() {
-            if first_token(a, K::COLON).is_some() || !idx.contains(&i) {
+            let slot = match first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT)) {
+                Some(l) => names.iter().position(|n| n.as_deref() == Some(l.text())),
+                None => Some(i),
+            };
+            if !slot.is_some_and(|k| idx.contains(&k)) {
                 continue;
             }
-            let v = a.children().find(|c| is_expr(c.kind()))?;
+            any = true;
+            let Some(v) = a.children().find(|c| is_expr(c.kind())) else {
+                return Some(Ty::Unknown);
+            };
             if self.t_exprs.contains(&span(&v)) {
-                self.t_exprs.insert(span(e));
+                some_t = true;
+                continue;
+            }
+            all_t = false;
+            let t = match self.expr_tys.get(&span(&v)).copied() {
+                Some(Ty::IntLit) => Ty::Int(Int::I64),
+                Some(Ty::Unknown) | None => return Some(Ty::Unknown),
+                Some(t) => t,
+            };
+            if found.is_some_and(|f| f != t) {
                 return Some(Ty::Unknown);
             }
-            let t = self.expr_tys.get(&span(&v)).copied()?;
-            return Some(if t == Ty::IntLit {
-                Ty::Int(Int::I64)
-            } else {
-                t
-            });
+            found = Some(t);
         }
-        Some(Ty::Unknown)
+        if any && all_t {
+            self.t_exprs.insert(span(e));
+            return Some(Ty::Unknown);
+        }
+        // `T` values mixed with concrete ones are not one known type.
+        if some_t {
+            return Some(Ty::Unknown);
+        }
+        Some(found.unwrap_or(Ty::Unknown))
     }
 
     fn call_inner(&mut self, e: &SyntaxNode) -> Ty {

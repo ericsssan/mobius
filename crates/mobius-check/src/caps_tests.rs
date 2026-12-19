@@ -715,3 +715,50 @@ fn moved_caps_help_does_not_clone() {
     assert!(d.fixes.is_empty());
     assert!(d.notes.iter().any(|n| n.contains("caps.fs")));
 }
+
+#[test]
+fn generic_result_needs_agreeing_arguments() {
+    let pick = "fn pick<T>(a: T, b: T) T = a\nfn use(fs: Fs) {}\n";
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f(fs: Fs, xs: List<i64>) {{\n    use(pick(fs, xs.first()))\n}}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f(fs: Fs, xs: List<i64>) {{\n    use(pick(b: xs.first(), a: fs))\n}}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f(fs: Fs, env: Env) {{\n    use(pick(fs, env))\n}}\n"
+        )),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{pick}fn f(fs: Fs) {{\n    use(pick(fs, fs))\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn generic_method_does_not_shadow_free_function() {
+    assert_eq!(
+        codes(
+            "struct S {}\nimpl S {\n    fn id<T>(self: &S, x: T) T = x\n}\nfn id(x: Fs) i64 = 1\nfn f(fs: Fs) {\n    let g: Fs = id(fs)\n}\n"
+        ),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn shadowed_type_parameter_binding() {
+    assert_eq!(
+        codes("fn forge<T>(x: T, xs: List<i64>) T {\n    let x = xs.first()\n    x\n}\n"),
+        ["E0401"]
+    );
+}
