@@ -323,6 +323,13 @@ fn written_iterator_return_keeps_source_loan_through_adapter_aliases() {
             NONE,
             "{adapter}"
         );
+        assert_eq!(
+            codes(&format!(
+                "{chained} let count = next.count()\n xs.push(3)\n print(count)\n}}\n"
+            )),
+            NONE,
+            "{adapter}"
+        );
     }
 }
 

@@ -1736,6 +1736,30 @@ fn written_iterator_adapter_results_keep_identity_only_for_supported_forms() {
         ("let", "map(...xs)", "map(x => x)", &["E0701"][..]),
         ("let", "filter(x => 1)", "map(x => x)", &["E0701"][..]),
         ("let", "filter(x => x)", "map(x => x)", &["E0701"][..]),
+        (
+            "let",
+            "filter(x => { return 1 })",
+            "map(x => x)",
+            &["E0701"][..],
+        ),
+        (
+            "let",
+            "filter(x => { if true { return 1 }\n true })",
+            "map(x => x)",
+            &["E0701"][..],
+        ),
+        (
+            "let",
+            "filter(x => panic(\"stop\"))",
+            "map(x => x)",
+            NONE.as_slice(),
+        ),
+        (
+            "let",
+            "filter(x => { let nested = () => { return 1 }\n true })",
+            "map(x => x)",
+            NONE.as_slice(),
+        ),
     ] {
         let main = format!(
             "{setup} {binding} result = it.{adapter}\n let alias = (result)\n let next = alias.{next}\n print(alias.count())\n}}\n"

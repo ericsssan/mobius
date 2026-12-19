@@ -7823,6 +7823,21 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 else {
                     return false;
                 };
+                // An explicit return is unchecked here. Its expression is
+                // Never even when the value returned by the callback is not bool.
+                if method.text() == "filter"
+                    && lambda.descendants().any(|node| {
+                        node.kind() == K::RETURN_EXPR
+                            && node
+                                .ancestors()
+                                .skip(1)
+                                .find(|scope| matches!(scope.kind(), K::LAMBDA | K::FN_DECL))
+                                .as_ref()
+                                == Some(&lambda)
+                    })
+                {
+                    return false;
+                }
                 let params = child(&lambda, K::PARAM_LIST).unwrap_or_else(|| lambda.clone());
                 let arity = params
                     .children()
