@@ -579,6 +579,14 @@ fn shared_struct_non_copy_field_follows_borrow_rules() {
 }
 
 #[test]
+fn shared_struct_alias_cannot_move_a_non_copy_field() {
+    assert_eq!(
+        codes("fn f(p: &User) String {\n let alias = p\n alias.name\n}\n"),
+        ["E0702"]
+    );
+}
+
+#[test]
 fn not_on_bool_param_reads() {
     assert_eq!(
         codes("fn f(b: bool) bool {\n    let c = !b\n    !b && c\n}\n"),

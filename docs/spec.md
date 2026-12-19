@@ -371,7 +371,7 @@ A `for` binding over a shared borrow of a resolved list takes the list's element
 
 Indexing a shared borrow of a resolved list with a known integer type also retains the list's element type, including through immutable aliases and nested indexing. Copy elements can be read by value. Non-copy elements still cannot be moved out by indexing (§7.1).
 
-Copy-field reads through an immutable, single-name shared struct parameter or a direct shared borrow use the resolved field type. Rebindable and destructured parameters can leave the pointee unresolved. Non-copy field values still follow the borrow rules in §7.1–§7.4. Struct borrow aliases and unresolved receivers can still rely on hints.
+Copy-field reads through an immutable, single-name shared struct parameter or a direct shared borrow use the resolved field type. Unannotated immutable bindings such as `let r = &value` and `let alias = r` retain the pointee for these reads. Rebindable and destructured bindings can leave the pointee unresolved. Non-copy field values still follow the borrow rules in §7.1–§7.4, and method results through inferred shared struct aliases still use the existing fallback.
 
 On a resolved list of `T` or its typed iterator, `min()` and `max()` yield `Option<T>`. The payload retains `T` through a local binding and unwrap, including when the iterator came from a shared alias.
 

@@ -723,12 +723,18 @@ struct Local {
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
-    /// Pointee type of a shared borrow, used for supported member access,
-    /// list iteration and integer indexing.
-    deref: Ty,
+    pointee: SharedPointee,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
+}
+
+#[derive(Clone, Copy)]
+enum SharedPointee {
+    Unknown,
+    Resolved(Ty),
+    /// Inferred struct aliases provide field types without typing calls.
+    StructFields(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2856,10 +2862,13 @@ impl Checker<'_> {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p.children().find(|c| is_type(c.kind()));
                 // A `var` binding can be rebound to an unverified borrow.
-                let deref = if mutable || child(&p, K::IDENT_PAT).is_none() {
-                    Ty::Unknown
+                let pointee = if mutable || child(&p, K::IDENT_PAT).is_none() {
+                    SharedPointee::Unknown
                 } else {
-                    self.deref_of(written.as_ref())
+                    match self.deref_of(written.as_ref()) {
+                        Ty::Unknown => SharedPointee::Unknown,
+                        t => SharedPointee::Resolved(t),
+                    }
                 };
                 let hint = match &written {
                     Some(w) if *ty == Ty::Unknown && idents_of_pat(&p).len() == 1 => {
@@ -2875,7 +2884,7 @@ impl Checker<'_> {
                             ty: *ty,
                             let_kw: None,
                             untyped_err: false,
-                            deref,
+                            pointee,
                             hint,
                         },
                     );
@@ -3052,7 +3061,7 @@ impl Checker<'_> {
                         ty,
                         let_kw: None,
                         untyped_err,
-                        deref: Ty::Unknown,
+                        pointee: SharedPointee::Unknown,
                         hint: Hint::None,
                     },
                 );
@@ -3207,7 +3216,7 @@ impl Checker<'_> {
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
                             untyped_err: false,
-                            deref: Ty::Unknown,
+                            pointee: SharedPointee::Unknown,
                             hint,
                         },
                     );
@@ -3427,11 +3436,17 @@ impl Checker<'_> {
             self.scopes.pop();
         }
         // Keep the pointee separate from the borrow's value type.
-        let deref = if single && !mutable && declared.is_none() {
-            init.as_ref()
-                .map_or(Ty::Unknown, |e| self.shared_collection(e))
+        let pointee = if single && !mutable && declared.is_none() {
+            match init
+                .as_ref()
+                .map_or(Ty::Unknown, |e| self.shared_pointee(e))
+            {
+                Ty::Struct(id) => SharedPointee::StructFields(id),
+                t @ (Ty::List(_) | Ty::Map(_)) => SharedPointee::Resolved(t),
+                _ => SharedPointee::Unknown,
+            }
         } else {
-            Ty::Unknown
+            SharedPointee::Unknown
         };
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
@@ -3460,7 +3475,7 @@ impl Checker<'_> {
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
                         untyped_err: false,
-                        deref,
+                        pointee,
                         hint,
                     },
                 );
@@ -4028,7 +4043,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             ty: Ty::Unknown,
                             let_kw: None,
                             untyped_err: false,
-                            deref: Ty::Unknown,
+                            pointee: SharedPointee::Unknown,
                             hint: Hint::None,
                         },
                     );
@@ -4044,7 +4059,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 ty: Ty::Unknown,
                                 let_kw: None,
                                 untyped_err: false,
-                                deref: Ty::Unknown,
+                                pointee: SharedPointee::Unknown,
                                 hint: Hint::None,
                             },
                         );
@@ -4787,7 +4802,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 if r.kind() == K::PATH_EXPR {
                     single_ident(r)
                         .and_then(|n| self.lookup(n.text()))
-                        .map_or(rt, |l| l.deref)
+                        .map_or(rt, |l| match l.pointee {
+                            SharedPointee::Resolved(t) => t,
+                            _ => Ty::Unknown,
+                        })
                 } else {
                     self.shared_collection(r)
                 }
@@ -4929,9 +4947,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .children()
                 .find(|c| is_expr(c.kind()))
                 .map_or(Ty::Unknown, |inner| self.shared_pointee(&inner)),
-            K::PATH_EXPR => single_ident(e)
-                .and_then(|n| self.lookup(n.text()))
-                .map_or(Ty::Unknown, |l| l.deref),
+            K::PATH_EXPR => {
+                single_ident(e)
+                    .and_then(|n| self.lookup(n.text()))
+                    .map_or(Ty::Unknown, |l| match l.pointee {
+                        SharedPointee::Resolved(t) => t,
+                        SharedPointee::StructFields(id) => Ty::Struct(id),
+                        SharedPointee::Unknown => Ty::Unknown,
+                    })
+            }
             K::PREFIX_EXPR => self
                 .shared_pointees
                 .get(&span(e))
@@ -5798,7 +5822,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ty: Ty::Unknown,
                     let_kw: None,
                     untyped_err: false,
-                    deref: Ty::Unknown,
+                    pointee: SharedPointee::Unknown,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -6359,7 +6383,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 ty,
                 let_kw: None,
                 untyped_err: false,
-                deref: Ty::Unknown,
+                pointee: SharedPointee::Unknown,
                 hint: Hint::None,
             },
         );
