@@ -7368,6 +7368,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 Ty::Bool
             }
+            "+" | "-" | "*" | "/" if matches!((lt, rt), (Ty::F64, Ty::List(_))) => {
+                self.type_mismatch(Ty::F64, rt, r);
+                Ty::Unknown
+            }
+            "+" | "-" | "*" | "/" if matches!((lt, rt), (Ty::List(_), Ty::F64)) => {
+                self.type_mismatch(Ty::F64, lt, l);
+                Ty::Unknown
+            }
             "+" | "-" | "*" | "/" if matches!(lt, Ty::F64) || matches!(rt, Ty::F64) => {
                 match join(lt, rt) {
                     Some(t) => t,

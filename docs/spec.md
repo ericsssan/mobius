@@ -296,7 +296,7 @@ pure fn half(x: i32) i32 = x / 2       // ✗ E0306 `/` may panic: declare effec
 - `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); no build mode, flag or attribute disables overflow or bounds checks; this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
 - Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
 - Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
-- The checker recognizes default `f64` literals and written `f64` types, including enum payload bindings. It checks their compatibility and preserves the result type of agreeing `match` arms. Native floating-point lowering remains outside M1 (§19).
+- The checker recognizes default `f64` literals and written `f64` types, including enum payload bindings. For an inferred `match` result, agreeing `f64` arms yield `f64` on a checked enum scrutinee or on a resolved integer, Boolean, character, or string scrutinee with valid patterns. An unknown arm leaves the result unknown. A match on an `f64` scrutinee retains the existing scalar result fallback. Native floating-point lowering remains outside M1 (§19).
 - Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) Option<T>`.
 - Shifts: the shift amount has the left operand's type; an amount that is negative or ≥ bit width traps. `>>` on signed integers is arithmetic (sign-extending), on unsigned it is logical.
 - Comparisons require identical types.
