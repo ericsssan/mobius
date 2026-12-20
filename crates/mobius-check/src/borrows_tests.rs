@@ -1286,6 +1286,11 @@ fn borrowed_option_match_copy_field_reads() {
             }}"
         );
         assert_eq!(body(&matching), NONE, "{amp}");
+        let inferred = matching.replace(
+            "let age: i64 = item.age",
+            "let age = item.age\n let first: i64 = age\n let second: i64 = age",
+        );
+        assert_eq!(body(&inferred), NONE, "{amp}");
         assert_eq!(
             body(&matching.replace("age: i64", "age: bool")),
             ["E0401"],

@@ -5909,58 +5909,49 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 // A std or primitive receiver: no struct's members apply.
                 return Ty::Unknown;
             }
-            let tys: Vec<Ty> = match known {
-                Some(id) => {
-                    if !self.member_visible(id, &tok, callee) {
-                        self.hidden_exprs.insert(span(e));
-                    }
-                    self.structs[id as usize]
-                        .fields
-                        .iter()
-                        .filter(|f| f.name == tok.text())
-                        .map(|f| f.ty)
-                        .collect()
-                }
-                None => {
-                    if !self.member_visible_by_name(&tok) {
-                        self.hidden_exprs.insert(span(e));
-                    }
-                    self.structs
-                        .iter()
-                        .flat_map(|d| {
-                            d.fields
-                                .iter()
-                                .filter(|f| f.name == tok.text())
-                                .map(|f| f.ty)
-                                .collect::<Vec<_>>()
-                        })
-                        .collect()
-                }
-            };
             // Whether the field copies, when every candidate agrees: the
             // move checker needs it to read a field through a borrow. The
             // candidates are the package's structs only (std types are not
             // in the table), so a std receiver with a field of the same
             // name could disagree; that is accepted until borrows are typed.
-            let copies: Vec<Option<bool>> = tys.iter().map(|&t| self.copy_of(t)).collect();
             if !callee {
-                if let Some(&Some(c)) = copies.first() {
-                    if copies.iter().all(|&x| x == Some(c)) {
-                        self.expr_copy.insert(span(e), Some(c));
+                let candidates = match known {
+                    Some(id) => std::slice::from_ref(&self.structs[id as usize]),
+                    None => self.structs.as_slice(),
+                };
+                let mut copies = candidates
+                    .iter()
+                    .flat_map(|def| &def.fields)
+                    .filter(|f| f.name == tok.text())
+                    .map(|f| self.copy_of(f.ty));
+                if let Some(Some(copy)) = copies.next() {
+                    if copies.all(|c| c == Some(copy)) {
+                        self.expr_copy.insert(span(e), Some(copy));
                     }
                 }
             }
             // Refine only reads the ownership checker already treats as copies.
             if !callee && self.expr_copy.get(&span(e)) == Some(&Some(true)) {
-                if let Some((ty, scrutinee)) = recv
+                if let Some((id, ty, scrutinee)) = recv
                     .as_ref()
                     .and_then(|recv| self.borrowed_option_copy_field(e, recv, tok.text()))
                 {
                     self.borrowed_option_reads.insert(span(e), scrutinee);
                     if self.checked_option_reads.contains(&span(e)) {
-                        return ty;
+                        if self.member_visible(id, &tok, false) {
+                            return ty;
+                        }
+                        self.hidden_exprs.insert(span(e));
+                        return Ty::Unknown;
                     }
                 }
+            }
+            let visible = match known {
+                Some(id) => self.member_visible(id, &tok, callee),
+                None => self.member_visible_by_name(&tok),
+            };
+            if !visible {
+                self.hidden_exprs.insert(span(e));
             }
             return Ty::Unknown;
         };
@@ -6023,7 +6014,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         field: &SyntaxNode,
         receiver: &SyntaxNode,
         name: &str,
-    ) -> Option<(Ty, Span)> {
+    ) -> Option<(u32, Ty, Span)> {
         let receiver = single_ident(receiver)?;
         let (id, scrutinee) = self
             .lookup(receiver.text())?
@@ -6031,9 +6022,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             .as_ref()?;
         let def = &self.structs[*id as usize];
         let member = def.fields.iter().find(|f| f.name == name)?;
-        if !self.pkg.visible(self.me, def.module, member.vis)
-            || self.copy_of(member.ty) != Some(true)
-        {
+        if self.copy_of(member.ty) != Some(true) {
             return None;
         }
 
@@ -6060,7 +6049,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 _ => break,
             }
         }
-        Some((member.ty, scrutinee.clone()))
+        Some((*id, member.ty, scrutinee.clone()))
     }
 
     /// Resolve a direct `self` field receiver in a concrete inherent impl.

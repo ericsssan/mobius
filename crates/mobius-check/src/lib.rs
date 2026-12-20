@@ -133,13 +133,12 @@ fn check_module(
     record_types: bool,
 ) -> (Vec<Diagnostic>, Vec<(Span, String)>) {
     let (mut t, mut facts) = typeck::check_module(pkg, i, record_types, &Default::default());
-    let (ownership, checked_reads) = moves::check(pkg, i, &facts);
+    let (mut ownership, checked_reads) = moves::check(pkg, i, &facts);
     if !checked_reads.is_empty() {
-        // Feed the established loans back into type checking for these
-        // reads only. Ownership checking keeps the original facts.
-        let (refined, refined_facts) = typeck::check_module(pkg, i, record_types, &checked_reads);
-        t = refined;
-        facts.types = refined_facts.types;
+        // Recheck ownership with the types established by the verified reads,
+        // including copy facts for locals initialized from those reads.
+        (t, facts) = typeck::check_module(pkg, i, record_types, &checked_reads);
+        ownership = moves::check(pkg, i, &facts).0;
     }
     // A move error on exactly a member access reported as E1505 adds
     // nothing: the access itself is the error.
