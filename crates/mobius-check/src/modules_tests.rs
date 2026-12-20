@@ -2906,6 +2906,243 @@ fn enumerate_types_each_named_slot_without_shifting_wildcards() {
 }
 
 #[test]
+fn written_rebindable_shared_lists_check_known_assignment_sources() {
+    for (params, setup, rhs, expected) in [
+        (
+            "var xs: &List<i64>, ys: &List<i64>",
+            "",
+            "ys",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs: &List<i64>, ys: &List<bool>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<List<i64>>, ys: List<List<bool>>",
+            "",
+            "(&ys)",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: List<i64>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        ("var xs: &List<i64>", "", "false", &["E0401"][..]),
+        ("var xs: &List<i64>", "", "[]", &["E0401"][..]),
+        (
+            "var xs: &List<i64>",
+            "let empty = []",
+            "&empty",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs: &List<i64>, ys: List<bool>",
+            "let shared = &ys",
+            "(shared)",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: List<i64>",
+            "var other = ys",
+            "&mut other",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: &mut List<i64>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: Set<bool>",
+            "",
+            "ys.opaque()",
+            NONE.as_slice(),
+        ),
+        (
+            "seed: &List<i64>, ys: List<i64>",
+            "var xs: &List<i64> = seed",
+            "&ys",
+            NONE.as_slice(),
+        ),
+        (
+            "seed: &List<i64>, ys: &List<bool>",
+            "var xs: &List<i64> = seed",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "seed: &List<i64>, ys: &List<bool>",
+            "var xs = seed",
+            "ys",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!("fn f({params}) {{\n {setup}\n (xs) = {rhs}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let generic = "fn g<T>(var xs: &List<T>, ys: &List<T>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic)]), NONE);
+    let generic_mismatch = "fn g<T, U>(var xs: &List<T>, ys: &List<U>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic_mismatch)]), ["E0401"]);
+    let generic_unknown = "fn g<T>(var xs: &List<T>, ys: &List<Set<i64>>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic_unknown)]), NONE);
+    let lambda = "fn f(ys: &List<bool>) {\n let set = (var xs: &List<i64>) => { xs = ys }\n}\n";
+    assert_eq!(all(&[("app", "main", lambda)]), ["E0401"]);
+    let method_fallback =
+        "fn g<T>(var xs: &List<T>, ys: &List<T>) List<T> {\n xs = ys\n xs.filter(x => true)\n}\n";
+    assert_eq!(all(&[("app", "main", method_fallback)]), ["E0401"]);
+}
+
+#[test]
+fn shared_list_assignment_preserves_written_sequence_identity() {
+    for (target, source, setup, value, errors) in [
+        ("List<i64>", "&[2]i64", "", "ys", &["E0401"][..]),
+        ("List<i64>", "&[]i64", "", "ys", &["E0401"][..]),
+        ("List<i64>", "[2]i64", "", "(&ys)", &["E0401"][..]),
+        (
+            "List<i64>",
+            "[]i64",
+            "let alias = &ys",
+            "(alias)",
+            &["E0401"][..],
+        ),
+        ("[2]i64", "&List<bool>", "", "ys", NONE.as_slice()),
+        ("[]i64", "&List<bool>", "", "ys", NONE.as_slice()),
+        ("List<List<i64>>", "&List<[2]i64>", "", "ys", &["E0401"][..]),
+        (
+            "List<[]i64>",
+            "&List<List<i64>>",
+            "",
+            "ys",
+            &["E0703", "E0401"][..],
+        ),
+        (
+            "List<[]i64>",
+            "&List<[]i64>",
+            "",
+            "ys",
+            &["E0703", "E0703"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[2]i64",
+            "let nested = [ys]\n let r = &nested",
+            "r",
+            &["E0401"][..],
+        ),
+        ("List<[2]i64>", "&List<[3]i64>", "", "ys", &["E0401"][..]),
+        ("List<[2]i64>", "&List<[2]i64>", "", "ys", NONE.as_slice()),
+    ] {
+        let main =
+            format!("fn f(var xs: &{target}, ys: {source}) {{\n {setup}\n xs = {value}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+    for sequence in ["[2]i64", "[]i64"] {
+        let params = format!("seed: &{sequence}, ys: &List<bool>");
+        let main = format!("fn f({params}) {{\n var xs: &{sequence} = seed\n xs = ys\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+}
+
+#[test]
+fn shared_list_assignment_requires_known_element_identity() {
+    for (target, source, errors) in [
+        ("List<E!i64>", "List<i64>", &["E0401"][..]),
+        ("List<i64>", "List<E!i64>", &["E0401"][..]),
+        ("List<List<E!i64>>", "List<List<i64>>", &["E0401"][..]),
+        ("List<E|F!i64>", "List<E!i64>", &["E0401"][..]),
+        ("List<E|F!i64>", "List<F|E!i64>", NONE.as_slice()),
+        ("List<List<E!i64>>", "List<List<E!i64>>", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "error E {{ A }}\nerror F {{ B }}\nfn f(var xs: &{target}, ys: &{source}) {{\n xs = ys\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+}
+
+#[test]
+fn shared_list_assignment_keeps_sequence_evidence_inside_resolved_elements() {
+    for wrapper in [
+        "Option<_>",
+        "Map<_, bool>",
+        "Map<bool, _>",
+        "E!_",
+        "E!(_)",
+        "Option<Map<bool, E!_>>",
+    ] {
+        for (left, right) in [
+            ("List<i64>", "[]i64"),
+            ("List<i64>", "[2]i64"),
+            ("[]i64", "[2]i64"),
+            ("[2]i64", "[3]i64"),
+        ] {
+            for (target, source) in [(left, right), (right, left), (left, left), (right, right)] {
+                let target_type = wrapper.replace('_', target);
+                let source_type = wrapper.replace('_', source);
+                let signature = format!(
+                    "error E {{ A }}\nfn f(var xs: &List<{target_type}>, ys: &List<{source_type}>)"
+                );
+                // Slices can independently trigger the collection borrow check.
+                let baseline = format!("{signature} {{}}\n");
+                let mut expected = all(&[("app", "main", &baseline)]);
+                assert!(expected.iter().all(|code| *code == "E0703"), "{baseline}");
+                if target != source {
+                    expected.push("E0401");
+                }
+                let main = format!("{signature} {{\n let alias = (ys)\n xs = alias\n}}\n");
+                assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_sequence_evidence_applies_only_to_shared_list_assignment() {
+    let main = "fn accept(xs: &List<Option<[2]i64>>) {}
+fn f(ys: &List<Option<[3]i64>>, owned: List<Option<[3]i64>>) {
+ let initial: &List<Option<[2]i64>> = ys
+ accept(xs: ys)
+ var target: &List<Option<[2]i64>> = initial
+ let alias = owned
+ target = &alias
+}
+";
+    let result = check_package(&pkg(&[("app", "main", main)]));
+    let [diagnostic] = result[0].diagnostics.as_slice() else {
+        panic!(
+            "expected one assignment diagnostic, got {:?}",
+            result[0].diagnostics
+        );
+    };
+    assert_eq!(diagnostic.code, "E0401");
+    assert_eq!(&main[diagnostic.span.clone()], "&alias");
+    assert_eq!(
+        diagnostic.message,
+        "mismatched types: expected &List<Option<[2]i64>>, found &List<Option<[3]i64>>"
+    );
+}
+
+#[test]
+fn shared_list_assignment_retains_exclusive_mode_through_immutable_aliases() {
+    for (parameter, setup) in [
+        ("ys: &mut List<i64>", "let first = ys"),
+        ("ys: List<i64>", "var local = ys\n let first = &mut local"),
+    ] {
+        let main = format!(
+            "fn f(var xs: &List<i64>, {parameter}) {{\n {setup}\n let alias = (first)\n xs = (alias)\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+    }
+}
+
+#[test]
 fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
     let tail = "let wrong_index: bool = i\n let wrong_item: i64 = item";
     for (args, expected) in [
