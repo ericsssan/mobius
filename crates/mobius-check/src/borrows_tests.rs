@@ -1277,6 +1277,118 @@ fn option_patterns_keep_the_scrutinee_loan_through_the_payload() {
 }
 
 #[test]
+fn borrowed_option_match_copy_field_reads() {
+    for amp in ["&", "&mut "] {
+        let matching = format!(
+            "var value: Option<User> = Some(mk())\nmatch {amp}value {{
+                Some(item) => {{ let age: i64 = item.age }},
+                None => {{}}
+            }}"
+        );
+        assert_eq!(body(&matching), NONE, "{amp}");
+        let inferred = matching.replace(
+            "let age: i64 = item.age",
+            "let age = item.age\n let first: i64 = age\n let second: i64 = age",
+        );
+        assert_eq!(body(&inferred), NONE, "{amp}");
+        assert_eq!(
+            body(&matching.replace("age: i64", "age: bool")),
+            ["E0401"],
+            "{amp}"
+        );
+        assert_eq!(
+            codes(&format!(
+                "struct LocalShadow {{ age: bool }}\nfn shadow() {{\n{}\n}}",
+                matching.replace(
+                    "let age: i64 = item.age",
+                    "let item = LocalShadow { age: true }\n let age: bool = item.age"
+                )
+            )),
+            NONE,
+            "{amp}"
+        );
+
+        let overlapping = matching.replace(
+            "let age: i64 = item.age",
+            "value = None\n let age: i64 = item.age",
+        );
+        assert_eq!(
+            body(&overlapping),
+            [if amp == "&" { "E0709" } else { "E0708" }],
+            "{amp}"
+        );
+        let after_read = matching.replace(
+            "let age: i64 = item.age",
+            "let age: i64 = item.age\n value = None",
+        );
+        assert_eq!(body(&after_read), NONE, "{amp}");
+
+        let src = format!("{PRELUDE}\nfn f() {{\n{matching}\n}}");
+        let offset = src.rfind("item.age").unwrap();
+        let result = option_match_type_at(src, offset + "item.".len());
+        assert_eq!(
+            result.found,
+            Some((offset..offset + "item.age".len(), "i64".into()))
+        );
+    }
+}
+
+#[test]
+fn borrowed_option_match_copy_field_fallbacks() {
+    for (setup, scrutinee, pattern, read, field) in [
+        (
+            "let reference = &value",
+            "reference",
+            "Some(item)",
+            "item.age",
+            "age",
+        ),
+        (
+            "let reference: Option<User> = &value",
+            "&reference",
+            "Some(item)",
+            "item.age",
+            "age",
+        ),
+        ("", "&value", "Option.Some(item)", "item.age", "age"),
+        ("", "&value", "Some(item) | Some(item)", "item.age", "age"),
+        ("let Some = 0", "&value", "Some(item)", "item.age", "age"),
+        ("", "&value", "Some(item)", "&(item.age)", "age"),
+        ("", "&value", "Some(item)", "(item.age).toString()", "age"),
+        ("", "&mut value", "Some(item)", "item.age = 0", "age"),
+        ("", "&value", "Some(item)", "item.name", "name"),
+    ] {
+        let src = format!(
+            "{PRELUDE}\nfn f() {{
+                var value: Option<User> = Some(mk())
+                {setup}
+                match {scrutinee} {{ {pattern} => {{ {read} }}, None => {{}} }}
+            }}"
+        );
+        let start = src.rfind(&format!("item.{field}")).unwrap();
+        let end = start + "item.".len() + field.len();
+        let result = option_match_type_at(src, start + "item.".len());
+        assert!(
+            !result.found.is_some_and(|(at, _)| at == (start..end)),
+            "{setup} / {scrutinee} / {pattern} / {read}"
+        );
+    }
+}
+
+fn option_match_type_at(src: String, offset: usize) -> crate::TypeAt {
+    crate::type_at(
+        &[crate::ModuleSource {
+            path: String::new(),
+            package: String::new(),
+            name: String::new(),
+            src,
+        }],
+        0,
+        offset,
+    )
+}
+
+#[test]
 fn lambda_use_while_mut_borrowed() {
     assert_eq!(
         codes(

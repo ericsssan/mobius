@@ -132,16 +132,23 @@ fn check_module(
     mut d: Vec<Diagnostic>,
     record_types: bool,
 ) -> (Vec<Diagnostic>, Vec<(Span, String)>) {
-    let (t, mut facts) = typeck::check_module(pkg, i, record_types);
-    let types = std::mem::take(&mut facts.types);
+    let (mut t, mut facts) = typeck::check_module(pkg, i, record_types, &Default::default());
+    let (mut ownership, checked_reads) = moves::check(pkg, i, &facts);
+    if !checked_reads.is_empty() {
+        // Recheck ownership with the types established by the verified reads,
+        // including copy facts for locals initialized from those reads.
+        (t, facts) = typeck::check_module(pkg, i, record_types, &checked_reads);
+        ownership = moves::check(pkg, i, &facts).0;
+    }
     // A move error on exactly a member access reported as E1505 adds
     // nothing: the access itself is the error.
     d.extend(t);
     d.extend(
-        moves::check(pkg, i, &facts)
+        ownership
             .into_iter()
             .filter(|m| !facts.hidden_exprs.contains(&m.span)),
     );
+    let types = std::mem::take(&mut facts.types);
     d.sort_by_key(|d| (d.span.start, d.span.end));
     (d, types)
 }

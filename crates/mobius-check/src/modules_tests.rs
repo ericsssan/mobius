@@ -327,6 +327,49 @@ fn private_field_is_e1505() {
 }
 
 #[test]
+fn borrowed_option_match_requires_visible_copy_field() {
+    let main = "import app.payloads
+struct Other { pub hidden: i64 }
+fn f(value: Option<payloads.Payload>) {
+    match &value {
+        Some(item) => { let b: bool = item.hidden },
+        None => {}
+    }
+}";
+    let start = main.find("item.hidden").unwrap();
+    let field = start..start + "item.hidden".len();
+    for (payload, other, expected) in [
+        ("pub struct Payload { hidden: i64 }", "", None),
+        ("pub struct Payload { pub hidden: i64 }", "", Some("i64")),
+        (
+            "pub struct Payload { pub hidden: i64 }",
+            "pub struct Unrelated { hidden: i64 }",
+            Some("i64"),
+        ),
+    ] {
+        let sources = pkg(&[
+            ("app", "main", main),
+            ("app", "payloads", payload),
+            ("app", "other", other),
+        ]);
+        let result = crate::type_at(&sources, 0, start + "item.".len());
+        let actual = result
+            .found
+            .and_then(|(span, ty)| (span == field).then_some(ty));
+        assert_eq!(actual.as_deref(), expected);
+        let codes: Vec<_> = result.check.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes,
+            if expected.is_some() {
+                &["E0401"][..]
+            } else {
+                &["E1505"][..]
+            }
+        );
+    }
+}
+
+#[test]
 fn private_field_visible_in_own_module() {
     let files = [(
         "app",
