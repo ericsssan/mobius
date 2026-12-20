@@ -408,6 +408,27 @@ fn if_let_payload_takes_scrutinee_type() {
 }
 
 #[test]
+fn option_pattern_binding_can_shadow_its_scrutinee() {
+    for (ty, use_value, expected) in [
+        ("i64", "let copy = n\n print(n)", NONE.as_slice()),
+        ("User", "take(n)", &["E0701"]),
+    ] {
+        for branch in [
+            format!("if let Some(n) = n {{ {use_value} }}"),
+            format!("match n {{ Some(n) => {{ {use_value} }}, None => {{}} }}"),
+        ] {
+            assert_eq!(
+                codes(&format!(
+                    "fn f(n: Option<{ty}>) Option<{ty}> {{\n {branch}\n n\n}}\n"
+                )),
+                expected,
+                "{branch}",
+            );
+        }
+    }
+}
+
+#[test]
 fn operator_operands_are_read() {
     assert_eq!(
         codes(

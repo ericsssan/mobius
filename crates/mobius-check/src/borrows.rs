@@ -684,7 +684,7 @@ impl Mover<'_> {
                     | K::MATCH_ARM
                     | K::LET_COND
             ) {
-                for t in super::binders(&d) {
+                for t in self.pattern_binders(&d) {
                     inner.push(t.text().to_string());
                 }
             }

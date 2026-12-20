@@ -1256,6 +1256,27 @@ fn if_let_binding_borrows() {
 }
 
 #[test]
+fn option_patterns_keep_the_scrutinee_loan_through_the_payload() {
+    for (statements, expected) in [
+        ("print(value)\n xs.push(1)", NONE.as_slice()),
+        ("xs.push(1)\n print(value)", &["E0709"]),
+    ] {
+        for branch in [
+            format!("if let Some(value) = value {{ {statements} }}"),
+            format!("match value {{ Some(value) => {{ {statements} }}, None => {{}} }}"),
+        ] {
+            assert_eq!(
+                body(&format!(
+                    "    var xs = ints()\n    let value = xs.get(0)\n    {branch}"
+                )),
+                expected,
+                "{branch}",
+            );
+        }
+    }
+}
+
+#[test]
 fn lambda_use_while_mut_borrowed() {
     assert_eq!(
         codes(

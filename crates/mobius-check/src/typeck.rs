@@ -1044,6 +1044,7 @@ struct Checker<'a> {
     expr_copy: HashMap<Span, Option<bool>>,
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
+    option_case_patterns: std::collections::HashSet<Span>,
     expr_owner: HashMap<Span, Owner>,
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
@@ -1074,6 +1075,8 @@ pub enum Owner {
 pub struct Facts {
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub bind_copy: HashMap<Span, Option<bool>>,
+    /// Bare names resolved to prelude Option cases, which introduce no binding.
+    pub option_case_patterns: std::collections::HashSet<Span>,
     /// Per expression span of a known type: whose methods it has.
     pub expr_owner: HashMap<Span, Owner>,
     /// Actual parameter slots for arguments in checked direct calls with names.
@@ -1161,6 +1164,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         infer_ret: false,
         expr_copy: HashMap::new(),
         bind_copy: HashMap::new(),
+        option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
@@ -1195,6 +1199,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
     let facts = Facts {
         expr_copy: c.expr_copy,
         bind_copy: c.bind_copy,
+        option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
         named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
@@ -4868,6 +4873,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .then(|| e.children().find(|c| is_expr(c.kind())))
             .flatten();
         self.loose += 1;
+        // The condition is evaluated before its pattern introduces bindings.
+        let if_scrutinee = (e.kind() == K::IF_EXPR)
+            .then(|| child(e, K::LET_COND))
+            .flatten()
+            .map(|c| self.pattern_scrutinee(&c));
         // Check the iterable before introducing the loop and body bindings.
         // Resolve element hints here as well, while the same names are visible.
         let iterable_types = iterable.as_ref().map(|c| {
@@ -4945,21 +4955,21 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         }
         for c in e.children() {
             if c.kind() == K::LET_COND {
-                // `if let pat = s`: the pattern takes the scrutinee's type.
-                let ty = c
-                    .children()
-                    .find(|x| is_expr(x.kind()))
-                    .map_or(Ty::Unknown, |x| self.expr(&x));
+                let scrutinee = c.children().find(|x| is_expr(x.kind()));
+                let ty = if_scrutinee.map_or_else(
+                    || scrutinee.as_ref().map_or(Ty::Unknown, |x| self.expr(x)),
+                    |(ty, _)| ty,
+                );
                 if let Some(p) = c
                     .children()
                     .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
                 {
                     self.declare_pattern(&p, ty);
-                    let scrut = c
-                        .children()
-                        .find(|x| is_expr(x.kind()))
-                        .map_or(Hint::None, |x| self.expr_hint(&x));
-                    self.hint_pattern(&p, scrut);
+                    let hint = if_scrutinee.map_or_else(
+                        || scrutinee.as_ref().map_or(Hint::None, |x| self.expr_hint(x)),
+                        |(_, hint)| hint,
+                    );
+                    self.hint_pattern(&p, hint);
                 }
             } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
                 // A range yields integers (copy).
@@ -7742,10 +7752,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// enum's cases (E0501), check exhaustiveness (E0501 with a fix inserting
     /// the missing arms) and flag arms that can never be reached (W0502).
     fn match_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
-        let scrut_ty = e
-            .children()
-            .find(|c| is_expr(c.kind()))
-            .map_or(Ty::Unknown, |s| self.expr(&s));
+        let (scrut_ty, scrut_hint) = self.pattern_scrutinee(e);
         let enum_id = match scrut_ty {
             Ty::Enum(id) => Some(id),
             Ty::Union(u) => Some(self.union_enum(u)),
@@ -7775,11 +7782,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
                     self.declare_pattern(&pat, scrut_ty);
-                    let scrut = e
-                        .children()
-                        .find(|c| is_expr(c.kind()))
-                        .map_or(Hint::None, |x| self.expr_hint(&x));
-                    self.hint_pattern(&pat, scrut);
+                    self.hint_pattern(&pat, scrut_hint);
                 }
                 for c in arm.children() {
                     if c.kind() == K::MATCH_GUARD {
@@ -7869,6 +7872,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         ty
     }
 
+    /// Capture the scrutinee's type and any fallback before names can shadow it.
+    fn pattern_scrutinee(&mut self, holder: &SyntaxNode) -> (Ty, Hint) {
+        let Some(scrutinee) = holder.children().find(|c| is_expr(c.kind())) else {
+            return (Ty::Unknown, Hint::None);
+        };
+        let ty = self.expr(&scrutinee);
+        let hint = if self.prelude_option_payload(ty).is_some() {
+            Hint::None
+        } else {
+            self.expr_hint(&scrutinee)
+        };
+        (ty, hint)
+    }
+
     /// Declare the bindings of a pattern matched against a value of type
     /// `ty`. A bare identifier naming a case of `ty`'s enum is that case, not
     /// a binding; a case's payload bindings get the payload field types.
@@ -7920,7 +7937,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     return;
                 }
                 if let Ty::Enum(id) = ty {
-                    if self.case_index(id, tok.text()).is_some() {
+                    if let Some(case) = self.case_index(id, tok.text()) {
+                        if self.enums[id as usize].cases[case].payload.is_empty()
+                            && self.prelude_option_payload(ty).is_some()
+                        {
+                            self.option_case_patterns.insert(tspan(&tok));
+                        }
                         return;
                     }
                 }

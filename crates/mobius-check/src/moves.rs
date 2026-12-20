@@ -1986,7 +1986,7 @@ impl Mover<'_> {
     /// Declare a pattern's bindings; they hold what the matched value
     /// borrows (a temporary lives through the whole `if`, `match` or `for`).
     fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src]) {
-        for t in binders(p) {
+        for t in self.pattern_binders(p) {
             let c = self.binder_copy(&t);
             let id = self.declare(t.text(), false, c, None);
             let at = tspan(&t);
@@ -1997,11 +1997,17 @@ impl Mover<'_> {
         }
     }
 
+    fn pattern_binders(&self, p: &SyntaxNode) -> Vec<SyntaxToken> {
+        let mut tokens = binders(p);
+        tokens.retain(|t| !self.facts.option_case_patterns.contains(&tspan(t)));
+        tokens
+    }
+
     fn scrutinee(&mut self, s: &SyntaxNode, pats: &[SyntaxNode]) {
         let mut moves = false;
         let mut unsure = false;
         for p in pats {
-            for t in binders(p) {
+            for t in self.pattern_binders(p) {
                 match self.binder_copy(&t) {
                     Some(true) => {}
                     Some(false) => moves = true,
