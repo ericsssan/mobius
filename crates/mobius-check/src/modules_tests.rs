@@ -3116,9 +3116,9 @@ fn written_rebindable_shared_lists_check_known_assignment_sources() {
     assert_eq!(all(&[("app", "main", generic_unknown)]), NONE);
     let lambda = "fn f(ys: &List<bool>) {\n let set = (var xs: &List<i64>) => { xs = ys }\n}\n";
     assert_eq!(all(&[("app", "main", lambda)]), ["E0401"]);
-    let method_fallback =
+    let method =
         "fn g<T>(var xs: &List<T>, ys: &List<T>) List<T> {\n xs = ys\n xs.filter(x => true)\n}\n";
-    assert_eq!(all(&[("app", "main", method_fallback)]), ["E0401"]);
+    assert_eq!(all(&[("app", "main", method)]), NONE);
 }
 
 #[test]
@@ -3804,4 +3804,55 @@ fn f(s: m.String) { let result = s.split(true) }
     assert_eq!(all(&[("app", "main", main), ("app", "m", user)]), ["E1505"]);
     let visible = user.replace("fn split", "pub fn split");
     assert_eq!(all(&[("app", "main", main), ("app", "m", &visible)]), NONE);
+}
+
+#[test]
+fn written_shared_list_parameter_receiver_requires_a_body_wide_proof() {
+    for (params, prefix, expected) in [
+        ("xs: &List<T>", "", NONE.as_slice()),
+        ("var xs: &List<T>", "", NONE.as_slice()),
+        (
+            "var xs: &List<T>, ys: &List<T>",
+            "(xs) = (ys)",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs: &List<T>, ys: &List<U>",
+            "xs = ys",
+            &["E0401", "E0401"],
+        ),
+        (
+            "var xs: &List<T>, ys: &[2]T",
+            "xs = ys",
+            &["E0401", "E0401"],
+        ),
+        (
+            "var xs: &List<T>",
+            "let alias = &mut xs",
+            &["E0301", "E0401"],
+        ),
+        ("var xs: &List<T>", "xs = xs.opaque()", &["E0401"]),
+        (
+            "var xs: &List<T>, ys: &List<T>",
+            "if true { xs = ys }",
+            &["E0401"],
+        ),
+        (
+            "var xs: &List<T>, ys: &List<T>",
+            "let ys: &List<T> = xs.opaque()\n xs = ys",
+            &["E0401"],
+        ),
+        ("var xs: &List<T>, var ys: &List<T>", "xs = ys", &["E0401"]),
+        (
+            "var xs: &List<T>",
+            "let written: &List<T> = xs\n xs = written",
+            &["E0401"],
+        ),
+    ] {
+        let main =
+            format!("fn g<T, U>({params}) List<T> {{\n {prefix}\n (xs).filter(x => true)\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let shadow = "struct List<T> { value: T }\nimpl<T> List<T> { fn filter(self: &List<T>) bool = true }\nfn f(var xs: &List<i64>) i64 = xs.filter()\n";
+    assert_eq!(all(&[("app", "main", shadow)]), NONE);
 }
