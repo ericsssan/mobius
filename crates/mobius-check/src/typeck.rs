@@ -964,6 +964,7 @@ struct Checker<'a> {
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
     split_calls: std::collections::HashSet<Span>,
+    string_view_filters: std::collections::HashSet<Span>,
     string_view_iterables: std::collections::HashSet<Span>,
     string_view_receivers: std::collections::HashSet<Span>,
     owned_loop_bindings: std::collections::HashSet<Span>,
@@ -997,6 +998,8 @@ pub struct Facts {
     pub pass_through_calls: std::collections::HashSet<Span>,
     /// Resolved split calls retain a distinct separator loan.
     pub split_calls: std::collections::HashSet<Span>,
+    /// Checked filters whose predicate loans belong only to the iterator.
+    pub string_view_filters: std::collections::HashSet<Span>,
     /// For-loop iterables whose items exclude separator-only loans.
     pub string_view_iterables: std::collections::HashSet<Span>,
     /// Binding tokens for owned loop values that do not carry iterator loans.
@@ -1075,6 +1078,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
         split_calls: std::collections::HashSet::new(),
+        string_view_filters: std::collections::HashSet::new(),
         string_view_iterables: std::collections::HashSet::new(),
         string_view_receivers: std::collections::HashSet::new(),
         owned_loop_bindings: std::collections::HashSet::new(),
@@ -1108,6 +1112,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
         split_calls: c.split_calls,
+        string_view_filters: c.string_view_filters,
         string_view_iterables: c.string_view_iterables,
         owned_loop_bindings: c.owned_loop_bindings,
         union_exprs: c.union_exprs,
@@ -8150,6 +8155,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     .find(|n| is_expr(n.kind()))
                     .is_some_and(|recv| self.string_view_receivers.contains(&span(&recv)))
             {
+                self.string_view_filters.insert(span(e));
                 return Ty::StrIter;
             }
         }

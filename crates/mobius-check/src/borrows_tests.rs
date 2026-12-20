@@ -1638,3 +1638,60 @@ fn split_iterator_cannot_escape_a_local_separator() {
         NONE
     );
 }
+
+#[test]
+fn composed_split_uses_the_outer_input_roles() {
+    let setup = r#"fn view(it: Iter<&str>) &str = todo()
+fn f(input: String, pattern: String, other: String) {
+ var s = input
+ var sep = pattern
+ var saved: &str = ""
+"#;
+    for (split, expected) in [
+        (r#"view(s.split(&sep)).split(",")"#, &["E0709"][..]),
+        ("other.split(view(s.split(&sep)))", &NONE),
+    ] {
+        let source = format!(
+            "{setup} let it = {split}\n for part in it {{ saved = part }}\n sep.push(\"x\")\n print(saved)\n}}\n"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    let escape = r#"fn view(it: Iter<&str>) &str = todo()
+fn f(s: &str) Iter<&str> {
+ let sep = ",".toString()
+ s.split(view(s.split(&sep)))
+}
+"#;
+    assert_eq!(codes(escape), ["E0707"]);
+    let aliased_escape = escape.replace(
+        " s.split(view(s.split(&sep)))",
+        " let iterator = s.split(view(s.split(&sep)))\n let alias = iterator\n alias",
+    );
+    assert_eq!(codes(&aliased_escape), ["E0707"]);
+}
+
+#[test]
+fn split_filter_capture_does_not_follow_the_saved_item() {
+    let setup = r#"fn f(s: String, input: String) {
+ var marker = input
+ let capture = marker.asStr()
+ let predicate = (part: &str) => part.len() == capture.len()
+ let it = s.split(",").filter(predicate)
+ let alias = it
+ var saved: &str = ""
+"#;
+    let iteration = " for part in alias { saved = part }\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} marker.push(\"x\")\n{iteration} print(saved)\n}}"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup}{iteration} marker.push(\"x\")\n print(saved)\n}}"
+        )),
+        NONE
+    );
+}
