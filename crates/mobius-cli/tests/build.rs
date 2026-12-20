@@ -198,7 +198,13 @@ fn kind(n: i64) &str = match n {
 
 pub fn main() {
     print("${area(&Shape.Circle(r: 2))} ${area(&Shape.Rect(w: 3, h: 3))} ${area(&Shape.Rect(w: 2, h: 5))} ${area(&Shape.Empty)}")
-    if let Some(h) = half(8) { print("half ${h}") }
+    let h = half(8)
+    if let Some(h) = h { print("half ${h}") }
+    match h {
+        Some(h) => print("matched ${h}"),
+        None => print("odd"),
+    }
+    print("${h:?}")
     match half(7) {
         Some(h) => print("half ${h}"),
         None => print("odd"),
@@ -215,7 +221,7 @@ pub fn main() {
     );
     assert_ok(
         &r,
-        "12 9 10 0\nhalf 4\nodd\n5 zero small medium large\nRect(w: 1, h: 2) Some(value: 2)\n",
+        "12 9 10 0\nhalf 4\nmatched 4\nSome(value: 4)\nodd\n5 zero small medium large\nRect(w: 1, h: 2) Some(value: 2)\n",
     );
 }
 
