@@ -1060,6 +1060,7 @@ struct Checker<'a> {
     string_view_iterables: std::collections::HashSet<Span>,
     string_view_receivers: std::collections::HashSet<Span>,
     owned_loop_bindings: std::collections::HashSet<Span>,
+    owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
     types: Vec<(Span, String)>,
@@ -1098,6 +1099,8 @@ pub struct Facts {
     pub string_view_iterables: std::collections::HashSet<Span>,
     /// Binding tokens for owned loop values that do not carry iterator loans.
     pub owned_loop_bindings: std::collections::HashSet<Span>,
+    /// While-let conditions that produce an owned prelude Option.
+    pub owned_while_conditions: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
     pub union_exprs: std::collections::HashSet<Span>,
     /// Member accesses reported as E1505 (the whole `x.f` span).
@@ -1180,6 +1183,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         string_view_iterables: std::collections::HashSet::new(),
         string_view_receivers: std::collections::HashSet::new(),
         owned_loop_bindings: std::collections::HashSet::new(),
+        owned_while_conditions: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
     };
@@ -1214,6 +1218,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         string_view_filters: c.string_view_filters,
         string_view_iterables: c.string_view_iterables,
         owned_loop_bindings: c.owned_loop_bindings,
+        owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
         types: c.types,
@@ -4801,7 +4806,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::LOOP_EXPR => self.loop_expr(e, Ty::Unknown),
             K::IF_EXPR => self.if_expr(e, Ty::Unknown),
             K::WHILE_EXPR => {
-                self.scoped_with_patterns(e);
+                if let Some(cond) = child(e, K::LET_COND) {
+                    self.while_let(e, &cond);
+                } else {
+                    self.scoped_with_patterns(e);
+                }
                 Ty::Void
             }
             K::CATCH_EXPR => self.catch_expr(e, Ty::Unknown),
@@ -4867,6 +4876,65 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 Ty::Unknown
             }
         }
+    }
+
+    fn while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
+        self.loose += 1;
+        let pat = cond.children().find(|c| !is_expr(c.kind()));
+        let scrutinee = cond.children().find(|c| is_expr(c.kind()));
+        let ty = scrutinee.as_ref().map_or(Ty::Unknown, |s| self.expr(s));
+        let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
+            p.kind() == K::CASE_PAT
+                && case_qualifier(p).is_none()
+                && case_name(p).is_some_and(|name| name.text() == "Some")
+                && matches!(case_fields(p).as_slice(), [field] if field.kind() == K::IDENT_PAT)
+                && self.owned_option_condition(s, ty)
+        });
+        self.scopes.push(HashMap::new());
+        if let Some(pat) = pat {
+            self.declare_pattern(&pat, if owned { ty } else { Ty::Unknown });
+            if owned {
+                self.owned_while_conditions.insert(span(cond));
+            }
+        }
+        if let Some(body) = child(e, K::BLOCK) {
+            self.block(&body);
+        }
+        self.scopes.pop();
+        self.loose -= 1;
+    }
+
+    fn owned_option_condition(&self, scrutinee: &SyntaxNode, ty: Ty) -> bool {
+        if !matches!(
+            self.prelude_option_payload(ty),
+            Some(Ty::Int(_) | Ty::Bool | Ty::Char | Ty::F64 | Ty::String)
+        ) {
+            return false;
+        }
+        // The payload type alone also fits methods that return borrowed items.
+        // Require a direct signature or a constructor with an owned expression.
+        let call = Self::ungroup_expr(scrutinee);
+        if call.kind() != K::CALL_EXPR {
+            return false;
+        }
+        let Some(callee) = call.children().find(|c| is_expr(c.kind())) else {
+            return false;
+        };
+        let Some(name) = single_ident(&callee) else {
+            return false;
+        };
+        if self.lookup(name.text()).is_none()
+            && self.fns.get(name.text()).is_some_and(|sig| sig.ret == ty)
+        {
+            return true;
+        }
+        name.text() == "Some"
+            && self
+                .generic_case(name.text())
+                .is_some_and(|(id, _)| Some(id) == self.prelude_option_id())
+            && first_call_argument(&call).is_some_and(|value| {
+                matches!(Self::ungroup_expr(&value).kind(), K::LITERAL | K::TEMPLATE)
+            })
     }
 
     /// Constructs outside the typed subset that bind names in patterns:

@@ -18,6 +18,47 @@ fn fixed(src: &str) -> String {
 }
 
 #[test]
+fn while_let_types_only_proven_owned_payloads() {
+    for (condition, expected) in [
+        ("Some(1)", Some("i64")),
+        ("xs.get(0)", None),
+        ("Some(&item)", None),
+    ] {
+        let src = format!(
+            "fn f(xs: List<i64>, item: i64) {{
+    while let Some(payload) = {condition} {{
+        print(payload)
+        break
+    }}
+}}
+"
+        );
+        let offset = src.find("payload").unwrap();
+        let source = crate::ModuleSource {
+            path: String::new(),
+            package: String::new(),
+            name: String::new(),
+            src,
+        };
+        let result = crate::type_at(&[source], 0, offset);
+        assert!(
+            result.check.diagnostics.is_empty(),
+            "{condition}: {:?}",
+            result.check.diagnostics
+        );
+        assert_eq!(
+            result
+                .found
+                .as_ref()
+                .filter(|(span, _)| *span == (offset..offset + "payload".len()))
+                .map(|(_, ty)| ty.as_str()),
+            expected,
+            "{condition}"
+        );
+    }
+}
+
+#[test]
 fn clean_program() {
     let src = r#"fn add(a: i32, b: i32) i32 = a + b
 fn double(x: i64) i64 {

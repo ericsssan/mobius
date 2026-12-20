@@ -114,7 +114,7 @@ pub(super) enum LoanKind {
 #[derive(Clone)]
 pub(super) struct Loan {
     /// The borrowed binding (`None` for a temporary).
-    owner: Option<usize>,
+    pub(super) owner: Option<usize>,
     path: Vec<String>,
     kind: LoanKind,
     iterator_only: bool,
@@ -317,7 +317,13 @@ fn reaches(p: &SyntaxNode, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
     }
     p.ancestors()
         .filter(|a| a.kind() == K::BLOCK && a.parent().is_some_and(|l| is_loop(l.kind())))
-        .any(|body| contains(&body, u) && !contains(&body, decl))
+        .any(|body| {
+            let lp = body.parent().expect("loop body");
+            let condition = child(&lp, K::LET_COND);
+            (contains(&body, u) || condition.as_ref().is_some_and(|c| contains(c, u)))
+                && !contains(&body, decl)
+                && !condition.is_some_and(|c| contains(&c, decl))
+        })
 }
 
 impl Src {
@@ -405,6 +411,18 @@ impl Mover<'_> {
     /// holds a borrow of a temporary from an earlier statement.
     pub(super) fn holder_use(&mut self, v: usize, at: &SyntaxNode) {
         self.bw.uses.push((v, span(at), at.clone()));
+        if !self.state.dead {
+            for l in self.holds_of(v) {
+                let end = std::iter::once(&self.state)
+                    .chain(self.lambdas.iter().map(|lambda| &lambda.outer))
+                    .find_map(|state| state.expired_loans.get(&l).copied());
+                if let Some(end) = end {
+                    if let Some(d) = self.scope_escape(v, &self.bw.loans[l], end, span(at)) {
+                        self.push(d);
+                    }
+                }
+            }
+        }
         let temp = self
             .holds_of(v)
             .into_iter()
@@ -842,6 +860,27 @@ impl Mover<'_> {
         self.bw.escapes.extend(found);
     }
 
+    fn scope_escape(
+        &self,
+        holder: usize,
+        loan: &Loan,
+        end: usize,
+        later: Span,
+    ) -> Option<Diagnostic> {
+        let owner = loan.owner?;
+        Some(Diagnostic::error(
+            "E0707",
+            format!(
+                "`{}` does not live long enough: `{}` still borrows it after its scope ends",
+                self.vars[owner].name, self.vars[holder].name
+            ),
+            loan.at.clone(),
+        )
+        .with_label(end.saturating_sub(1)..end, "dropped here")
+        .with_label(later, "borrow used later here")
+        .with_note("a borrow cannot outlive its owner (spec §7.5); declare the owner in the outer scope"))
+    }
+
     /// A returned value must not borrow a local or a temporary (E0707).
     pub(super) fn check_return(&mut self, e: &SyntaxNode) {
         if !self.bw.ret_carry || self.state.dead {
@@ -1023,24 +1062,13 @@ impl Mover<'_> {
             }
         }
         for (h, l, end) in &bw.escapes {
-            let loan = &bw.loans[*l];
-            let Some(o) = loan.owner else { continue };
             let later = bw.uses.iter().find(|(u, at, _)| u == h && at.start >= *end);
             let Some((_, later, _)) = later else {
                 continue;
             };
-            let d = Diagnostic::error(
-                "E0707",
-                format!(
-                    "`{}` does not live long enough: `{}` still borrows it after its scope ends",
-                    self.vars[o].name, self.vars[*h].name
-                ),
-                loan.at.clone(),
-            )
-            .with_label(end.saturating_sub(1)..*end, "dropped here")
-            .with_label(later.clone(), "borrow used later here")
-            .with_note("a borrow cannot outlive its owner (spec §7.5); declare the owner in the outer scope");
-            out.push(d);
+            if let Some(d) = self.scope_escape(*h, &bw.loans[*l], *end, later.clone()) {
+                out.push(d);
+            }
         }
         for d in out {
             if self.seen.insert((d.code, d.span.clone())) {
@@ -1211,4 +1239,58 @@ pub(super) fn check_consts(root: &SyntaxNode) -> Vec<Diagnostic> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod iteration_tests {
+    use super::*;
+    use crate::moves::{Mv, Slot, State, join};
+
+    #[test]
+    fn iteration_cleanup_keeps_outer_moves_and_loans() {
+        let moved = || {
+            Slot::Moved(Mv {
+                at: 0..1,
+                unsure: false,
+                capture: false,
+                joined: false,
+            })
+        };
+        let loan = |owner| Loan {
+            owner: Some(owner),
+            path: Vec::new(),
+            kind: LoanKind::Shared,
+            iterator_only: false,
+            at: 2..3,
+        };
+        let mut state = State {
+            slots: HashMap::from([(0, moved()), (3, moved())]),
+            holds: HashMap::from([(1, vec![0]), (2, vec![1]), (4, vec![2])]),
+            ..State::default()
+        };
+        state.end_iteration(3, 20, &[loan(0), loan(3), loan(0)]);
+        let state = join(State::default(), state);
+        assert_eq!(state.slots.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(state.holds, HashMap::from([(1, vec![0]), (2, vec![1])]));
+        assert_eq!(state.expired_loans, HashMap::from([(1, 20)]));
+    }
+
+    #[test]
+    fn condition_use_is_live_across_an_iteration_for_outer_holders() {
+        let root =
+            mobius_syntax::parse("fn f() { while let Some(n) = next(r) { tick() } }").syntax();
+        let point = root.descendants().find(|n| n.text() == "tick()").unwrap();
+        let use_node = root.descendants().find(|n| n.text() == "r").unwrap();
+        let condition = use_node
+            .ancestors()
+            .find(|n| n.kind() == K::LET_COND)
+            .unwrap();
+        assert!(reaches(&point, &span(&use_node), &use_node, &(0..1)));
+        assert!(!reaches(
+            &point,
+            &span(&use_node),
+            &use_node,
+            &span(&condition)
+        ));
+    }
 }

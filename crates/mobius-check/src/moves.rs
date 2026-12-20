@@ -240,6 +240,22 @@ struct State {
     dead: bool,
     /// Per binding, the loans it holds (§7.4).
     holds: HashMap<usize, Vec<usize>>,
+    /// Loans retained by an outer holder after their iteration-local owner died.
+    expired_loans: HashMap<usize, usize>,
+}
+
+impl State {
+    fn end_iteration(&mut self, first_local: usize, end: usize, loans: &[borrows::Loan]) {
+        self.slots.retain(|&id, _| id < first_local);
+        self.holds.retain(|&id, _| id < first_local);
+        for &loan in self.holds.values().flatten() {
+            if loans[loan].owner.is_some_and(|id| id >= first_local) {
+                self.expired_loans.entry(loan).or_insert(end);
+            }
+        }
+        self.expired_loans
+            .retain(|loan, _| self.holds.values().any(|held| held.contains(loan)));
+    }
 }
 
 fn joined(slot: Slot) -> Slot {
@@ -267,6 +283,7 @@ fn join(a: State, b: State) -> State {
         return a;
     }
     let mut out = a;
+    out.expired_loans.extend(b.expired_loans);
     for (k, ls) in &b.holds {
         let e = out.holds.entry(*k).or_default();
         for l in ls {
@@ -2081,6 +2098,12 @@ impl Mover<'_> {
     /// Loops run their body twice: the second pass sees what the first
     /// moved, which is what the next iteration would see.
     fn loop_expr(&mut self, e: &SyntaxNode) {
+        if let Some(cond) = child(e, K::LET_COND) {
+            if self.facts.owned_while_conditions.contains(&span(&cond)) {
+                self.owned_while_let(e, &cond);
+                return;
+            }
+        }
         let is_loop = e.kind() == K::LOOP_EXPR;
         let body = child(e, K::BLOCK);
         let head: Vec<_> = exprs(e).filter(|c| Some(c) != body.as_ref()).collect();
@@ -2162,10 +2185,62 @@ impl Mover<'_> {
             });
         }
         self.state = out.unwrap_or(State {
-            slots: HashMap::new(),
             dead: true,
-            holds: HashMap::new(),
+            ..State::default()
         });
+    }
+
+    fn owned_while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
+        let Some(body) = child(e, K::BLOCK) else {
+            return;
+        };
+        let Some(scrutinee) = exprs(cond).next() else {
+            return;
+        };
+        let Some(pattern) = child(cond, K::CASE_PAT) else {
+            return;
+        };
+        let entry = self.state.clone();
+        let mut exit = State {
+            dead: true,
+            ..State::default()
+        };
+        self.cx.loops.push(LoopCtx {
+            breaks: Vec::new(),
+            conts: Vec::new(),
+            frames: self.cx.frames.len(),
+        });
+        for _ in 0..2 {
+            let first_local = self.vars.len();
+            self.scrutinee(&scrutinee, std::slice::from_ref(&pattern));
+            let end = span(&body).end;
+            let mut failed = self.state.clone();
+            failed.end_iteration(first_local, end, &self.bw.loans);
+            exit = join(exit, failed);
+
+            self.scopes.push(Vec::new());
+            self.declare_binders(&pattern, &[]);
+            self.block(&body);
+            self.scopes.pop();
+
+            let mut back = std::mem::take(&mut self.state);
+            back.end_iteration(first_local, end, &self.bw.loans);
+            let loop_ctx = self.cx.loops.last_mut().expect("while let loop");
+            for mut state in loop_ctx.conts.drain(..) {
+                state.end_iteration(first_local, end, &self.bw.loans);
+                back = join(back, state);
+            }
+            for mut state in loop_ctx.breaks.drain(..) {
+                state.end_iteration(first_local, end, &self.bw.loans);
+                exit = join(exit, state);
+            }
+            if back.dead {
+                break;
+            }
+            self.state = join(entry.clone(), back);
+        }
+        self.cx.loops.pop();
+        self.state = exit;
     }
 }
 
