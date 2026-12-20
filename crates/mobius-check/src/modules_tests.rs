@@ -1515,6 +1515,47 @@ fn checked_list_map_requires_a_matching_positional_callback() {
 }
 
 #[test]
+fn checked_list_map_requires_return_evidence_for_stored_callbacks() {
+    for (initializer, expected) in [
+        ("(n: i64) => n > 0", &["E0401"][..]),
+        ("positive", &["E0401"][..]),
+        (
+            "(n: i64) => {\n if n > 0 { return n }\n false\n }",
+            NONE.as_slice(),
+        ),
+    ] {
+        for (alias, callback) in [("", "cb"), (" let alias = (cb)\n", "alias")] {
+            let main = format!(
+                "fn positive(n: i64) bool = n > 0\nfn f(xs: List<i64>) i64 {{\n let cb = {initializer}\n{alias} xs.map({callback}).first()!\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn checked_list_map_requires_literals_to_fit_the_default_integer() {
+    for (literal, expected) in [
+        ("9223372036854775807", &["E0401"][..]),
+        ("9223372036854775808", NONE.as_slice()),
+        ("-(9223372036854775808)", &["E0401"][..]),
+        ("-(9223372036854775809)", NONE.as_slice()),
+    ] {
+        for (binding, callback) in [
+            (String::new(), format!("n => ({literal})")),
+            (
+                format!(" let cb = (n: i64) => {{ ({literal}) }}\n let alias = cb\n"),
+                "alias".into(),
+            ),
+        ] {
+            let main =
+                format!("fn f(xs: List<i64>) bool {{\n{binding} xs.map({callback}).first()!\n}}\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
 fn checked_list_map_unknown_result_does_not_inherit_a_body_hint() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     let main =

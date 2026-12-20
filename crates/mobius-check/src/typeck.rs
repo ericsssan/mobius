@@ -772,7 +772,7 @@ struct Local {
     string_item: Option<Ty>,
     /// Ownership identity from a written iterator return, without its item type.
     std_iter: bool,
-    checked_predicate: bool,
+    checked_callback_return: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -1017,7 +1017,7 @@ struct Checker<'a> {
     call_args: HashMap<Span, Vec<Ty>>,
     /// Checked body types before a contextual return type is applied.
     contextual_lambda_bodies: HashMap<Span, Ty>,
-    checked_predicate_lambdas: std::collections::HashSet<Span>,
+    checked_return_lambdas: std::collections::HashSet<Span>,
     /// `xs.enumerate()` calls on a list: the element type, for `for (i, v)`.
     enumerated: HashMap<Span, Ty>,
     /// Break values of the enclosing `loop`s.
@@ -1168,7 +1168,7 @@ pub(crate) fn check_module(
         checked_method_results: HashMap::new(),
         call_args: HashMap::new(),
         contextual_lambda_bodies: HashMap::new(),
-        checked_predicate_lambdas: std::collections::HashSet::new(),
+        checked_return_lambdas: std::collections::HashSet::new(),
         enumerated: HashMap::new(),
         cur_fn: None,
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
@@ -3349,7 +3349,7 @@ impl Checker<'_> {
                             named_iter_value: !mutable && child(&p, K::IDENT_PAT).is_some(),
                             string_item: None,
                             std_iter: false,
-                            checked_predicate: false,
+                            checked_callback_return: false,
                             hint,
                         },
                     );
@@ -3535,7 +3535,7 @@ impl Checker<'_> {
                         named_iter_value: false,
                         string_item: None,
                         std_iter: false,
-                        checked_predicate: false,
+                        checked_callback_return: false,
                         hint: Hint::None,
                     },
                 );
@@ -3710,7 +3710,7 @@ impl Checker<'_> {
                             named_iter_value: false,
                             string_item: None,
                             std_iter: false,
-                            checked_predicate: false,
+                            checked_callback_return: false,
                             hint,
                         },
                     );
@@ -3763,19 +3763,18 @@ impl Checker<'_> {
         let saved_infer = std::mem::replace(&mut self.infer_ret, expected.is_none() && !method_arg);
         self.lambdas += 1;
         let body = e.children().filter(|c| is_expr(c.kind())).last();
-        let found = match &body {
+        let (found, operand) = match &body {
             Some(b) if b.kind() == K::BLOCK => {
                 let (t, tail) = self.block_as(b, ret_want);
-                let at = tail.unwrap_or_else(|| b.clone());
-                self.expect(ret_want, t, &at);
-                t
+                self.expect(ret_want, t, tail.as_ref().unwrap_or(b));
+                (t, tail)
             }
             Some(b) => {
                 let t = self.expr_as(b, ret_want);
                 self.expect(ret_want, t, b);
-                t
+                (t, Some(b.clone()))
             }
-            None => Ty::Void,
+            None => (Ty::Void, None),
         };
         self.lambdas -= 1;
         self.ret = saved;
@@ -3799,11 +3798,13 @@ impl Checker<'_> {
         if reported {
             return want;
         }
-        if matches!(ret, Ty::Bool | Ty::Never)
-            && self.diags.len() == start_diags
+        // A defaulted type alone does not check a literal's width or the
+        // values of explicit returns in a lambda without a return context.
+        if self.diags.len() == start_diags
+            && self.result_operand_fits(ret, found, operand)
             && (ret_want != Ty::Unknown || !lambda_has_explicit_return(e))
         {
-            self.checked_predicate_lambdas.insert(span(e));
+            self.checked_return_lambdas.insert(span(e));
         }
         let escaping = expected.is_some_and(|x| x.escaping);
         self.fn_ty(params, ret, escaping)
@@ -4016,12 +4017,15 @@ impl Checker<'_> {
             && init
                 .as_ref()
                 .is_some_and(|e| self.expr_owner.get(&span(e)) == Some(&Owner::StdIter));
-        let checked_predicate = single
+        let checked_callback_return = single
             && !mutable
             && matches!(ty, Ty::Func(_))
+            && !self.diags[start_diags..]
+                .iter()
+                .any(|d| d.severity == Severity::Error)
             && init
                 .as_ref()
-                .is_some_and(|e| self.has_checked_predicate_return(e));
+                .is_some_and(|e| self.has_checked_callback_return(e));
         let mut hint = Hint::None;
         if single && ty == Ty::Unknown {
             if let Some(w) = &written {
@@ -4056,7 +4060,7 @@ impl Checker<'_> {
                         named_iter_value,
                         string_item,
                         std_iter,
-                        checked_predicate,
+                        checked_callback_return,
                         hint,
                     },
                 );
@@ -5015,7 +5019,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             named_iter_value: false,
                             string_item: None,
                             std_iter: false,
-                            checked_predicate: false,
+                            checked_callback_return: false,
                             hint: Hint::None,
                         },
                     );
@@ -5039,7 +5043,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 named_iter_value: false,
                                 string_item: None,
                                 std_iter: false,
-                                checked_predicate: false,
+                                checked_callback_return: false,
                                 hint: Hint::None,
                             },
                         );
@@ -6664,7 +6668,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     }
 
     fn checked_list_map_result(&mut self, call: &SyntaxNode, element: Ty) -> Option<Ty> {
-        if !has_single_positional_arg(call) {
+        if !has_single_positional_arg(call)
+            || !self.has_checked_callback_return(&first_call_argument(call)?)
+        {
             return None;
         }
         let [Ty::Func(fun)] = self.call_args.get(&span(call))?.as_slice() else {
@@ -6673,9 +6679,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let callback = &self.fn_tys[*fun as usize];
         if callback.params.as_slice() != [element]
             || matches!(callback.ret, Ty::Unknown | Ty::Never)
-            || first_call_argument(call)
-                .and_then(ungrouped_lambda)
-                .is_some_and(|lambda| lambda_has_explicit_return(&lambda))
         {
             return None;
         }
@@ -6877,7 +6880,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     "andThen" if self.prelude_option_payload(ret).is_some() => Some(ret),
                     "filter"
                         if matches!(ret, Ty::Bool | Ty::Never)
-                            && self.has_checked_predicate_return(&argument) =>
+                            && self.has_checked_callback_return(&argument) =>
                     {
                         Some(rt)
                     }
@@ -7626,7 +7629,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     named_iter_value: false,
                     string_item: None,
                     std_iter: false,
-                    checked_predicate: false,
+                    checked_callback_return: false,
                     hint: self.hint_elems[i as usize],
                 },
             );
@@ -8326,7 +8329,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 named_iter_value: false,
                 string_item: None,
                 std_iter: false,
-                checked_predicate: false,
+                checked_callback_return: false,
                 hint: Hint::None,
             },
         );
@@ -9350,7 +9353,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if method.text() == "filter"
                     && !argument
                         .as_ref()
-                        .is_some_and(|arg| self.has_checked_predicate_return(arg))
+                        .is_some_and(|arg| self.has_checked_callback_return(arg))
                 {
                     return false;
                 }
@@ -9389,28 +9392,28 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
     }
 
-    /// Predicate evidence belongs to a callable, not its interned function type.
-    fn has_checked_predicate_return(&self, e: &SyntaxNode) -> bool {
+    /// Keep return evidence on the callable because function types are interned.
+    fn has_checked_callback_return(&self, e: &SyntaxNode) -> bool {
         match e.kind() {
             K::PAREN_EXPR => e
                 .children()
                 .find(|c| is_expr(c.kind()))
-                .is_some_and(|inner| self.has_checked_predicate_return(&inner)),
-            K::LAMBDA => self.checked_predicate_lambdas.contains(&span(e)),
+                .is_some_and(|inner| self.has_checked_callback_return(&inner)),
+            K::LAMBDA => self.checked_return_lambdas.contains(&span(e)),
             K::PATH_EXPR => single_ident(e).is_some_and(|name| {
                 self.lookup(name.text()).map_or_else(
                     || {
                         self.fns
                             .get(name.text())
-                            .is_some_and(|sig| matches!(sig.ret, Ty::Bool | Ty::Never))
+                            .is_some_and(|sig| sig.ret != Ty::Unknown)
                     },
-                    |local| local.checked_predicate,
+                    |local| local.checked_callback_return,
                 )
             }),
             K::FIELD_EXPR => self
                 .module_callee(e)
                 .and_then(|key| self.fns.get(&key))
-                .is_some_and(|sig| matches!(sig.ret, Ty::Bool | Ty::Never)),
+                .is_some_and(|sig| sig.ret != Ty::Unknown),
             _ => false,
         }
     }
