@@ -19,6 +19,34 @@ use crate::typeck::{Facts, Owner};
 mod borrows;
 use borrows::{Acc, Borrows, FnSig, MethodInfo};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SelfMode {
+    Value,
+    Shared,
+    Mut,
+}
+
+/// A function's written return type.
+pub(super) fn ret_type(f: &SyntaxNode) -> Option<SyntaxNode> {
+    child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())))
+}
+
+pub(super) fn self_mode(f: &SyntaxNode) -> Option<SelfMode> {
+    let s = child(f, K::PARAM_LIST).and_then(|l| child(&l, K::SELF_PARAM))?;
+    let toks: Vec<K> = s
+        .descendants_with_tokens()
+        .filter_map(|x| x.into_token())
+        .map(|t| t.kind())
+        .collect();
+    Some(if toks.contains(&K::AMP_MUT) {
+        SelfMode::Mut
+    } else if toks.contains(&K::AMP) {
+        SelfMode::Shared
+    } else {
+        SelfMode::Value
+    })
+}
+
 const PRIMS: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "int", "isize", "usize",
     "f32", "f64", "bool", "char", "void", "never",
@@ -528,9 +556,8 @@ impl Mover<'_> {
                             });
                         if let Some(n) = first_token(&f, K::IDENT) {
                             let info = MethodInfo {
-                                mode: borrows::self_mode(&f).unwrap_or(borrows::SelfMode::Value),
-                                ret_carry: borrows::ret_type(&f)
-                                    .is_some_and(|t| borrows::carrying(&t)),
+                                mode: self_mode(&f).unwrap_or(SelfMode::Value),
+                                ret_carry: ret_type(&f).is_some_and(|t| borrows::carrying(&t)),
                             };
                             self.method_names
                                 .entry(n.text().to_string())
@@ -641,8 +668,7 @@ impl Mover<'_> {
                         let ty_name = self.impl_self.clone();
                         let id = self.declare("self", borrow, Some(borrow), ty_name);
                         self.vars[id].decl = span(&p);
-                        self.vars[id].mutable = borrows::self_mode(f)
-                            == Some(borrows::SelfMode::Mut)
+                        self.vars[id].mutable = self_mode(f) == Some(SelfMode::Mut)
                             || first_token(&p, K::VAR_KW).is_some();
                     }
                     K::PARAM => {
