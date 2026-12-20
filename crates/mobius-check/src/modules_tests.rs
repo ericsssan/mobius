@@ -1138,17 +1138,17 @@ fn explicit_user_clone_resolves_grouped_inline_shared_receiver() {
 
 #[test]
 fn explicit_user_clone_unsupported_signatures_keep_unknown_result() {
-    for (method, call) in [
-        (
-            "fn clone(self: &P, flag: bool) bool = flag",
-            "p.clone(true)",
-        ),
-        ("fn clone(self: &P) = true", "p.clone()"),
-        ("fn clone(self: &P) bool = true", "p.clone(true)"),
+    for (method, args) in [
+        ("fn clone(self: &P, flag: bool) bool = flag", "true"),
+        ("fn clone(self: &P) = true", ""),
+        ("fn clone(self: &P) bool = true", "true"),
     ] {
-        let main =
-            format!("struct P {{ n: i64 }}\nimpl P {{ {method} }}\nfn f(p: P) i64 = {call}\n");
-        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+        for (param, receiver) in [("P", "p"), ("&P", "(p)"), ("P", "(&p)")] {
+            let main = format!(
+                "struct P {{ n: i64 }}\nimpl P {{ {method} }}\nfn f(p: {param}) i64 = {receiver}.clone({args})\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+        }
     }
 }
 
@@ -1170,6 +1170,35 @@ fn clone_keeps_the_struct_type() {
     assert_eq!(with_p(main), ["E1505"]);
     let main = "import app.m\nfn f(p: &m.P) i64 {\n    let c = p.clone()\n    c.x\n}\n";
     assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn implicit_clone_types_supported_shared_struct_receivers() {
+    for (param, receiver) in [
+        ("&m.P", "p"),
+        ("&m.P", "((p))"),
+        ("m.P", "((&p))"),
+        ("m.P", "p"),
+    ] {
+        for (ret, expected) in [("m.P", NONE.as_slice()), ("bool", &["E0401"][..])] {
+            let main = format!("import app.m\nfn f(p: {param}) {ret} = {receiver}.clone()\n");
+            assert_eq!(with_p(&main), expected, "{main}");
+        }
+    }
+    let main = "import app.m\nfn f(p: m.P) m.P {\n let copy: m.P = (&p).clone()\n p\n}\n";
+    assert_eq!(with_p(main), NONE);
+}
+
+#[test]
+fn implicit_clone_keeps_unknown_result_outside_shared_receiver_support() {
+    for (param, call) in [
+        ("&m.P", "(p).clone(true)"),
+        ("m.P", "(&p).clone(true)"),
+        ("&mut m.P", "(p).clone()"),
+    ] {
+        let main = format!("import app.m\nfn f(p: {param}) bool = {call}\n");
+        assert_eq!(with_p(&main), NONE, "{main}");
+    }
 }
 
 #[test]
