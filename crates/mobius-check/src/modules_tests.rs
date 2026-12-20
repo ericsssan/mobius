@@ -549,6 +549,60 @@ fn foreign_generic_enum() {
 }
 
 #[test]
+fn foreign_generic_struct_annotation() {
+    let util = "pub struct Box<T> { pub value: T }\nstruct Hidden<T> { value: T }\n";
+    let check = |main| all(&[("app", "main", main), ("app", "util", util)]);
+    assert_eq!(
+        check("import app.util\nfn get(b: util.Box<Fs>) Fs = b.value\n"),
+        NONE
+    );
+    assert_eq!(
+        check("import app.util as u\nfn get(b: u.Box<Fs>) bool = b.value\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        check("import app.util\nfn get(b: util.Box<Fs>) util.Box<Env> = b\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        check(
+            "import app.util\nimport std.fs as disk\nfn get(b: util.Box<disk.Fs>) Fs = b.value.readOnly()\n"
+        ),
+        NONE
+    );
+    assert_eq!(
+        check("import app.util\nfn get(b: util.Box<Fs>) Env = b.value.readOnly()\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        check("import app.util\nfn get(b: util.Hidden<Fs>) {}\n"),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn foreign_generic_struct_fields_use_declaration_scope() {
+    let util = "pub struct Metadata { pub count: i64 }\npub struct Box<T> {
+    pub value: T
+    pub metadata: Metadata
+    private: T
+}\n";
+    let check = |main| all(&[("app", "main", main), ("app", "util", util)]);
+    assert_eq!(
+        check("import app.util\nfn get(b: util.Box<Fs>) util.Metadata = b.metadata\n"),
+        NONE
+    );
+    assert_eq!(
+        check("import app.util\nfn get(b: util.Box<Fs>) bool = b.metadata\n"),
+        ["E0401"]
+    );
+    assert_eq!(
+        check("import app.util\nfn get(b: util.Box<Fs>) {\n    let v = b.private\n}\n"),
+        ["E1505"]
+    );
+}
+
+#[test]
 fn types_through_a_third_module() {
     // `b.wrap` returns an `a.Inner` as `b` names it; `main` names it `a.Inner`.
     let a = "pub struct Inner { pub n: i64 }\n";
