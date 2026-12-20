@@ -11,7 +11,7 @@
 //! methods, std) never produce false errors
 //! here. Names, though, are resolved everywhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
@@ -824,6 +824,8 @@ impl AssignmentSequence {
 enum SharedPointee {
     Unknown,
     Resolved(Ty),
+    /// A written var parameter proved stable for receiver resolution only.
+    StableListParameter(Ty),
     /// Inferred struct aliases provide field types without typing calls.
     StructFields(u32),
 }
@@ -3159,6 +3161,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.prove_shared_list_parameters(f, &mut scope);
         self.scopes.push(scope);
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block_as(&body, sig.ret);
@@ -3860,6 +3863,120 @@ impl Checker<'_> {
                     },
                 );
             }
+        }
+    }
+
+    /// Establish a body-wide invariant without inferring types across joins.
+    /// A rebind must be a plain statement in the function's outer block and
+    /// copy an immutable, unshadowed parameter with the same written list.
+    fn prove_shared_list_parameters(
+        &self,
+        function: &SyntaxNode,
+        scope: &mut HashMap<String, Local>,
+    ) {
+        if !self.prelude_name_unshadowed("List") || generic_in_scope(function, "List") {
+            return;
+        }
+        let eligible: HashMap<_, _> = child(function, K::PARAM_LIST)
+            .into_iter()
+            .flat_map(|list| list.children())
+            .filter(|p| !p.children().any(|c| is_expr(c.kind())))
+            .filter_map(|p| {
+                let name = first_token(&child(&p, K::IDENT_PAT)?, K::IDENT)?
+                    .text()
+                    .to_string();
+                let local = scope.get(&name)?;
+                let AssignmentRef::Shared(ty @ Ty::List(_)) = local.assignment_ref? else {
+                    return None;
+                };
+                self.proven_list_parameter_shape(ty, &local.assignment_sequence)
+                    .then_some((name, (ty, local.mutable)))
+            })
+            .collect();
+        if !eligible.values().any(|(_, mutable)| *mutable) {
+            return;
+        }
+        let body = child(function, K::BLOCK).or_else(|| child(function, K::FN_BODY));
+        let Some(body) = body else { return };
+        let shadowed: HashSet<_> = body
+            .descendants()
+            .filter(|node| {
+                matches!(
+                    node.kind(),
+                    K::IDENT_PAT | K::FIELD_PAT | K::ERROR_BIND_PAT | K::LAMBDA_PARAM
+                )
+            })
+            .filter_map(|node| first_token(&node, K::IDENT).map(|t| t.text().to_string()))
+            .collect();
+        let mentions = |node: &SyntaxNode, name: &str| {
+            node.descendants().any(|n| {
+                n.kind() == K::PATH_EXPR && single_ident(&n).is_some_and(|t| t.text() == name)
+            })
+        };
+        let directly_borrowed_mutably = |name: &str| {
+            body.descendants().any(|node| {
+                node.kind() == K::PREFIX_EXPR
+                    && first_token(&node, K::AMP_MUT).is_some()
+                    && mentions(&node, name)
+            })
+        };
+        let sources: HashMap<_, _> = eligible
+            .iter()
+            .filter(|(name, (_, mutable))| {
+                !mutable && !shadowed.contains(*name) && !directly_borrowed_mutably(name)
+            })
+            .map(|(name, (ty, _))| (name.as_str(), *ty))
+            .collect();
+        for (name, &(ty, mutable)) in &eligible {
+            if !mutable {
+                continue;
+            }
+            let stable = body.descendants().all(|node| match node.kind() {
+                K::ASSIGN_STMT => {
+                    let mut exprs = node.children().filter(|c| is_expr(c.kind()));
+                    let Some(target) = exprs.next() else {
+                        return true;
+                    };
+                    if !mentions(&target, name) {
+                        return true;
+                    }
+                    let target = Self::ungroup_assignment_expr(&target);
+                    node.parent().as_ref() == Some(&body)
+                        && node.children_with_tokens().any(|c| c.kind() == K::EQ)
+                        && target.kind() == K::PATH_EXPR
+                        && single_ident(&target).is_some_and(|t| t.text() == name)
+                        && exprs.next().is_some_and(|value| {
+                            let rhs = Self::ungroup_assignment_expr(&value);
+                            rhs.kind() == K::PATH_EXPR
+                                && single_ident(&rhs)
+                                    .is_some_and(|source| sources.get(source.text()) == Some(&ty))
+                        })
+                }
+                K::PREFIX_EXPR if first_token(&node, K::AMP_MUT).is_some() => {
+                    !mentions(&node, name)
+                }
+                _ => true,
+            });
+            if stable {
+                if let Some(local) = scope.get_mut(name) {
+                    local.pointee = SharedPointee::StableListParameter(ty);
+                }
+            }
+        }
+    }
+
+    /// #99's shape evidence distinguishes lists from collapsed arrays and
+    /// slices. Only fully known chains of lists with simple leaves qualify.
+    fn proven_list_parameter_shape(&self, ty: Ty, shape: &AssignmentSequence) -> bool {
+        match (ty, shape) {
+            (Ty::List(i), AssignmentSequence::Sequence(SequenceKind::List, element)) => {
+                self.proven_list_parameter_shape(self.lists[i as usize], element)
+            }
+            (
+                Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String | Ty::Param(_),
+                AssignmentSequence::Unknown,
+            ) => true,
+            _ => false,
         }
     }
 
@@ -5644,7 +5761,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 single_ident(e)
                     .and_then(|n| self.lookup(n.text()))
                     .map_or(Ty::Unknown, |l| match l.pointee {
-                        SharedPointee::Resolved(t) => t,
+                        SharedPointee::Resolved(t) | SharedPointee::StableListParameter(t) => t,
                         _ => Ty::Unknown,
                     })
             }
@@ -5684,7 +5801,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .map_or(Ty::Unknown, |l| match l.pointee {
                         SharedPointee::Resolved(t) => t,
                         SharedPointee::StructFields(id) => Ty::Struct(id),
-                        SharedPointee::Unknown => Ty::Unknown,
+                        SharedPointee::Unknown | SharedPointee::StableListParameter(_) => {
+                            Ty::Unknown
+                        }
                     })
             }
             K::PREFIX_EXPR => self

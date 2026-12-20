@@ -1786,3 +1786,36 @@ impl Splitter {
     );
     assert_eq!(codes(&user_call), NONE);
 }
+
+#[test]
+fn var_list_parameter_inference_preserves_call_source_loans() {
+    let keep = r#"fn keep(var xs: &List<i64>) &List<i64> {
+    let filtered = xs.filter(x => x > 0)
+    xs
+}
+"#;
+    let setup = format!(
+        "{keep}fn f(var r: &List<i64>) {{\n var old = [1]\n var new = [2]\n r = &old\n let saved = r\n r = &new\n let current = keep(r)\n"
+    );
+    for owner in ["old", "new"] {
+        assert_eq!(
+            codes(&format!(
+                "{setup} {owner}.push(3)\n print(saved)\n print(current)\n}}"
+            )),
+            ["E0709"],
+            "{owner}"
+        );
+    }
+    assert_eq!(
+        codes(&format!(
+            "{setup} print(saved)\n old.push(3)\n print(current)\n new.push(3)\n}}"
+        )),
+        NONE
+    );
+    assert_eq!(
+        codes(&format!(
+            "{keep}fn escape(xs: &List<i64>) &List<i64> {{\n let local = [1]\n keep(&local)\n}}"
+        )),
+        ["E0707"]
+    );
+}
