@@ -1102,6 +1102,30 @@ fn enumerate_element_keeps_its_borrowed_source() {
     );
 }
 
+#[test]
+fn shared_list_rebinding_preserves_old_and_new_source_loans() {
+    let setup = "fn see(xs: &List<i64>) {}\nfn f(var r: &List<i64>) {\n var old = [1]\n var new = [2]\n r = &old\n let saved = r\n r = &new\n";
+    for mutation in ["old.push(3)", "new.push(3)"] {
+        assert_eq!(
+            codes(&format!("{setup} {mutation}\n see(saved)\n see(r)\n}}\n")),
+            ["E0709"],
+            "{mutation}"
+        );
+    }
+    assert_eq!(
+        codes(&format!(
+            "{setup} see(saved)\n old.push(3)\n see(r)\n new.push(3)\n}}\n"
+        )),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn see(xs: &List<i64>) {}\nfn f(var r: &List<i64>) {\n {\n let short = [1]\n r = &short\n }\n see(r)\n}\n"
+        ),
+        ["E0707"]
+    );
+}
+
 // ---- branches and loops ----
 
 #[test]
