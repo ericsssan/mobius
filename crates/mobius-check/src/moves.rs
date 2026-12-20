@@ -390,6 +390,8 @@ struct Mover<'a> {
     /// While collecting another module: its resolved-name prefix.
     prefix: Option<String>,
     facts: &'a Facts,
+    candidate_scrutinees: HashSet<&'a Span>,
+    direct_match_loans: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
     seen: HashSet<(&'static str, Span)>,
@@ -429,13 +431,15 @@ struct Mover<'a> {
     method_names: HashMap<String, Vec<MethodInfo>>,
 }
 
-pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
+pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, HashSet<Span>) {
     let root = &pkg.mods[me].root;
     let mut m = Mover {
         pkg,
         me,
         prefix: None,
         facts,
+        candidate_scrutinees: facts.borrowed_option_reads.values().collect(),
+        direct_match_loans: HashMap::new(),
         src: root.text().to_string(),
         diags: Vec::new(),
         seen: HashSet::new(),
@@ -477,7 +481,13 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> Vec<Diagnostic> {
     }
     m.diags.extend(borrows::check_elem_types(root));
     m.diags.extend(borrows::check_consts(root));
-    m.diags
+    let checked_reads = facts
+        .borrowed_option_reads
+        .iter()
+        .filter(|(_, scrutinee)| m.direct_match_loans.get(*scrutinee) == Some(&true))
+        .map(|(read, _)| read.clone())
+        .collect();
+    (m.diags, checked_reads)
 }
 
 fn param_type(p: &SyntaxNode) -> Option<SyntaxNode> {
@@ -2078,6 +2088,19 @@ impl Mover<'_> {
         let mut srcs = Vec::new();
         if let Some(s) = exprs(e).next() {
             srcs = self.srcs(&s);
+            let at = span(&s);
+            if !self.state.dead && self.candidate_scrutinees.contains(&at) {
+                // The normal match binder will hold this source. Reject
+                // reborrows and external sources, and require the same
+                // evidence on all visits (e.g. across loop backedges).
+                let direct = matches!(srcs.as_slice(), [borrows::Src::Place(owner, path, mutable)]
+                    if path.is_empty() && !self.captured(*owner)
+                        && (!*mutable || self.vars[*owner].mutable));
+                self.direct_match_loans
+                    .entry(at)
+                    .and_modify(|checked| *checked &= direct)
+                    .or_insert(direct);
+            }
             self.scrutinee(&s, &pats);
         }
         let start = self.state.clone();
