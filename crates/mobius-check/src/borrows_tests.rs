@@ -1058,10 +1058,14 @@ fn enumerate_index_does_not_extend_the_iterators_source_loan() {
         )),
         ["E0709"]
     );
-    for pattern in ["(i, _)", "(i, item)"] {
+    for (pattern, iterable) in [
+        ("(i, _)", "shared.iter().enumerate()"),
+        ("(i, item)", "shared.iter().enumerate()"),
+        ("(i, _)", "((shared.iter().enumerate()))"),
+    ] {
         assert_eq!(
             codes(&format!(
-                "{setup} for {pattern} in shared.iter().enumerate() {{ use(i)\n use(i)\n saved = i }}\n xs.push(3)\n use(saved)\n}}\n"
+                "{setup} for {pattern} in {iterable} {{ use(i)\n use(i)\n saved = i }}\n xs.push(3)\n use(saved)\n}}\n"
             )),
             NONE,
             "{pattern}"
@@ -1091,15 +1095,19 @@ fn unsupported_enumerate_arguments_keep_the_index_source_loan() {
 
 #[test]
 fn enumerate_element_keeps_its_borrowed_source() {
-    let setup = "fn f(input: String) {\n var s = input\n let xs = [s.trim()]\n var saved: &str = \"\"\n for (_, item) in xs.iter().enumerate() { saved = item }\n";
-    assert_eq!(
-        codes(&format!("{setup} s.push(\"x\")\n print(saved)\n}}\n")),
-        ["E0709"]
-    );
-    assert_eq!(
-        codes(&format!("{setup} print(saved)\n s.push(\"x\")\n}}\n")),
-        NONE
-    );
+    for iterable in ["xs.iter().enumerate()", "((xs.iter().enumerate()))"] {
+        let setup = format!(
+            "fn f(input: String) {{\n var s = input\n let xs = [s.trim()]\n var saved: &str = \"\"\n for (_, item) in {iterable} {{ saved = item }}\n"
+        );
+        assert_eq!(
+            codes(&format!("{setup} s.push(\"x\")\n print(saved)\n}}\n")),
+            ["E0709"]
+        );
+        assert_eq!(
+            codes(&format!("{setup} print(saved)\n s.push(\"x\")\n}}\n")),
+            NONE
+        );
+    }
 }
 
 #[test]

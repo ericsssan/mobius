@@ -3031,7 +3031,7 @@ fn enumerate_types_each_named_slot_without_shifting_wildcards() {
         ),
         (
             "Set<bool>",
-            "xs.enumerate()",
+            "((xs.enumerate()))",
             "(_, item)",
             "let n: i64 = item",
             NONE.as_slice(),
@@ -3295,6 +3295,26 @@ fn shared_list_assignment_retains_exclusive_mode_through_immutable_aliases() {
 }
 
 #[test]
+fn parenthesized_enumerate_types_the_non_wildcard_slot() {
+    for (receiver, pattern, valid, mismatch) in [
+        ("xs", "(_, item)", "let b: bool = item", "let n: i64 = item"),
+        (
+            "xs.iter()",
+            "(index, _)",
+            "let n: i64 = index",
+            "let b: bool = index",
+        ),
+    ] {
+        for (body, expected) in [(valid, NONE.as_slice()), (mismatch, &["E0401"][..])] {
+            let main = format!(
+                "fn f(xs: &List<bool>) {{\n for {pattern} in (({receiver}.enumerate())) {{ {body} }}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
 fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
     let tail = "let wrong_index: bool = i\n let wrong_item: i64 = item";
     for (args, expected) in [
@@ -3303,9 +3323,13 @@ fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
         ("start: 0", NONE.as_slice()),
         ("...start", NONE.as_slice()),
     ] {
-        for receiver in ["xs", "(xs).iter()"] {
+        for iterable in [
+            format!("xs.enumerate({args})"),
+            format!("(xs).iter().enumerate({args})"),
+            format!("((xs.iter().enumerate({args})))"),
+        ] {
             let main = format!(
-                "fn f(xs: &List<bool>, start: List<i64>) {{\n for (i, item) in {receiver}.enumerate({args}) {{ {tail} }}\n}}\n"
+                "fn f(xs: &List<bool>, start: List<i64>) {{\n for (i, item) in {iterable} {{ {tail} }}\n}}\n"
             );
             assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
         }
@@ -3314,7 +3338,7 @@ fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
         "pub struct P { n: i64 }\nimpl P { pub fn enumerate(self: &P, start: i64) bool = true }\n";
     let hidden = visible.replace("pub fn", "fn");
     let main = format!(
-        "import app.m\nfn f(xs: &m.P) {{\n for (i, item) in xs.enumerate(0) {{ {tail} }}\n}}\n"
+        "import app.m\nfn f(xs: &m.P) {{\n for (i, item) in (xs.enumerate(0)) {{ {tail} }}\n}}\n"
     );
     assert_eq!(all(&[("app", "main", &main), ("app", "m", visible)]), NONE);
     assert_eq!(
