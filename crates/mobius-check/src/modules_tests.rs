@@ -4094,6 +4094,78 @@ fn checked_map_and_option_chains_require_supported_arguments() {
 }
 
 #[test]
+fn checked_chains_require_integer_literal_width_evidence() {
+    for (parameters, call, result, wrong_result, fitting, out_of_range) in [
+        (
+            "m: &Map<i8, bool>",
+            "m.get(@).unwrap()",
+            "bool",
+            "i64",
+            "-128",
+            "-129",
+        ),
+        (
+            "input: Map<u8, bool>",
+            "{ var m = input\n m.getMut(@)! }",
+            "bool",
+            "i64",
+            "255",
+            "256",
+        ),
+        (
+            "o: Option<i8>",
+            "o.unwrapOr(@).clone()",
+            "i8",
+            "bool",
+            "(127)",
+            "(128)",
+        ),
+        (
+            "o: Option<u8>",
+            "o.unwrapOrElse(() => (@)).clone()",
+            "u8",
+            "bool",
+            "255",
+            "256",
+        ),
+        (
+            "xs: List<i8>",
+            "xs.reduce((a, b) => (@)).unwrap()",
+            "i8",
+            "bool",
+            "127",
+            "128",
+        ),
+        (
+            "m: Map<i64, bool>",
+            "m.containsKey(@).clone()",
+            "bool",
+            "i64",
+            "9223372036854775807",
+            "9223372036854775808",
+        ),
+        (
+            "xs: List<i64>",
+            "xs.contains(@).clone()",
+            "bool",
+            "i64",
+            "9223372036854775807",
+            "9223372036854775808",
+        ),
+    ] {
+        for (operand, ty, expected) in [
+            (fitting, result, NONE.as_slice()),
+            (fitting, wrong_result, &["E0401"][..]),
+            (out_of_range, wrong_result, NONE.as_slice()),
+        ] {
+            let call = call.replace('@', operand);
+            let main = format!("fn f({parameters}) {ty} = {call}\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
 fn resolved_get_mut_keeps_list_element_identity() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"])] {

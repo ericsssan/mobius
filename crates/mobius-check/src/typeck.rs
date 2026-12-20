@@ -75,6 +75,14 @@ impl Int {
         use Int::*;
         matches!(self, I8 | I16 | I32 | I64 | I128 | Isize)
     }
+
+    fn holds_literal(self, negative: bool, value: u128) -> bool {
+        if negative {
+            self.signed() && value <= self.max() + 1 || value == 0
+        } else {
+            value <= self.max()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -4506,11 +4514,7 @@ impl Checker<'_> {
     }
 
     fn check_literal_range(&mut self, ty: Int, at: &SyntaxNode, neg: bool, v: u128) -> bool {
-        let ok = if neg {
-            ty.signed() && v <= ty.max() + 1 || v == 0
-        } else {
-            v <= ty.max()
-        };
+        let ok = ty.holds_literal(neg, v);
         if !ok {
             self.diags.push(Diagnostic::error(
                 "E0101",
@@ -6391,13 +6395,45 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// Use the checked body of an inline callback instead of the return
     /// type imposed by its context. Named callbacks use their signature.
     fn callback_return(&self, call: &SyntaxNode, signature: &FnTy) -> Ty {
-        child(call, K::ARG_LIST)
-            .and_then(|args| child(&args, K::ARG))
-            .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))
+        first_call_argument(call)
             .and_then(ungrouped_lambda)
             .and_then(|lambda| self.contextual_lambda_bodies.get(&span(&lambda)))
             .copied()
             .unwrap_or(signature.ret)
+    }
+
+    /// Result inference needs a known operand and, for integer literals,
+    /// evidence that the literal fits its destination width.
+    fn result_operand_fits(&self, mut want: Ty, found: Ty, operand: Option<SyntaxNode>) -> bool {
+        if found == Ty::Unknown || !self.fits(want, found) {
+            return false;
+        }
+        if found != Ty::IntLit {
+            return true;
+        }
+        while let Ty::Union(id) = want {
+            want = self.unions[id as usize].ok;
+        }
+        matches!(want, Ty::Int(ty) if literal_fits(ty, operand))
+    }
+
+    fn callback_result_fits(&self, call: &SyntaxNode, want: Ty, found: Ty) -> bool {
+        let operand = (found == Ty::IntLit)
+            .then(|| {
+                let lambda = ungrouped_lambda(first_call_argument(call)?)?;
+                let body = lambda.children().filter(|c| is_expr(c.kind())).last()?;
+                if body.kind() != K::BLOCK {
+                    return Some(body);
+                }
+                let tail = body.last_child()?;
+                if tail.kind() == K::EXPR_STMT {
+                    tail.children().find(|c| is_expr(c.kind()))
+                } else {
+                    Some(tail)
+                }
+            })
+            .flatten();
+        self.result_operand_fits(want, found, operand)
     }
 
     /// The function type a lambda passed to a std method takes: its
@@ -6535,9 +6571,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         };
                         let f = &self.fn_tys[*f as usize];
                         let ret = self.callback_return(e, f);
-                        if f.params.as_slice() != [el, el]
-                            || ret == Ty::Unknown
-                            || !self.fits(el, ret)
+                        if f.params.as_slice() != [el, el] || !self.callback_result_fits(e, el, ret)
                         {
                             return None;
                         }
@@ -6617,7 +6651,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 "containsKey" if has_matching_positional_arg(call, args, key) => Some(Ty::Bool),
                 "get" | "getMut" if key != Ty::Unknown && has_single_positional_arg(call) => {
                     let [arg] = args else { return None };
-                    if *arg == Ty::Unknown || !self.fits(key, *arg) || value == Ty::Unknown {
+                    if value == Ty::Unknown
+                        || !self.result_operand_fits(key, *arg, first_call_argument(call))
+                    {
                         return None;
                     }
                     let option = self.prelude_option_id()?;
@@ -6641,7 +6677,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let [arg] = args else { return None };
         match method {
             "expect" if matches!(arg, Ty::Str | Ty::String) => Some(payload),
-            "unwrapOr" if *arg != Ty::Unknown && self.fits(payload, *arg) => Some(payload),
+            "unwrapOr" if self.result_operand_fits(payload, *arg, first_call_argument(call)) => {
+                Some(payload)
+            }
             "okOr" => match *arg {
                 Ty::Enum(id) if self.enums[id as usize].error_set => {
                     Some(Ty::Union(self.union(Some(vec![id]), payload)))
@@ -6659,9 +6697,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     return None;
                 }
                 let ret = self.callback_return(call, signature);
-                let argument = child(call, K::ARG_LIST)
-                    .and_then(|args| child(&args, K::ARG))
-                    .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))?;
+                let argument = first_call_argument(call)?;
                 match method {
                     "map" | "andThen"
                         if ungrouped_lambda(argument.clone())
@@ -6678,7 +6714,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(rt)
                     }
                     "orElse" if ret == rt || ret == Ty::Never => Some(rt),
-                    "unwrapOrElse" if ret != Ty::Unknown && self.fits(payload, ret) => {
+                    "unwrapOrElse" if self.callback_result_fits(call, payload, ret) => {
                         Some(payload)
                     }
                     _ => None,
@@ -9636,6 +9672,12 @@ fn has_single_positional_arg(call: &SyntaxNode) -> bool {
     has_positional_args(call, 1)
 }
 
+fn first_call_argument(call: &SyntaxNode) -> Option<SyntaxNode> {
+    child(call, K::ARG_LIST)
+        .and_then(|args| child(&args, K::ARG))
+        .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))
+}
+
 fn has_positional_args(call: &SyntaxNode, count: usize) -> bool {
     child(call, K::ARG_LIST).is_some_and(|args| {
         let mut slots = args.children();
@@ -9656,6 +9698,15 @@ fn has_matching_positional_arg(call: &SyntaxNode, args: &[Ty], want: Ty) -> bool
     want != Ty::Unknown
         && matches!(args, [arg] if arg.defaulted() == want)
         && has_single_positional_arg(call)
+        && (args[0] != Ty::IntLit || literal_fits(Int::I64, first_call_argument(call)))
+}
+
+fn literal_fits(ty: Int, operand: Option<SyntaxNode>) -> bool {
+    operand
+        .and_then(|e| mobius_syntax::integer_literal(&e))
+        .is_some_and(|(negative, token)| {
+            int_value(token.text()).is_some_and(|value| ty.holds_literal(negative, value))
+        })
 }
 
 fn single_ident(e: &SyntaxNode) -> Option<SyntaxToken> {
