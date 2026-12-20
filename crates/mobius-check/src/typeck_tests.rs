@@ -18,6 +18,64 @@ fn fixed(src: &str) -> String {
 }
 
 #[test]
+fn while_let_payload_types() {
+    for (condition, expected) in [
+        ("Some(1)", Some("i64")),
+        ("xs.get(0)", Some("i64")),
+        ("Some(&item)", None),
+    ] {
+        let src = format!(
+            "fn f(xs: List<i64>, item: i64) {{
+    while let Some(payload) = {condition} {{
+        print(payload)
+        break
+    }}
+}}
+"
+        );
+        let offset = src.find("payload").unwrap();
+        let source = crate::ModuleSource {
+            path: String::new(),
+            package: String::new(),
+            name: String::new(),
+            src,
+        };
+        let result = crate::type_at(&[source], 0, offset);
+        assert!(
+            result.check.diagnostics.is_empty(),
+            "{condition}: {:?}",
+            result.check.diagnostics
+        );
+        assert_eq!(
+            result
+                .found
+                .as_ref()
+                .filter(|(span, _)| *span == (offset..offset + "payload".len()))
+                .map(|(_, ty)| ty.as_str()),
+            expected,
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn while_let_user_enum_payload_is_type_checked() {
+    for (ty, expected) in [("i64", &[][..]), ("bool", &["E0401"][..])] {
+        let src = format!(
+            "enum Step {{ Next(n: i64), Done }}
+fn f(step: Step) {{
+    while let Next(payload) = step {{
+        let value: {ty} = payload
+        break
+    }}
+}}
+"
+        );
+        assert_eq!(codes(&src), expected, "{ty}");
+    }
+}
+
+#[test]
 fn clean_program() {
     let src = r#"fn add(a: i32, b: i32) i32 = a + b
 fn double(x: i64) i64 {

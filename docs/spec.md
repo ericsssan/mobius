@@ -473,6 +473,10 @@ for { name, .. } in users { }      // destructuring pattern
 
 For a resolved list or list-backed iterator, the checker types the two slots of a direct, zero-argument `enumerate()` loop as `(i64, T)`, where `T` is the resolved element type. Either slot may be a wildcard, and the iterable call may be parenthesized. The index is an owned copy, and a borrowed element keeps its source loan. Calls with positional, named, or spread arguments keep the existing fallback, as do unsupported patterns and unresolved receivers. Native lowering remains limited to range-based `for` loops (§19).
 
+The checker applies owned iteration rules to `while let Some(item) = expr` when the pattern has one unqualified `Some` case with a name binding and the call produces a prelude `Option<T>` with a supported owned payload. The supported payloads are integers, `bool`, `char`, `f64` and `String`. The checker recognizes a direct call to a function with that result type, or a prelude `Some` constructor of a literal or string template. Each successful iteration binds a fresh payload, which copies or moves according to §4.9. Fallthrough and `continue` can return to the condition, keeping borrows used there live along those paths (§7.4).
+
+Other patterns and scrutinees retain any resolved payload types and receiver hints and use the conservative ownership fallback. This includes methods with results that may borrow their receiver, such as `reader.next()` above.
+
 ### 5.2 match
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms). E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
 - Arms are tried top to bottom; guards `if cond`. Unreachable arm is warning W0502.

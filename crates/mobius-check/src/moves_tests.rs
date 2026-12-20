@@ -98,6 +98,82 @@ fn move_in_loop_reassigned_each_iteration() {
 }
 
 #[test]
+fn while_let_owned_copy_shadows_condition_and_body_bindings() {
+    assert_eq!(
+        codes(
+            "fn step(n: i64) Option<i64> = if n > 0 { Some(n - 1) } else { None }
+fn f() {
+    var n: i64 = 3
+    while let Some(n) = step(n) {
+        let first: i64 = n
+        let second: i64 = n
+        let n = first == second
+        assert(n)
+        break
+    }
+    n = n + 1
+}
+"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn while_let_owned_move_on_each_loop_edge() {
+    for edge in ["", "continue", "break"] {
+        assert_eq!(
+            codes(&format!(
+                "fn next(n: i64) Option<String> = if n > 0 {{ Some(\"item ${{n}}\") }} else {{ None }}
+fn consume(s: String) {{}}
+fn f() {{
+    var remaining: i64 = 2
+    while let Some(s) = next(remaining) {{
+        let len: i64 = s.len()
+        consume(s)
+        remaining = remaining - len
+        {edge}
+    }}
+    print(remaining)
+}}
+"
+            )),
+            NONE,
+            "{edge}"
+        );
+    }
+}
+
+#[test]
+fn while_let_condition_loan_requires_a_backedge_from_the_access() {
+    for (edge, expected) in [
+        ("break", &[][..]),
+        ("return", &[][..]),
+        ("continue", &["E0709"][..]),
+        ("", &["E0709"][..]),
+    ] {
+        assert_eq!(
+            codes(&format!(
+                "fn next(value: &i64) Option<i64> = Some(1)
+fn f(change: bool) {{
+    var value: i64 = 0
+    let holder = &value
+    while let Some(item) = next(holder) {{
+        if change {{
+            value = item
+            {edge}
+        }}
+    }}
+}}
+"
+            )),
+            expected,
+            "{edge}"
+        );
+    }
+}
+
+#[test]
 fn move_in_one_branch() {
     assert_eq!(
         codes("fn f(u: User, c: bool) {\n    if c {\n        take(u)\n    }\n    take(u)\n}\n"),
