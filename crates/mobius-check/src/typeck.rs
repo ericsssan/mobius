@@ -8849,6 +8849,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 })
     }
 
+    /// Check the positional callback as a function of the seed and item.
+    fn fold_callback_want(
+        &mut self,
+        call: &SyntaxNode,
+        callee: Option<&SyntaxNode>,
+        prev: &[Ty],
+    ) -> Option<Ty> {
+        let &[seed] = prev else { return None };
+        if seed == Ty::Unknown || !has_positional_args(call, 2) {
+            return None;
+        }
+        let (Ty::List(list), method) = self.std_callee(callee)? else {
+            return None;
+        };
+        let item = self.lists[list as usize];
+        let acc = seed.defaulted();
+        (method == "fold" && item != Ty::Unknown).then(|| self.fn_ty(vec![acc, item], acc, false))
+    }
+
     /// A contextual prelude option can fix a deferred fold initializer
     /// before the initializer type fixes the inline callback signature.
     fn fold_seed_want(
@@ -8986,6 +9005,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             } else {
                 self.subst(raw, &foreign, &HashMap::new())
             };
+            let mut fold_callback = None;
             if sig.is_none() {
                 if let Some(seed) = seed_want.filter(|_| index == 0) {
                     want = seed;
@@ -8994,11 +9014,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     .iter()
                     .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
                     .collect();
-                if let Some(w) = self.lambda_want(e, callee.as_ref(), v.as_ref(), &prev) {
+                fold_callback = self.fold_callback_want(e, callee.as_ref(), &prev);
+                if let Some(w) = fold_callback
+                    .or_else(|| self.lambda_want(e, callee.as_ref(), v.as_ref(), &prev))
+                {
                     want = w;
                 }
             }
             let t = v.as_ref().map(|v| (self.expr_as(v, want), v.clone()));
+            if let (Some(callback), Some((found, at))) = (fold_callback, &t) {
+                if *found != Ty::Unknown {
+                    self.expect(callback, *found, at);
+                }
+            }
             if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
                 slots.push((p, *ty));
             }
