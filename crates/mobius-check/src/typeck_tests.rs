@@ -2239,3 +2239,35 @@ fn union_success_recursive_shape_compatibility() {
         assert!(codes(&format!("{defs}{src}\n")).contains(&"E0401"), "{src}");
     }
 }
+
+#[test]
+fn f64_literals_and_match_payloads_check_return_types() {
+    let definitions = "enum Reading { Value(v: f64), Missing }\n";
+    for expr in [
+        "1.25",
+        "-1.25 + 2e0",
+        "match flag { true => 1.25, false => 2e0 }",
+        "match reading { Value(v) => v, Missing => 0.0 }",
+        "match reading { Value(v) => v, Missing => panic(\"missing\") }",
+    ] {
+        let program =
+            |ret| format!("{definitions}fn f(flag: bool, reading: Reading) {ret} = {expr}\n");
+        assert!(codes(&program("f64")).is_empty(), "{expr}");
+        let mismatch = program("bool");
+        let result = check_source(&mismatch);
+        assert_eq!(codes(&mismatch), ["E0401"], "{expr}");
+        assert_eq!(
+            result.diagnostics[0].message, "mismatched types: expected bool, found f64",
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn f64_match_preserves_unknown_and_integer_fallback() {
+    let src = "fn f<T>(flag: bool, value: T) bool = match flag { true => 1.0, false => value.opaque() }\n";
+    assert!(codes(src).is_empty());
+    let src = "fn f(flag: bool) bool = match flag { true => 1, false => 2 }\n";
+    assert!(codes(src).is_empty());
+    assert!(codes("fn f() i32 = 1 + 2\n").is_empty());
+}
