@@ -4965,11 +4965,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .then(|| e.children().find(|c| is_expr(c.kind())))
             .flatten();
         self.loose += 1;
-        // The condition is evaluated before its pattern introduces bindings.
-        let if_scrutinee = (e.kind() == K::IF_EXPR)
-            .then(|| child(e, K::LET_COND))
-            .flatten()
-            .map(|c| self.pattern_scrutinee(&c));
         // Check the iterable before introducing the loop and body bindings.
         // Resolve element hints here as well, while the same names are visible.
         let iterable_types = iterable.as_ref().map(|c| {
@@ -5048,24 +5043,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             }
         }
         for c in e.children() {
-            if c.kind() == K::LET_COND {
-                let scrutinee = c.children().find(|x| is_expr(x.kind()));
-                let ty = if_scrutinee.map_or_else(
-                    || scrutinee.as_ref().map_or(Ty::Unknown, |x| self.expr(x)),
-                    |(ty, _)| ty,
-                );
-                if let Some(p) = c
-                    .children()
-                    .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
-                {
-                    self.declare_pattern(&p, ty);
-                    let hint = if_scrutinee.map_or_else(
-                        || scrutinee.as_ref().map_or(Hint::None, |x| self.expr_hint(x)),
-                        |(_, hint)| hint,
-                    );
-                    self.hint_pattern(&p, hint);
-                }
-            } else if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
+            if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
                 // A range yields integers (copy).
                 let range = iterable.as_ref().is_some_and(|x| x.kind() == K::RANGE_EXPR);
                 if range {
@@ -7923,8 +7901,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     fn if_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
-        if e.children().any(|c| c.kind() == K::LET_COND) {
-            self.scoped_with_patterns(e);
+        if let Some(cond) = child(e, K::LET_COND) {
+            self.if_let(e, &cond);
             return Ty::Unknown;
         }
         let parts: Vec<_> = e.children().filter(|c| is_expr(c.kind())).collect();
@@ -7964,6 +7942,28 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             },
             _ => Ty::Void,
         }
+    }
+
+    fn if_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
+        self.loose += 1;
+        let (ty, hint) = self.pattern_scrutinee(cond);
+        let mut branches = e.children().filter(|c| is_expr(c.kind()));
+        if let Some(success) = branches.next() {
+            self.scopes.push(HashMap::new());
+            if let Some(pat) = cond
+                .children()
+                .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+            {
+                self.declare_pattern(&pat, ty);
+                self.hint_pattern(&pat, hint);
+            }
+            self.expr(&success);
+            self.scopes.pop();
+        }
+        if let Some(failure) = branches.next() {
+            self.expr(&failure);
+        }
+        self.loose -= 1;
     }
 
     /// `match`: bind each arm's pattern in its own scope and type its guard

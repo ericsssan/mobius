@@ -1256,6 +1256,16 @@ fn if_let_binding_borrows() {
 }
 
 #[test]
+fn if_let_payload_loan_is_used_only_in_success_branch() {
+    assert_eq!(
+        body(
+            "    var xs = ints()\n    let n = 0\n    if let Some(n) = xs.get(0) {\n        print(n)\n    } else {\n        xs.push(1)\n        print(n)\n    }\n    xs.push(n)"
+        ),
+        NONE
+    );
+}
+
+#[test]
 fn option_patterns_keep_the_scrutinee_loan_through_the_payload() {
     for (statements, expected) in [
         ("print(value)\n xs.push(1)", NONE.as_slice()),
