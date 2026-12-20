@@ -593,6 +593,20 @@ impl Mover<'_> {
                 let Some(m) = super::last_ident(&callee) else {
                     return Vec::new();
                 };
+                // Exact standard resolution takes precedence over the
+                // method-name fallback when a shared receiver has no owner fact.
+                if self.facts.split_calls.contains(&span(e)) {
+                    let mut out = self
+                        .borrow_of(&recv, false)
+                        .into_iter()
+                        .map(|src| Src::SplitInput {
+                            source: Box::new(src),
+                            iterator_only: false,
+                        })
+                        .collect::<Vec<_>>();
+                    out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
+                    return out;
+                }
                 let pass_through = self.facts.pass_through_calls.contains(&span(e));
                 if let Some(info) = self.method_info(&recv, &m).filter(|_| !pass_through) {
                     if !info.ret_carry {
@@ -604,18 +618,6 @@ impl Mover<'_> {
                         self.borrow_of(&recv, info.mode == SelfMode::Mut)
                     };
                     out.extend(self.args_srcs(e));
-                    return out;
-                }
-                if self.facts.split_calls.contains(&span(e)) {
-                    let mut out = self
-                        .borrow_of(&recv, false)
-                        .into_iter()
-                        .map(|src| Src::SplitInput {
-                            source: Box::new(src),
-                            iterator_only: false,
-                        })
-                        .collect::<Vec<_>>();
-                    out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
                 if self.facts.string_view_filters.contains(&span(e)) {

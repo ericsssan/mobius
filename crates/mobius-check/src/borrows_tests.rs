@@ -1719,3 +1719,50 @@ fn split_filter_capture_does_not_follow_the_saved_item() {
         NONE
     );
 }
+
+#[test]
+fn grouped_inline_split_retains_loans_with_an_unrelated_user_method() {
+    let user_method = r#"struct Splitter { value: String }
+impl Splitter {
+    fn split(self: &Splitter, sep: &String) i64 = 0
+}
+"#;
+    let setup = format!(
+        "{user_method}{}",
+        r#"fn f(input: String, pattern: String) {
+    var s = input
+    var sep = pattern
+    let it = ((&s)).split(&sep)
+"#
+    );
+    for owner in ["s", "sep"] {
+        assert_eq!(
+            codes(&format!(
+                "{setup} {owner}.push(\"x\")\n print(it.count())\n}}\n"
+            )),
+            ["E0709"],
+            "{owner} before last use"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(it.count())\n {owner}.push(\"x\")\n}}\n"
+            )),
+            NONE,
+            "{owner} after last use"
+        );
+    }
+
+    let user_call = format!(
+        "{user_method}{}",
+        r#"fn f(input: String, pattern: String) {
+    var splitter = Splitter { value: input }
+    var sep = pattern
+    let result = splitter.split(&sep)
+    sep.push("x")
+    splitter.value.push("x")
+    print(result)
+}
+"#
+    );
+    assert_eq!(codes(&user_call), NONE);
+}
