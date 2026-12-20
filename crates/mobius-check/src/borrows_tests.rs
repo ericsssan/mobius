@@ -276,6 +276,81 @@ fn owned_results_do_not_borrow() {
 }
 
 #[test]
+fn inferred_map_receiver_preserves_result_loans() {
+    let setup = "fn makeMap() Map<i64, i64> = todo()\nfn f() {\n var xs = makeMap()\n let keys = xs.keys()\n";
+    let mutation = "xs.insert(1, 2)";
+    assert_eq!(
+        codes(&format!("{setup} {mutation}\n print(keys)\n}}\n")),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!("{setup} print(keys)\n {mutation}\n}}\n")),
+        NONE
+    );
+    let owned = setup.replace("xs.keys()", "xs.containsKey(1)");
+    assert_eq!(
+        codes(&format!("{owned} {mutation}\n print(keys)\n}}\n")),
+        NONE
+    );
+}
+
+#[test]
+fn written_iterator_return_keeps_source_loan_through_adapter_aliases() {
+    let setup = "fn makeIter(xs: &List<i64>) Iter<&i64> = xs.iter()\nfn f() {\n var xs = [1, 2]\n let it = makeIter(&xs)\n let alias = it\n";
+    for adapter in ["map(x => x)", "filter(x => true)"] {
+        let setup = format!(
+            "{setup} let adapted = alias.{adapter}\n let saved = adapted\n print(alias.count())\n"
+        );
+        assert_eq!(
+            codes(&format!("{setup} xs.push(3)\n print(saved.count())\n}}\n")),
+            ["E0709"],
+            "{adapter}"
+        );
+        assert_eq!(
+            codes(&format!("{setup} print(saved.count())\n xs.push(3)\n}}\n")),
+            NONE,
+            "{adapter}"
+        );
+        let chained =
+            format!("{setup} let next = saved.filter(n => true)\n print(saved.count())\n");
+        assert_eq!(
+            codes(&format!("{chained} xs.push(3)\n print(next.count())\n}}\n")),
+            ["E0709"],
+            "{adapter}"
+        );
+        assert_eq!(
+            codes(&format!("{chained} print(next.count())\n xs.push(3)\n}}\n")),
+            NONE,
+            "{adapter}"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{chained} let count = next.count()\n xs.push(3)\n print(count)\n}}\n"
+            )),
+            NONE,
+            "{adapter}"
+        );
+    }
+}
+
+#[test]
+fn reordered_named_iterator_factories_preserve_source_loans() {
+    let setup = "fn words(s: &String, tag: i64) Iter<&str> = s.lines()\nfn f(input: String) {\n var s = input\n let iter = words(tag: 0, s: &s)\n let alias = iter\n let result = alias.filter(x => true)\n print(alias.count())\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} s.push(\"x\")\n print(result.count())\n}}\n"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} print(result.count())\n s.push(\"x\")\n}}\n"
+        )),
+        NONE
+    );
+}
+
+#[test]
 fn returned_borrow_ties_the_argument() {
     assert_eq!(
         codes(
@@ -288,6 +363,74 @@ fn returned_borrow_ties_the_argument() {
             "fn firstOf(xs: []i64) &i64 = &xs[0]\nfn f() {\n    var v = [1, 2]\n    let r = firstOf(&v)\n    print(r)\n    v.push(3)\n}\n"
         ),
         NONE
+    );
+}
+
+#[test]
+fn checked_named_shared_argument_preserves_the_return_loan() {
+    let setup = "fn first(tag: i64, xs: &List<i64>) &i64 = &xs[0]\nfn f() {\n var xs = [1, 2]\n";
+    for args in ["xs: &xs, tag: 0", "0, xs: &xs"] {
+        let setup = format!("{setup} let result = first({args})\n");
+        assert_eq!(
+            codes(&format!("{setup} xs.push(3)\n print(result)\n}}\n")),
+            ["E0709"],
+            "{args}"
+        );
+        assert_eq!(
+            codes(&format!("{setup} print(result)\n xs.push(3)\n}}\n")),
+            NONE,
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn returned_reborrow_uses_the_named_parameter_slot() {
+    let setup = "fn first(xs: &mut List<i64>, tag: i64) &i64 = &xs[0]\nfn f() {\n var xs = [1, 2]\n let holder = &mut xs\n";
+    for call in [
+        "first(holder, 0)",
+        "first(xs: holder, tag: 0)",
+        "first(tag: 0, xs: holder)",
+    ] {
+        let setup = format!("{setup} let result = {call}\n");
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(holder.len())\n print(result)\n}}\n"
+            )),
+            ["E0708"],
+            "{call}"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(result)\n print(holder.len())\n}}\n"
+            )),
+            NONE,
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn named_return_reborrow_keeps_checked_slots_when_an_argument_warns() {
+    let setup = "enum Tag { A, B }\nfn first(xs: &mut List<i64>, tag: i64) &i64 = &xs[0]\nfn f(tag: Tag) {\n var xs = [1, 2]\n let holder = &mut xs\n let result = first(tag: match tag { _ => 0, Tag.A => 1 }, xs: holder)\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} print(holder.len())\n print(result)\n}}\n"
+        )),
+        ["W0502", "E0708"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup} print(result)\n print(holder.len())\n}}\n"
+        )),
+        ["W0502"]
+    );
+    let invalid = setup.replace("match tag { _ => 0, Tag.A => 1 }", "true");
+    assert_eq!(
+        codes(&format!(
+            "{invalid} print(holder.len())\n print(result)\n}}\n"
+        )),
+        ["E0401"]
     );
 }
 
@@ -922,6 +1065,26 @@ fn enumerate_index_does_not_extend_the_iterators_source_loan() {
             )),
             NONE,
             "{pattern}"
+        );
+    }
+}
+
+#[test]
+fn unsupported_enumerate_arguments_keep_the_index_source_loan() {
+    let setup =
+        "fn f() {\n var xs = [1, 2]\n let shared = &xs\n let start = [0]\n var saved: i64 = 0\n";
+    for args in ["0", "start: 0", "...start"] {
+        let loop_head =
+            format!("{setup} for (i, _) in shared.iter().enumerate({args}) {{ saved = i }}\n");
+        assert_eq!(
+            codes(&format!("{loop_head} xs.push(3)\n use(saved)\n}}\n")),
+            ["E0709"],
+            "{args}"
+        );
+        assert_eq!(
+            codes(&format!("{loop_head} use(saved)\n xs.push(3)\n}}\n")),
+            NONE,
+            "{args}"
         );
     }
 }

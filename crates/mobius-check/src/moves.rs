@@ -1829,7 +1829,7 @@ impl Mover<'_> {
             return std_consuming(m) || !(std_m || STD_COLLECTION_READING.contains(&m));
         }
         match self.recv_owner(recv) {
-            Some(Owner::Std) => !std_m,
+            Some(Owner::Std | Owner::StdIter) => !std_m,
             Some(Owner::Cap) => false,
             Some(Owner::Named(t)) => match self.typed_methods.get(&(t, m.to_string())) {
                 Some(&by_value) => by_value,
@@ -1845,7 +1845,7 @@ impl Mover<'_> {
         if let Some((t, p)) = self.written_ty(recv) {
             return std_collection_type(&t, self.shadow(p.as_deref()));
         }
-        // The type checker gives `Std` only for `String`, `str` and lists.
+        // The type checker gives `Std` only for strings, lists and maps.
         matches!(self.facts.expr_owner.get(&span(recv)), Some(Owner::Std))
     }
 
