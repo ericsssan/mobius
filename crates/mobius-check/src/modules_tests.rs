@@ -3068,6 +3068,68 @@ fn shared_list_assignment_requires_known_element_identity() {
 }
 
 #[test]
+fn shared_list_assignment_keeps_sequence_evidence_inside_resolved_elements() {
+    for wrapper in [
+        "Option<_>",
+        "Map<_, bool>",
+        "Map<bool, _>",
+        "E!_",
+        "E!(_)",
+        "Option<Map<bool, E!_>>",
+    ] {
+        for (left, right) in [
+            ("List<i64>", "[]i64"),
+            ("List<i64>", "[2]i64"),
+            ("[]i64", "[2]i64"),
+            ("[2]i64", "[3]i64"),
+        ] {
+            for (target, source) in [(left, right), (right, left), (left, left), (right, right)] {
+                let target_type = wrapper.replace('_', target);
+                let source_type = wrapper.replace('_', source);
+                let signature = format!(
+                    "error E {{ A }}\nfn f(var xs: &List<{target_type}>, ys: &List<{source_type}>)"
+                );
+                // Slices can independently trigger the collection borrow check.
+                let baseline = format!("{signature} {{}}\n");
+                let mut expected = all(&[("app", "main", &baseline)]);
+                assert!(expected.iter().all(|code| *code == "E0703"), "{baseline}");
+                if target != source {
+                    expected.push("E0401");
+                }
+                let main = format!("{signature} {{\n let alias = (ys)\n xs = alias\n}}\n");
+                assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_sequence_evidence_applies_only_to_shared_list_assignment() {
+    let main = "fn accept(xs: &List<Option<[2]i64>>) {}
+fn f(ys: &List<Option<[3]i64>>, owned: List<Option<[3]i64>>) {
+ let initial: &List<Option<[2]i64>> = ys
+ accept(xs: ys)
+ var target: &List<Option<[2]i64>> = initial
+ let alias = owned
+ target = &alias
+}
+";
+    let result = check_package(&pkg(&[("app", "main", main)]));
+    let [diagnostic] = result[0].diagnostics.as_slice() else {
+        panic!(
+            "expected one assignment diagnostic, got {:?}",
+            result[0].diagnostics
+        );
+    };
+    assert_eq!(diagnostic.code, "E0401");
+    assert_eq!(&main[diagnostic.span.clone()], "&alias");
+    assert_eq!(
+        diagnostic.message,
+        "mismatched types: expected &List<Option<[2]i64>>, found &List<Option<[3]i64>>"
+    );
+}
+
+#[test]
 fn shared_list_assignment_retains_exclusive_mode_through_immutable_aliases() {
     for (parameter, setup) in [
         ("ys: &mut List<i64>", "let first = ys"),

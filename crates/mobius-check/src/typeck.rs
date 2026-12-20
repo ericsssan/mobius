@@ -628,7 +628,7 @@ const MAX_INSTANCES: usize = 10_000;
 struct FnSig {
     params: Vec<Ty>,
     /// Pointees of written shared parameters in monomorphic direct signatures.
-    shared_params: Vec<(Ty, Vec<CallSequenceKind>)>,
+    shared_params: Vec<(Ty, Vec<SequenceKind>)>,
     /// Parameter names, for named arguments (§3).
     names: Vec<Option<String>>,
     /// Whether each parameter has a default value.
@@ -730,9 +730,9 @@ struct Local {
     untyped_err: bool,
     /// Reference information for assignment checks, independent of receiver typing.
     assignment_ref: Option<AssignmentRef>,
-    assignment_sequence: Vec<SequenceKind>,
+    assignment_sequence: AssignmentSequence,
     pointee: SharedPointee,
-    call_sequence: Vec<CallSequenceKind>,
+    call_sequence: Vec<SequenceKind>,
     /// Independent value evidence for named iterator calls only.
     named_iter_value: bool,
     /// Item type of an immutable local holding a resolved string iterator.
@@ -743,14 +743,6 @@ struct Local {
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
-}
-
-/// Sequence constructors retained for named-call checks only.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CallSequenceKind {
-    List,
-    Slice,
-    Array(Option<u128>),
 }
 
 #[derive(Clone, Copy)]
@@ -765,6 +757,56 @@ enum SequenceKind {
     List,
     Slice,
     Array(Option<u128>),
+}
+
+impl SequenceKind {
+    fn matches(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Array(None), Self::Array(_)) | (Self::Array(_), Self::Array(None)) => true,
+            _ => self == other,
+        }
+    }
+}
+
+/// Sequence evidence follows the resolved type through supported containers.
+#[derive(Clone, Default)]
+enum AssignmentSequence {
+    #[default]
+    Unknown,
+    Sequence(SequenceKind, Box<Self>),
+    Option(Box<Self>),
+    Map(Box<Self>, Box<Self>),
+    Union(Box<Self>),
+}
+
+impl AssignmentSequence {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sequence(a, x), Self::Sequence(b, y)) => a.matches(*b) && x.matches(y),
+            (Self::Option(x), Self::Option(y)) | (Self::Union(x), Self::Union(y)) => x.matches(y),
+            (Self::Map(k, v), Self::Map(other_k, other_v)) => {
+                k.matches(other_k) && v.matches(other_v)
+            }
+            // The lowered-type check handles container identity. Compare
+            // written sequence kinds only at corresponding positions.
+            _ => true,
+        }
+    }
+
+    /// Keep only the written evidence shared by every item of a list literal.
+    fn retain_common(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (Self::Sequence(a, x), Self::Sequence(b, y)) if a == b => x.retain_common(y),
+            (Self::Option(x), Self::Option(y)) | (Self::Union(x), Self::Union(y)) => {
+                x.retain_common(y)
+            }
+            (Self::Map(k, v), Self::Map(other_k, other_v)) => {
+                k.retain_common(other_k);
+                v.retain_common(other_v);
+            }
+            _ => *self = Self::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2062,6 +2104,14 @@ impl Checker<'_> {
         }
     }
 
+    fn ungroup_union_payload(t: SyntaxNode) -> SyntaxNode {
+        let inner: Vec<SyntaxNode> = t.children().filter(|c| is_type(c.kind())).collect();
+        match inner.as_slice() {
+            [i] if t.kind() == K::TUPLE_TYPE && first_token(&t, K::COMMA).is_none() => i.clone(),
+            _ => t,
+        }
+    }
+
     /// `E!T`, `A | B!T` or `!T` (§8.1, §8.2). Each set must be an error
     /// set (E0401), and the sets of a union must not share a case name
     /// (E0801).
@@ -2077,15 +2127,7 @@ impl Checker<'_> {
             }
         }
         // `(FsError!i32)`: a parenthesized type is the type inside.
-        let ok = ok.map(|t| {
-            let inner: Vec<SyntaxNode> = t.children().filter(|c| is_type(c.kind())).collect();
-            match inner.as_slice() {
-                [i] if t.kind() == K::TUPLE_TYPE && first_token(&t, K::COMMA).is_none() => {
-                    i.clone()
-                }
-                _ => t,
-            }
-        });
+        let ok = ok.map(Self::ungroup_union_payload);
         let ok = match ok {
             Some(t) => {
                 let ty = self.lower(&t);
@@ -2525,6 +2567,19 @@ impl Checker<'_> {
         cases
     }
 
+    fn union_type_name(&self, id: u32, payload: &str) -> String {
+        let set = self.unions[id as usize]
+            .set
+            .as_ref()
+            .map_or_else(String::new, |s| {
+                s.iter()
+                    .map(|&i| self.enums[i as usize].name.clone())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            });
+        format!("{set}!{payload}")
+    }
+
     /// A type's name for messages.
     fn tn(&self, t: Ty) -> String {
         match t {
@@ -2539,16 +2594,7 @@ impl Checker<'_> {
             }
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
             Ty::Enum(i) => self.enums[i as usize].display.clone(),
-            Ty::Union(u) => {
-                let def = &self.unions[u as usize];
-                let set = def.set.as_ref().map_or_else(String::new, |s| {
-                    s.iter()
-                        .map(|&i| self.enums[i as usize].name.clone())
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                });
-                format!("{set}!{}", self.tn(def.ok))
-            }
+            Ty::Union(u) => self.union_type_name(u, &self.tn(self.unions[u as usize].ok)),
             Ty::Func(f) => {
                 let def = &self.fn_tys[f as usize];
                 let params: Vec<String> = def.params.iter().map(|&p| self.tn(p)).collect();
@@ -2990,7 +3036,7 @@ impl Checker<'_> {
                         self.written_sequence(written.as_ref(), *ty, reference),
                     )
                 } else {
-                    (None, Vec::new())
+                    (None, AssignmentSequence::Unknown)
                 };
                 // A `var` binding can be rebound to an unverified borrow.
                 let pointee = match written_ref {
@@ -3207,7 +3253,7 @@ impl Checker<'_> {
                         let_kw: None,
                         untyped_err,
                         assignment_ref: None,
-                        assignment_sequence: Vec::new(),
+                        assignment_sequence: AssignmentSequence::Unknown,
                         pointee: SharedPointee::Unknown,
                         call_sequence: Vec::new(),
                         named_iter_value: false,
@@ -3362,7 +3408,7 @@ impl Checker<'_> {
                 let assignment_sequence = if single {
                     self.written_sequence(written.as_ref(), ty, written_ref)
                 } else {
-                    Vec::new()
+                    AssignmentSequence::Unknown
                 };
                 for t in idents_of_pat(&pat) {
                     let hint = if single {
@@ -3638,14 +3684,14 @@ impl Checker<'_> {
             SharedPointee::Unknown
         };
         let (assignment_ref, assignment_sequence) = if !single {
-            (None, Vec::new())
+            (None, AssignmentSequence::Unknown)
         } else if inferred_immutable {
             match &init {
                 Some(e) => self.assignment_reference(e).map_or_else(
                     || (None, self.expression_sequence(e)),
                     |(reference, shape)| (Some(reference), shape),
                 ),
-                None => (None, Vec::new()),
+                None => (None, AssignmentSequence::Unknown),
             }
         } else {
             (
@@ -3772,7 +3818,10 @@ impl Checker<'_> {
                         && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
                     {
                         if let Some(AssignmentRef::Shared(t @ Ty::List(_))) = local.assignment_ref {
-                            if local.assignment_sequence.first() == Some(&SequenceKind::List) {
+                            if matches!(
+                                local.assignment_sequence,
+                                AssignmentSequence::Sequence(SequenceKind::List, _)
+                            ) {
                                 shared_list = Some((t, local.assignment_sequence.clone()));
                             }
                         }
@@ -3829,7 +3878,7 @@ impl Checker<'_> {
     fn expect_shared_list_assignment(
         &mut self,
         expected: Ty,
-        expected_shape: &[SequenceKind],
+        expected_shape: &AssignmentSequence,
         value_ty: Ty,
         value: &SyntaxNode,
     ) {
@@ -3839,16 +3888,7 @@ impl Checker<'_> {
         let rhs = Self::ungroup_assignment_expr(value);
         let found = match self.assignment_reference(&rhs) {
             Some((AssignmentRef::Shared(t), shape)) => {
-                if expected_shape
-                    .iter()
-                    .zip(&shape)
-                    .all(|(a, b)| match (a, b) {
-                        (SequenceKind::Array(None), SequenceKind::Array(_))
-                        | (SequenceKind::Array(_), SequenceKind::Array(None)) => true,
-                        _ => a == b,
-                    })
-                    && self.shared_list_elements_match(expected, t)
-                {
+                if expected_shape.matches(&shape) && self.shared_list_elements_match(expected, t) {
                     return;
                 }
                 if value_ty == Ty::Str {
@@ -3883,9 +3923,9 @@ impl Checker<'_> {
         }
     }
 
-    fn assignment_type_name(&self, ty: Ty, shape: &[SequenceKind]) -> String {
-        match (ty, shape.split_first()) {
-            (Ty::List(i), Some((kind, rest))) => {
+    fn assignment_type_name(&self, ty: Ty, shape: &AssignmentSequence) -> String {
+        match (ty, shape) {
+            (Ty::List(i), AssignmentSequence::Sequence(kind, rest)) => {
                 let element = self.assignment_type_name(self.lists[i as usize], rest);
                 match kind {
                     SequenceKind::List => format!("List<{element}>"),
@@ -3893,6 +3933,22 @@ impl Checker<'_> {
                     SequenceKind::Array(Some(n)) => format!("[{n}]{element}"),
                     SequenceKind::Array(None) => format!("[…]{element}"),
                 }
+            }
+            (Ty::Map(i), AssignmentSequence::Map(key, value)) => {
+                let (k, v) = self.maps[i as usize];
+                format!(
+                    "Map<{}, {}>",
+                    self.assignment_type_name(k, key),
+                    self.assignment_type_name(v, value)
+                )
+            }
+            (Ty::Enum(_), AssignmentSequence::Option(payload)) => {
+                let inner = self.prelude_option_payload(ty).unwrap_or(Ty::Unknown);
+                format!("Option<{}>", self.assignment_type_name(inner, payload))
+            }
+            (Ty::Union(i), AssignmentSequence::Union(payload)) => {
+                let inner = self.assignment_type_name(self.unions[i as usize].ok, payload);
+                self.union_type_name(i, &inner)
             }
             _ => self.tn(ty),
         }
@@ -3909,7 +3965,7 @@ impl Checker<'_> {
         e
     }
 
-    fn assignment_reference(&self, e: &SyntaxNode) -> Option<(AssignmentRef, Vec<SequenceKind>)> {
+    fn assignment_reference(&self, e: &SyntaxNode) -> Option<(AssignmentRef, AssignmentSequence)> {
         let e = Self::ungroup_assignment_expr(e);
         match e.kind() {
             K::PATH_EXPR => {
@@ -3918,10 +3974,11 @@ impl Checker<'_> {
                     return Some((reference, local.assignment_sequence.clone()));
                 }
                 let pointee = self.shared_pointee(&e);
-                (pointee != Ty::Unknown).then_some((AssignmentRef::Shared(pointee), Vec::new()))
+                (pointee != Ty::Unknown)
+                    .then_some((AssignmentRef::Shared(pointee), AssignmentSequence::Unknown))
             }
             K::PREFIX_EXPR if first_token(&e, K::AMP_MUT).is_some() => {
-                Some((AssignmentRef::Exclusive, Vec::new()))
+                Some((AssignmentRef::Exclusive, AssignmentSequence::Unknown))
             }
             K::PREFIX_EXPR if first_token(&e, K::AMP).is_some() => {
                 let inner = e.children().find(|c| is_expr(c.kind()))?;
@@ -3934,36 +3991,31 @@ impl Checker<'_> {
         }
     }
 
-    fn expression_sequence(&self, e: &SyntaxNode) -> Vec<SequenceKind> {
+    fn expression_sequence(&self, e: &SyntaxNode) -> AssignmentSequence {
         let e = Self::ungroup_assignment_expr(e);
         match e.kind() {
             K::PATH_EXPR => single_ident(&e)
                 .and_then(|name| self.lookup(name.text()))
                 .filter(|local| local.assignment_ref.is_none())
-                .map_or_else(Vec::new, |local| local.assignment_sequence.clone()),
+                .map_or_else(AssignmentSequence::default, |local| {
+                    local.assignment_sequence.clone()
+                }),
             K::LIST_EXPR => {
                 let mut items = e.children().filter(|c| is_expr(c.kind()));
                 let mut element = items
                     .next()
-                    .map_or_else(Vec::new, |first| self.expression_sequence(&first));
+                    .map_or_else(AssignmentSequence::default, |first| {
+                        self.expression_sequence(&first)
+                    });
                 for item in items {
-                    if element.is_empty() {
+                    if matches!(element, AssignmentSequence::Unknown) {
                         break;
                     }
-                    let shape = self.expression_sequence(&item);
-                    element.truncate(
-                        element
-                            .iter()
-                            .zip(&shape)
-                            .take_while(|(a, b)| a == b)
-                            .count(),
-                    );
+                    element.retain_common(&self.expression_sequence(&item));
                 }
-                let mut shape = vec![SequenceKind::List];
-                shape.extend(element);
-                shape
+                AssignmentSequence::Sequence(SequenceKind::List, Box::new(element))
             }
-            _ => Vec::new(),
+            _ => AssignmentSequence::Unknown,
         }
     }
 
@@ -4469,7 +4521,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             let_kw: None,
                             untyped_err: false,
                             assignment_ref: None,
-                            assignment_sequence: Vec::new(),
+                            assignment_sequence: AssignmentSequence::Unknown,
                             pointee: SharedPointee::Unknown,
                             call_sequence: Vec::new(),
                             named_iter_value: false,
@@ -4492,7 +4544,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 let_kw: None,
                                 untyped_err: false,
                                 assignment_ref: None,
-                                assignment_sequence: Vec::new(),
+                                assignment_sequence: AssignmentSequence::Unknown,
                                 pointee: SharedPointee::Unknown,
                                 call_sequence: Vec::new(),
                                 named_iter_value: false,
@@ -5545,56 +5597,99 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         t: Option<&SyntaxNode>,
         value_ty: Ty,
         reference: Option<AssignmentRef>,
-    ) -> Vec<SequenceKind> {
-        let Some(t) = t else { return Vec::new() };
-        let (mut node, mut ty) = match reference {
-            Some(AssignmentRef::Shared(pointee)) => {
-                (t.children().find(|c| is_type(c.kind())), pointee)
-            }
-            Some(AssignmentRef::Exclusive) => return Vec::new(),
-            None => (Some(t.clone()), value_ty),
+    ) -> AssignmentSequence {
+        let Some(t) = t else {
+            return AssignmentSequence::Unknown;
         };
-        let mut shape = Vec::new();
-        while let (Some(t), Ty::List(i)) = (node, ty) {
-            let (kind, element) = match t.kind() {
-                K::PATH_TYPE if child(&t, K::PATH).is_some_and(|p| p.text() == "List") => (
-                    SequenceKind::List,
-                    child(&t, K::GENERIC_ARGS)
-                        .and_then(|args| args.children().find(|c| is_type(c.kind()))),
-                ),
-                K::SLICE_TYPE => (
-                    SequenceKind::Slice,
-                    t.children().find(|c| is_type(c.kind())),
-                ),
-                K::ARRAY_TYPE => {
-                    let length = t
-                        .children()
-                        .find(|c| is_expr(c.kind()))
-                        .and_then(|e| {
-                            (e.kind() == K::LITERAL)
-                                .then(|| first_token(&e, K::INT))
-                                .flatten()
-                        })
-                        .and_then(|n| int_value(n.text()));
-                    (
-                        SequenceKind::Array(length),
-                        t.children().find(|c| is_type(c.kind())),
-                    )
-                }
-                _ => break,
-            };
-            shape.push(kind);
-            node = element;
-            ty = self.lists[i as usize];
+        match reference {
+            Some(AssignmentRef::Shared(pointee)) => t
+                .children()
+                .find(|c| is_type(c.kind()))
+                .map_or(AssignmentSequence::Unknown, |inner| {
+                    self.assignment_type_sequence(&inner, pointee)
+                }),
+            Some(AssignmentRef::Exclusive) => AssignmentSequence::Unknown,
+            None => self.assignment_type_sequence(t, value_ty),
         }
-        shape
     }
 
-    fn written_call_sequence(
-        &self,
-        written: Option<&SyntaxNode>,
-        mut ty: Ty,
-    ) -> Vec<CallSequenceKind> {
+    fn assignment_type_sequence(&self, t: &SyntaxNode, ty: Ty) -> AssignmentSequence {
+        let nested = |node: &SyntaxNode, ty| Box::new(self.assignment_type_sequence(node, ty));
+        match (t.kind(), ty) {
+            (_, Ty::List(i)) => Self::written_sequence_element(t).map_or(
+                AssignmentSequence::Unknown,
+                |(kind, element)| {
+                    let element = element.as_ref().map_or_else(
+                        || Box::new(AssignmentSequence::Unknown),
+                        |node| nested(node, self.lists[i as usize]),
+                    );
+                    AssignmentSequence::Sequence(kind, element)
+                },
+            ),
+            (K::PATH_TYPE, Ty::Map(i)) => {
+                if let Some(args) = child(t, K::GENERIC_ARGS) {
+                    let mut types = args.children().filter(|c| is_type(c.kind()));
+                    if let (Some(k), Some(v)) = (types.next(), types.next()) {
+                        let (key, value) = self.maps[i as usize];
+                        return AssignmentSequence::Map(nested(&k, key), nested(&v, value));
+                    }
+                }
+                AssignmentSequence::Unknown
+            }
+            (K::PATH_TYPE, Ty::Enum(_)) => {
+                if let Some(payload) = self.prelude_option_payload(ty) {
+                    if let Some(inner) = child(t, K::GENERIC_ARGS)
+                        .and_then(|args| args.children().find(|c| is_type(c.kind())))
+                    {
+                        return AssignmentSequence::Option(nested(&inner, payload));
+                    }
+                }
+                AssignmentSequence::Unknown
+            }
+            (K::ERROR_UNION_TYPE, Ty::Union(i)) => {
+                let Some(bang) = first_token(t, K::BANG) else {
+                    return AssignmentSequence::Unknown;
+                };
+                t.children()
+                    .filter(|c| is_type(c.kind()) && span(c).start > tspan(&bang).start)
+                    .last()
+                    .map(Self::ungroup_union_payload)
+                    .map_or(AssignmentSequence::Unknown, |inner| {
+                        AssignmentSequence::Union(nested(&inner, self.unions[i as usize].ok))
+                    })
+            }
+            _ => AssignmentSequence::Unknown,
+        }
+    }
+
+    fn written_sequence_element(t: &SyntaxNode) -> Option<(SequenceKind, Option<SyntaxNode>)> {
+        Some(match t.kind() {
+            K::PATH_TYPE if child(t, K::PATH).is_some_and(|p| p.text() == "List") => (
+                SequenceKind::List,
+                child(t, K::GENERIC_ARGS)
+                    .and_then(|args| args.children().find(|c| is_type(c.kind()))),
+            ),
+            K::SLICE_TYPE => (
+                SequenceKind::Slice,
+                t.children().find(|c| is_type(c.kind())),
+            ),
+            K::ARRAY_TYPE => {
+                let length = t
+                    .children()
+                    .find(|c| is_expr(c.kind()))
+                    .filter(|e| e.kind() == K::LITERAL)
+                    .and_then(|e| first_token(&e, K::INT))
+                    .and_then(|n| int_value(n.text()));
+                (
+                    SequenceKind::Array(length),
+                    t.children().find(|c| is_type(c.kind())),
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    fn written_call_sequence(&self, written: Option<&SyntaxNode>, mut ty: Ty) -> Vec<SequenceKind> {
         let mut node = written.and_then(|t| {
             if t.kind() == K::REF_TYPE {
                 t.children().find(|c| is_type(c.kind()))
@@ -5604,29 +5699,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         });
         let mut shape = Vec::new();
         while let (Some(t), Ty::List(i)) = (node, ty) {
-            let (kind, element) = match t.kind() {
-                K::PATH_TYPE if child(&t, K::PATH).is_some_and(|p| p.text() == "List") => (
-                    CallSequenceKind::List,
-                    child(&t, K::GENERIC_ARGS)
-                        .and_then(|args| args.children().find(|c| is_type(c.kind()))),
-                ),
-                K::SLICE_TYPE => (
-                    CallSequenceKind::Slice,
-                    t.children().find(|c| is_type(c.kind())),
-                ),
-                K::ARRAY_TYPE => {
-                    let length = t
-                        .children()
-                        .find(|c| is_expr(c.kind()))
-                        .filter(|e| e.kind() == K::LITERAL)
-                        .and_then(|e| first_token(&e, K::INT))
-                        .and_then(|n| int_value(n.text()));
-                    (
-                        CallSequenceKind::Array(length),
-                        t.children().find(|c| is_type(c.kind())),
-                    )
-                }
-                _ => break,
+            let Some((kind, element)) = Self::written_sequence_element(&t) else {
+                break;
             };
             shape.push(kind);
             node = element;
@@ -5635,7 +5709,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         shape
     }
 
-    fn argument_call_sequence(&self, e: &SyntaxNode) -> Vec<CallSequenceKind> {
+    fn argument_call_sequence(&self, e: &SyntaxNode) -> Vec<SequenceKind> {
         match e.kind() {
             K::PATH_EXPR => single_ident(e)
                 .and_then(|name| self.lookup(name.text()))
@@ -5647,14 +5721,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .find(|c| is_expr(c.kind()))
                     .map_or_else(Vec::new, |inner| self.argument_call_sequence(&inner))
             }
-            K::LIST_EXPR => vec![CallSequenceKind::List],
+            K::LIST_EXPR => vec![SequenceKind::List],
             _ => Vec::new(),
         }
     }
 
     fn check_shared_argument(
         &mut self,
-        (expected, shape): &(Ty, Vec<CallSequenceKind>),
+        (expected, shape): &(Ty, Vec<SequenceKind>),
         argument: &SyntaxNode,
     ) {
         let expected = *expected;
@@ -5665,13 +5739,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if found == Ty::Unknown {
             return;
         }
-        let incompatible_shape = shape.iter().zip(self.argument_call_sequence(argument)).any(
-            |(expected, found)| match (*expected, found) {
-                (CallSequenceKind::Array(None), CallSequenceKind::Array(_))
-                | (CallSequenceKind::Array(_), CallSequenceKind::Array(None)) => false,
-                (expected, found) => expected != found,
-            },
-        );
+        let incompatible_shape = shape
+            .iter()
+            .zip(self.argument_call_sequence(argument))
+            .any(|(expected, found)| !expected.matches(found));
         if incompatible_shape {
             self.diags.push(Diagnostic::error(
                 "E0401",
@@ -5704,9 +5775,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
 
     /// Named iterator identity requires a fully known shared source. In
     /// particular `Ty::List` alone cannot distinguish a list from an array.
-    fn is_proven_iter_source(&self, ty: Ty, shape: &[CallSequenceKind]) -> bool {
+    fn is_proven_iter_source(&self, ty: Ty, shape: &[SequenceKind]) -> bool {
         match (ty, shape) {
-            (Ty::List(i), [CallSequenceKind::List, rest @ ..]) => {
+            (Ty::List(i), [SequenceKind::List, rest @ ..]) => {
                 self.is_proven_iter_source(self.lists[i as usize], rest)
             }
             (Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String, []) => true,
@@ -5765,7 +5836,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     fn named_iter_arg_is_proven(
         &self,
         expected: Ty,
-        (pointee, shape): &(Ty, Vec<CallSequenceKind>),
+        (pointee, shape): &(Ty, Vec<SequenceKind>),
         found: Ty,
         arg: &SyntaxNode,
     ) -> bool {
@@ -6782,7 +6853,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     let_kw: None,
                     untyped_err: false,
                     assignment_ref: None,
-                    assignment_sequence: Vec::new(),
+                    assignment_sequence: AssignmentSequence::Unknown,
                     pointee: SharedPointee::Unknown,
                     call_sequence: Vec::new(),
                     named_iter_value: false,
@@ -7397,7 +7468,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 let_kw: None,
                 untyped_err: false,
                 assignment_ref: None,
-                assignment_sequence: Vec::new(),
+                assignment_sequence: AssignmentSequence::Unknown,
                 pointee: SharedPointee::Unknown,
                 call_sequence: Vec::new(),
                 named_iter_value: false,
