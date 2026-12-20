@@ -1008,8 +1008,8 @@ struct Checker<'a> {
     /// Callees `xs.m`: the receiver type of a std method call, and the
     /// argument types of each call, for results that depend on a lambda.
     method_recv: HashMap<Span, Ty>,
-    /// Checked results for calls on a resolved Map or prelude Option.
-    map_option_results: HashMap<Span, Ty>,
+    /// Checked call results, including unknowns that suppress legacy hints.
+    checked_method_results: HashMap<Span, Ty>,
     call_args: HashMap<Span, Vec<Ty>>,
     /// Checked body types before a contextual return type is applied.
     contextual_lambda_bodies: HashMap<Span, Ty>,
@@ -1152,7 +1152,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         instance_of: HashMap::new(),
         breaks: Vec::new(),
         method_recv: HashMap::new(),
-        map_option_results: HashMap::new(),
+        checked_method_results: HashMap::new(),
         call_args: HashMap::new(),
         contextual_lambda_bodies: HashMap::new(),
         checked_predicate_lambdas: std::collections::HashSet::new(),
@@ -6534,7 +6534,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             Ty::List(l) => self.lists[l as usize],
             t => self.prelude_option_payload(t)?,
         };
-        if el == Ty::Unknown {
+        if el == Ty::Unknown || (m == "map" && !has_single_positional_arg(call)) {
             return None;
         }
         let is_list = matches!(rt, Ty::List(_));
@@ -6587,15 +6587,40 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         (n == params.len()).then(|| self.fn_ty(params, ret, false))
     }
 
+    /// Checked element evidence for map. List-shaped receivers with an
+    /// unresolved element keep the existing fallback for reference types.
+    fn checked_list_map_element(&self, callee: &SyntaxNode) -> Option<Ty> {
+        let (Ty::List(list), method) = self.std_callee(Some(callee))? else {
+            return None;
+        };
+        let element = self.lists[list as usize];
+        (method == "map" && element != Ty::Unknown).then_some(element)
+    }
+
+    fn checked_list_map_result(&mut self, call: &SyntaxNode, element: Ty) -> Option<Ty> {
+        if !has_single_positional_arg(call) {
+            return None;
+        }
+        let [Ty::Func(fun)] = self.call_args.get(&span(call))?.as_slice() else {
+            return None;
+        };
+        let callback = &self.fn_tys[*fun as usize];
+        if callback.params.as_slice() != [element]
+            || matches!(callback.ret, Ty::Unknown | Ty::Never)
+            || first_call_argument(call)
+                .and_then(ungrouped_lambda)
+                .is_some_and(|lambda| lambda_has_explicit_return(&lambda))
+        {
+            return None;
+        }
+        Some(self.list_of(callback.ret))
+    }
+
     /// The result of a std method whose type follows the receiver and its
     /// arguments (§18), such as list adapters that map the element type.
     fn lambda_method_ret(&mut self, e: &SyntaxNode, c: &SyntaxNode) -> Option<Ty> {
         let (rt, m) = self.std_callee(Some(c))?;
         let args = self.call_args.get(&span(e)).cloned().unwrap_or_default();
-        let fn_ret = |me: &Self, i: usize| match args.get(i) {
-            Some(Ty::Func(f)) => Some(me.fn_tys[*f as usize].ret),
-            _ => None,
-        };
         match rt {
             Ty::List(l) => {
                 let el = self.lists[l as usize];
@@ -6603,10 +6628,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     "filter" | "sorted" | "sortedBy" | "reversed" | "rev" | "dedup" | "take"
                     | "skip" | "takeWhile" | "skipWhile" | "iter" | "iterMut" | "intoIter"
                     | "copied" | "cloned" | "collect" | "toList" | "inspect" => Some(rt),
-                    "map" => {
-                        let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
-                        Some(self.list_of(r))
-                    }
                     "flatMap" | "filterMap" => {
                         let [Ty::Func(f)] = args.as_slice() else {
                             return None;
@@ -7418,7 +7439,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         // `xs.iter()`, `text.lines()`, `s.toString()`: std method results.
         if e.kind() == K::CALL_EXPR {
-            if let Some(&ty) = self.map_option_results.get(&span(&e)) {
+            if let Some(&ty) = self.checked_method_results.get(&span(&e)) {
                 return self.hint_of_ty(ty);
             }
             if let Some(h) = self.method_result_hint(&e) {
@@ -7445,7 +7466,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(m) = first_token(c, K::IDENT) else {
             return;
         };
-        if !ELEM_LAMBDA.contains(&m.text()) {
+        if !ELEM_LAMBDA.contains(&m.text())
+            || (m.text() == "map"
+                && (!has_single_positional_arg(e) || self.checked_list_map_element(c).is_some()))
+        {
             return;
         }
         let Some(recv) = c.children().find(|x| is_expr(x.kind())) else {
@@ -7488,13 +7512,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
     }
 
-    /// After `xs.map(x => body)` is typed: the result's elements have the
-    /// body's hint, with `x` taking the element hint.
+    /// Legacy map result hint for receivers without checked element evidence.
     fn map_result(&mut self, e: &SyntaxNode, callee: Option<&SyntaxNode>) {
         let Some(c) = callee.filter(|c| c.kind() == K::FIELD_EXPR) else {
             return;
         };
-        if first_token(c, K::IDENT).is_none_or(|m| m.text() != "map") {
+        if first_token(c, K::IDENT).is_none_or(|m| m.text() != "map")
+            || !has_single_positional_arg(e)
+        {
             return;
         }
         let Some(Hint::Coll(i)) = c
@@ -9166,22 +9191,31 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
         }
         let fixed = self.cap_rets.get(&span(&c)).copied();
+        let checked_args = !self.diags[start_diags..]
+            .iter()
+            .any(|d| d.severity == Severity::Error);
+        if let Some(element) = self.checked_list_map_element(&c) {
+            let ret = checked_args
+                .then(|| self.checked_list_map_result(e, element))
+                .flatten()
+                .unwrap_or(Ty::Unknown);
+            self.checked_method_results.insert(span(e), ret);
+            return ret;
+        }
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
             if matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt) {
-                let ret = if self.diags[start_diags..]
-                    .iter()
-                    .any(|d| d.severity == Severity::Error)
-                {
-                    Ty::Unknown
-                } else {
+                let ret = if checked_args {
                     fixed
                         .or_else(|| self.map_option_result(e, rt, &method))
                         .unwrap_or(Ty::Unknown)
+                } else {
+                    Ty::Unknown
                 };
-                self.map_option_results.insert(span(e), ret);
+                self.checked_method_results.insert(span(e), ret);
                 return ret;
             }
         }
+        self.map_result(e, Some(&c));
         fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t)
     }
 
@@ -9504,7 +9538,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
         }
-        self.map_result(e, callee.as_ref());
         if let Some(n) = name.as_deref() {
             if BUILTIN_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {
                 match n {
