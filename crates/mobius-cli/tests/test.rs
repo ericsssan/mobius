@@ -28,8 +28,12 @@ struct Run {
 
 fn mobius_test(name: &str, src: &str, args: &[&str]) -> Run {
     let dir = package(name, src);
+    test_package(&dir, args)
+}
+
+fn test_package(dir: &Path, args: &[&str]) -> Run {
     let out = Command::new(env!("CARGO_BIN_EXE_mobius"))
-        .current_dir(&dir)
+        .current_dir(dir)
         .arg("test")
         .args(args)
         .env("NO_COLOR", "1")
@@ -84,6 +88,36 @@ fn passing_tests_exit_zero_and_hide_their_output() {
         r.stdout,
         "running 2 tests\ntest \"squares\" ... ok\ntest \"bools\" ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 skipped; 0 filtered out\n"
     );
+}
+
+#[test]
+fn test_blocks_use_imported_distinct_integers() {
+    let dir = package(
+        "fare",
+        r#"import fare.tariff as tariff
+
+test "two-zone fare" {
+    let fare: tariff.Cents = tariff.tripFare(2)
+    assertEq(fare as u64, 275)
+}
+"#,
+    );
+    std::fs::write(
+        dir.join("src/tariff.mob"),
+        r#"pub distinct Cents = u64
+
+pub fn tripFare(zones: u64) Cents = (125 + 75 * zones) as Cents
+
+test "base fare" {
+    assertEq(tripFare(0) as u64, 125)
+}
+"#,
+    )
+    .unwrap();
+    let r = test_package(&dir, &[]);
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+    assert!(r.stdout.contains("test \"two-zone fare\" ... ok\n"));
+    assert!(r.stdout.contains("test \"base fare\" ... ok\n"));
 }
 
 #[test]
