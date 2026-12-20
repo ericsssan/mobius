@@ -4880,9 +4880,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
 
     fn while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
         self.loose += 1;
-        let pat = cond.children().find(|c| !is_expr(c.kind()));
+        let pat = cond
+            .children()
+            .find(|c| !is_expr(c.kind()) && !is_type(c.kind()));
         let scrutinee = cond.children().find(|c| is_expr(c.kind()));
-        let ty = scrutinee.as_ref().map_or(Ty::Unknown, |s| self.expr(s));
+        let (ty, hint) = self.pattern_scrutinee(cond);
         let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
             p.kind() == K::CASE_PAT
                 && case_qualifier(p).is_none()
@@ -4892,7 +4894,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         });
         self.scopes.push(HashMap::new());
         if let Some(pat) = pat {
-            self.declare_pattern(&pat, if owned { ty } else { Ty::Unknown });
+            self.declare_pattern(&pat, ty);
+            self.hint_pattern(&pat, hint);
             if owned {
                 self.owned_while_conditions.insert(span(cond));
             }

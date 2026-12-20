@@ -145,6 +145,35 @@ fn f() {{
 }
 
 #[test]
+fn while_let_condition_loan_requires_a_backedge_from_the_access() {
+    for (edge, expected) in [
+        ("break", &[][..]),
+        ("return", &[][..]),
+        ("continue", &["E0709"][..]),
+        ("", &["E0709"][..]),
+    ] {
+        assert_eq!(
+            codes(&format!(
+                "fn next(value: &i64) Option<i64> = Some(1)
+fn f(change: bool) {{
+    var value: i64 = 0
+    let holder = &value
+    while let Some(item) = next(holder) {{
+        if change {{
+            value = item
+            {edge}
+        }}
+    }}
+}}
+"
+            )),
+            expected,
+            "{edge}"
+        );
+    }
+}
+
+#[test]
 fn move_in_one_branch() {
     assert_eq!(
         codes("fn f(u: User, c: bool) {\n    if c {\n        take(u)\n    }\n    take(u)\n}\n"),

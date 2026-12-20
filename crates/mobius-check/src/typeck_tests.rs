@@ -18,10 +18,10 @@ fn fixed(src: &str) -> String {
 }
 
 #[test]
-fn while_let_types_only_proven_owned_payloads() {
+fn while_let_payload_types() {
     for (condition, expected) in [
         ("Some(1)", Some("i64")),
-        ("xs.get(0)", None),
+        ("xs.get(0)", Some("i64")),
         ("Some(&item)", None),
     ] {
         let src = format!(
@@ -55,6 +55,23 @@ fn while_let_types_only_proven_owned_payloads() {
             expected,
             "{condition}"
         );
+    }
+}
+
+#[test]
+fn while_let_user_enum_payload_is_type_checked() {
+    for (ty, expected) in [("i64", &[][..]), ("bool", &["E0401"][..])] {
+        let src = format!(
+            "enum Step {{ Next(n: i64), Done }}
+fn f(step: Step) {{
+    while let Next(payload) = step {{
+        let value: {ty} = payload
+        break
+    }}
+}}
+"
+        );
+        assert_eq!(codes(&src), expected, "{ty}");
     }
 }
 

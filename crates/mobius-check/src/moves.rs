@@ -242,6 +242,8 @@ struct State {
     holds: HashMap<usize, Vec<usize>>,
     /// Loans retained by an outer holder after their iteration-local owner died.
     expired_loans: HashMap<usize, usize>,
+    /// Borrow accesses on paths that reach this point inside an owned while-let.
+    condition_accesses: HashSet<usize>,
 }
 
 impl State {
@@ -284,6 +286,7 @@ fn join(a: State, b: State) -> State {
     }
     let mut out = a;
     out.expired_loans.extend(b.expired_loans);
+    out.condition_accesses.extend(b.condition_accesses);
     for (k, ls) in &b.holds {
         let e = out.holds.entry(*k).or_default();
         for l in ls {
@@ -360,6 +363,7 @@ struct LoopCtx {
     conts: Vec<State>,
     /// Defer frames open outside the loop.
     frames: usize,
+    tracks_condition: bool,
 }
 
 struct LambdaCtx {
@@ -1904,6 +1908,7 @@ impl Mover<'_> {
     /// a non-escaping function parameter, so it borrows its captures;
     /// otherwise non-copy captures move in at the lambda (§7.6).
     fn lambda(&mut self, e: &SyntaxNode, nonescaping: bool) {
+        let first_access = self.bw.accesses.len();
         let outer = std::mem::take(&mut self.state);
         let cx = std::mem::take(&mut self.cx);
         let strict = self.bw.escaping_lambdas.contains(&span(e));
@@ -1930,6 +1935,12 @@ impl Mover<'_> {
         let l = self.lambdas.pop().expect("lambda context");
         self.cx = cx;
         self.state = outer;
+        // Conservatively associate accesses in the lambda with its creation path.
+        if !self.state.dead && self.cx.loops.iter().any(|l| l.tracks_condition) {
+            self.state
+                .condition_accesses
+                .extend(first_access..self.bw.accesses.len());
+        }
         for (v, mut mv) in l.captures {
             mv.at = span(e);
             if self.captured(v) {
@@ -2131,6 +2142,7 @@ impl Mover<'_> {
             breaks: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),
+            tracks_condition: false,
         });
         let mut exit = if is_loop { None } else { Some(entry.clone()) };
         for _ in 0..2 {
@@ -2209,6 +2221,7 @@ impl Mover<'_> {
             breaks: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),
+            tracks_condition: true,
         });
         for _ in 0..2 {
             let first_local = self.vars.len();
@@ -2220,6 +2233,7 @@ impl Mover<'_> {
 
             self.scopes.push(Vec::new());
             self.declare_binders(&pattern, &[]);
+            let first_access = self.bw.accesses.len();
             self.block(&body);
             self.scopes.pop();
 
@@ -2237,9 +2251,16 @@ impl Mover<'_> {
             if back.dead {
                 break;
             }
+            // Only accesses carried by fallthrough and continue paths can
+            // make an earlier condition use live here.
+            self.bw
+                .record_condition_backedge(&back.condition_accesses, first_access, cond);
             self.state = join(entry.clone(), back);
         }
         self.cx.loops.pop();
+        if !self.cx.loops.iter().any(|l| l.tracks_condition) {
+            exit.condition_accesses.clear();
+        }
         self.state = exit;
     }
 }

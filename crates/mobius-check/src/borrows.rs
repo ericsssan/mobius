@@ -137,6 +137,8 @@ pub(super) struct Access {
     node: SyntaxNode,
     /// Loans active here and the bindings holding them.
     active: Vec<(usize, Vec<usize>)>,
+    /// Conditions reachable from this access on a fallthrough or continue path.
+    condition_backedges: Vec<Span>,
 }
 
 /// Where a value's borrows come from.
@@ -190,6 +192,19 @@ pub(super) struct Borrows {
     /// Lambdas that escape the function (returned, stored in a struct,
     /// passed to an `escaping fn` parameter).
     pub(super) escaping_lambdas: Vec<Span>,
+}
+
+impl Borrows {
+    pub(super) fn record_condition_backedge(
+        &mut self,
+        accesses: &std::collections::HashSet<usize>,
+        first_access: usize,
+        cond: &SyntaxNode,
+    ) {
+        for &id in accesses.iter().filter(|&&id| id >= first_access) {
+            self.accesses[id].condition_backedges.push(span(cond));
+        }
+    }
 }
 
 /// Whether a written type is borrow-carrying (§7.2): a borrow, a slice,
@@ -310,7 +325,8 @@ fn exclusive(p: &SyntaxNode, u: &SyntaxNode) -> bool {
 
 /// A use at `u` can follow the point `p`: later on some path, or on the
 /// next iteration of a loop entered after `decl`.
-fn reaches(p: &SyntaxNode, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
+fn reaches(a: &Access, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
+    let p = &a.node;
     let ps = span(p);
     if u.start >= ps.end && !exclusive(p, unode) {
         return true;
@@ -320,7 +336,10 @@ fn reaches(p: &SyntaxNode, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
         .any(|body| {
             let lp = body.parent().expect("loop body");
             let condition = child(&lp, K::LET_COND);
-            (contains(&body, u) || condition.as_ref().is_some_and(|c| contains(c, u)))
+            (contains(&body, u)
+                || condition
+                    .as_ref()
+                    .is_some_and(|c| contains(c, u) && a.condition_backedges.contains(&span(c))))
                 && !contains(&body, decl)
                 && !condition.is_some_and(|c| contains(&c, decl))
         })
@@ -398,12 +417,19 @@ impl Mover<'_> {
             return;
         }
         let active = self.active();
+        if active.is_empty() {
+            return;
+        }
+        if self.cx.loops.iter().any(|l| l.tracks_condition) {
+            self.state.condition_accesses.insert(self.bw.accesses.len());
+        }
         self.bw.accesses.push(Access {
             v,
             path,
             kind,
             node: node.clone(),
             active,
+            condition_backedges: Vec::new(),
         });
     }
 
@@ -1024,7 +1050,7 @@ impl Mover<'_> {
                     let decl = self.vars[*h].decl.clone();
                     bw.uses
                         .iter()
-                        .find(|(u, at, node)| u == h && reaches(&a.node, at, node, &decl))
+                        .find(|(u, at, node)| u == h && reaches(a, at, node, &decl))
                         .map(|(_, at, _)| at.clone())
                 });
                 let Some(later) = later else {
@@ -1273,24 +1299,5 @@ mod iteration_tests {
         assert_eq!(state.slots.keys().copied().collect::<Vec<_>>(), [0]);
         assert_eq!(state.holds, HashMap::from([(1, vec![0]), (2, vec![1])]));
         assert_eq!(state.expired_loans, HashMap::from([(1, 20)]));
-    }
-
-    #[test]
-    fn condition_use_is_live_across_an_iteration_for_outer_holders() {
-        let root =
-            mobius_syntax::parse("fn f() { while let Some(n) = next(r) { tick() } }").syntax();
-        let point = root.descendants().find(|n| n.text() == "tick()").unwrap();
-        let use_node = root.descendants().find(|n| n.text() == "r").unwrap();
-        let condition = use_node
-            .ancestors()
-            .find(|n| n.kind() == K::LET_COND)
-            .unwrap();
-        assert!(reaches(&point, &span(&use_node), &use_node, &(0..1)));
-        assert!(!reaches(
-            &point,
-            &span(&use_node),
-            &use_node,
-            &span(&condition)
-        ));
     }
 }
