@@ -17,6 +17,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::{Pkg, Vis, vis_of};
+use crate::moves::{SelfMode, ret_type, self_mode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
@@ -652,8 +653,8 @@ struct FnSig {
 struct MethodDecl {
     module: usize,
     vis: Vis,
-    /// Written result of an unambiguous, zero-argument inherent clone.
-    clone_result: Option<Ty>,
+    /// Declared receiver mode and written result of a supported inherent method.
+    inherent_result: Option<(SelfMode, Ty)>,
 }
 
 /// A function type (§2 `type`, §7.6). `escaping` is kept for display;
@@ -3041,6 +3042,54 @@ impl Checker<'_> {
         self.struct_ids.get(&self.key(name.text())).copied()
     }
 
+    fn inherent_result(
+        &mut self,
+        f: &SyntaxNode,
+        owner: u32,
+        method: &str,
+    ) -> Option<(SelfMode, Ty)> {
+        if child(f, K::GENERIC_PARAMS).is_some() {
+            return None;
+        }
+        let mut params = child(f, K::PARAM_LIST)?.children();
+        let receiver = params.next()?;
+        if receiver.kind() != K::SELF_PARAM || params.next().is_some() {
+            return None;
+        }
+        let mode = self_mode(f)?;
+        let result = ret_type(f)?;
+        if method != "clone" {
+            if mode == SelfMode::Mut || first_token(&receiver, K::VAR_KW).is_some() {
+                return None;
+            }
+            if let Some(written) = receiver.children().find(|n| is_type(n.kind())) {
+                let receiver_ty = match mode {
+                    SelfMode::Shared => self.deref_of(Some(&written)),
+                    _ => self.lower(&written),
+                };
+                if receiver_ty != Ty::Struct(owner) {
+                    return None;
+                }
+            }
+            // Slices and arrays lower to lists, and references other than
+            // &str have no value type. Keep the receiver mode for loan checks.
+            if result.descendants().any(|t| match t.kind() {
+                K::SLICE_TYPE | K::ARRAY_TYPE => true,
+                K::REF_TYPE => self.lower(&t) != Ty::Str,
+                // Foreign signatures can lower an unqualified shadowed List as std.
+                K::PATH_TYPE => {
+                    child(&t, K::GENERIC_ARGS).is_some()
+                        && child(&t, K::PATH).is_some_and(|path| path.text() == "List")
+                        && !self.prelude_name_unshadowed("List")
+                }
+                _ => false,
+            }) {
+                return Some((mode, Ty::Unknown));
+            }
+        }
+        Some((mode, self.lower(&result)))
+    }
+
     /// E0302 for a method named like a field of its struct: `s.f(x)`
     /// would mean either one (§4.5). The struct is the type after `for` in
     /// a trait impl, found by its path name so generic structs count too.
@@ -3071,27 +3120,15 @@ impl Checker<'_> {
             for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
                 if let Some(name) = first_token(&f, K::IDENT) {
                     let key = (sname.clone(), name.text().to_string());
-                    let clone_result = if inherent_owner.is_some()
-                        && name.text() == "clone"
-                        && !self.method_vis.contains_key(&key)
-                        && child(&f, K::GENERIC_PARAMS).is_none()
-                        && child(&f, K::PARAM_LIST).is_some_and(|p| {
-                            let mut params = p.children();
-                            params.next().is_some_and(|p| p.kind() == K::SELF_PARAM)
-                                && params.next().is_none()
-                        }) {
-                        child(&f, K::RET_TYPE)
-                            .and_then(|r| r.children().find(|c| is_type(c.kind())))
-                            .map(|t| self.lower(&t))
-                    } else {
-                        None
-                    };
+                    let inherent_result = inherent_owner
+                        .filter(|_| !self.method_vis.contains_key(&key))
+                        .and_then(|owner| self.inherent_result(&f, owner, name.text()));
                     self.method_vis.insert(
                         key,
                         MethodDecl {
                             module: self.scope_mod(),
                             vis: vis_of(&f),
-                            clone_result,
+                            inherent_result,
                         },
                     );
                 }
@@ -5637,10 +5674,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
-        let zero_arg_clone = tok.text() == "clone"
-            && call
-                .as_ref()
-                .is_some_and(|call| has_positional_args(call, 0));
+        let zero_args = call
+            .as_ref()
+            .is_some_and(|call| has_positional_args(call, 0));
+        let zero_arg_clone = tok.text() == "clone" && zero_args;
         let (rt, through_shared) = if rt != Ty::Unknown {
             (rt, false)
         } else if callee {
@@ -5648,7 +5685,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 recv.as_ref().map_or(rt, |r| {
                     self.shared_method_receiver(r, tok.text(), zero_arg_clone)
                 }),
-                false,
+                true,
             )
         } else {
             match recv.as_ref().and_then(|r| self.self_field_receiver(r)) {
@@ -5661,25 +5698,29 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         };
         if let Some(call) = call {
             if let Ty::Struct(id) = rt {
-                if tok.text() == "clone" {
-                    if let Some(method) = self.user_clone(id) {
-                        if !self.member_visible(id, &tok, true) {
-                            self.hidden_exprs.insert(span(e));
-                        } else {
+                if let Some(method) = self.user_method(id, tok.text()) {
+                    if !self.member_visible(id, &tok, true) {
+                        self.hidden_exprs.insert(span(e));
+                    } else {
+                        let result = method.inherent_result.filter(|&(mode, _)| {
+                            zero_args
+                                && (tok.text() == "clone"
+                                    || !through_shared
+                                    || mode == SelfMode::Shared)
+                        });
+                        if tok.text() == "clone" || result.is_some() {
                             if let Some(recv) = &recv {
                                 self.expr_owner.insert(
                                     span(recv),
                                     Owner::Named(self.structs[id as usize].name.clone()),
                                 );
                             }
-                            if let Some(ret) = method.clone_result {
-                                if zero_arg_clone {
-                                    self.cap_rets.insert(span(e), ret);
-                                }
-                            }
                         }
-                        return Ty::Unknown;
+                        if let Some((_, ret)) = result {
+                            self.cap_rets.insert(span(e), ret);
+                        }
                     }
+                    return Ty::Unknown;
                 }
             }
             if recv
@@ -5919,8 +5960,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         method: &str,
         allow_implicit_clone: bool,
     ) -> Ty {
-        let clone_struct =
-            |id| method == "clone" && (allow_implicit_clone || self.user_clone(id).is_some());
+        let struct_method = |id| allow_implicit_clone || self.user_method(id, method).is_some();
         match e.kind() {
             K::PATH_EXPR => {
                 single_ident(e)
@@ -5937,7 +5977,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     self.shared_method_receiver(&inner, method, allow_implicit_clone)
                 }) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
-                t @ Ty::Struct(id) if clone_struct(id) => t,
+                t @ Ty::Struct(id) if struct_method(id) => t,
                 t if matches!(method, "isSome" | "isNone")
                     && self.prelude_option_payload(t).is_some() =>
                 {
@@ -5947,7 +5987,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             },
             K::PREFIX_EXPR => match self.shared_pointee(e) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
-                t @ Ty::Struct(id) if clone_struct(id) => t,
+                t @ Ty::Struct(id) if struct_method(id) => t,
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
@@ -5980,9 +6020,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
-    fn user_clone(&self, id: u32) -> Option<MethodDecl> {
+    fn user_method(&self, id: u32, method: &str) -> Option<MethodDecl> {
         self.method_vis
-            .get(&(self.structs[id as usize].name.clone(), "clone".into()))
+            .get(&(self.structs[id as usize].name.clone(), method.to_string()))
             .copied()
     }
 
@@ -7375,7 +7415,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let rh = self.expr_hint(&recv);
         if m == "clone" {
             if let Hint::Struct(id) = rh {
-                if self.user_clone(id).is_some() {
+                if self.user_method(id, m).is_some() {
                     return None;
                 }
             }

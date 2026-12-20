@@ -1054,6 +1054,81 @@ fn std_method_result_types_local() {
 // ---- std-named methods never type a receiver as std by name alone ----
 
 #[test]
+fn inherent_method_result_uses_declaring_scope_and_visibility() {
+    let model = "pub struct P { n: i64 }\npub struct Result { pub value: i64, hidden: i64 }\nimpl P {\n pub fn read(self: &Self) Result = Result { value: 1, hidden: 2 }\n pub fn wrap(self: Self) Option<Self> = Some(self)\n pub fn len(self: &Self) bool = true\n fn secret(self: &Self) bool = true\n}\n";
+    for (receiver, expression, ret, expected) in [
+        ("p: model.P", "p.read().value", "i64", NONE.as_slice()),
+        ("p: &model.P", "((p)).read().value", "bool", &["E0401"][..]),
+        ("p: model.P", "((&p)).read().hidden", "i64", &["E1505"][..]),
+        ("p: model.P", "((&p)).secret()", "i64", &["E1505"][..]),
+        ("p: model.P", "p.wrap()!", "model.P", NONE.as_slice()),
+        ("p: model.P", "p.wrap()!", "bool", &["E0401"][..]),
+        ("p: model.P", "p.len()", "i64", &["E0401"][..]),
+    ] {
+        let main = format!(
+            "import app.model\nstruct Result {{ value: bool }}\nfn f({receiver}) {ret} = {expression}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", model)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn inherent_method_result_keeps_shadowed_list_on_fallback() {
+    let model = "pub struct P { n: i64 }\npub enum List<T> { Item(value: T) }\nimpl P { pub fn items(self: &Self) List<i64> = Item(1) }\n";
+    let main = "import app.model\nfn f(p: model.P) bool = p.items()\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "model", model)]), NONE);
+}
+
+#[test]
+fn inherent_method_result_preserves_receiver_ownership() {
+    let setup = "struct P { n: i64 }\nimpl P { fn size(self: &Self) i64 = self.n }\n";
+    let main = format!("{setup}fn f(p: P) P {{\n let size = p.size()\n p\n}}\n");
+    assert_eq!(all(&[("app", "main", &main)]), NONE);
+    let owned = main.replace("self: &Self", "self");
+    assert_eq!(all(&[("app", "main", &owned)]), ["E0701"]);
+    let copy =
+        format!("{setup}fn f(p: P) i64 {{\n let size = p.size()\n let first = size\n size\n}}\n");
+    assert_eq!(all(&[("app", "main", &copy)]), NONE);
+}
+
+#[test]
+fn inherent_method_result_keeps_unsupported_signatures_unknown() {
+    for (method, receiver, call) in [
+        ("fn read<T>(self: &Self) bool = true", "P", "p.read()"),
+        (
+            "fn read(self: &Self, flag: bool) bool = flag",
+            "P",
+            "p.read(true)",
+        ),
+        ("fn read(self: &Self) = true", "P", "p.read()"),
+        ("fn read() bool = true", "P", "p.read()"),
+        ("fn read(self: i64) bool = true", "P", "p.read()"),
+        ("fn read(self: &Self) []i64 = [1]", "P", "p.read()"),
+        (
+            "fn read(self: &Self) bool = true",
+            "P",
+            "p.read(flag: true)",
+        ),
+        ("fn read(self: &Self) bool = true", "P", "p.read(...[])"),
+        ("fn read(self: Self) bool = true", "&P", "(p).read()"),
+        ("fn read(self: &mut Self) bool = true", "&mut P", "p.read()"),
+    ] {
+        let param = if receiver == "var" {
+            "var p: P".into()
+        } else {
+            format!("p: {receiver}")
+        };
+        let main =
+            format!("struct P {{ n: i64 }}\nimpl P {{ {method} }}\nfn f({param}) i64 = {call}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+}
+
+#[test]
 fn explicit_user_clone_uses_its_written_result() {
     let methods = "struct P { n: i64 }\nimpl P { fn clone(self: &P) bool = true }\n";
     for receiver in ["P", "&P"] {
@@ -2620,7 +2695,7 @@ fn string_len_infers_i64_only_for_resolved_zero_argument_calls() {
         }
     }
     let local = "struct String { n: i64 }\nimpl String { fn len(self: &String) i64 = self.n }\nfn f(s: String) bool = s.len()\nfn literal() bool = \"á\".len()\n";
-    assert_eq!(all(&[("app", "main", local)]), ["E0401"]);
+    assert_eq!(all(&[("app", "main", local)]), ["E0401", "E0401"]);
     let defs =
         "pub struct String { pub n: i64 }\nimpl String { fn len(self: &String) i64 = self.n }\n";
     let main =
