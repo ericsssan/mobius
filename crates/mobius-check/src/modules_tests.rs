@@ -1390,6 +1390,45 @@ fn element_results_are_options_of_the_element() {
 }
 
 #[test]
+fn option_patterns_use_the_resolved_case_payload() {
+    for branch in [
+        "if let Some(value) = value { let local = value\n need(local) }",
+        "match value { Some(value) => { let local = value\n need(local) }, None => {} }",
+    ] {
+        for (decl, expected) in [
+            ("", NONE.as_slice()),
+            // The local enum's case carries bool even though its type argument is i64.
+            ("enum Option<T> { None, Some(flag: bool) }\n", &["E0401"]),
+        ] {
+            let main =
+                format!("{decl}fn need(n: i64) {{}}\nfn f(value: Option<i64>) {{\n {branch}\n}}\n");
+            assert_eq!(with_o(&main), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn option_pattern_keeps_the_hint_for_an_untyped_collection_result() {
+    for (field, expected) in [("id", NONE.as_slice()), ("qty", &["E1505"])] {
+        for branch in [
+            format!("if let Some(xs) = xs.first() {{ print(xs.{field}) }}"),
+            format!("match xs.first() {{ Some(xs) => print(xs.{field}), _ => {{}} }}"),
+        ] {
+            let main = format!("import app.om\nfn f(xs: &mut List<om.O>) {{\n {branch}\n}}\n");
+            assert_eq!(
+                all(&[
+                    ("app", "main", &main),
+                    ("app", "om", OM),
+                    ("app", "other", "pub struct Other { id: i64 }"),
+                ]),
+                expected,
+                "{main}",
+            );
+        }
+    }
+}
+
+#[test]
 fn map_result_carries_the_lambda_body() {
     let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let q = o.qty\n    }\n}\n";
     assert_eq!(with_o(main), ["E1505"]);
