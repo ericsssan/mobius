@@ -3943,13 +3943,13 @@ impl Checker<'_> {
                     if !mentions(&target, name) {
                         return true;
                     }
-                    let target = Self::ungroup_assignment_expr(&target);
+                    let target = Self::ungroup_expr(&target);
                     node.parent().as_ref() == Some(&body)
                         && node.children_with_tokens().any(|c| c.kind() == K::EQ)
                         && target.kind() == K::PATH_EXPR
                         && single_ident(&target).is_some_and(|t| t.text() == name)
                         && exprs.next().is_some_and(|value| {
-                            let rhs = Self::ungroup_assignment_expr(&value);
+                            let rhs = Self::ungroup_expr(&value);
                             rhs.kind() == K::PATH_EXPR
                                 && single_ident(&rhs)
                                     .is_some_and(|source| sources.get(source.text()) == Some(&ty))
@@ -4089,7 +4089,7 @@ impl Checker<'_> {
         if value_ty == Ty::Never {
             return;
         }
-        let rhs = Self::ungroup_assignment_expr(value);
+        let rhs = Self::ungroup_expr(value);
         let found = match self.assignment_reference(&rhs) {
             Some((AssignmentRef::Shared(t), shape)) => {
                 if expected_shape.matches(&shape) && self.shared_list_elements_match(expected, t) {
@@ -4158,7 +4158,7 @@ impl Checker<'_> {
         }
     }
 
-    fn ungroup_assignment_expr(e: &SyntaxNode) -> SyntaxNode {
+    fn ungroup_expr(e: &SyntaxNode) -> SyntaxNode {
         let mut e = e.clone();
         while e.kind() == K::PAREN_EXPR {
             let Some(inner) = e.children().find(|c| is_expr(c.kind())) else {
@@ -4170,7 +4170,7 @@ impl Checker<'_> {
     }
 
     fn assignment_reference(&self, e: &SyntaxNode) -> Option<(AssignmentRef, AssignmentSequence)> {
-        let e = Self::ungroup_assignment_expr(e);
+        let e = Self::ungroup_expr(e);
         match e.kind() {
             K::PATH_EXPR => {
                 let local = self.lookup(single_ident(&e)?.text())?;
@@ -4196,7 +4196,7 @@ impl Checker<'_> {
     }
 
     fn expression_sequence(&self, e: &SyntaxNode) -> AssignmentSequence {
-        let e = Self::ungroup_assignment_expr(e);
+        let e = Self::ungroup_expr(e);
         match e.kind() {
             K::PATH_EXPR => single_ident(&e)
                 .and_then(|name| self.lookup(name.text()))
@@ -4808,7 +4808,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     iterable_types.filter(|_| iterable.as_ref() == Some(&c))
                 {
                     // `for (i, v) in xs.enumerate()`: an index and an element.
-                    if let Some(&et) = self.enumerated.get(&span(&c)) {
+                    let call = Self::ungroup_expr(&c);
+                    if let Some(&et) = self.enumerated.get(&span(&call)) {
                         if let Some(tp) = child(e, K::TUPLE_PAT) {
                             self.type_enumerated_bindings(&tp, et);
                         }
