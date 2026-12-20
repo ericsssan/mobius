@@ -379,7 +379,21 @@ impl Lower {
                 let target = self.ty(&t)?;
                 if let Ty::Distinct(_, _, i) = target {
                     let backing = Ty::Int(i);
-                    let e = self.expr(fx, &inner, Some(&backing))?;
+                    let e = if let Some((negative, token)) = mobius_syntax::integer_literal(&inner)
+                    {
+                        let value = parse_int(token.text()).ok_or(())?;
+                        let value = if negative { -value } else { value };
+                        if !(i.min()..=i.max()).contains(&value) {
+                            self.unsupported(&inner, "an out-of-range distinct type literal");
+                            return Err(());
+                        }
+                        mk(ExprKind::Int(value), backing.clone(), span(&inner))
+                    } else {
+                        // The checker requires this expression to have the exact
+                        // backing type. Preserve it when lowering control flow
+                        // whose individual branches still need integer context.
+                        self.expr(fx, &inner, Some(&backing))?
+                    };
                     if e.ty != backing && !e.ty.is_never() {
                         self.unsupported(
                             n,

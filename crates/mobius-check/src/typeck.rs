@@ -965,6 +965,7 @@ struct Checker<'a> {
     struct_ids: HashMap<String, u32>,
     distinct_types: HashMap<String, Ty>,
     distinct_names: Vec<String>,
+    transparent_aliases: HashMap<String, SyntaxNode>,
     enums: Vec<EnumDef>,
     enum_ids: HashMap<String, u32>,
     generics: Vec<GenericEnum>,
@@ -1115,6 +1116,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         struct_ids: HashMap::new(),
         distinct_types: HashMap::new(),
         distinct_names: Vec::new(),
+        transparent_aliases: HashMap::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
         generics: Vec::new(),
@@ -1781,6 +1783,15 @@ impl Checker<'_> {
                 continue;
             }
             self.items.insert(text.clone(), tspan(&name));
+            if item.kind() == K::TYPE_ALIAS
+                && child(&item, K::GENERIC_PARAMS).is_none()
+                && first_token(&item, K::IN_KW).is_none()
+            {
+                if let Some(target) = item.children().find(|t| is_type(t.kind())) {
+                    self.transparent_aliases.insert(text, target);
+                }
+                continue;
+            }
             if item.kind() == K::DISTINCT_DECL {
                 let Some(base) = item.children().find(|t| is_type(t.kind())) else {
                     continue;
@@ -2052,6 +2063,53 @@ impl Checker<'_> {
         Some(id)
     }
 
+    /// Follow plain aliases in their declaring modules, retaining the ID of
+    /// the distinct declaration at the end. Match native alias depth limits.
+    fn distinct_type(&mut self, n: &SyntaxNode) -> Option<Ty> {
+        let mut node = n.clone();
+        let mut scope = self.scope_mod();
+        let mut imported = None;
+        for depth in 0..=33 {
+            if node.kind() != K::PATH_TYPE || (depth > 0 && child(&node, K::GENERIC_ARGS).is_some())
+            {
+                return None;
+            }
+            let parts = path_idents(&node);
+            let (module, name) = match parts.as_slice() {
+                [name] => (scope, name),
+                [alias, name] => {
+                    let &module = self.pkg.mods[scope].aliases.get(alias.text())?;
+                    if depth == 0 {
+                        imported = Some((module, name.clone()));
+                    }
+                    (module, name)
+                }
+                _ => return None,
+            };
+            let key = self.qualify(module, name.text());
+            if let Some(&ty) = self.distinct_types.get(&key) {
+                if let Some((module, name)) = imported {
+                    if self.cur.is_none() {
+                        self.module_member(module, &name)?;
+                    }
+                }
+                if let Some(args) = child(n, K::GENERIC_ARGS) {
+                    let d = Diagnostic::error(
+                        "E0309",
+                        format!("{} takes no type arguments", self.tn(ty)),
+                        span(&args),
+                    );
+                    self.report_once(n, d);
+                    return Some(Ty::Unknown);
+                }
+                return Some(ty);
+            }
+            node = self.transparent_aliases.get(&key)?.clone();
+            scope = module;
+        }
+        None
+    }
+
     /// Resolve a type written in the source: the M1 core types, the file's
     /// non-generic structs and enums, and instances of generic enums whose
     /// arguments are all known.
@@ -2079,37 +2137,7 @@ impl Checker<'_> {
                 if let Some(t) = self.type_param(n, text) {
                     return t;
                 }
-                let parts = path_idents(n);
-                let module = self.scope_mod();
-                let distinct = match parts.as_slice() {
-                    [name] => self.distinct_types.get(&self.key(name.text())).copied(),
-                    [alias, name] => self.pkg.mods[module]
-                        .aliases
-                        .get(alias.text())
-                        .and_then(|&m| {
-                            self.distinct_types
-                                .get(&self.qualify(m, name.text()))
-                                .map(|&ty| (m, ty))
-                        })
-                        .map(|(m, ty)| {
-                            if self.cur.is_none() && self.module_member(m, name).is_none() {
-                                Ty::Unknown
-                            } else {
-                                ty
-                            }
-                        }),
-                    _ => None,
-                };
-                if let Some(ty) = distinct {
-                    if let Some(args) = child(n, K::GENERIC_ARGS).filter(|_| ty != Ty::Unknown) {
-                        let d = Diagnostic::error(
-                            "E0309",
-                            format!("{} takes no type arguments", self.tn(ty)),
-                            span(&args),
-                        );
-                        self.report_once(n, d);
-                        return Ty::Unknown;
-                    }
+                if let Some(ty) = self.distinct_type(n) {
                     return ty;
                 }
                 if let Some(t) = self.std_list(n, text) {
@@ -3115,6 +3143,13 @@ impl Checker<'_> {
     fn item(&mut self, item: &SyntaxNode) {
         match item.kind() {
             K::FN_DECL => self.function(item),
+            K::TYPE_ALIAS if item.parent().is_some_and(|p| p.kind() == K::SOURCE_FILE) => {
+                if let Some(target) = first_token(item, K::IDENT)
+                    .and_then(|name| self.transparent_aliases.get(name.text()).cloned())
+                {
+                    self.distinct_type(&target);
+                }
+            }
             K::IMPL_DECL | K::TRAIT_DECL => {
                 for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
                     for f in list.children() {
@@ -4431,6 +4466,10 @@ impl Checker<'_> {
         let Some(v) = int_value(tok.text()) else {
             return;
         };
+        self.check_literal_range(ty, at, neg, v);
+    }
+
+    fn check_literal_range(&mut self, ty: Int, at: &SyntaxNode, neg: bool, v: u128) -> bool {
         let ok = if neg {
             ty.signed() && v <= ty.max() + 1 || v == 0
         } else {
@@ -4443,6 +4482,7 @@ impl Checker<'_> {
                 span(at),
             ));
         }
+        ok
     }
 
     /// Walk any node, typing the expressions found inside it.
@@ -6786,7 +6826,9 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
     /// would forge one from a number, or leak one as data (E0401).
     fn cast(&mut self, e: &SyntaxNode) -> Ty {
         let value = e.children().find(|c| is_expr(c.kind()));
+        let before = self.diags.len();
         let from = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
+        let operand_reported = self.diags.len() != before;
         let to = match e.children().find(|c| is_type(c.kind())) {
             Some(t) => {
                 self.walk(&t);
@@ -6795,15 +6837,22 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
             None => Ty::Unknown,
         };
         if matches!(from, Ty::Distinct(..)) || matches!(to, Ty::Distinct(..)) {
-            match (from, to) {
-                (Ty::IntLit, Ty::Distinct(_, i)) => {
-                    if let Some(value) = value {
-                        self.literal_range(i, &Self::ungroup_expr(&value));
+            let literal = value.as_ref().and_then(|v| {
+                mobius_syntax::integer_literal(v).map(|(negative, token)| (v, negative, token))
+            });
+            match (from, to, literal) {
+                (Ty::IntLit, Ty::Distinct(_, i), Some((value, negative, token))) => {
+                    if !int_value(token.text())
+                        .is_some_and(|v| self.check_literal_range(i, value, negative, v))
+                    {
+                        return Ty::Unknown;
                     }
                 }
-                (Ty::Int(i), Ty::Distinct(_, j)) | (Ty::Distinct(_, i), Ty::Int(j)) if i == j => {}
-                (Ty::Never, _) => return Ty::Never,
-                (Ty::Unknown, _) | (_, Ty::Unknown) => return Ty::Unknown,
+                (Ty::Int(i), Ty::Distinct(_, j), _) | (Ty::Distinct(_, i), Ty::Int(j), _)
+                    if i == j => {}
+                (Ty::Never, _, _) => return Ty::Never,
+                (_, Ty::Unknown, _) => return Ty::Unknown,
+                (Ty::Unknown, _, _) if operand_reported || value.is_none() => return Ty::Unknown,
                 _ => {
                     self.diags.push(
                         Diagnostic::error(

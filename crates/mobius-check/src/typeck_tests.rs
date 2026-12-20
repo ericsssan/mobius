@@ -2365,6 +2365,8 @@ fn distinct_casts_require_the_declared_backing_type() {
         ("id as u16", "cannot cast Id to u16"),
         ("raw as Id", "cannot cast u16 to Id"),
         ("id as Other", "cannot cast Id to Other"),
+        ("(1 + 2) as Id", "cannot cast integer to Id"),
+        ("(-(-1)) as Id", "cannot cast integer to Id"),
         ("id == id", "operator `==` is not defined for Id"),
     ] {
         let src = format!(
@@ -2378,6 +2380,14 @@ fn distinct_casts_require_the_declared_backing_type() {
     }
     assert_eq!(
         codes("distinct Id = u8\nfn tooLarge() Id = 256 as Id\n"),
+        ["E0101"]
+    );
+    assert_eq!(
+        codes("distinct Id = u8\nfn negative() Id = (-1) as Id\n"),
+        ["E0101"]
+    );
+    assert_eq!(
+        codes("distinct Delta = i8\nfn tooSmall() Delta = (-129) as Delta\n"),
         ["E0101"]
     );
 }

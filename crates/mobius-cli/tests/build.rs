@@ -607,14 +607,22 @@ fn distinct_round_trip_across_modules() {
         &[
             (
                 "ids.mob",
-                "pub distinct UserId = u64\npub fn roundTrip(id: UserId) UserId = id\npub distinct Delta = i8\npub fn echoDelta(delta: Delta) Delta = delta\n",
+                "pub distinct UserId = u64\npub type User = UserId\npub fn roundTrip(id: User) User = id\npub distinct Delta = i8\npub fn echoDelta(delta: Delta) Delta = delta\n",
+            ),
+            (
+                "aliases.mob",
+                "import distinct_native.ids as ids\npub type User = ids.User\npub type Delta = ids.Delta\n",
             ),
             (
                 "main.mob",
                 r#"import distinct_native.ids as ids
+import distinct_native.aliases
+
+distinct UserId = u64
+type User = aliases.User
 
 fn distinct(distinct: u64) u64 {
-    let id = distinct as ids.UserId
+    let id: User = (if distinct == 0 { 1 } else { distinct }) as User
     let again = ids.roundTrip(id)
     let first = id as u64
     let second = again as u64
@@ -624,11 +632,12 @@ fn distinct(distinct: u64) u64 {
 
 pub fn main() {
     print("${distinct(18446744073709551615)}")
-    print("${ids.echoDelta(-128 as ids.Delta) as i8}")
+    print("${ids.roundTrip((0xffff_ffff_ffff_ffff) as aliases.User) as u64}")
+    print("${ids.echoDelta((-(128)) as aliases.Delta) as i8}")
 }
 "#,
             ),
         ],
     );
-    assert_ok(&r, "18446744073709551615\n-128\n");
+    assert_ok(&r, "18446744073709551615\n18446744073709551615\n-128\n");
 }

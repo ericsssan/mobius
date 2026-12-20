@@ -737,48 +737,60 @@ fn quotes_backslashes_and_newlines_are_escaped() {
 
 #[test]
 fn distinct_query_keeps_declaration_identity() {
+    let main = r#"import distinct_query.aliases as aliases
+import distinct_query.a as left
+distinct Id = u64
+type Local = aliases.Left
+fn useIds() {
+    let good: Local = left.echo(7 as Local)
+    let other = 8 as aliases.Right
+    left.echo(good)
+    let raw = good as u64
+}
+"#;
     let dir = package(
         "distinct_query",
         &[
             (
                 "a.mob",
-                "pub distinct Id = u64\npub fn echo(id: Id) Id = id\n",
+                "pub distinct Id = u64\npub type Export = Id\npub fn echo(id: Export) Export = id\n",
             ),
             ("b.mob", "pub distinct Id = u64\n"),
             (
-                "main.mob",
-                r#"import distinct_query.a as left
-import distinct_query.b as right
-fn useIds() {
-    let good = left.echo(7 as left.Id)
-    let bad = 8 as right.Id
-    left.echo(bad)
-    let raw = good as u64
-}
-"#,
+                "aliases.mob",
+                "import distinct_query.a as a\nimport distinct_query.b as b\npub type Left = a.Export\npub type Right = b.Id\n",
             ),
+            ("main.mob", main),
         ],
     );
     for (at, ty) in [
-        ("src/main.mob:4:9", "distinct_query.a.Id"),
-        ("src/main.mob:5:9", "distinct_query.b.Id"),
-        ("src/main.mob:7:9", "u64"),
+        ("src/main.mob:6:9", "distinct_query.a.Id"),
+        ("src/main.mob:7:9", "distinct_query.b.Id"),
+        ("src/main.mob:9:9", "u64"),
     ] {
         let o = mobius(&dir, &["query", "type-at", at, "--json"]);
         assert_eq!(o.code, Some(0), "{at}");
         assert_eq!(o.json.get("result").get("type").str(), ty);
-        let [d] = o.json.get("diagnostics").arr() else {
-            panic!("expected one diagnostic")
-        };
-        assert_eq!(d.get("code").str(), "E0401");
-        assert_eq!(
-            d.get("message").str(),
-            "mismatched types: expected distinct_query.a.Id, found distinct_query.b.Id"
-        );
-        let start = d.get("span").get("start");
-        assert_eq!(
-            (start.get("line").num(), start.get("col").num()),
-            (6.0, 15.0)
-        );
+        assert!(o.json.get("diagnostics").arr().is_empty(), "{at}");
     }
+    std::fs::write(
+        dir.join("src/main.mob"),
+        main.replace("left.echo(good)", "left.echo(other)"),
+    )
+    .unwrap();
+    let o = mobius(&dir, &["check", ".", "--json"]);
+    assert_eq!(o.code, Some(1));
+    let [d] = o.json.get("diagnostics").arr() else {
+        panic!("expected one diagnostic")
+    };
+    assert_eq!(d.get("code").str(), "E0401");
+    assert_eq!(
+        d.get("message").str(),
+        "mismatched types: expected distinct_query.a.Id, found distinct_query.b.Id"
+    );
+    let start = d.get("span").get("start");
+    assert_eq!(
+        (start.get("line").num(), start.get("col").num()),
+        (8.0, 15.0)
+    );
 }

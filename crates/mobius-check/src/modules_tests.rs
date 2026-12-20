@@ -413,6 +413,19 @@ fn foreign_types_are_distinct_by_module() {
 }
 
 #[test]
+fn distinct_alias_respects_visibility_in_its_declaration() {
+    let files = [
+        ("app", "ids", "distinct Id = u64\n"),
+        (
+            "app",
+            "aliases",
+            "import app.ids\ntype Alias = ids.Id\nfn make() Alias = 7 as Alias\n",
+        ),
+    ];
+    assert_eq!(codes(&files), [vec![], vec!["E1505"]]);
+}
+
+#[test]
 fn same_type_through_another_module() {
     // `make` returns `users.User` as `users` writes it (`User`).
     let files = [
