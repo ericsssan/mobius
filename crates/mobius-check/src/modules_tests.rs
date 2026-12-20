@@ -3883,6 +3883,54 @@ fn resolved_values_bindings_keep_lambda_and_payload_identity() {
 }
 
 #[test]
+fn checked_map_and_option_results_supply_local_types() {
+    for (parameters, bind, result) in [
+        (
+            "m: Map<i64, bool>",
+            "let values = m.values()",
+            "values.first()!",
+        ),
+        (
+            "m: &Map<i64, bool>",
+            "let alias = m\n let keys = (alias).keys()",
+            "keys.map(k => k == 0).first()!",
+        ),
+        ("m: Map<i64, bool>", "let item = (&m).get(0)", "item!"),
+        (
+            "o: Option<i64>",
+            "let mapped = o.map(n => n == 0)",
+            "mapped!",
+        ),
+        (
+            "o: Option<i64>",
+            "let mapped = o.andThen(n => Some(n == 0))",
+            "mapped!",
+        ),
+        (
+            "o: Option<bool>",
+            "let recovered = o.orElse(() => Some(false))",
+            "recovered!",
+        ),
+    ] {
+        for (ty, expected) in [("bool", NONE.as_slice()), ("i64", &["E0401"][..])] {
+            let main = format!("fn f({parameters}) {ty} {{\n {bind}\n {result}\n}}\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn map_and_option_unsupported_arguments_keep_unknown_results() {
+    for (parameter, call) in [
+        ("m: Map<i64, bool>", "m.containsKey(key: 0)"),
+        ("o: Option<i64>", "o.isSome(...[])"),
+    ] {
+        let main = format!("fn f({parameter}) i64 {{\n let result = {call}\n result\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+}
+
+#[test]
 fn resolved_get_mut_keeps_list_element_identity() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"])] {

@@ -1002,6 +1002,8 @@ struct Checker<'a> {
     /// Callees `xs.m`: the receiver type of a std method call, and the
     /// argument types of each call, for results that depend on a lambda.
     method_recv: HashMap<Span, Ty>,
+    /// Checked results for calls on a resolved Map or prelude Option.
+    map_option_results: HashMap<Span, Ty>,
     call_args: HashMap<Span, Vec<Ty>>,
     /// Checked body types before a contextual return type is applied.
     contextual_lambda_bodies: HashMap<Span, Ty>,
@@ -1139,6 +1141,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         instance_of: HashMap::new(),
         breaks: Vec::new(),
         method_recv: HashMap::new(),
+        map_option_results: HashMap::new(),
         call_args: HashMap::new(),
         contextual_lambda_bodies: HashMap::new(),
         checked_predicate_lambdas: std::collections::HashSet::new(),
@@ -3617,11 +3620,11 @@ impl Checker<'_> {
                     AssignmentSequence::Unknown
                 };
                 for t in idents_of_pat(&pat) {
-                    let hint = if single {
+                    let hint = if single && ty == Ty::Unknown {
                         self.lambda_hints
                             .get(&tspan(&t))
                             .copied()
-                            .unwrap_or_else(|| self.hint_of_ty(ty))
+                            .unwrap_or(Hint::None)
                     } else {
                         Hint::None
                     };
@@ -7207,6 +7210,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         // `xs.iter()`, `text.lines()`, `s.toString()`: std method results.
         if e.kind() == K::CALL_EXPR {
+            if let Some(&ty) = self.map_option_results.get(&span(&e)) {
+                return self.hint_of_ty(ty);
+            }
             if let Some(h) = self.method_result_hint(&e) {
                 return h;
             }
@@ -8939,9 +8945,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
-        if let Some(&r) = self.cap_rets.get(&span(&c)) {
-            return r;
-        }
         if self.std_iter_adapter(e, &c) {
             self.expr_owner.insert(span(e), Owner::StdIter);
             if first_token(&c, K::IDENT).is_some_and(|m| m.text() == "filter")
@@ -8953,7 +8956,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 return Ty::StrIter;
             }
         }
-        self.lambda_method_ret(e, &c).unwrap_or(t)
+        let ret = match self.cap_rets.get(&span(&c)) {
+            Some(&ret) => ret,
+            None => self.lambda_method_ret(e, &c).unwrap_or(t),
+        };
+        if self.method_recv.get(&span(&c)).is_some_and(|&rt| {
+            matches!(rt, Ty::Map(_)) || self.prelude_option_payload(rt).is_some()
+        }) {
+            self.map_option_results.insert(span(e), ret);
+        }
+        ret
     }
 
     /// A supported adapter keeps its receiver's iterator identity for
