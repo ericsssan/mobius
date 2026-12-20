@@ -2294,3 +2294,100 @@ fn f64_arithmetic_rejects_lists_in_either_order() {
         }
     }
 }
+
+#[test]
+fn distinct_types_reject_implicit_boundaries() {
+    let src = "distinct UserId = u64
+distinct OrderId = u64
+fn accept(id: UserId) UserId = id
+fn bad_return(raw: u64) UserId = raw
+fn unwrap(id: UserId) u64 = id
+fn bad_assignment(raw: u64, order: OrderId) {
+    var id = 0 as UserId
+    id = raw
+    id = order
+    accept(raw)
+    accept(order)
+    let unused = accept(0)
+}
+";
+    let result = check_source(src);
+    let diagnostics: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.message.as_str(), &src[d.span.clone()]))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                "E0401",
+                "mismatched types: expected UserId, found u64",
+                "raw"
+            ),
+            (
+                "E0401",
+                "mismatched types: expected u64, found UserId",
+                "id"
+            ),
+            (
+                "E0401",
+                "mismatched types: expected UserId, found u64",
+                "raw"
+            ),
+            (
+                "E0401",
+                "mismatched types: expected UserId, found OrderId",
+                "order"
+            ),
+            (
+                "E0401",
+                "mismatched types: expected UserId, found u64",
+                "raw"
+            ),
+            (
+                "E0401",
+                "mismatched types: expected UserId, found OrderId",
+                "order"
+            ),
+            (
+                "E0401",
+                "mismatched types: expected UserId, found integer",
+                "0"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn distinct_casts_require_the_declared_backing_type() {
+    for (expression, message) in [
+        ("id as u16", "cannot cast Id to u16"),
+        ("raw as Id", "cannot cast u16 to Id"),
+        ("id as Other", "cannot cast Id to Other"),
+        ("(1 + 2) as Id", "cannot cast integer to Id"),
+        ("(-(-1)) as Id", "cannot cast integer to Id"),
+        ("id == id", "operator `==` is not defined for Id"),
+    ] {
+        let src = format!(
+            "distinct Id = u8\ndistinct Other = u8\nfn f(id: Id, raw: u16) = {expression}\n"
+        );
+        let r = check_source(&src);
+        let [d] = r.diagnostics.as_slice() else {
+            panic!("{:?}", r.diagnostics)
+        };
+        assert_eq!((d.code, d.message.as_str()), ("E0401", message));
+    }
+    assert_eq!(
+        codes("distinct Id = u8\nfn tooLarge() Id = 256 as Id\n"),
+        ["E0101"]
+    );
+    assert_eq!(
+        codes("distinct Id = u8\nfn negative() Id = (-1) as Id\n"),
+        ["E0101"]
+    );
+    assert_eq!(
+        codes("distinct Delta = i8\nfn tooSmall() Delta = (-129) as Delta\n"),
+        ["E0101"]
+    );
+}

@@ -64,6 +64,8 @@ pub enum SyntaxKind {
     TYPE_KW,
     VAR_KW,
     WHILE_KW,
+    // Remapped from IDENT by the parser in declarations.
+    DISTINCT_KW,
 
     // Punctuation and operators
     PLUS,
@@ -153,6 +155,7 @@ pub enum SyntaxKind {
     ITEM_LIST,
     CONST_DECL,
     TYPE_ALIAS,
+    DISTINCT_DECL,
     TEST_DECL,
     GENERIC_PARAMS,
     GENERIC_PARAM,
@@ -310,6 +313,7 @@ impl SyntaxKind {
             CONTINUE_KW => "`continue`",
             DATA_KW => "`data`",
             DEFER_KW => "`defer`",
+            DISTINCT_KW => "`distinct`",
             DYN_KW => "`dyn`",
             EFFECTS_KW => "`effects`",
             ELSE_KW => "`else`",
@@ -485,6 +489,7 @@ static ALL_KINDS: &[SyntaxKind] = all_kinds![
     TYPE_KW,
     VAR_KW,
     WHILE_KW,
+    DISTINCT_KW,
     PLUS,
     MINUS,
     STAR,
@@ -564,6 +569,7 @@ static ALL_KINDS: &[SyntaxKind] = all_kinds![
     ITEM_LIST,
     CONST_DECL,
     TYPE_ALIAS,
+    DISTINCT_DECL,
     TEST_DECL,
     GENERIC_PARAMS,
     GENERIC_PARAM,

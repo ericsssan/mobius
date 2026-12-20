@@ -21,6 +21,34 @@ pub type SyntaxNode = rowan::SyntaxNode<MobiusLanguage>;
 pub type SyntaxToken = rowan::SyntaxToken<MobiusLanguage>;
 pub type SyntaxElement = rowan::SyntaxElement<MobiusLanguage>;
 
+/// An integer token with an optional leading minus. Parentheses may group
+/// the whole literal or the operand of the minus.
+pub fn integer_literal(node: &SyntaxNode) -> Option<(bool, SyntaxToken)> {
+    use SyntaxKind as K;
+
+    fn ungroup(mut node: SyntaxNode) -> Option<SyntaxNode> {
+        while node.kind() == K::PAREN_EXPR {
+            node = node.first_child()?;
+        }
+        Some(node)
+    }
+
+    let mut literal = ungroup(node.clone())?;
+    let negative = literal.kind() == K::PREFIX_EXPR
+        && literal
+            .children_with_tokens()
+            .find(|e| !e.kind().is_trivia())
+            .is_some_and(|e| e.kind() == K::MINUS);
+    if negative {
+        literal = ungroup(literal.first_child()?)?;
+    }
+    if literal.kind() != K::LITERAL {
+        return None;
+    }
+    let token = literal.first_token()?;
+    (token.kind() == K::INT).then_some((negative, token))
+}
+
 /// The result of parsing one file.
 #[derive(Clone)]
 pub struct Parse {

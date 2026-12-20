@@ -148,7 +148,7 @@ const MAX_DEPTH: u32 = 128;
 
 fn guarded(
     p: &mut Parser,
-    f: fn(&mut Parser) -> Option<CompletedMarker>,
+    f: impl FnOnce(&mut Parser) -> Option<CompletedMarker>,
 ) -> Option<CompletedMarker> {
     if p.depth >= MAX_DEPTH {
         too_deep(p);
@@ -216,8 +216,8 @@ pub(crate) fn source_file(p: &mut Parser) {
     let m = p.start();
     while !p.at_eof() {
         let before = p.index();
-        if is_item_start(p) || p.at(SEMICOLON) {
-            stmt(p);
+        if is_item_start(p, true) || p.at(SEMICOLON) {
+            stmt(p, true);
         } else {
             let found = p.found_token();
             let span = p.cur_span();
@@ -240,20 +240,29 @@ pub(crate) fn source_file(p: &mut Parser) {
     m.complete(p, SOURCE_FILE);
 }
 
-fn is_item_start(p: &mut Parser) -> bool {
+fn distinct_ahead(p: &Parser, i: usize) -> bool {
+    let keyword = p.tok_at(i);
+    keyword.kind == IDENT
+        && &p.src[keyword.start..keyword.end] == "distinct"
+        && p.kind_at(i + 1) == IDENT
+        && !p.tok_at(i + 1).nl_before
+}
+
+fn is_item_start(p: &mut Parser, top_level: bool) -> bool {
     match p.current() {
         FN_KW | STRUCT_KW | ENUM_KW | TRAIT_KW | IMPL_KW | CONST_KW | PUB_KW | IMPORT_KW => true,
         PURE_KW => p.nth(1) == FN_KW,
         DATA_KW => p.nth(1) == STRUCT_KW,
         ERROR_KW | TYPE_KW => p.nth(1) == IDENT,
         TEST_KW => matches!(p.nth(1), STRING | RAW_STRING),
-        AT => attribute_ahead(p),
+        AT => attribute_ahead(p, top_level),
+        IDENT => top_level && distinct_ahead(p, p.index()),
         _ => false,
     }
 }
 
 /// `@ident(...)` is an attribute only when an item follows (spec §2).
-fn attribute_ahead(p: &mut Parser) -> bool {
+fn attribute_ahead(p: &mut Parser, top_level: bool) -> bool {
     let mut i = p.index();
     while p.kind_at(i) == AT {
         if p.kind_at(i + 1) != IDENT {
@@ -280,26 +289,27 @@ fn attribute_ahead(p: &mut Parser) -> bool {
         }
     }
     let k = p.kind_at(i);
-    matches!(
-        k,
-        FN_KW
-            | STRUCT_KW
-            | ENUM_KW
-            | TRAIT_KW
-            | IMPL_KW
-            | CONST_KW
-            | PUB_KW
-            | TEST_KW
-            | PURE_KW
-            | DATA_KW
-            | ERROR_KW
-            | TYPE_KW
-    )
+    (top_level && distinct_ahead(p, i))
+        || matches!(
+            k,
+            FN_KW
+                | STRUCT_KW
+                | ENUM_KW
+                | TRAIT_KW
+                | IMPL_KW
+                | CONST_KW
+                | PUB_KW
+                | TEST_KW
+                | PURE_KW
+                | DATA_KW
+                | ERROR_KW
+                | TYPE_KW
+        )
 }
 
-fn item(p: &mut Parser) {
+fn item(p: &mut Parser, top_level: bool) {
     guarded(p, |p| {
-        item_unguarded(p);
+        item_unguarded(p, top_level);
         None
     });
 }
@@ -316,7 +326,7 @@ fn attributes(p: &mut Parser) {
     }
 }
 
-fn item_unguarded(p: &mut Parser) {
+fn item_unguarded(p: &mut Parser, top_level: bool) {
     let m = p.start();
     attributes(p);
     if p.at(PUB_KW) {
@@ -399,6 +409,14 @@ fn item_unguarded(p: &mut Parser) {
             }
             m.complete(p, CONST_DECL);
         }
+        IDENT if top_level && distinct_ahead(p, p.index()) => {
+            p.bump_n(DISTINCT_KW, 1);
+            p.expect(IDENT);
+            if p.expect(EQ) {
+                ty_full(p);
+            }
+            m.complete(p, DISTINCT_DECL);
+        }
         TYPE_KW => {
             p.bump(TYPE_KW);
             p.expect(IDENT);
@@ -455,8 +473,8 @@ fn item_list(p: &mut Parser) {
     delimited(p, true, |p| {
         while !p.at(R_BRACE) && !p.at_eof() {
             let before = p.index();
-            if is_item_start(p) || p.at(SEMICOLON) {
-                stmt(p);
+            if is_item_start(p, false) || p.at(SEMICOLON) {
+                stmt(p, false);
             } else {
                 p.error_expected("an item");
                 skip_line(p);
@@ -846,7 +864,7 @@ fn block_unguarded(p: &mut Parser) -> CompletedMarker {
     delimited(p, true, |p| {
         while !p.at(R_BRACE) && !p.at_eof() {
             let before = p.index();
-            stmt(p);
+            stmt(p, false);
             if p.index() == before {
                 p.err_and_bump("a statement");
             }
@@ -856,7 +874,7 @@ fn block_unguarded(p: &mut Parser) -> CompletedMarker {
     m.complete(p, BLOCK)
 }
 
-fn stmt(p: &mut Parser) {
+fn stmt(p: &mut Parser, top_level: bool) {
     match p.current() {
         SEMICOLON => {
             semicolon(p, "");
@@ -864,7 +882,7 @@ fn stmt(p: &mut Parser) {
         }
         LET_KW | VAR_KW => let_stmt(p),
         DEFER_KW | ERRDEFER_KW => defer_stmt(p),
-        _ if is_item_start(p) => item(p),
+        _ if is_item_start(p, top_level) => item(p, top_level),
         k if is_leading_binop(k) => leading_binop(p),
         _ => {
             let m = p.start();

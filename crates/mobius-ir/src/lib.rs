@@ -63,6 +63,8 @@ pub type Sets = Option<Vec<u32>>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Int(IntTy),
+    /// A declaration identity and its native integer layout.
+    Distinct(usize, String, IntTy),
     Bool,
     /// `&str` and `String`: a pointer and a byte length.
     Str,

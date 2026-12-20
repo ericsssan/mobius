@@ -377,12 +377,40 @@ impl Lower {
                 let inner = exprs(n).into_iter().next().ok_or(())?;
                 let t = n.children().find(|c| is_type(c.kind())).ok_or(())?;
                 let target = self.ty(&t)?;
+                if let Ty::Distinct(_, _, i) = target {
+                    let backing = Ty::Int(i);
+                    let e = if let Some((negative, token)) = mobius_syntax::integer_literal(&inner)
+                    {
+                        let value = parse_int(token.text()).ok_or(())?;
+                        let value = if negative { -value } else { value };
+                        if !(i.min()..=i.max()).contains(&value) {
+                            self.unsupported(&inner, "an out-of-range distinct type literal");
+                            return Err(());
+                        }
+                        mk(ExprKind::Int(value), backing.clone(), span(&inner))
+                    } else {
+                        // The checker requires this expression to have the exact
+                        // backing type. Preserve it when lowering control flow
+                        // whose individual branches still need integer context.
+                        self.expr(fx, &inner, Some(&backing))?
+                    };
+                    if e.ty != backing && !e.ty.is_never() {
+                        self.unsupported(
+                            n,
+                            "constructing a distinct type from a different representation",
+                        );
+                        return Err(());
+                    }
+                    return Ok(mk(ExprKind::Cast(Box::new(e)), target, sp));
+                }
                 if untyped_int(&inner) && matches!(target, Ty::Int(_)) {
                     let e = self.expr(fx, &inner, Some(&target))?;
                     return Ok(mk(ExprKind::Cast(Box::new(e)), target, sp));
                 }
                 let e = self.expr(fx, &inner, None)?;
-                if !matches!((&e.ty, &target), (Ty::Int(_), Ty::Int(_))) {
+                let extraction = matches!((&e.ty, &target),
+                    (Ty::Distinct(_, _, from), Ty::Int(to)) if from == to);
+                if !extraction && !matches!((&e.ty, &target), (Ty::Int(_), Ty::Int(_))) {
                     self.unsupported(n, "this `as` conversion");
                     return Err(());
                 }
@@ -957,7 +985,21 @@ impl Lower {
             };
             let slot = slots.get(i).ok_or(())?;
             let v = self.expr(fx, node, Some(&slot.1))?;
-            filled[i] = Some(self.coerce(v, &slot.1));
+            let v = self.coerce(v, &slot.1);
+            if v.ty != slot.1
+                && !v.ty.is_never()
+                && (matches!(v.ty, Ty::Distinct(..)) || matches!(slot.1, Ty::Distinct(..)))
+            {
+                let message = format!(
+                    "mismatched types: expected {}, found {}",
+                    self.ty_name(&slot.1),
+                    self.ty_name(&v.ty)
+                );
+                self.diags
+                    .push((self.module, Diagnostic::error("E0401", message, span(node))));
+                return Err(());
+            }
+            filled[i] = Some(v);
             order.push(i);
         }
         let in_order = order.windows(2).all(|w| w[0] < w[1]);
