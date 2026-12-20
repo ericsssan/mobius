@@ -668,6 +668,64 @@ fn shared_struct_copy_fields_use_the_resolved_type() {
 }
 
 #[test]
+fn self_field_reads_resolve_the_inherent_struct_owner() {
+    let foreign = "pub struct P { x: String }\n";
+    for receiver in ["self: P", "self: Self", "self: &P", "self: &Self", "self"] {
+        for (ret, expected) in [("i64", NONE.as_slice()), ("bool", &["E0401"][..])] {
+            let main = format!(
+                "import app.m\nstruct P {{ x: i64 }}\nimpl P {{ fn read({receiver}) {ret} = (self).x }}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", foreign)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn self_field_resolution_preserves_privacy_and_fallback() {
+    let foreign = "pub struct P { x: i64 }\n";
+    let local = "struct P { other: i64 }\nimpl P { fn read(self: &Self) bool = self.x == 0 }\n";
+    assert_eq!(
+        all(&[("app", "main", local), ("app", "m", foreign)]),
+        ["E0308"]
+    );
+    // An ordinary binding keeps its own identity inside the method.
+    let shadowed = "import app.m\nstruct P { x: i64 }\nimpl P {\n fn read(self: &Self, p: P) i64 {\n {\n let p: m.P = todo()\n p.x\n }\n }\n}\n";
+    assert_eq!(
+        all(&[("app", "main", shadowed), ("app", "m", foreign)]),
+        ["E1505"]
+    );
+    let unresolved = "struct P<T> { x: T }\nimpl<T> P<T> { fn read(self: &Self) i64 = self.x }\n";
+    assert_eq!(
+        all(&[("app", "main", unresolved), ("app", "m", foreign)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn self_field_reads_keep_owned_and_borrowed_field_move_rules() {
+    let foreign = "pub struct Q { x: i64 }\n";
+    for (receiver, ret, expected) in [
+        ("self", "String", NONE.as_slice()),
+        ("self", "i64", &["E0401"][..]),
+        ("self: Self", "String", NONE.as_slice()),
+        ("self: &Self", "String", &["E0702"][..]),
+    ] {
+        let main = format!(
+            "import app.m\nstruct P {{ x: String }}\nimpl P {{ fn read({receiver}) {ret} = self.x }}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", foreign)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
 fn shared_struct_alias_copy_fields_use_the_resolved_type() {
     for (param, binding) in [("p: &m.P", "let r = p"), ("p: m.P", "let r = &p")] {
         for (ret, field, expected) in [
@@ -1694,6 +1752,384 @@ fn declared_string_cannot_be_assigned_to_std_string_in_another_module() {
 }
 
 #[test]
+fn map_receivers_from_function_results_use_standard_move_rules() {
+    let factory = "pub fn make() Map<i64, i64> = todo()\n";
+    for (method, expected) in [
+        ("containsKey(1)", NONE.as_slice()),
+        ("drain()", &["E0701"][..]),
+        ("unknownMethod()", &["E0701"][..]),
+    ] {
+        let main = format!(
+            "import app.factory\nstruct Map {{ n: i64 }}\nfn f() {{\n let xs = factory.make()\n let result = xs.{method}\n print(xs)\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{method}"
+        );
+    }
+    let user = "pub struct Map { n: i64 }\nimpl Map { pub fn containsKey(self: Map, key: i64) bool = true }\npub fn make() Map = Map { n: 0 }\n";
+    let main = "import app.factory\nfn f() {\n let xs = factory.make()\n let result = xs.containsKey(1)\n print(xs)\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", user)]),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn named_calls_check_known_shared_pointees_at_the_bound_slot() {
+    let factory = "pub fn read(tag: i64, xs: &List<List<i64>>) {}\n";
+    for (parameters, args, expected) in [
+        ("xs: &List<List<bool>>", "xs: xs, tag: 0", &["E0401"][..]),
+        ("xs: List<List<bool>>", "0, xs: (&xs)", &["E0401"][..]),
+        ("xs: &List<List<i64>>", "xs: xs, tag: 0", NONE.as_slice()),
+        ("xs: List<List<i64>>", "0, xs: &xs", NONE.as_slice()),
+        ("xs: Set<i64>", "xs: xs.opaque(), tag: 0", NONE.as_slice()),
+        (
+            "var xs: &List<List<bool>>",
+            "xs: xs, tag: 0",
+            NONE.as_slice(),
+        ),
+        ("xs: &List<List<bool>>", "0, xs", NONE.as_slice()),
+    ] {
+        let main = format!("import app.factory\nfn f({parameters}) {{ factory.read({args}) }}\n");
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{main}"
+        );
+    }
+    let factory = "pub fn read(a: &List<i64>, b: &List<bool>) {}\n";
+    for (args, expected) in [
+        ("b: bits, a: ints", NONE.as_slice()),
+        ("ints, b: bits", NONE.as_slice()),
+        ("b: ints, a: bits", &["E0401", "E0401"][..]),
+    ] {
+        let main = format!(
+            "import app.factory\nfn f(ints: &List<i64>, bits: &List<bool>) {{ factory.read({args}) }}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn named_calls_distinguish_known_written_sequence_types() {
+    for (want, source, setup, args, errors) in [
+        ("List<i64>", "&[]i64", "", "xs: src, tag: 0", &["E0401"][..]),
+        ("List<i64>", "[2]i64", "", "0, xs: &src", &["E0401"][..]),
+        (
+            "[2]i64",
+            "&[3]i64",
+            "let alias = (src)",
+            "xs: alias, tag: 0",
+            &["E0401"][..],
+        ),
+        ("[2]i64", "&[2]i64", "", "xs: src, tag: 0", NONE.as_slice()),
+        ("[]i64", "&[]i64", "", "0, xs: src", NONE.as_slice()),
+        (
+            "[2]i64",
+            "&[1 + 1]i64",
+            "",
+            "xs: src, tag: 0",
+            NONE.as_slice(),
+        ),
+        (
+            "[2]i64",
+            "&List<i64>",
+            "",
+            "xs: src, tag: 0",
+            &["E0401"][..],
+        ),
+        (
+            "List<[2]i64>",
+            "&List<List<i64>>",
+            "",
+            "xs: src, tag: 0",
+            &["E0401"][..],
+        ),
+        (
+            "List<[2]i64>",
+            "&List<[2]i64>",
+            "",
+            "xs: src, tag: 0",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!(
+            "fn read(tag: i64, xs: &{want}) {{}}\nfn f(src: {source}) {{\n {setup}\n read({args})\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+    let mixed = "fn read(xs: &List<i64>, tag: i64) {}\nfn f(src: &[2]i64) { read(src, tag: 0) }\n";
+    assert_eq!(all(&[("app", "main", mixed)]), ["E0401"]);
+    let mixed = mixed.replace("&[2]i64", "&List<i64>");
+    assert_eq!(all(&[("app", "main", &mixed)]), NONE);
+
+    let indirect = "fn get(src: &[3]i64) &[3]i64 = src\nfn read(xs: &[2]i64) {}\nfn f(src: &[3]i64) { read(xs: get(src)) }\n";
+    assert_eq!(all(&[("app", "main", indirect)]), NONE);
+}
+
+#[test]
+fn named_reference_generic_map_and_list_keep_existing_comparison() {
+    for (want, source, expected) in [
+        ("List<List<i64>>", "List<List<T>>", NONE.as_slice()),
+        ("List<Map<i64, i64>>", "List<Map<i64, T>>", &["E0401"][..]),
+    ] {
+        let main =
+            format!("fn read(xs: &{want}) {{}}\nfn f<T>(src: &{source}) {{ read(xs: src) }}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
+fn named_iterator_factories_require_complete_proven_arguments() {
+    let defs = "pub fn make(xs: &List<i64>, tag: i64 = 0) Iter<&i64> = xs.iter()\n";
+    for (params, setup, args, expected) in [
+        ("xs: &List<i64>", "", "tag: 0, xs: xs", NONE.as_slice()),
+        ("xs: &List<i64>", "", "xs, tag: 0", NONE.as_slice()),
+        ("xs: &List<i64>", "", "xs: xs", &["E0701"][..]),
+        (
+            "xs: &List<i64>",
+            "let typed: &List<i64> = xs",
+            "tag: 0, xs: typed",
+            &["E0701"][..],
+        ),
+        (
+            "xs: Set<i64>",
+            "",
+            "tag: 0, xs: xs.opaque()",
+            &["E0701"][..],
+        ),
+        (
+            "xs: &List<i64>",
+            "",
+            "tag: xs.opaque(), xs: xs",
+            &["E0701"][..],
+        ),
+        ("xs: &[2]i64", "", "tag: 0, xs: xs", &["E0401", "E0701"][..]),
+        (
+            "xs: &List<i64>",
+            "",
+            "tag: 0, tag: 1, xs: xs",
+            &["E0310", "E0701"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.factory\nfn f({params}) {{\n {setup}\n let it = factory.make({args})\n let alias = it\n let next = alias.map(x => x)\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+    for source in ["[1 + 1]i64", "List<Map<i64, [2]i64>>"] {
+        let main = format!(
+            "fn make(xs: &{source}, tag: i64) Iter<&i64> = todo()\nfn f(xs: &{source}) {{\n let alias = make(tag: 0, xs: xs)\n let next = alias.map(x => x)\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), ["E0701"], "{main}");
+    }
+}
+
+#[test]
+fn named_iterator_factories_require_independent_initializer_evidence() {
+    let factory = "pub fn make(xs: &List<i64>, tag: i64) Iter<&i64> = xs.iter()\n";
+    for (setup, args, expected) in [
+        (
+            "let owned: List<i64> = array",
+            "tag: 0, xs: &owned",
+            &["E0701"][..],
+        ),
+        (
+            "let owned: List<i64> = xs.opaque()",
+            "tag: 0, xs: &owned",
+            &["E0701"][..],
+        ),
+        (
+            "let tag: i64 = xs.opaque()",
+            "tag: tag, xs: xs",
+            &["E0701"][..],
+        ),
+        (
+            "let tag: i64 = xs.opaque()\n let alias = tag",
+            "tag: alias, xs: xs",
+            &["E0701"][..],
+        ),
+        (
+            "var tag = 0\n (tag) = xs.opaque()",
+            "tag: tag, xs: xs",
+            &["E0701"][..],
+        ),
+        (
+            "let owned: List<i64> = [1, 2]\n let tag: i64 = 0",
+            "tag: tag, xs: &owned",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!(
+            "import app.factory\nfn f(xs: &List<i64>, array: [2]i64) {{\n {setup}\n let alias = factory.make({args})\n let result = alias.map(x => x)\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "factory", factory)]),
+            expected,
+            "{main}"
+        );
+    }
+    let main = "import app.factory\nfn f() {\n let owned = [1, 2]\n let alias = factory.make(tag: 0, xs: &owned)\n let result = alias.map(x => x)\n print(alias.count())\n}\n";
+    let user_factory = format!("pub struct List<T> {{ item: T }}\n{factory}");
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", &user_factory)]),
+        ["E0701"]
+    );
+    let caller_shadow = format!("struct List<T> {{ item: T }}\n{main}");
+    assert_eq!(
+        all(&[("app", "main", &caller_shadow), ("app", "factory", factory)]),
+        NONE
+    );
+}
+
+#[test]
+fn written_iterator_results_keep_receiver_identity_in_immutable_aliases() {
+    let factory = "pub fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\n";
+    for (prefix, call) in [
+        (factory, "make(xs)"),
+        ("import app.factory\n", "factory.make(xs)"),
+    ] {
+        for (binding, method, expected) in [
+            ("let", "map(x => x)", NONE.as_slice()),
+            ("let", "filter(x => true)", NONE.as_slice()),
+            ("var", "map(x => x)", &["E0701"][..]),
+            ("let", "drain()", &["E0701"][..]),
+        ] {
+            let main = format!(
+                "{prefix}fn f(xs: &List<i64>) {{\n {binding} it = ({call})\n let alias = (it)\n let result = alias.{method}\n print(alias.count())\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "factory", factory)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+    let shadow = "pub struct Iter<T> { value: T }\npub fn make(xs: &List<i64>) Iter<i64> = Iter { value: 1 }\n";
+    let main = "import app.factory\nfn f(xs: &List<i64>) {\n let it = factory.make(xs)\n let mapped = it.map(x => x)\n print(it.count())\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", shadow)]),
+        ["E0701"]
+    );
+    let private =
+        "pub struct Hidden { n: i64 }\nimpl Hidden { fn map(self: &Hidden) bool = true }\n";
+    let main = "import app.factory\nimport app.other\nfn f(xs: &List<i64>) {\n let it = factory.make(xs)\n let mapped = it.map(x => x)\n print(it.count())\n}\n";
+    assert_eq!(
+        all(&[
+            ("app", "main", main),
+            ("app", "factory", factory),
+            ("app", "other", private)
+        ]),
+        NONE
+    );
+}
+
+#[test]
+fn written_iterator_adapter_results_keep_identity_only_for_supported_forms() {
+    let setup = "fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\nfn f(xs: &List<i64>) {\n let it = make(xs)\n";
+    for (binding, adapter, next, expected) in [
+        ("let", "map((x => x))", "filter(x => true)", NONE.as_slice()),
+        ("let", "filter(x => true)", "map(x => x)", NONE.as_slice()),
+        ("let", "map(x => x)", "drain()", &["E0701"][..]),
+        ("var", "map(x => x)", "map(x => x)", &["E0701"][..]),
+        (
+            "let",
+            "filter(pred: x => true)",
+            "map(x => x)",
+            &["E0701"][..],
+        ),
+        ("let", "map((a, b) => a)", "map(x => x)", &["E0701"][..]),
+        ("let", "map(1)", "map(x => x)", &["E0701"][..]),
+        ("let", "map(...xs)", "map(x => x)", &["E0701"][..]),
+        ("let", "filter(x => 1)", "map(x => x)", &["E0701"][..]),
+        ("let", "filter(x => x)", "map(x => x)", &["E0701"][..]),
+        (
+            "let",
+            "filter(x => { return 1 })",
+            "map(x => x)",
+            &["E0701"][..],
+        ),
+        (
+            "let",
+            "filter(x => { if true { return 1 }\n true })",
+            "map(x => x)",
+            &["E0701"][..],
+        ),
+        (
+            "let",
+            "filter(x => panic(\"stop\"))",
+            "map(x => x)",
+            NONE.as_slice(),
+        ),
+        (
+            "let",
+            "filter(x => { let nested = () => { return 1 }\n true })",
+            "map(x => x)",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!(
+            "{setup} {binding} result = it.{adapter}\n let alias = (result)\n let next = alias.{next}\n print(alias.count())\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let factory = "pub struct Iter<T> { value: T }\npub fn make(xs: &List<i64>) Iter<i64> = Iter { value: 1 }\n";
+    let main = "import app.factory\nfn f(xs: &List<i64>) {\n let result = factory.make(xs).map(x => x)\n let alias = result\n let next = alias.filter(x => true)\n print(alias.count())\n}\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "factory", factory)]),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn stored_iterator_predicates_require_checked_return_evidence() {
+    let setup = "fn make(xs: &List<i64>) Iter<&i64> = xs.iter()\nfn checked(x: &i64) bool { return true }\nfn f(xs: &List<i64>) {\n let it = make(xs)\n";
+    for (binding, alias, expected) in [
+        (
+            "pred = (x: &i64) => { return 1 }",
+            "alias = (pred)",
+            &["E0701"][..],
+        ),
+        (
+            "pred = (x: &i64) => { if true { return 1 }\n true }",
+            "alias: fn(&i64) bool = pred",
+            &["E0701"][..],
+        ),
+        (
+            "pred = (x: &i64) => panic(\"stop\")",
+            "alias = (pred)",
+            NONE.as_slice(),
+        ),
+        (
+            "pred = (x: &i64) => { let nested = () => { return 1 }\n true }",
+            "alias = (pred)",
+            NONE.as_slice(),
+        ),
+        ("pred = checked", "alias = (pred)", NONE.as_slice()),
+        (
+            "pred: fn(&i64) bool = x => { return true }",
+            "alias = (pred)",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!(
+            "{setup} let {binding}\n let {alias}\n let result = it.filter(alias)\n let next = result.map(x => x)\n print(result.count())\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
 fn inferred_std_reads_ignore_unrelated_shadows_and_module_aliases() {
     let shadow = "pub struct String {\n    pub n: i64\n}\npub struct List {\n    pub n: i64\n}\n";
     let factory = "pub fn make() String = \"hello\".toString()\n";
@@ -2568,6 +3004,272 @@ fn enumerate_types_each_named_slot_without_shifting_wildcards() {
         );
         assert_eq!(all(&[("app", "main", &main), ("app", "m", defs)]), expected);
     }
+}
+
+#[test]
+fn written_rebindable_shared_lists_check_known_assignment_sources() {
+    for (params, setup, rhs, expected) in [
+        (
+            "var xs: &List<i64>, ys: &List<i64>",
+            "",
+            "ys",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs: &List<i64>, ys: &List<bool>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<List<i64>>, ys: List<List<bool>>",
+            "",
+            "(&ys)",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: List<i64>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        ("var xs: &List<i64>", "", "false", &["E0401"][..]),
+        ("var xs: &List<i64>", "", "[]", &["E0401"][..]),
+        (
+            "var xs: &List<i64>",
+            "let empty = []",
+            "&empty",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs: &List<i64>, ys: List<bool>",
+            "let shared = &ys",
+            "(shared)",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: List<i64>",
+            "var other = ys",
+            "&mut other",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: &mut List<i64>",
+            "",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "var xs: &List<i64>, ys: Set<bool>",
+            "",
+            "ys.opaque()",
+            NONE.as_slice(),
+        ),
+        (
+            "seed: &List<i64>, ys: List<i64>",
+            "var xs: &List<i64> = seed",
+            "&ys",
+            NONE.as_slice(),
+        ),
+        (
+            "seed: &List<i64>, ys: &List<bool>",
+            "var xs: &List<i64> = seed",
+            "ys",
+            &["E0401"][..],
+        ),
+        (
+            "seed: &List<i64>, ys: &List<bool>",
+            "var xs = seed",
+            "ys",
+            NONE.as_slice(),
+        ),
+    ] {
+        let main = format!("fn f({params}) {{\n {setup}\n (xs) = {rhs}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let generic = "fn g<T>(var xs: &List<T>, ys: &List<T>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic)]), NONE);
+    let generic_mismatch = "fn g<T, U>(var xs: &List<T>, ys: &List<U>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic_mismatch)]), ["E0401"]);
+    let generic_unknown = "fn g<T>(var xs: &List<T>, ys: &List<Set<i64>>) {\n xs = ys\n}\n";
+    assert_eq!(all(&[("app", "main", generic_unknown)]), NONE);
+    let lambda = "fn f(ys: &List<bool>) {\n let set = (var xs: &List<i64>) => { xs = ys }\n}\n";
+    assert_eq!(all(&[("app", "main", lambda)]), ["E0401"]);
+    let method_fallback =
+        "fn g<T>(var xs: &List<T>, ys: &List<T>) List<T> {\n xs = ys\n xs.filter(x => true)\n}\n";
+    assert_eq!(all(&[("app", "main", method_fallback)]), ["E0401"]);
+}
+
+#[test]
+fn shared_list_assignment_preserves_written_sequence_identity() {
+    for (target, source, setup, value, errors) in [
+        ("List<i64>", "&[2]i64", "", "ys", &["E0401"][..]),
+        ("List<i64>", "&[]i64", "", "ys", &["E0401"][..]),
+        ("List<i64>", "[2]i64", "", "(&ys)", &["E0401"][..]),
+        (
+            "List<i64>",
+            "[]i64",
+            "let alias = &ys",
+            "(alias)",
+            &["E0401"][..],
+        ),
+        ("[2]i64", "&List<bool>", "", "ys", NONE.as_slice()),
+        ("[]i64", "&List<bool>", "", "ys", NONE.as_slice()),
+        ("List<List<i64>>", "&List<[2]i64>", "", "ys", &["E0401"][..]),
+        (
+            "List<[]i64>",
+            "&List<List<i64>>",
+            "",
+            "ys",
+            &["E0703", "E0401"][..],
+        ),
+        (
+            "List<[]i64>",
+            "&List<[]i64>",
+            "",
+            "ys",
+            &["E0703", "E0703"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[2]i64",
+            "let nested = [ys]\n let r = &nested",
+            "r",
+            &["E0401"][..],
+        ),
+        ("List<[2]i64>", "&List<[3]i64>", "", "ys", &["E0401"][..]),
+        ("List<[2]i64>", "&List<[2]i64>", "", "ys", NONE.as_slice()),
+    ] {
+        let main =
+            format!("fn f(var xs: &{target}, ys: {source}) {{\n {setup}\n xs = {value}\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+    for sequence in ["[2]i64", "[]i64"] {
+        let params = format!("seed: &{sequence}, ys: &List<bool>");
+        let main = format!("fn f({params}) {{\n var xs: &{sequence} = seed\n xs = ys\n}}\n");
+        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+    }
+}
+
+#[test]
+fn shared_list_assignment_requires_known_element_identity() {
+    for (target, source, errors) in [
+        ("List<E!i64>", "List<i64>", &["E0401"][..]),
+        ("List<i64>", "List<E!i64>", &["E0401"][..]),
+        ("List<List<E!i64>>", "List<List<i64>>", &["E0401"][..]),
+        ("List<E|F!i64>", "List<E!i64>", &["E0401"][..]),
+        ("List<E|F!i64>", "List<F|E!i64>", NONE.as_slice()),
+        ("List<List<E!i64>>", "List<List<E!i64>>", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "error E {{ A }}\nerror F {{ B }}\nfn f(var xs: &{target}, ys: &{source}) {{\n xs = ys\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), errors, "{main}");
+    }
+}
+
+#[test]
+fn shared_list_assignment_keeps_sequence_evidence_inside_resolved_elements() {
+    for wrapper in [
+        "Option<_>",
+        "Map<_, bool>",
+        "Map<bool, _>",
+        "E!_",
+        "E!(_)",
+        "Option<Map<bool, E!_>>",
+    ] {
+        for (left, right) in [
+            ("List<i64>", "[]i64"),
+            ("List<i64>", "[2]i64"),
+            ("[]i64", "[2]i64"),
+            ("[2]i64", "[3]i64"),
+        ] {
+            for (target, source) in [(left, right), (right, left), (left, left), (right, right)] {
+                let target_type = wrapper.replace('_', target);
+                let source_type = wrapper.replace('_', source);
+                let signature = format!(
+                    "error E {{ A }}\nfn f(var xs: &List<{target_type}>, ys: &List<{source_type}>)"
+                );
+                // Slices can independently trigger the collection borrow check.
+                let baseline = format!("{signature} {{}}\n");
+                let mut expected = all(&[("app", "main", &baseline)]);
+                assert!(expected.iter().all(|code| *code == "E0703"), "{baseline}");
+                if target != source {
+                    expected.push("E0401");
+                }
+                let main = format!("{signature} {{\n let alias = (ys)\n xs = alias\n}}\n");
+                assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_sequence_evidence_applies_only_to_shared_list_assignment() {
+    let main = "fn accept(xs: &List<Option<[2]i64>>) {}
+fn f(ys: &List<Option<[3]i64>>, owned: List<Option<[3]i64>>) {
+ let initial: &List<Option<[2]i64>> = ys
+ accept(xs: ys)
+ var target: &List<Option<[2]i64>> = initial
+ let alias = owned
+ target = &alias
+}
+";
+    let result = check_package(&pkg(&[("app", "main", main)]));
+    let [diagnostic] = result[0].diagnostics.as_slice() else {
+        panic!(
+            "expected one assignment diagnostic, got {:?}",
+            result[0].diagnostics
+        );
+    };
+    assert_eq!(diagnostic.code, "E0401");
+    assert_eq!(&main[diagnostic.span.clone()], "&alias");
+    assert_eq!(
+        diagnostic.message,
+        "mismatched types: expected &List<Option<[2]i64>>, found &List<Option<[3]i64>>"
+    );
+}
+
+#[test]
+fn shared_list_assignment_retains_exclusive_mode_through_immutable_aliases() {
+    for (parameter, setup) in [
+        ("ys: &mut List<i64>", "let first = ys"),
+        ("ys: List<i64>", "var local = ys\n let first = &mut local"),
+    ] {
+        let main = format!(
+            "fn f(var xs: &List<i64>, {parameter}) {{\n {setup}\n let alias = (first)\n xs = (alias)\n}}\n"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+    }
+}
+
+#[test]
+fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
+    let tail = "let wrong_index: bool = i\n let wrong_item: i64 = item";
+    for (args, expected) in [
+        ("", &["E0401", "E0401"][..]),
+        ("0", NONE.as_slice()),
+        ("start: 0", NONE.as_slice()),
+        ("...start", NONE.as_slice()),
+    ] {
+        for receiver in ["xs", "(xs).iter()"] {
+            let main = format!(
+                "fn f(xs: &List<bool>, start: List<i64>) {{\n for (i, item) in {receiver}.enumerate({args}) {{ {tail} }}\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+    let visible =
+        "pub struct P { n: i64 }\nimpl P { pub fn enumerate(self: &P, start: i64) bool = true }\n";
+    let hidden = visible.replace("pub fn", "fn");
+    let main = format!(
+        "import app.m\nfn f(xs: &m.P) {{\n for (i, item) in xs.enumerate(0) {{ {tail} }}\n}}\n"
+    );
+    assert_eq!(all(&[("app", "main", &main), ("app", "m", visible)]), NONE);
+    assert_eq!(
+        all(&[("app", "main", &main), ("app", "m", &hidden)]),
+        ["E1505"]
+    );
 }
 
 #[test]

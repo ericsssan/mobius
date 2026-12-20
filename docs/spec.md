@@ -383,11 +383,15 @@ On a resolved list, an expected prelude `Option<T>` can type a bare `None` initi
 
 An unannotated `let r = &collection` retains the resolved list or map type for method calls through `r`. Immutable aliases such as `let alias = r` retain the same pointee type. A supported method uses it to infer its lambda parameter types and result, so `alias.find(p => ...)` on a borrowed list of `P` yields `Option<P>`. Rebindable locals and unresolved pointees continue to use the existing receiver checks.
 
+A plain assignment to a single-name `var` parameter or local declared as `&List<T>` checks the right-hand side's known reference mode and element type identity. It distinguishes written list, slice and array types inside nested lists, resolved prelude `Option` payloads, `Map` keys and values, and error-union success types. Array lengths are compared when both are integer literals. A reference assignment cannot coerce elements into an error union. The check can follow an exclusive reference through immutable aliases. The checker reports E0401 for known mismatches and retains its fallback when the right-hand side is opaque. The written type used for assignment checks is separate from receiver inference.
+
 A `for` binding over a shared borrow of a resolved list takes the list's element type. This applies to shared list parameters, direct borrows such as `for n in &xs`, and immutable aliases of those borrows. Nested loops retain inner list types. Written-type hints still support iterables without a resolved element type, such as `Set<T>` and `Iter<T>`.
 
 Indexing a shared borrow of a resolved list with a known integer type also retains the list's element type, including through immutable aliases and nested indexing. Copy elements can be read by value. Non-copy elements still cannot be moved out by indexing (§7.1).
 
 Copy-field reads through an immutable, single-name shared struct parameter or a direct shared borrow use the resolved field type. Unannotated immutable bindings such as `let r = &value` and `let alias = r` retain the pointee for these reads. Rebindable and destructured bindings can leave the pointee unresolved. Non-copy field values still follow the borrow rules in §7.1–§7.4, and method results through inferred shared struct aliases still use the existing fallback.
+
+Direct `self.field` reads inside a concrete inherent struct impl use the impl's struct for field types and visibility when the method takes that struct by value or shared reference. Grouping `self` preserves the field lookup. A non-copy field read through shared `self` follows the same borrow rules as other shared struct field reads.
 
 On a resolved list of `T` or its typed iterator, `min()` and `max()` yield `Option<T>`. The payload retains `T` through a local binding and unwrap, including when the iterator came from a shared alias.
 
@@ -441,7 +445,7 @@ for { name, .. } in users { }      // destructuring pattern
 ```
 `for` consumes the iterable (`for x in list` moves each element out and consumes `list`); iterate by borrow with `for x in list.iter()` (yields `&T`) or `list.iterMut()` (yields `&mut T`).
 
-For a resolved list or list-backed iterator, the checker types the two slots of a direct `enumerate()` loop as `(i64, T)`, where `T` is the resolved element type. Either slot may be a wildcard. The index is an owned copy, and a borrowed element keeps its source loan. Unsupported patterns and unresolved receivers keep the existing fallback. Native lowering remains limited to range-based `for` loops (§19).
+For a resolved list or list-backed iterator, the checker types the two slots of a direct, zero-argument `enumerate()` loop as `(i64, T)`, where `T` is the resolved element type. Either slot may be a wildcard. The index is an owned copy, and a borrowed element keeps its source loan. Calls with positional, named, or spread arguments keep the existing fallback, as do unsupported patterns and unresolved receivers. Native lowering remains limited to range-based `for` loops (§19).
 
 ### 5.2 match
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms). E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
@@ -466,18 +470,18 @@ Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and
 ## 6. Traits and methods [M1 for methods; traits M2 except built-ins]
 
 ### 6.1 Methods
-Methods live in `impl Type { ... }` blocks in the **same module** as the type. The receiver is the first parameter named `self` with type `Self`, `&Self`, or `&mut Self`; the type may be omitted (`self` = `&Self`, `var self`/`mut self` not allowed—write `self: &mut Self`).
+Methods live in `impl Type { ... }` blocks in the **same module** as the type. The receiver is the first parameter named `self` with type `Self`, `&Self`, or `&mut Self`. A bare `self` takes the receiver by value, like `self: Self`. Use `self: &mut Self` for exclusive borrowing. The forms `var self` and `mut self` are invalid.
 ```
 impl User {
     pub fn new(name: String) User = User { name, email: None }
-    pub fn greet(self) String = "Hi ${self.name}"        // template: String
+    pub fn greet(self: &Self) String = "Hi ${self.name}" // template: String
     pub fn rename(self: &mut Self, n: String) { self.name = n }   // no return type: void
     pub fn intoName(self: Self) String = self.name      // consumes
 }
 u.greet()
 u.rename("Bo".toString())
 ```
-Method calls auto-borrow the receiver (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
+Methods with a reference receiver auto-borrow it (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
 
 ### 6.2 Traits
 ```
@@ -556,6 +560,7 @@ It may **not** appear in struct/enum fields (E0703), list/map element types (E07
 
 Known gaps in the M1 checker:
 - E0712 is checked only for arguments to top-level functions whose parameter is written `&T` or `&mut T`, when the argument is a binding (or a field) that does not hold a borrow. Method arguments and `[]T` parameters are not checked yet.
+- In a direct call to a non-generic function using named arguments, the checker compares a known shared argument's pointee with the written shared parameter at its bound slot. This includes positional arguments in a mixed call. It checks recoverable `List`, slice, and array kinds along the sequence element chain and compares array lengths when both are integer literals. This evidence can come from immutable written bindings, direct borrows and inferred immutable aliases. Other expressions, such as call results, can still lose written sequence kinds and lengths during lowering, and computed lengths remain unresolved in this check. The checker retains its existing lowered-type comparison where shape evidence is incomplete. Direct list recursion tolerates unresolved type parameters, while nested `Map` key and value comparisons use the existing stricter compatibility checks. Passing the call check alone therefore cannot establish reference identity for iterator inference.
 - E0703 for element types covers written `List`, `Map` and `Set` types, and a `const` whose type or initializer holds a borrow other than a `&str` literal. A list literal of borrows (`[&a]`) or an enum payload (`Some(&a)`) is tracked like any borrowed value: returning it or keeping it past its owner is E0707. Messages (E0704) are not checked yet.
 - A borrow of a temporary (E0713) is tracked when the temporary is borrowed into a `let`, `var` or assignment. A temporary in a `for`, `if let` or `match` head lives for the whole statement.
 
@@ -646,6 +651,9 @@ Values of borrow-carrying types follow the same placement rules: they live in lo
 - The std iterator and adapter types (`Iter<I>`, and the values returned by `.iter()`, `.iterMut()`, `.filter`, `.map`, `.enumerate`, ...) are built-in **non-escapable** types whose item type `I` may be a borrow. Mobius has no lifetime syntax; such a type is written with its item type only: `list.iter()` on a `List<T>` has type `Iter<&T>`, `list.iterMut()` has type `Iter<&mut T>`, and adapters keep the `Iter<...>` form with their new item type.
 - A borrow or borrow-carrying item type (`Iter<&T>`, `Iter<(usize, &T)>`, `Iter<Iter<&T>>`) is permitted only for these std iterator types; it is the one exception to the no-borrow generic bound (§13, E1302). Any `Iter<&T>` value is itself borrow-carrying (§7.2): it may not be stored in a field (E0703), sent (E0704), or coerced to an owned `dyn` (§6.4), and it may be returned only under §7.3 (exactly one borrow-carrying parameter).
 - The exception covers only the std iterator types themselves: a user type parameter can never be bound to a borrow item type. `fn total<T: Add>(it: Iter<T>) T` called with `xs.iter()` binds `T = &i64`, which is E1302. Use `total(xs.iter().copied())` (owned items) or a non-generic function such as `fn total(it: Iter<&i64>) i64`.
+- A direct call with all arguments passed positionally to a named function whose written return type resolves to std `Iter<I>` retains the iterator's receiver identity for ownership checks. Unannotated single-name immutable locals and aliases retain that identity, so a borrowing adapter such as `map` or `filter` leaves the receiver usable. The call and adapter result retain their source loans under §7.3–§7.4. Iterator item inference and native support follow their existing limits.
+- Direct named or mixed calls to non-generic functions also retain this identity when every parameter has an explicit, compatible argument and the call has one proven shared source. The source must have a known integer, Boolean, character, or `String` pointee, or a standard list of those types with every nested list kind known. Standard list names in the signature are resolved in the defining module. Other arguments must have checked integer, Boolean, or character types. A local's annotation alone cannot prove its value or written sequence kind. Calls with unresolved sources, erased sequence kinds, arrays, slices, or omitted defaults retain the fallback.
+- On an iterator with that identity, `map` and `filter` also preserve the result's iterator identity when called with one positional unary callback. For `filter`, the callback must have a known `bool` or `never` result with evidence from the predicate itself, such as a checked return signature or a body without unchecked explicit returns. A stored predicate or alias without that evidence keeps the existing fallback. Unannotated single-name immutable locals and aliases can retain the iterator identity for further adapter calls.
 
 ### 7.8 Arenas and handles
 For graphs, caches, and cyclic structures use `std.arena.Arena<T>`, which owns its elements and hands out generational handles `Id<T>` (copy type: index + generation). `arena.get(id) Option<&T>` is `None` if the slot was freed and reused. There is no shared ownership or interior mutability; `&T` never permits mutation.

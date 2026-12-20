@@ -618,8 +618,14 @@ impl Mover<'_> {
                                 // as the result is live.
                                 if let Some((v, f)) = self.place(&strip_parens(&x)) {
                                     if f.is_empty() && !self.holds_of(v).is_empty() {
+                                        let slot = self
+                                            .facts
+                                            .named_call_arg_slots
+                                            .get(&span(&a))
+                                            .copied()
+                                            .unwrap_or(i);
                                         let m =
-                                            sig.params.get(i).and_then(|p| p.1).unwrap_or(false);
+                                            sig.params.get(slot).and_then(|p| p.1).unwrap_or(false);
                                         out.push(Src::Place(v, Vec::new(), m));
                                     }
                                 }
@@ -693,7 +699,7 @@ impl Mover<'_> {
     pub(super) fn method_info(&self, recv: &SyntaxNode, m: &str) -> Option<MethodInfo> {
         match self.recv_owner(recv) {
             Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).copied(),
-            Some(Owner::Std) => None,
+            Some(Owner::Std | Owner::StdIter) => None,
             Some(Owner::Cap) => Some(MethodInfo {
                 mode: SelfMode::Value,
                 ret_carry: false,
