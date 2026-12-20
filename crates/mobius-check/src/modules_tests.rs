@@ -3989,19 +3989,107 @@ fn checked_map_and_option_results_supply_local_types() {
     ] {
         for (ty, expected) in [("bool", NONE.as_slice()), ("i64", &["E0401"][..])] {
             let main = format!("fn f({parameters}) {ty} {{\n {bind}\n {result}\n}}\n");
-            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+            let results = check_package(&pkg(&[("app", "main", &main)]));
+            let diagnostics = &results[0].diagnostics;
+            let codes: Vec<_> = diagnostics.iter().map(|d| d.code).collect();
+            assert_eq!(codes, expected, "{main} {diagnostics:?}");
         }
     }
 }
 
 #[test]
-fn map_and_option_unsupported_arguments_keep_unknown_results() {
-    for (parameter, call) in [
-        ("m: Map<i64, bool>", "m.containsKey(key: 0)"),
-        ("o: Option<i64>", "o.isSome(...[])"),
+fn checked_map_and_option_chains_require_supported_arguments() {
+    for (parameters, supported, unsupported) in [
+        (
+            "m: Map<bool, i64>",
+            "m.keys().first()!",
+            "m.keys(0).first()!",
+        ),
+        (
+            "m: Map<i64, bool>",
+            "m.values().first()!",
+            "m.values(...[]).first()!",
+        ),
+        (
+            "m: &Map<i64, bool>",
+            "(m).get(0).unwrap()",
+            "(m).get(key: 0).unwrap()",
+        ),
+        (
+            "input: Map<i64, bool>",
+            "{ var m = input\n m.getMut(0)! }",
+            "{ var m = input\n m.getMut(false)! }",
+        ),
+        (
+            "m: Map<i64, bool>",
+            "m.containsKey(0).clone()",
+            "m.containsKey(key: 0).clone()",
+        ),
+        (
+            "m: Map<i64, bool>",
+            "m.isEmpty().clone()",
+            "m.isEmpty(0).clone()",
+        ),
+        (
+            "o: Option<i64>",
+            "o.isSome().clone()",
+            "o.isSome(...[]).clone()",
+        ),
+        (
+            "o: Option<bool>",
+            "o.filter((x => x)).unwrap()",
+            "o.filter(x => 0).unwrap()",
+        ),
+        (
+            "o: Option<bool>",
+            "o.filter(x => x)!",
+            "o.filter(pred: x => x)!",
+        ),
+        (
+            "o: Option<i64>",
+            "o.map(x => x == 0)!",
+            "o.map(x => x == 0, 0)!",
+        ),
+        (
+            "o: Option<i64>",
+            "o.andThen(x => Some(x == 0))!",
+            "o.andThen(x => x == 0)!",
+        ),
+        (
+            "o: Option<bool>",
+            "o.orElse(() => Some(false))!",
+            "o.orElse(f: () => Some(false))!",
+        ),
+        (
+            "o: Option<bool>",
+            "o.unwrapOrElse(() => false).clone()",
+            "o.unwrapOrElse(false).clone()",
+        ),
+        (
+            "o: Option<bool>",
+            "o.unwrapOr(false).clone()",
+            "o.unwrapOr(0).clone()",
+        ),
+        (
+            "o: Option<bool>",
+            r#"o.expect("value").clone()"#,
+            "o.expect(0).clone()",
+        ),
+        (
+            "o: Option<bool>",
+            "o.unwrap().clone()",
+            "o.unwrap(0).clone()",
+        ),
+        ("o: Option<bool>", "o.okOr(Fail.Missing)!", "o.okOr(false)!"),
     ] {
-        let main = format!("fn f({parameter}) i64 {{\n let result = {call}\n result\n}}\n");
-        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+        for (call, ty, expected) in [
+            (supported, "bool", NONE.as_slice()),
+            (supported, "i64", &["E0401"][..]),
+            (unsupported, "i64", NONE.as_slice()),
+        ] {
+            let main = format!("error Fail {{ Missing }}\nfn f({parameters}) {ty} = {call}\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
     }
 }
 

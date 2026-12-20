@@ -855,9 +855,8 @@ enum Hint {
     Str,
     /// `Option` of `hint_elems[i]`.
     Opt(u32),
-    /// `Map<K, V>`: `map_colls[i]` holds the hints of its keys and values
-    /// as collections.
-    Map(u32),
+    /// A written standard map whose type has not been resolved.
+    Map,
 }
 
 impl Hint {
@@ -865,7 +864,7 @@ impl Hint {
     fn is_std(self) -> bool {
         matches!(
             self,
-            Hint::Std | Hint::Coll(_) | Hint::Str | Hint::Opt(_) | Hint::Map(_)
+            Hint::Std | Hint::Coll(_) | Hint::Str | Hint::Opt(_) | Hint::Map
         )
     }
 }
@@ -955,8 +954,6 @@ struct Checker<'a> {
     /// Lambda parameters (their name token) that take a collection's
     /// elements, with the element hint.
     lambda_hints: HashMap<Span, Hint>,
-    /// Key and value collection hints of `Hint::Map`.
-    map_colls: Vec<(Hint, Hint)>,
     /// Result hints of `xs.map(f)` calls, from the lambda body.
     call_hints: HashMap<Span, Hint>,
     /// Top-level names of every kind.
@@ -1111,7 +1108,6 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         hidden_exprs: std::collections::HashSet::new(),
         hint_elems: vec![Hint::Std, Hint::Str],
         lambda_hints: HashMap::new(),
-        map_colls: Vec::new(),
         call_hints: HashMap::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
@@ -4731,7 +4727,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     return self.unions[u as usize].ok;
                 }
                 // `o!` unwraps an `Option` too (§9).
-                if let Some(p) = self.std_method_ret(t, "unwrap") {
+                if let Some(p) = self.option_payload(t) {
                     return p;
                 }
                 if !matches!(t, Ty::Unknown | Ty::Never) {
@@ -5729,6 +5725,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             {
                 return Ty::Unknown;
             }
+            let map_or_option = matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt);
+            if map_or_option {
+                self.method_recv.insert(span(e), rt);
+            }
             if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Never) {
                 if zero_arg_clone {
                     self.cap_rets.insert(span(e), rt);
@@ -5739,6 +5739,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         child(&call, K::ARG_LIST).map_or_else(|| span(&call), |args| span(&args)),
                     ));
                 }
+                return Ty::Unknown;
+            }
+            if match rt {
+                Ty::Map(_) => matches!(tok.text(), "get" | "getMut" | "isEmpty"),
+                _ if map_or_option => {
+                    matches!(
+                        tok.text(),
+                        "isSome" | "isNone" | "unwrap" | "expect" | "unwrapOr"
+                    )
+                }
+                _ => false,
+            } {
                 return Ty::Unknown;
             }
             if matches!(rt, Ty::String | Ty::Str)
@@ -5756,14 +5768,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 self.method_recv.insert(span(e), rt);
                 return Ty::Unknown;
             }
-            if matches!(rt, Ty::List(_) | Ty::Map(_) | Ty::Enum(_)) {
+            if matches!(rt, Ty::List(_)) {
                 self.method_recv.insert(span(e), rt);
             }
             let zero_arg_ret = match (tok.text(), rt) {
-                ("isSome" | "isNone", _) if self.prelude_option_payload(rt).is_some() => {
-                    Some(Ty::Bool)
-                }
-                ("isEmpty", Ty::List(_) | Ty::Map(_) | Ty::String | Ty::Str) => Some(Ty::Bool),
+                ("isEmpty", Ty::List(_) | Ty::String | Ty::Str) => Some(Ty::Bool),
                 ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
                 ("trim", Ty::String | Ty::Str) => Some(Ty::Str),
                 ("asStr", Ty::String) => Some(Ty::Str),
@@ -6356,14 +6365,19 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         (def.name_span.is_none() && def.module.is_none()).then_some(g)
     }
 
-    /// The resolved payload of the prelude's Option.
+    fn is_prelude_option(&self, t: Ty) -> bool {
+        let Ty::Enum(id) = t else { return false };
+        self.enums[id as usize]
+            .generic
+            .as_ref()
+            .is_some_and(|(g, _)| Some(*g) == self.prelude_option_id())
+    }
+
+    /// The resolved payload of the prelude Option.
     fn prelude_option_payload(&self, t: Ty) -> Option<Ty> {
-        let Ty::Enum(id) = t else { return None };
-        let (g, _) = self.enums[id as usize].generic.as_ref()?;
-        if *g != self.prelude_option_id()? {
-            return None;
-        }
-        self.option_payload(t).filter(|&p| p != Ty::Unknown)
+        self.is_prelude_option(t)
+            .then(|| self.option_payload(t))?
+            .filter(|&p| p != Ty::Unknown)
     }
 
     /// A string view retains its source even inside a prelude option.
@@ -6401,12 +6415,21 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let (rt, m) = self.std_callee(callee)?;
         let el = match rt {
             Ty::List(l) => self.lists[l as usize],
-            t => self.option_payload(t)?,
+            t => self.prelude_option_payload(t)?,
         };
         if el == Ty::Unknown {
             return None;
         }
         let is_list = matches!(rt, Ty::List(_));
+        if !is_list
+            && (!has_single_positional_arg(call)
+                || !matches!(
+                    m.as_str(),
+                    "map" | "andThen" | "filter" | "orElse" | "unwrapOrElse"
+                ))
+        {
+            return None;
+        }
         // Some adapters also constrain the callback's return type.
         let mut ret = Ty::Unknown;
         let params = match m.as_str() {
@@ -6422,9 +6445,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 vec![el, el]
             }
             "andThen" if !is_list => vec![el],
-            "orElse"
-                if self.prelude_option_payload(rt).is_some() && has_single_positional_arg(call) =>
-            {
+            "orElse" if !is_list => {
                 ret = rt;
                 vec![]
             }
@@ -6450,9 +6471,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     }
 
     /// The result of a std method whose type follows the receiver and its
-    /// arguments (§18): list adapters keep or map the element type,
-    /// `Option` combinators follow their lambda, and `Map` gives lists of
-    /// its keys and values.
+    /// arguments (§18), such as list adapters that map the element type.
     fn lambda_method_ret(&mut self, e: &SyntaxNode, c: &SyntaxNode) -> Option<Ty> {
         let (rt, m) = self.std_callee(Some(c))?;
         let args = self.call_args.get(&span(e)).cloned().unwrap_or_default();
@@ -6546,15 +6565,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     _ => None,
                 }
             }
-            Ty::Map(i) => {
-                let (k, v) = self.maps[i as usize];
-                match m.as_str() {
-                    "values" if v != Ty::Unknown => Some(self.list_of(v)),
-                    "keys" if k != Ty::Unknown => Some(self.list_of(k)),
-                    "containsKey" if has_matching_positional_arg(e, &args, k) => Some(Ty::Bool),
-                    _ => None,
-                }
-            }
             Ty::String | Ty::Str
                 if matches!(m.as_str(), "startsWith" | "endsWith" | "split")
                     && has_single_positional_arg(e) =>
@@ -6587,53 +6597,100 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     (*arg == Ty::Str || shared_string).then_some(Ty::Bool)
                 }
             }
-            t => {
-                let p = self.option_payload(t)?;
-                match m.as_str() {
-                    "map" => {
-                        let r = fn_ret(self, 0).filter(|&r| r != Ty::Unknown)?;
-                        self.option_of(r)
+            _ => None,
+        }
+    }
+
+    /// A Map or prelude Option result needs evidence from the checked arguments.
+    fn map_option_result(&mut self, call: &SyntaxNode, rt: Ty, method: &str) -> Option<Ty> {
+        let args = self.call_args.get(&span(call))?.as_slice();
+        if let Ty::Map(i) = rt {
+            let (key, value) = self.maps[i as usize];
+            return match method {
+                "isEmpty" if has_positional_args(call, 0) => Some(Ty::Bool),
+                "keys" if key != Ty::Unknown && has_positional_args(call, 0) => {
+                    Some(self.list_of(key))
+                }
+                "values" if value != Ty::Unknown && has_positional_args(call, 0) => {
+                    Some(self.list_of(value))
+                }
+                "containsKey" if has_matching_positional_arg(call, args, key) => Some(Ty::Bool),
+                "get" | "getMut" if key != Ty::Unknown && has_single_positional_arg(call) => {
+                    let [arg] = args else { return None };
+                    if *arg == Ty::Unknown || !self.fits(key, *arg) || value == Ty::Unknown {
+                        return None;
                     }
-                    "andThen" => fn_ret(self, 0).filter(|&r| self.option_payload(r).is_some()),
-                    "orElse"
-                        if self.prelude_option_payload(t).is_some()
-                            && has_single_positional_arg(e) =>
+                    let option = self.prelude_option_id()?;
+                    self.instantiate(option, vec![value]).map(Ty::Enum)
+                }
+                _ => None,
+            };
+        }
+
+        let payload = self.prelude_option_payload(rt)?;
+        if has_positional_args(call, 0) {
+            return match method {
+                "isSome" | "isNone" => Some(Ty::Bool),
+                "unwrap" => Some(payload),
+                _ => None,
+            };
+        }
+        if !has_single_positional_arg(call) {
+            return None;
+        }
+        let [arg] = args else { return None };
+        match method {
+            "expect" if matches!(arg, Ty::Str | Ty::String) => Some(payload),
+            "unwrapOr" if *arg != Ty::Unknown && self.fits(payload, *arg) => Some(payload),
+            "okOr" => match *arg {
+                Ty::Enum(id) if self.enums[id as usize].error_set => {
+                    Some(Ty::Union(self.union(Some(vec![id]), payload)))
+                }
+                _ => None,
+            },
+            "map" | "andThen" | "filter" | "orElse" | "unwrapOrElse" => {
+                let Ty::Func(f) = *arg else { return None };
+                let signature = &self.fn_tys[f as usize];
+                let params = match method {
+                    "orElse" | "unwrapOrElse" => &[][..],
+                    _ => std::slice::from_ref(&payload),
+                };
+                if signature.params != params {
+                    return None;
+                }
+                let ret = self.callback_return(call, signature);
+                let argument = child(call, K::ARG_LIST)
+                    .and_then(|args| child(&args, K::ARG))
+                    .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))?;
+                match method {
+                    "map" | "andThen"
+                        if ungrouped_lambda(argument.clone())
+                            .is_some_and(|lambda| lambda_has_explicit_return(&lambda)) =>
                     {
-                        let [Ty::Func(f)] = args.as_slice() else {
-                            return None;
-                        };
-                        let f = &self.fn_tys[*f as usize];
-                        let ret = self.callback_return(e, f);
-                        (f.params.is_empty() && (ret == t || ret == Ty::Never)).then_some(t)
+                        None
                     }
-                    "unwrapOrElse" => Some(p),
-                    "filter" => Some(t),
-                    "okOr" => {
-                        let set = match args.first() {
-                            Some(Ty::Enum(i)) if self.enums[*i as usize].error_set => {
-                                Some(vec![*i])
-                            }
-                            _ => None,
-                        };
-                        Some(Ty::Union(self.union(set, p)))
+                    "map" if ret != Ty::Unknown => self.option_of(ret),
+                    "andThen" if self.prelude_option_payload(ret).is_some() => Some(ret),
+                    "filter"
+                        if matches!(ret, Ty::Bool | Ty::Never)
+                            && self.has_checked_predicate_return(&argument) =>
+                    {
+                        Some(rt)
+                    }
+                    "orElse" if ret == rt || ret == Ty::Never => Some(rt),
+                    "unwrapOrElse" if ret != Ty::Unknown && self.fits(payload, ret) => {
+                        Some(payload)
                     }
                     _ => None,
                 }
             }
+            _ => None,
         }
     }
 
-    /// The result of the std methods that hand out an element: `unwrap`
-    /// and `expect` on `Option<T>` give `T`; `first`, `last` and `get` on
-    /// a list of `T` give `Option<T>` (§9, §18). Other methods are not
-    /// typed yet.
+    /// The result of the std methods that hand out a list element (§18).
     fn std_method_ret(&mut self, rt: Ty, m: &str) -> Option<Ty> {
         match rt {
-            Ty::Map(i) if matches!(m, "get" | "getMut") => self.option_of(self.maps[i as usize].1),
-            Ty::Enum(i) if matches!(m, "unwrap" | "expect" | "unwrapOr") => {
-                let (g, args) = self.enums[i as usize].generic.clone()?;
-                (self.generics[g as usize].name == "Option" && args.len() == 1).then(|| args[0])
-            }
             Ty::List(_) if matches!(m, "iter" | "intoIter") => Some(rt),
             Ty::List(l) if matches!(m, "first" | "last" | "get" | "getMut") => {
                 self.option_of(self.lists[l as usize])
@@ -6787,7 +6844,7 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
             return false;
         }
         let coll = found == Ty::Unknown
-            && matches!(self.expr_hint(at), Hint::Coll(_) | Hint::Map(_) | Hint::Str);
+            && matches!(self.expr_hint(at), Hint::Coll(_) | Hint::Map | Hint::Str);
         if (matches!(found, Ty::List(_)) || coll) && !matches!(expected, Ty::List(_)) {
             // A list is never a capability: a plain mismatch.
             let shown = if matches!(found, Ty::List(_)) {
@@ -7170,13 +7227,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     Some("List" | "Set" | "Iter") if args.len() == 1 => {
                         Some(self.type_hints(&args[0]))
                     }
-                    Some("Map") if args.len() == 2 => {
-                        let k = self.type_hints(&args[0]);
-                        let v = self.type_hints(&args[1]);
-                        let (k, v) = (self.coll(k), self.coll(v));
-                        self.map_colls.push((k, v));
-                        return Hint::Map(self.map_colls.len() as u32 - 1);
-                    }
+                    Some("Map") if args.len() == 2 => return Hint::Map,
                     _ => None,
                 }
             }
@@ -7413,7 +7464,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let m = first_token(&callee, K::IDENT)?;
         let m = m.text();
         let rh = self.expr_hint(&recv);
-        if m == "clone" {
+        if m == "clone" && !matches!(rh, Hint::Map | Hint::Opt(_)) {
             if let Hint::Struct(id) = rh {
                 if self.user_method(id, m).is_some() {
                     return None;
@@ -7429,19 +7480,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Hint::Struct(_) => None,
             Hint::None => (!declared && matches!(m, "toString" | "len" | "count" | "isEmpty"))
                 .then_some(Hint::Std),
-            Hint::Map(i) => {
-                let (k, v) = self.map_colls[i as usize];
-                match m {
-                    "keys" => Some(k),
-                    "values" => Some(v),
-                    "get" | "getMut" => match v {
-                        Hint::Coll(j) => Some(Hint::Opt(j)),
-                        _ => None,
-                    },
-                    _ if STD_RESULT.contains(&m) => Some(Hint::Std),
-                    _ => None,
-                }
-            }
+            Hint::Map | Hint::Opt(_) => None,
             Hint::Coll(i) => {
                 if SAME_ELEMS.contains(&m) {
                     Some(rh)
@@ -7459,7 +7498,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 _ if STR_RESULT.contains(&m) => Some(Hint::Str),
                 _ => STD_RESULT.contains(&m).then_some(Hint::Std),
             },
-            Hint::Std | Hint::Opt(_) => STD_RESULT.contains(&m).then_some(Hint::Std),
+            Hint::Std => STD_RESULT.contains(&m).then_some(Hint::Std),
         }
     }
 
@@ -8981,6 +9020,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     fn call(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
+        let start_diags = self.diags.len();
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
@@ -8996,16 +9036,24 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 return Ty::StrIter;
             }
         }
-        let ret = match self.cap_rets.get(&span(&c)) {
-            Some(&ret) => ret,
-            None => self.lambda_method_ret(e, &c).unwrap_or(t),
-        };
-        if self.method_recv.get(&span(&c)).is_some_and(|&rt| {
-            matches!(rt, Ty::Map(_)) || self.prelude_option_payload(rt).is_some()
-        }) {
-            self.map_option_results.insert(span(e), ret);
+        let fixed = self.cap_rets.get(&span(&c)).copied();
+        if let Some((rt, method)) = self.std_callee(Some(&c)) {
+            if matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt) {
+                let ret = if self.diags[start_diags..]
+                    .iter()
+                    .any(|d| d.severity == Severity::Error)
+                {
+                    Ty::Unknown
+                } else {
+                    fixed
+                        .or_else(|| self.map_option_result(e, rt, &method))
+                        .unwrap_or(Ty::Unknown)
+                };
+                self.map_option_results.insert(span(e), ret);
+                return ret;
+            }
         }
-        ret
+        fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t)
     }
 
     /// A supported adapter keeps its receiver's iterator identity for
