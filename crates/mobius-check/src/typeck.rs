@@ -5621,9 +5621,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return Ty::Unknown;
         }
         let rt = recv.as_ref().map_or(Ty::Unknown, |r| self.expr(r));
-        let callee = e.parent().is_some_and(|p| {
+        let call = e.parent().filter(|p| {
             p.kind() == K::CALL_EXPR && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(e)
         });
+        let callee = call.is_some();
         if let Some(t) = recv.as_ref().and_then(|r| self.error_case_value(r, e)) {
             return t;
         }
@@ -5633,14 +5634,16 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
+        let zero_arg_clone = tok.text() == "clone"
+            && call
+                .as_ref()
+                .is_some_and(|call| has_positional_args(call, 0));
         let (rt, through_shared) = if rt != Ty::Unknown {
             (rt, false)
         } else if callee {
-            let allow_implicit_clone = tok.text() == "clone"
-                && e.parent().is_some_and(|call| has_positional_args(&call, 0));
             (
                 recv.as_ref().map_or(rt, |r| {
-                    self.shared_method_receiver(r, tok.text(), allow_implicit_clone)
+                    self.shared_method_receiver(r, tok.text(), zero_arg_clone)
                 }),
                 false,
             )
@@ -5653,7 +5656,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 },
             }
         };
-        if callee {
+        if let Some(call) = call {
             if let Ty::Struct(id) = rt {
                 if tok.text() == "clone" {
                     if let Some(method) = self.user_clone(id) {
@@ -5667,7 +5670,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                                 );
                             }
                             if let Some(ret) = method.clone_result {
-                                if e.parent().is_some_and(|call| has_positional_args(&call, 0)) {
+                                if zero_arg_clone {
                                     self.cap_rets.insert(span(e), ret);
                                 }
                             }
@@ -5680,6 +5683,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .as_ref()
                 .is_some_and(|r| self.expr_owner.get(&span(r)) == Some(&Owner::StdIter))
             {
+                return Ty::Unknown;
+            }
+            if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Never) {
+                if zero_arg_clone {
+                    self.cap_rets.insert(span(e), rt);
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E0309",
+                        "implicit `clone` takes no arguments",
+                        child(&call, K::ARG_LIST).map_or_else(|| span(&call), |args| span(&args)),
+                    ));
+                }
                 return Ty::Unknown;
             }
             if matches!(rt, Ty::String | Ty::Str)
@@ -5716,9 +5731,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             };
             let ret = zero_arg_ret
                 .filter(|_| {
-                    e.parent()
-                        .and_then(|p| child(&p, K::ARG_LIST))
-                        .is_some_and(|args| args.children().next().is_none())
+                    child(&call, K::ARG_LIST).is_some_and(|args| args.children().next().is_none())
                 })
                 .or_else(|| self.std_method_ret(rt, tok.text()));
             if let Some(r) = ret {
@@ -6573,7 +6586,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// typed yet.
     fn std_method_ret(&mut self, rt: Ty, m: &str) -> Option<Ty> {
         match rt {
-            t if m == "clone" && !matches!(t, Ty::Unknown | Ty::Never) => Some(t),
             Ty::Map(i) if matches!(m, "get" | "getMut") => self.option_of(self.maps[i as usize].1),
             Ty::Enum(i) if matches!(m, "unwrap" | "expect" | "unwrapOr") => {
                 let (g, args) = self.enums[i as usize].generic.clone()?;
