@@ -679,6 +679,12 @@ struct StructDef {
     module: usize,
 }
 
+struct GenericStruct {
+    decl: SyntaxNode,
+    params: Vec<String>,
+    module: usize,
+}
+
 /// A single case (variant) of an enum.
 struct EnumCase {
     name: String,
@@ -984,7 +990,7 @@ struct Checker<'a> {
     shared_pointees: HashMap<Span, Ty>,
     /// Generic structs (declaration, type parameters), by name, and their
     /// instances by (name, arguments), with display names.
-    generic_structs: HashMap<String, (SyntaxNode, Vec<String>)>,
+    generic_structs: HashMap<String, GenericStruct>,
     struct_instances: HashMap<(String, Vec<Ty>), u32>,
     struct_display: HashMap<u32, String>,
     instance_of: HashMap<u32, String>,
@@ -1290,15 +1296,20 @@ impl Checker<'_> {
         if let Some(&id) = self.struct_instances.get(&key) {
             return Some(id);
         }
-        let (decl, params) = self.generic_structs.get(name)?.clone();
+        let GenericStruct {
+            decl,
+            params,
+            module,
+        } = self.generic_structs.get(name)?;
         if params.len() != args.len() || self.structs.len() > MAX_INSTANCES {
             return None;
         }
+        let (decl, params, module) = (decl.clone(), params.clone(), *module);
         let id = self.structs.len() as u32;
         self.structs.push(StructDef {
             name: name.to_string(),
             fields: Vec::new(),
-            module: self.scope_mod(),
+            module,
         });
         self.struct_instances.insert(key, id);
         let shown: Vec<String> = args.iter().map(|&a| self.tn(a)).collect();
@@ -1307,10 +1318,14 @@ impl Checker<'_> {
         self.instance_of.insert(id, name.to_string());
         let env = params.into_iter().zip(args).collect();
         let saved = std::mem::replace(&mut self.env, env);
+        // The arguments were lowered in the use site's scope. The field
+        // types belong to the declaration, just like those of a plain struct.
+        let saved_cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
         // Declaration errors are reported once, not per instance.
         let n = self.diags.len();
         self.struct_fields(&decl, id);
         self.diags.truncate(n);
+        self.cur = saved_cur;
         self.env = saved;
         Some(id)
     }
@@ -1761,8 +1776,14 @@ impl Checker<'_> {
             self.items.insert(text.clone(), tspan(&name));
             if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_some() {
                 let params = own_generics(&item);
-                self.generic_structs
-                    .insert(text.clone(), (item.clone(), params));
+                self.generic_structs.insert(
+                    text.clone(),
+                    GenericStruct {
+                        decl: item.clone(),
+                        params,
+                        module: self.scope_mod(),
+                    },
+                );
             }
             if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_none() {
                 self.struct_ids
