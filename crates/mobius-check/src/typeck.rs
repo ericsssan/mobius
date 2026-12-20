@@ -640,6 +640,14 @@ struct FnSig {
     named_iter_list_unshadowed: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MethodDecl {
+    module: usize,
+    vis: Vis,
+    /// Written result of an unambiguous, zero-argument inherent clone.
+    clone_result: Option<Ty>,
+}
+
 /// A function type (§2 `type`, §7.6). `escaping` is kept for display;
 /// the escaping and pure rules belong to the ownership and effects slices.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -922,8 +930,8 @@ struct Checker<'a> {
     /// While collecting another module's items: that module, whose names
     /// resolve in its own scope.
     cur: Option<usize>,
-    /// (resolved type name, method) -> declaring module and visibility.
-    method_vis: HashMap<(String, String), (usize, Vis)>,
+    /// Methods by resolved owner name and method name.
+    method_vis: HashMap<(String, String), MethodDecl>,
     hidden_exprs: std::collections::HashSet<Span>,
     /// Element hints of `Hint::Coll`; index 0 is a collection of std values.
     hint_elems: Vec<Hint>,
@@ -1973,6 +1981,19 @@ impl Checker<'_> {
             K::PATH_TYPE => {
                 let text = child(n, K::PATH).map_or_else(String::new, |p| p.text().to_string());
                 let text = text.trim();
+                if text == "Self" {
+                    // Use the declaring impl for both signature collection and body checking.
+                    if let Some(owner) = n
+                        .ancestors()
+                        .find(|a| a.kind() == K::FN_DECL)
+                        .and_then(|f| f.parent())
+                        .filter(|list| list.kind() == K::ITEM_LIST)
+                        .and_then(|list| list.parent())
+                        .and_then(|imp| self.concrete_impl_owner(&imp))
+                    {
+                        return Ty::Struct(owner);
+                    }
+                }
                 if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
                     return t;
                 }
@@ -2861,6 +2882,21 @@ impl Checker<'_> {
             && !generic_in_scope(t, "Iter")
     }
 
+    fn concrete_impl_owner(&self, imp: &SyntaxNode) -> Option<u32> {
+        if imp.kind() != K::IMPL_DECL
+            || first_token(imp, K::FOR_KW).is_some()
+            || child(imp, K::GENERIC_PARAMS).is_some()
+        {
+            return None;
+        }
+        let target = imp.children().find(|c| is_type(c.kind()))?;
+        if target.kind() != K::PATH_TYPE || child(&target, K::GENERIC_ARGS).is_some() {
+            return None;
+        }
+        let name = single_ident(&child(&target, K::PATH)?)?;
+        self.struct_ids.get(&self.key(name.text())).copied()
+    }
+
     /// E0302 for a method named like a field of its struct: `s.f(x)`
     /// would mean either one (§4.5). The struct is the type after `for` in
     /// a trait impl, found by its path name so generic structs count too.
@@ -2886,12 +2922,33 @@ impl Checker<'_> {
         };
         let bare = sname.text().to_string();
         let sname = self.key(&bare);
+        let inherent_owner = self.concrete_impl_owner(item);
         for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
             for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
                 if let Some(name) = first_token(&f, K::IDENT) {
+                    let key = (sname.clone(), name.text().to_string());
+                    let clone_result = if inherent_owner.is_some()
+                        && name.text() == "clone"
+                        && !self.method_vis.contains_key(&key)
+                        && child(&f, K::GENERIC_PARAMS).is_none()
+                        && child(&f, K::PARAM_LIST).is_some_and(|p| {
+                            let mut params = p.children();
+                            params.next().is_some_and(|p| p.kind() == K::SELF_PARAM)
+                                && params.next().is_none()
+                        }) {
+                        child(&f, K::RET_TYPE)
+                            .and_then(|r| r.children().find(|c| is_type(c.kind())))
+                            .map(|t| self.lower(&t))
+                    } else {
+                        None
+                    };
                     self.method_vis.insert(
-                        (sname.clone(), name.text().to_string()),
-                        (self.scope_mod(), vis_of(&f)),
+                        key,
+                        MethodDecl {
+                            module: self.scope_mod(),
+                            vis: vis_of(&f),
+                            clone_result,
+                        },
                     );
                 }
             }
@@ -5302,6 +5359,28 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
         };
         if callee {
+            if let Ty::Struct(id) = rt {
+                if tok.text() == "clone" {
+                    if let Some(method) = self.user_clone(id) {
+                        if !self.member_visible(id, &tok, true) {
+                            self.hidden_exprs.insert(span(e));
+                        } else {
+                            if let Some(recv) = &recv {
+                                self.expr_owner.insert(
+                                    span(recv),
+                                    Owner::Named(self.structs[id as usize].name.clone()),
+                                );
+                            }
+                            if let Some(ret) = method.clone_result {
+                                if e.parent().is_some_and(|call| has_positional_args(&call, 0)) {
+                                    self.cap_rets.insert(span(e), ret);
+                                }
+                            }
+                        }
+                        return Ty::Unknown;
+                    }
+                }
+            }
             if recv
                 .as_ref()
                 .is_some_and(|r| self.expr_owner.get(&span(r)) == Some(&Owner::StdIter))
@@ -5534,6 +5613,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     self.shared_method_receiver(&inner, method)
                 }) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
+                t @ Ty::Struct(id) if method == "clone" && self.user_clone(id).is_some() => t,
                 t if matches!(method, "isSome" | "isNone")
                     && self.prelude_option_payload(t).is_some() =>
                 {
@@ -5543,6 +5623,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             },
             K::PREFIX_EXPR => match self.shared_pointee(e) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
+                t @ Ty::Struct(id) if method == "clone" && self.user_clone(id).is_some() => t,
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
@@ -5573,6 +5654,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
+    fn user_clone(&self, id: u32) -> Option<MethodDecl> {
+        self.method_vis
+            .get(&(self.structs[id as usize].name.clone(), "clone".into()))
+            .copied()
+    }
+
     fn written_reference(&mut self, t: Option<&SyntaxNode>) -> Option<AssignmentRef> {
         let t = t.filter(|t| t.kind() == K::REF_TYPE)?;
         Some(if first_token(t, K::AMP_MUT).is_some() {
@@ -5582,6 +5669,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         })
     }
 
+    /// `T` of a written `&T` (not `&str`), lowered.
     fn deref_of(&mut self, t: Option<&SyntaxNode>) -> Ty {
         match t {
             Some(r) if r.kind() == K::REF_TYPE && first_token(r, K::AMP_MUT).is_none() => r
@@ -6475,7 +6563,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// E1505 for a field or method of struct `id` hidden from here.
     fn member_visible(&mut self, id: u32, tok: &SyntaxToken, callee: bool) -> bool {
         let def = &self.structs[id as usize];
-        if let Some(&(m, vis)) = self
+        if let Some(&MethodDecl { module: m, vis, .. }) = self
             .method_vis
             .get(&(def.name.clone(), tok.text().to_string()))
         {
@@ -6523,8 +6611,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .filter(|f| f.name == n)
                 .map(|f| (def.module, f.vis))
                 .collect::<Vec<_>>();
-            if let Some(&mv) = self.method_vis.get(&(def.name.clone(), n.to_string())) {
-                found.push(mv);
+            if let Some(method) = self.method_vis.get(&(def.name.clone(), n.to_string())) {
+                found.push((method.module, method.vis));
             }
             for (m, vis) in found {
                 if !self.pkg.visible(self.me, m, vis) {
@@ -6907,6 +6995,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let m = m.text();
         let rh = self.expr_hint(&recv);
         if m == "clone" {
+            if let Hint::Struct(id) = rh {
+                if self.user_clone(id).is_some() {
+                    return None;
+                }
+            }
             return Some(rh);
         }
         // A package type may declare a method of any name: a std result

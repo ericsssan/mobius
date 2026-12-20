@@ -1103,6 +1103,26 @@ fn enumerate_element_keeps_its_borrowed_source() {
 }
 
 #[test]
+fn explicit_user_clone_preserves_result_loans() {
+    let setup = "struct P { n: i64 }\nimpl P { fn clone(self: &P) &i64 = &self.n }\nfn see(n: &i64) {}\nfn f(var p: P) {\n";
+    for receiver in ["p", "((&p))"] {
+        let setup = format!("{setup} let result = {receiver}.clone()\n");
+        assert_eq!(
+            codes(&format!("{setup} p.n = 2\n see(result)\n}}\n")),
+            ["E0709"],
+            "{receiver}"
+        );
+        assert_eq!(codes(&format!("{setup} see(result)\n p.n = 2\n}}\n")), NONE);
+    }
+    assert_eq!(
+        codes(
+            "struct P { n: i64 }\nstruct Q { n: i64 }\nimpl P { fn clone(self: &P) bool = true }\nimpl Q { fn clone(self: &Q) &i64 = &self.n }\nfn f(var p: P) bool {\n let result = (&p).clone()\n p.n = 2\n result\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
 fn shared_list_rebinding_preserves_old_and_new_source_loans() {
     let setup = "fn see(xs: &List<i64>) {}\nfn f(var r: &List<i64>) {\n var old = [1]\n var new = [2]\n r = &old\n let saved = r\n r = &new\n";
     for mutation in ["old.push(3)", "new.push(3)"] {
