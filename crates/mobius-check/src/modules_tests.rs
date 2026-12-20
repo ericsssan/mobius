@@ -1038,6 +1038,27 @@ fn explicit_user_clone_resolves_written_self_as_its_owner() {
 }
 
 #[test]
+fn explicit_user_clone_checks_written_self_in_its_body() {
+    for (body, expected) in [
+        ("P { n: 1 }", NONE.as_slice()),
+        ("Q { n: 1 }", &["E0401"][..]),
+        ("true", &["E0401"][..]),
+        ("{\n let copy: Self = P { n: 1 }\n copy\n}", NONE.as_slice()),
+        ("{\n let copy: Self = Q { n: 1 }\n copy\n}", &["E0401"][..]),
+    ] {
+        let model = format!(
+            "pub struct P {{ n: i64 }}\nstruct Q {{ n: i64 }}\nimpl P {{ pub fn clone(self: &Self) Self = {body} }}\n"
+        );
+        let main = "import app.model\nfn f(p: &model.P) model.P = p.clone()\n";
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "model", &model)]),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn explicit_user_clone_resolves_grouped_inline_shared_receiver() {
     let public = "pub struct P { n: i64 }\nimpl P { pub fn clone(self: &Self) bool = true }\n";
     let hidden = "pub struct Q { n: i64 }\nimpl Q { fn clone(self: &Self) bool = true }\n";

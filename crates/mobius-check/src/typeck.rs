@@ -1981,6 +1981,19 @@ impl Checker<'_> {
             K::PATH_TYPE => {
                 let text = child(n, K::PATH).map_or_else(String::new, |p| p.text().to_string());
                 let text = text.trim();
+                if text == "Self" {
+                    // Use the declaring impl for both signature collection and body checking.
+                    if let Some(owner) = n
+                        .ancestors()
+                        .find(|a| a.kind() == K::FN_DECL)
+                        .and_then(|f| f.parent())
+                        .filter(|list| list.kind() == K::ITEM_LIST)
+                        .and_then(|list| list.parent())
+                        .and_then(|imp| self.concrete_impl_owner(&imp))
+                    {
+                        return Ty::Struct(owner);
+                    }
+                }
                 if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
                     return t;
                 }
@@ -2869,6 +2882,21 @@ impl Checker<'_> {
             && !generic_in_scope(t, "Iter")
     }
 
+    fn concrete_impl_owner(&self, imp: &SyntaxNode) -> Option<u32> {
+        if imp.kind() != K::IMPL_DECL
+            || first_token(imp, K::FOR_KW).is_some()
+            || child(imp, K::GENERIC_PARAMS).is_some()
+        {
+            return None;
+        }
+        let target = imp.children().find(|c| is_type(c.kind()))?;
+        if target.kind() != K::PATH_TYPE || child(&target, K::GENERIC_ARGS).is_some() {
+            return None;
+        }
+        let name = single_ident(&child(&target, K::PATH)?)?;
+        self.struct_ids.get(&self.key(name.text())).copied()
+    }
+
     /// E0302 for a method named like a field of its struct: `s.f(x)`
     /// would mean either one (§4.5). The struct is the type after `for` in
     /// a trait impl, found by its path name so generic structs count too.
@@ -2894,35 +2922,23 @@ impl Checker<'_> {
         };
         let bare = sname.text().to_string();
         let sname = self.key(&bare);
-        let inherent_owner = self.struct_ids.get(&sname).copied().filter(|_| {
-            after_for.is_none()
-                && child(item, K::GENERIC_PARAMS).is_none()
-                && target.parent().as_ref() == Some(item)
-                && child(&target, K::PATH).is_some_and(|p| single_ident(&p).is_some())
-                && child(&target, K::GENERIC_ARGS).is_none()
-        });
+        let inherent_owner = self.concrete_impl_owner(item);
         for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
             for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
                 if let Some(name) = first_token(&f, K::IDENT) {
                     let key = (sname.clone(), name.text().to_string());
-                    let clone_result = if let Some(owner) = inherent_owner.filter(|_| {
-                        name.text() == "clone"
-                            && !self.method_vis.contains_key(&key)
-                            && child(&f, K::GENERIC_PARAMS).is_none()
-                            && child(&f, K::PARAM_LIST).is_some_and(|p| {
-                                let mut params = p.children();
-                                params.next().is_some_and(|p| p.kind() == K::SELF_PARAM)
-                                    && params.next().is_none()
-                            })
-                    }) {
+                    let clone_result = if inherent_owner.is_some()
+                        && name.text() == "clone"
+                        && !self.method_vis.contains_key(&key)
+                        && child(&f, K::GENERIC_PARAMS).is_none()
+                        && child(&f, K::PARAM_LIST).is_some_and(|p| {
+                            let mut params = p.children();
+                            params.next().is_some_and(|p| p.kind() == K::SELF_PARAM)
+                                && params.next().is_none()
+                        }) {
                         child(&f, K::RET_TYPE)
                             .and_then(|r| r.children().find(|c| is_type(c.kind())))
-                            .map(|t| {
-                                self.env.push(("Self".into(), Ty::Struct(owner)));
-                                let result = self.lower(&t);
-                                self.env.pop();
-                                result
-                            })
+                            .map(|t| self.lower(&t))
                     } else {
                         None
                     };
