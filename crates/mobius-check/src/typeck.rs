@@ -752,6 +752,8 @@ struct GenericEnum {
 }
 
 struct Local {
+    // Field-read evidence for a simple Some binding, separate from its value type.
+    borrowed_option_payload: Option<(u32, Span)>,
     mutable: bool,
     ty: Ty,
     /// The `let` keyword, for the E0301 fix.
@@ -947,6 +949,8 @@ const ELEM_LAMBDA: &[&str] = &[
 ];
 
 struct Checker<'a> {
+    checked_option_reads: &'a std::collections::HashSet<Span>,
+    borrowed_option_reads: HashMap<Span, Span>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1081,6 +1085,8 @@ pub enum Owner {
 
 /// What the move checker needs from type checking.
 pub struct Facts {
+    /// Candidate copy-field read spans and the scrutinees they depend on.
+    pub borrowed_option_reads: HashMap<Span, Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Bare names resolved to prelude Option cases, which introduce no binding.
@@ -1111,9 +1117,16 @@ pub struct Facts {
 
 /// Check one parsed file. Run only on files without syntax errors.
 /// Check module `me` of `pkg`. Run only on modules without syntax errors.
-pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Diagnostic>, Facts) {
+pub(crate) fn check_module(
+    pkg: &Pkg,
+    me: usize,
+    record_types: bool,
+    checked_option_reads: &std::collections::HashSet<Span>,
+) -> (Vec<Diagnostic>, Facts) {
     let root = &pkg.mods[me].root;
     let mut c = Checker {
+        checked_option_reads,
+        borrowed_option_reads: HashMap::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1208,6 +1221,7 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         c.item(&item);
     }
     let facts = Facts {
+        borrowed_option_reads: c.borrowed_option_reads,
         expr_copy: c.expr_copy,
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
@@ -3323,6 +3337,7 @@ impl Checker<'_> {
                     scope.insert(
                         t.text().to_string(),
                         Local {
+                            borrowed_option_payload: None,
                             mutable,
                             ty: *ty,
                             let_kw: None,
@@ -3508,6 +3523,7 @@ impl Checker<'_> {
                 self.declare(
                     b.text(),
                     Local {
+                        borrowed_option_payload: None,
                         mutable: false,
                         ty,
                         let_kw: None,
@@ -3682,6 +3698,7 @@ impl Checker<'_> {
                     self.declare(
                         t.text(),
                         Local {
+                            borrowed_option_payload: None,
                             mutable,
                             ty: if single { ty } else { Ty::Unknown },
                             let_kw: None,
@@ -4027,6 +4044,7 @@ impl Checker<'_> {
                 self.declare(
                     t.text(),
                     Local {
+                        borrowed_option_payload: None,
                         mutable,
                         ty: if single { ty } else { Ty::Unknown },
                         let_kw: let_kw.clone(),
@@ -4985,6 +5003,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     self.declare(
                         t.text(),
                         Local {
+                            borrowed_option_payload: None,
                             mutable: true,
                             ty: Ty::Unknown,
                             let_kw: None,
@@ -5008,6 +5027,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         self.declare(
                             t.text(),
                             Local {
+                                borrowed_option_payload: None,
                                 mutable: false,
                                 ty: Ty::Unknown,
                                 let_kw: None,
@@ -5930,6 +5950,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     }
                 }
             }
+            // Refine only reads the ownership checker already treats as copies.
+            if !callee && self.expr_copy.get(&span(e)) == Some(&Some(true)) {
+                if let Some((ty, scrutinee)) = recv
+                    .as_ref()
+                    .and_then(|recv| self.borrowed_option_copy_field(e, recv, tok.text()))
+                {
+                    self.borrowed_option_reads.insert(span(e), scrutinee);
+                    if self.checked_option_reads.contains(&span(e)) {
+                        return ty;
+                    }
+                }
+            }
             return Ty::Unknown;
         };
         if !self.member_visible(id, &tok, callee) {
@@ -5984,6 +6016,51 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    fn borrowed_option_copy_field(
+        &self,
+        field: &SyntaxNode,
+        receiver: &SyntaxNode,
+        name: &str,
+    ) -> Option<(Ty, Span)> {
+        let receiver = single_ident(receiver)?;
+        let (id, scrutinee) = self
+            .lookup(receiver.text())?
+            .borrowed_option_payload
+            .as_ref()?;
+        let def = &self.structs[*id as usize];
+        let member = def.fields.iter().find(|f| f.name == name)?;
+        if !self.pkg.visible(self.me, def.module, member.vis)
+            || self.copy_of(member.ty) != Some(true)
+        {
+            return None;
+        }
+
+        // A place used as a target, explicit borrow, callee or receiver
+        // must keep the existing untyped path, even through parentheses.
+        let mut node = field.clone();
+        while let Some(parent) = node.parent() {
+            let first_operand =
+                parent.children().find(|c| is_expr(c.kind())).as_ref() == Some(&node);
+            match parent.kind() {
+                K::PAREN_EXPR => node = parent,
+                K::PREFIX_EXPR
+                    if first_token(&parent, K::AMP).is_some()
+                        || first_token(&parent, K::AMP_MUT).is_some() =>
+                {
+                    return None;
+                }
+                K::ASSIGN_STMT | K::FIELD_EXPR | K::INDEX_EXPR | K::CALL_EXPR if first_operand => {
+                    return None;
+                }
+                K::BIN_EXPR if first_operand && first_token(&parent, K::PIPE_GT).is_some() => {
+                    return None;
+                }
+                _ => break,
+            }
+        }
+        Some((member.ty, scrutinee.clone()))
     }
 
     /// Resolve a direct `self` field receiver in a concrete inherent impl.
@@ -7523,6 +7600,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             scope.insert(
                 t.text().to_string(),
                 Local {
+                    borrowed_option_payload: None,
                     mutable: false,
                     ty: Ty::Unknown,
                     let_kw: None,
@@ -7905,6 +7983,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// the missing arms) and flag arms that can never be reached (W0502).
     fn match_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let (scrut_ty, scrut_hint) = self.pattern_scrutinee(e);
+        let borrowed_payload = self.borrowed_match_payload(e);
         let enum_id = match scrut_ty {
             Ty::Enum(id) => Some(id),
             Ty::Union(u) => Some(self.union_enum(u)),
@@ -7933,8 +8012,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
+                    let name = borrowed_payload
+                        .as_ref()
+                        .and_then(|_| self.simple_some_binding(&pat));
                     self.declare_pattern(&pat, scrut_ty);
                     self.hint_pattern(&pat, scrut_hint);
+                    if let (Some(name), Some(payload)) = (name, &borrowed_payload) {
+                        if let Some(local) =
+                            self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
+                        {
+                            local.borrowed_option_payload = Some(payload.clone());
+                        }
+                    }
                 }
                 for c in arm.children() {
                     if c.kind() == K::MATCH_GUARD {
@@ -8005,6 +8094,41 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return as_union(self, &bodies);
         }
         self.join_match_bodies(&bodies)
+    }
+
+    fn borrowed_match_payload(&self, e: &SyntaxNode) -> Option<(u32, Span)> {
+        let scrutinee = e.children().find(|c| is_expr(c.kind()))?;
+        if scrutinee.kind() != K::PREFIX_EXPR
+            || (first_token(&scrutinee, K::AMP).is_none()
+                && first_token(&scrutinee, K::AMP_MUT).is_none())
+        {
+            return None;
+        }
+        let operand = scrutinee.children().find(|c| is_expr(c.kind()))?;
+        let name = single_ident(&operand)?;
+        let local = self.lookup(name.text())?;
+        let Ty::Struct(id) = self.prelude_option_payload(local.ty)? else {
+            return None;
+        };
+        Some((id, span(&scrutinee)))
+    }
+
+    fn simple_some_binding(&self, pat: &SyntaxNode) -> Option<SyntaxToken> {
+        if pat.kind() != K::CASE_PAT
+            || single_ident(&child(pat, K::PATH)?)
+                .as_ref()
+                .map(SyntaxToken::text)
+                != Some("Some")
+            || self.lookup("Some").is_some()
+            || !self.prelude_name_unshadowed("Some")
+        {
+            return None;
+        }
+        let fields = case_fields(pat);
+        let [binding] = fields.as_slice() else {
+            return None;
+        };
+        (binding.kind() == K::IDENT_PAT).then(|| single_ident(binding))?
     }
 
     fn join_match_bodies(&mut self, bodies: &[(Ty, SyntaxNode)]) -> Ty {
@@ -8176,6 +8300,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.declare(
             name,
             Local {
+                borrowed_option_payload: None,
                 mutable: false,
                 ty,
                 let_kw: None,
