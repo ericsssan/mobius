@@ -1564,3 +1564,225 @@ fn mutating_std_methods_borrow_not_move() {
 fn escaping_fn_elements_are_owned() {
     assert_eq!(codes("fn g(fs: List<escaping fn(i32) i32>) {}\n"), NONE);
 }
+
+#[test]
+fn split_retains_both_input_loans_until_iterator_last_use() {
+    for separator in ["&sep", "view"] {
+        let setup = format!(
+            "fn f(input: String, pattern: String) {{
+ var s = input
+ var sep = pattern
+ let view = sep.asStr()
+ let it = s.split({separator})
+ let alias = it
+"
+        );
+        for owner in ["s", "sep"] {
+            assert_eq!(
+                codes(&format!(
+                    "{setup} for part in alias {{ {owner}.push(\"x\") }}
+}}
+"
+                )),
+                ["E0709"]
+            );
+            for adapter in ["filter(x => true)", "map(x => x)"] {
+                let adapted = format!(
+                    "{setup} let result = alias.{adapter}
+ let saved = result
+"
+                );
+                assert_eq!(
+                    codes(&format!(
+                        "{adapted} {owner}.push(\"x\")
+ print(saved.count())
+}}
+"
+                    )),
+                    ["E0709"]
+                );
+                assert_eq!(
+                    codes(&format!(
+                        "{adapted} print(saved.count())
+ {owner}.push(\"x\")
+}}
+"
+                    )),
+                    NONE
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn split_items_retain_only_the_receiver_loan() {
+    for (receiver, separator) in [("s", "&sep"), ("s", "&s"), ("shared", "shared")] {
+        for adapter in ["", ".filter(x => true)"] {
+            let setup = format!(
+                "fn f(input: String, pattern: String) {{
+ var s = input
+ var sep = pattern
+ var saved: &str = \"\"
+ let shared = &s
+ let it = {receiver}.split({separator}){adapter}
+ let alias = it
+ for part in alias {{ saved = part }}
+ sep.push(\"x\")
+"
+            );
+            assert_eq!(
+                codes(&format!(
+                    "{setup} s.push(\"x\")
+ print(saved)
+}}
+"
+                )),
+                ["E0709"],
+                "{setup}"
+            );
+            assert_eq!(
+                codes(&format!(
+                    "{setup} print(saved)
+ s.push(\"x\")
+}}
+"
+                )),
+                NONE,
+                "{setup}"
+            );
+        }
+    }
+}
+
+#[test]
+fn split_iterator_cannot_escape_a_local_separator() {
+    assert_eq!(
+        codes(
+            "fn f(s: &str) Iter<&str> {
+ let sep = \",\".toString()
+ s.split(&sep)
+}
+"
+        ),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(s: &str, sep: &str) Iter<&str> = s.split(sep)
+"
+        ),
+        ["E0706"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(s: &str) Iter<&str> = s.split(\",\")
+"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn composed_split_uses_the_outer_input_roles() {
+    let setup = r#"fn view(it: Iter<&str>) &str = todo()
+fn f(input: String, pattern: String, other: String) {
+ var s = input
+ var sep = pattern
+ var saved: &str = ""
+"#;
+    for (split, expected) in [
+        (r#"view(s.split(&sep)).split(",")"#, &["E0709"][..]),
+        ("other.split(view(s.split(&sep)))", &NONE),
+    ] {
+        let source = format!(
+            "{setup} let it = {split}\n for part in it {{ saved = part }}\n sep.push(\"x\")\n print(saved)\n}}\n"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    let escape = r#"fn view(it: Iter<&str>) &str = todo()
+fn f(s: &str) Iter<&str> {
+ let sep = ",".toString()
+ s.split(view(s.split(&sep)))
+}
+"#;
+    assert_eq!(codes(escape), ["E0707"]);
+    let aliased_escape = escape.replace(
+        " s.split(view(s.split(&sep)))",
+        " let iterator = s.split(view(s.split(&sep)))\n let alias = iterator\n alias",
+    );
+    assert_eq!(codes(&aliased_escape), ["E0707"]);
+}
+
+#[test]
+fn split_filter_capture_does_not_follow_the_saved_item() {
+    let setup = r#"fn f(s: String, input: String) {
+ var marker = input
+ let capture = marker.asStr()
+ let predicate = (part: &str) => part.len() == capture.len()
+ let it = s.split(",").filter(predicate)
+ let alias = it
+ var saved: &str = ""
+"#;
+    let iteration = " for part in alias { saved = part }\n";
+    assert_eq!(
+        codes(&format!(
+            "{setup} marker.push(\"x\")\n{iteration} print(saved)\n}}"
+        )),
+        ["E0709"]
+    );
+    assert_eq!(
+        codes(&format!(
+            "{setup}{iteration} marker.push(\"x\")\n print(saved)\n}}"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn grouped_inline_split_retains_loans_with_an_unrelated_user_method() {
+    let user_method = r#"struct Splitter { value: String }
+impl Splitter {
+    fn split(self: &Splitter, sep: &String) i64 = 0
+}
+"#;
+    let setup = format!(
+        "{user_method}{}",
+        r#"fn f(input: String, pattern: String) {
+    var s = input
+    var sep = pattern
+    let it = ((&s)).split(&sep)
+"#
+    );
+    for owner in ["s", "sep"] {
+        assert_eq!(
+            codes(&format!(
+                "{setup} {owner}.push(\"x\")\n print(it.count())\n}}\n"
+            )),
+            ["E0709"],
+            "{owner} before last use"
+        );
+        assert_eq!(
+            codes(&format!(
+                "{setup} print(it.count())\n {owner}.push(\"x\")\n}}\n"
+            )),
+            NONE,
+            "{owner} after last use"
+        );
+    }
+
+    let user_call = format!(
+        "{user_method}{}",
+        r#"fn f(input: String, pattern: String) {
+    var splitter = Splitter { value: input }
+    var sep = pattern
+    let result = splitter.split(&sep)
+    sep.push("x")
+    splitter.value.push("x")
+    print(result)
+}
+"#
+    );
+    assert_eq!(codes(&user_call), NONE);
+}

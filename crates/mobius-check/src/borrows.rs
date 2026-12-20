@@ -108,11 +108,13 @@ pub(super) enum LoanKind {
     Temp,
 }
 
+#[derive(Clone)]
 pub(super) struct Loan {
     /// The borrowed binding (`None` for a temporary).
     owner: Option<usize>,
     path: Vec<String>,
     kind: LoanKind,
+    iterator_only: bool,
     at: Span,
 }
 
@@ -145,6 +147,11 @@ pub(super) enum Src {
     Temp(Span),
     /// A borrow from outside the function (a borrow parameter).
     Ext,
+    /// Override a loan's role in the split result, independently of its owner.
+    SplitInput {
+        source: Box<Src>,
+        iterator_only: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -336,6 +343,31 @@ fn reaches(p: &SyntaxNode, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
     p.ancestors()
         .filter(|a| a.kind() == K::BLOCK && a.parent().is_some_and(|l| is_loop(l.kind())))
         .any(|body| contains(&body, u) && !contains(&body, decl))
+}
+
+impl Src {
+    /// Strip all composed roles without losing the underlying loan.
+    /// The outer operation decides whether its item needs this source.
+    fn split_role(&self) -> (&Src, Option<bool>) {
+        let mut src = self;
+        let mut role = None;
+        while let Src::SplitInput {
+            source,
+            iterator_only,
+        } = src
+        {
+            role.get_or_insert(*iterator_only);
+            src = source;
+        }
+        (src, role)
+    }
+
+    fn iterator_only(self) -> Src {
+        Src::SplitInput {
+            source: Box::new(self),
+            iterator_only: true,
+        }
+    }
 }
 
 impl Mover<'_> {
@@ -561,6 +593,20 @@ impl Mover<'_> {
                 let Some(m) = super::last_ident(&callee) else {
                     return Vec::new();
                 };
+                // Exact standard resolution takes precedence over the
+                // method-name fallback when a shared receiver has no owner fact.
+                if self.facts.split_calls.contains(&span(e)) {
+                    let mut out = self
+                        .borrow_of(&recv, false)
+                        .into_iter()
+                        .map(|src| Src::SplitInput {
+                            source: Box::new(src),
+                            iterator_only: false,
+                        })
+                        .collect::<Vec<_>>();
+                    out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
+                    return out;
+                }
                 let pass_through = self.facts.pass_through_calls.contains(&span(e));
                 if let Some(info) = self.method_info(&recv, &m).filter(|_| !pass_through) {
                     if !info.ret_carry {
@@ -572,6 +618,11 @@ impl Mover<'_> {
                         self.borrow_of(&recv, info.mode == SelfMode::Mut)
                     };
                     out.extend(self.args_srcs(e));
+                    return out;
+                }
+                if self.facts.string_view_filters.contains(&span(e)) {
+                    let mut out = self.srcs(&recv);
+                    out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
                 if BORROW_RESULT.contains(&m.as_str()) {
@@ -728,10 +779,25 @@ impl Mover<'_> {
         }
     }
 
+    pub(super) fn string_view_item_srcs(&self, srcs: &[Src]) -> Vec<Src> {
+        srcs.iter()
+            .filter(|src| {
+                let (source, role) = src.split_role();
+                !role.unwrap_or_else(|| match source {
+                    Src::Loan(id) => self.bw.loans[*id].iterator_only,
+                    _ => false,
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Give holder `h` the loans `srcs` describe.
     pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
         let mut ids = Vec::new();
         for s in srcs {
+            let (s, split_role) = s.split_role();
+            let iterator_only = split_role.unwrap_or(false);
             match s {
                 Src::Place(v, f, m) => {
                     ids.push(self.bw.loans.len());
@@ -739,12 +805,20 @@ impl Mover<'_> {
                         owner: Some(*v),
                         path: f.clone(),
                         kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
+                        iterator_only,
                         at: at.clone(),
                     });
                 }
                 Src::Loan(l) => {
                     if temps || self.bw.loans[*l].kind != LoanKind::Temp {
-                        ids.push(*l);
+                        if split_role.is_some_and(|role| role != self.bw.loans[*l].iterator_only) {
+                            let mut loan = self.bw.loans[*l].clone();
+                            loan.iterator_only = iterator_only;
+                            ids.push(self.bw.loans.len());
+                            self.bw.loans.push(loan);
+                        } else {
+                            ids.push(*l);
+                        }
                     }
                 }
                 Src::Temp(sp) if temps => {
@@ -753,11 +827,13 @@ impl Mover<'_> {
                         owner: None,
                         path: Vec::new(),
                         kind: LoanKind::Temp,
+                        iterator_only,
                         at: sp.clone(),
                     });
                 }
                 Src::Temp(_) => {}
                 Src::Ext => self.vars[h].carry = true,
+                Src::SplitInput { .. } => unreachable!("split source already unwrapped"),
             }
         }
         if !srcs.is_empty() {
@@ -797,11 +873,13 @@ impl Mover<'_> {
             return;
         }
         for s in self.srcs(e) {
+            let (s, _) = s.split_role();
             let (owner, at) = match s {
-                Src::Place(v, _, _) => (Some(v), span(e)),
-                Src::Loan(l) => (self.bw.loans[l].owner, self.bw.loans[l].at.clone()),
-                Src::Temp(sp) => (None, sp),
+                Src::Place(v, _, _) => (Some(*v), span(e)),
+                Src::Loan(l) => (self.bw.loans[*l].owner, self.bw.loans[*l].at.clone()),
+                Src::Temp(sp) => (None, sp.clone()),
                 Src::Ext => continue,
+                Src::SplitInput { .. } => unreachable!("split source already unwrapped"),
             };
             let what = match owner {
                 Some(v) => format!(

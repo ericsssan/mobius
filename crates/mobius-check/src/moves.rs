@@ -2067,6 +2067,10 @@ impl Mover<'_> {
                 self.expr(h, Mode::Move);
             }
         }
+        let item_srcs = head
+            .first()
+            .filter(|h| self.facts.string_view_iterables.contains(&span(h)))
+            .map(|_| self.string_view_item_srcs(&srcs));
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
@@ -2098,7 +2102,7 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
-                self.declare_binders(p, &srcs);
+                self.declare_binders(p, item_srcs.as_deref().unwrap_or(&srcs));
             }
             if let Some(b) = &body {
                 self.block(b);

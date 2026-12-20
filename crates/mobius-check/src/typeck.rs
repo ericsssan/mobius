@@ -86,6 +86,8 @@ pub enum Ty {
     /// `&str`
     Str,
     String,
+    /// A standard iterator yielding borrowed string slices.
+    StrIter,
     Void,
     Never,
     /// A function type `fn(A) R` by index into the checker's function
@@ -261,6 +263,7 @@ impl Ty {
             Ty::Char => "char",
             Ty::Str => "&str",
             Ty::String => "String",
+            Ty::StrIter => "Iter<&str>",
             Ty::Void => "void",
             Ty::Never => "never",
             Ty::Func(_) => "a function",
@@ -1027,6 +1030,10 @@ struct Checker<'a> {
     expr_owner: HashMap<Span, Owner>,
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
+    split_calls: std::collections::HashSet<Span>,
+    string_view_filters: std::collections::HashSet<Span>,
+    string_view_iterables: std::collections::HashSet<Span>,
+    string_view_receivers: std::collections::HashSet<Span>,
     owned_loop_bindings: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
@@ -1056,6 +1063,12 @@ pub struct Facts {
     pub named_call_arg_slots: HashMap<Span, usize>,
     /// Resolved std calls whose result carries receiver and argument loans.
     pub pass_through_calls: std::collections::HashSet<Span>,
+    /// Resolved split calls retain a distinct separator loan.
+    pub split_calls: std::collections::HashSet<Span>,
+    /// Checked filters whose predicate loans belong only to the iterator.
+    pub string_view_filters: std::collections::HashSet<Span>,
+    /// For-loop iterables whose items exclude separator-only loans.
+    pub string_view_iterables: std::collections::HashSet<Span>,
     /// Binding tokens for owned loop values that do not carry iterator loans.
     pub owned_loop_bindings: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
@@ -1131,6 +1144,10 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         expr_owner: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
+        split_calls: std::collections::HashSet::new(),
+        string_view_filters: std::collections::HashSet::new(),
+        string_view_iterables: std::collections::HashSet::new(),
+        string_view_receivers: std::collections::HashSet::new(),
         owned_loop_bindings: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
@@ -1161,6 +1178,9 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         expr_owner: c.expr_owner,
         named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
+        split_calls: c.split_calls,
+        string_view_filters: c.string_view_filters,
+        string_view_iterables: c.string_view_iterables,
         owned_loop_bindings: c.owned_loop_bindings,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
@@ -3708,6 +3728,13 @@ impl Checker<'_> {
             .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        // Assignments to rebindable locals do not establish iterator item
+        // provenance. Only a stable binding can preserve the split result type.
+        let ty = if ty == Ty::StrIter && (!single || mutable) {
+            Ty::Unknown
+        } else {
+            ty
+        };
         let written_ref = if single {
             self.written_reference(written.as_ref())
         } else {
@@ -4279,7 +4306,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
             Ty::Cap(_) => Some(true),
-            Ty::Caps | Ty::Param(_) | Ty::Map(_) => Some(false),
+            Ty::Caps | Ty::Param(_) | Ty::Map(_) | Ty::StrIter => Some(false),
             Ty::List(_) | Ty::Unknown => None,
         }
     }
@@ -4299,6 +4326,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             })),
             Ty::String | Ty::Str | Ty::List(_) | Ty::Map(_) => Some(Owner::Std),
             Ty::Cap(_) | Ty::Caps => Some(Owner::Cap),
+            Ty::StrIter => {
+                self.string_view_receivers.insert(span(e));
+                Some(Owner::StdIter)
+            }
             Ty::Unknown if e.kind() == K::PATH_EXPR => single_ident(e)
                 .and_then(|name| self.lookup(name.text()))
                 .and_then(|local| local.std_iter.then_some(Owner::StdIter)),
@@ -4554,7 +4585,12 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             } else {
                 it
             };
-            let string_item = self.string_iterator_item(c);
+            let string_item = if it == Ty::StrIter {
+                self.string_view_iterables.insert(span(c));
+                Some(Ty::Str)
+            } else {
+                self.string_iterator_item(c)
+            };
             let el = match it {
                 Ty::List(l) => self.lists[l as usize],
                 _ => string_item.unwrap_or(Ty::Unknown),
@@ -5390,7 +5426,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::String | Ty::Str)
                 && matches!(
                     tok.text(),
-                    "startsWith" | "endsWith" | "bytes" | "chars" | "lines" | "splitWhitespace"
+                    "startsWith"
+                        | "endsWith"
+                        | "bytes"
+                        | "chars"
+                        | "lines"
+                        | "splitWhitespace"
+                        | "split"
                 )
             {
                 self.method_recv.insert(span(e), rt);
@@ -6190,18 +6232,36 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 }
             }
             Ty::String | Ty::Str
-                if matches!(m.as_str(), "startsWith" | "endsWith")
+                if matches!(m.as_str(), "startsWith" | "endsWith" | "split")
                     && has_single_positional_arg(e) =>
             {
                 let [arg] = args.as_slice() else {
                     return None;
                 };
-                let shared_string = *arg == Ty::Unknown
-                    && child(e, K::ARG_LIST)
-                        .and_then(|list| child(&list, K::ARG))
-                        .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))
-                        .is_some_and(|arg| self.shared_pointee(&arg) == Ty::String);
-                (*arg == Ty::Str || shared_string).then_some(Ty::Bool)
+                let argument = child(e, K::ARG_LIST)
+                    .and_then(|list| child(&list, K::ARG))
+                    .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))?;
+                let pointee = if *arg == Ty::Unknown {
+                    self.shared_pointee(&argument)
+                } else {
+                    Ty::Unknown
+                };
+                let shared_string = pointee == Ty::String;
+                if m == "split" {
+                    if *arg == Ty::Str || shared_string {
+                        self.split_calls.insert(span(e));
+                        Some(Ty::StrIter)
+                    } else {
+                        if pointee != Ty::Unknown {
+                            self.type_mismatch(Ty::Str, pointee, &argument);
+                        } else {
+                            self.expect(Ty::Str, *arg, &argument);
+                        }
+                        None
+                    }
+                } else {
+                    (*arg == Ty::Str || shared_string).then_some(Ty::Bool)
+                }
             }
             t => {
                 let p = self.option_payload(t)?;
@@ -8538,6 +8598,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         if self.std_iter_adapter(e, &c) {
             self.expr_owner.insert(span(e), Owner::StdIter);
+            if first_token(&c, K::IDENT).is_some_and(|m| m.text() == "filter")
+                && c.children()
+                    .find(|n| is_expr(n.kind()))
+                    .is_some_and(|recv| self.string_view_receivers.contains(&span(&recv)))
+            {
+                self.string_view_filters.insert(span(e));
+                return Ty::StrIter;
+            }
         }
         self.lambda_method_ret(e, &c).unwrap_or(t)
     }
