@@ -1349,6 +1349,36 @@ fn option_or_else_checks_a_single_positional_callback() {
 }
 
 #[test]
+fn fold_checks_the_callback_against_the_seed_and_element() {
+    let prefix = "fn step(a: String, x: i64) String = \"${a}${x}\"\n\
+                  fn wrong_item(a: String, x: bool) String = a\n\
+                  fn wrong_result(a: String, x: i64) bool = true\n";
+    for (callback, expected) in [
+        ("((a, x) => \"${a}${x}\")", NONE.as_slice()),
+        ("step", NONE.as_slice()),
+        ("(a, x) => \"\"", &["E0401"][..]),
+        ("a => a", &["E0401"][..]),
+        ("wrong_item", &["E0401"][..]),
+        ("wrong_result", &["E0401"][..]),
+        ("true", &["E0401"][..]),
+        ("xs.handle()", NONE.as_slice()),
+        ("callback: true", NONE.as_slice()),
+        ("true, ...[]", NONE.as_slice()),
+    ] {
+        let main =
+            format!("{prefix}fn f(xs: List<i64>) String = xs.fold(\"\".toString(), {callback})\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    for main in [
+        "fn f(xs: List<i64>) { let result: str = xs.fold(\"\", (a, x) => a) }",
+        "fn f(xs: List<i64>) String = xs.fold(xs.handle(), true)",
+        "fn f(xs: Set<i64>) String = xs.fold(\"\".toString(), true)",
+    ] {
+        assert_eq!(all(&[("app", "main", main)]), NONE, "{main}");
+    }
+}
+
+#[test]
 fn fold_uses_expected_prelude_option_for_a_deferred_seed() {
     for (main, expected) in [
         (
