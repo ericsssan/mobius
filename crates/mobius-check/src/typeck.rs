@@ -5528,9 +5528,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let (rt, through_shared) = if rt != Ty::Unknown {
             (rt, false)
         } else if callee {
+            let allow_implicit_clone = tok.text() == "clone"
+                && e.parent().is_some_and(|call| has_positional_args(&call, 0));
             (
-                recv.as_ref()
-                    .map_or(rt, |r| self.shared_method_receiver(r, tok.text())),
+                recv.as_ref().map_or(rt, |r| {
+                    self.shared_method_receiver(r, tok.text(), allow_implicit_clone)
+                }),
                 false,
             )
         } else {
@@ -5786,7 +5789,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
-    fn shared_method_receiver(&self, e: &SyntaxNode, method: &str) -> Ty {
+    fn shared_method_receiver(
+        &self,
+        e: &SyntaxNode,
+        method: &str,
+        allow_implicit_clone: bool,
+    ) -> Ty {
+        let clone_struct =
+            |id| method == "clone" && (allow_implicit_clone || self.user_clone(id).is_some());
         match e.kind() {
             K::PATH_EXPR => {
                 single_ident(e)
@@ -5800,10 +5810,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .children()
                 .find(|c| is_expr(c.kind()))
                 .map_or(Ty::Unknown, |inner| {
-                    self.shared_method_receiver(&inner, method)
+                    self.shared_method_receiver(&inner, method, allow_implicit_clone)
                 }) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
-                t @ Ty::Struct(id) if method == "clone" && self.user_clone(id).is_some() => t,
+                t @ Ty::Struct(id) if clone_struct(id) => t,
                 t if matches!(method, "isSome" | "isNone")
                     && self.prelude_option_payload(t).is_some() =>
                 {
@@ -5813,7 +5823,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             },
             K::PREFIX_EXPR => match self.shared_pointee(e) {
                 t @ (Ty::String | Ty::List(_) | Ty::Map(_)) => t,
-                t @ Ty::Struct(id) if method == "clone" && self.user_clone(id).is_some() => t,
+                t @ Ty::Struct(id) if clone_struct(id) => t,
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
