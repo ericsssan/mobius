@@ -1203,6 +1203,31 @@ fn implicit_clone_types_supported_shared_struct_receivers() {
 }
 
 #[test]
+fn resolved_implicit_clone_rejects_arguments() {
+    for param in ["String", "&String", "T", "m.P", "&m.P"] {
+        for args in ["true", "flag: true", "...[]"] {
+            let main =
+                format!("import app.m\nfn f<T>(p: {param}) {{ let copy = p.clone({args}) }}\n");
+            assert_eq!(with_p(&main), ["E0309"], "{main}");
+        }
+    }
+}
+
+#[test]
+fn resolved_field_receiver_types_collection_callbacks() {
+    let defs = "pub struct Box { pub items: List<bool> }\n";
+    for (callback, expected) in [("x => x", NONE.as_slice()), ("x => x + 1", &["E0401"][..])] {
+        let main =
+            format!("import app.m\nfn f(b: m.Box) List<bool> = (b.items).filter({callback})\n");
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
 fn implicit_clone_keeps_unknown_result_outside_shared_receiver_support() {
     for (param, call) in [
         ("&m.P", "(p).clone(true)"),
