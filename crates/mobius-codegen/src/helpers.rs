@@ -167,6 +167,11 @@ impl<'a, 'p> Ctx<'a, 'p> {
                 self.push_lit(buf, "\"")?;
             }
             Ty::Int(_) | Ty::Bool => self.fmt_display(buf, vals, t)?,
+            Ty::Distinct(..) => {
+                return Err(
+                    "extract the underlying integer before formatting a distinct value".into(),
+                );
+            }
             Ty::Void => self.push_lit(buf, "()")?,
             Ty::Struct(s) => {
                 let def = self.cg.prog.structs[*s as usize].clone();

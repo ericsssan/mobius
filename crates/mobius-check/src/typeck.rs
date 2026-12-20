@@ -98,6 +98,7 @@ pub enum Ty {
     /// A non-generic struct declared in this file, by index into the
     /// checker's struct table.
     Struct(u32),
+    Distinct(u32, Int),
     /// An enum by index into the checker's enum table: a non-generic enum
     /// of this file, or one instance of a generic enum (`Option<i64>`).
     Enum(u32),
@@ -270,6 +271,7 @@ impl Ty {
             Ty::Never => "never",
             Ty::Func(_) => "a function",
             Ty::Struct(_) => "a struct",
+            Ty::Distinct(..) => "a distinct type",
             Ty::Enum(_) => "an enum",
             Ty::Union(_) => "an error union",
             Ty::List(_) => "a list",
@@ -961,6 +963,8 @@ struct Checker<'a> {
     fns: HashMap<String, FnSig>,
     structs: Vec<StructDef>,
     struct_ids: HashMap<String, u32>,
+    distinct_types: HashMap<String, Ty>,
+    distinct_names: Vec<String>,
     enums: Vec<EnumDef>,
     enum_ids: HashMap<String, u32>,
     generics: Vec<GenericEnum>,
@@ -1109,6 +1113,8 @@ pub(crate) fn check_module(pkg: &Pkg, me: usize, record_types: bool) -> (Vec<Dia
         fns: HashMap::new(),
         structs: Vec::new(),
         struct_ids: HashMap::new(),
+        distinct_types: HashMap::new(),
+        distinct_names: Vec::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
         generics: Vec::new(),
@@ -1752,7 +1758,8 @@ impl Checker<'_> {
                 | K::ERROR_DECL
                 | K::TRAIT_DECL
                 | K::CONST_DECL
-                | K::TYPE_ALIAS => first_token(&item, K::IDENT),
+                | K::TYPE_ALIAS
+                | K::DISTINCT_DECL => first_token(&item, K::IDENT),
                 K::IMPORT => crate::modules::import_parts(&item).map(|(_, alias)| alias),
                 _ => None,
             };
@@ -1774,6 +1781,32 @@ impl Checker<'_> {
                 continue;
             }
             self.items.insert(text.clone(), tspan(&name));
+            if item.kind() == K::DISTINCT_DECL {
+                let Some(base) = item.children().find(|t| is_type(t.kind())) else {
+                    continue;
+                };
+                if let Some(Ty::Int(i)) = single_ident(&base)
+                    .and_then(|t| prim(t.text()))
+                    .filter(|t| !matches!(t, Ty::Int(Int::I128 | Int::U128)))
+                {
+                    let id = self.distinct_names.len() as u32;
+                    let module = &self.pkg.mods[self.scope_mod()].id;
+                    let display = if module == "." {
+                        name.text().to_string()
+                    } else {
+                        format!("{module}.{}", name.text())
+                    };
+                    self.distinct_names.push(display);
+                    self.distinct_types.insert(text, Ty::Distinct(id, i));
+                } else {
+                    self.diags.push(Diagnostic::error(
+                        "E0401",
+                        "a distinct type requires a built-in integer representation of at most 64 bits",
+                        span(&base),
+                    ));
+                }
+                continue;
+            }
             if item.kind() == K::STRUCT_DECL && child(&item, K::GENERIC_PARAMS).is_some() {
                 let params = own_generics(&item);
                 self.generic_structs.insert(
@@ -2045,6 +2078,39 @@ impl Checker<'_> {
                 }
                 if let Some(t) = self.type_param(n, text) {
                     return t;
+                }
+                let parts = path_idents(n);
+                let module = self.scope_mod();
+                let distinct = match parts.as_slice() {
+                    [name] => self.distinct_types.get(&self.key(name.text())).copied(),
+                    [alias, name] => self.pkg.mods[module]
+                        .aliases
+                        .get(alias.text())
+                        .and_then(|&m| {
+                            self.distinct_types
+                                .get(&self.qualify(m, name.text()))
+                                .map(|&ty| (m, ty))
+                        })
+                        .map(|(m, ty)| {
+                            if self.cur.is_none() && self.module_member(m, name).is_none() {
+                                Ty::Unknown
+                            } else {
+                                ty
+                            }
+                        }),
+                    _ => None,
+                };
+                if let Some(ty) = distinct {
+                    if let Some(args) = child(n, K::GENERIC_ARGS).filter(|_| ty != Ty::Unknown) {
+                        let d = Diagnostic::error(
+                            "E0309",
+                            format!("{} takes no type arguments", self.tn(ty)),
+                            span(&args),
+                        );
+                        self.report_once(n, d);
+                        return Ty::Unknown;
+                    }
+                    return ty;
                 }
                 if let Some(t) = self.std_list(n, text) {
                     return t;
@@ -2661,6 +2727,7 @@ impl Checker<'_> {
             }
             Ty::Struct(i) => self.structs[i as usize].name.clone(),
             Ty::Enum(i) => self.enums[i as usize].display.clone(),
+            Ty::Distinct(i, _) => self.distinct_names[i as usize].clone(),
             Ty::Union(u) => self.union_type_name(u, &self.tn(self.unions[u as usize].ok)),
             Ty::Func(f) => {
                 let def = &self.fn_tys[f as usize];
@@ -4443,6 +4510,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         match t {
             Ty::Int(_)
             | Ty::IntLit
+            | Ty::Distinct(..)
             | Ty::F64
             | Ty::Bool
             | Ty::Char
@@ -6717,10 +6785,8 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
     /// a capability or `Caps` never converts to or from anything: that
     /// would forge one from a number, or leak one as data (E0401).
     fn cast(&mut self, e: &SyntaxNode) -> Ty {
-        let from = e
-            .children()
-            .find(|c| is_expr(c.kind()))
-            .map_or(Ty::Unknown, |v| self.expr(&v));
+        let value = e.children().find(|c| is_expr(c.kind()));
+        let from = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
         let to = match e.children().find(|c| is_type(c.kind())) {
             Some(t) => {
                 self.walk(&t);
@@ -6728,6 +6794,32 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
             }
             None => Ty::Unknown,
         };
+        if matches!(from, Ty::Distinct(..)) || matches!(to, Ty::Distinct(..)) {
+            match (from, to) {
+                (Ty::IntLit, Ty::Distinct(_, i)) => {
+                    if let Some(value) = value {
+                        self.literal_range(i, &Self::ungroup_expr(&value));
+                    }
+                }
+                (Ty::Int(i), Ty::Distinct(_, j)) | (Ty::Distinct(_, i), Ty::Int(j)) if i == j => {}
+                (Ty::Never, _) => return Ty::Never,
+                (Ty::Unknown, _) | (_, Ty::Unknown) => return Ty::Unknown,
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0401",
+                            format!("cannot cast {} to {}", self.tn(from), self.tn(to)),
+                            span(e),
+                        )
+                        .with_note(
+                            "a distinct type converts only to or from its underlying integer type",
+                        ),
+                    );
+                    return Ty::Unknown;
+                }
+            }
+            return to;
+        }
         let cap = |t: Ty| matches!(t, Ty::Cap(_) | Ty::Caps);
         if (cap(from) || cap(to)) && from != to && from != Ty::Never {
             let msg = format!("cannot cast {} to {}", self.tn(from), self.tn(to));
@@ -7344,6 +7436,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     Ty::Unknown
                 }
             }
+        } else if first_token(e, K::TILDE).is_some() && matches!(t, Ty::Distinct(..)) {
+            self.expect(Ty::IntLit, t, &inner);
+            Ty::Unknown
         } else if first_token(e, K::AMP).is_some() {
             self.shared_pointees.insert(span(e), t);
             Ty::Unknown
@@ -7388,6 +7483,17 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             (self.expr(l), self.expr(r))
         };
         let optext = op.text().to_string();
+        if let Some((ty, operand)) = [(lt, l), (rt, r)]
+            .into_iter()
+            .find(|(t, _)| matches!(t, Ty::Distinct(..)))
+        {
+            self.diags.push(Diagnostic::error(
+                "E0401",
+                format!("operator `{optext}` is not defined for {}", self.tn(ty)),
+                span(operand),
+            ));
+            return Ty::Unknown;
+        }
         match optext.as_str() {
             "&&" | "||" => {
                 self.expect(Ty::Bool, lt, l);

@@ -599,3 +599,36 @@ fn eval_references_check_and_report_no_main() {
     }
     assert!(n >= 3);
 }
+
+#[test]
+fn distinct_round_trip_across_modules() {
+    let r = run_files(
+        "distinct_native",
+        &[
+            (
+                "ids.mob",
+                "pub distinct UserId = u64\npub fn roundTrip(id: UserId) UserId = id\npub distinct Delta = i8\npub fn echoDelta(delta: Delta) Delta = delta\n",
+            ),
+            (
+                "main.mob",
+                r#"import distinct_native.ids as ids
+
+fn distinct(distinct: u64) u64 {
+    let id = distinct as ids.UserId
+    let again = ids.roundTrip(id)
+    let first = id as u64
+    let second = again as u64
+    assert(first == second)
+    second
+}
+
+pub fn main() {
+    print("${distinct(18446744073709551615)}")
+    print("${ids.echoDelta(-128 as ids.Delta) as i8}")
+}
+"#,
+            ),
+        ],
+    );
+    assert_ok(&r, "18446744073709551615\n-128\n");
+}

@@ -734,3 +734,51 @@ fn quotes_backslashes_and_newlines_are_escaped() {
     let m = o.json.get("diagnostics").arr()[0].get("message").str();
     assert!(m.contains(file.to_str().unwrap()), "{m}");
 }
+
+#[test]
+fn distinct_query_keeps_declaration_identity() {
+    let dir = package(
+        "distinct_query",
+        &[
+            (
+                "a.mob",
+                "pub distinct Id = u64\npub fn echo(id: Id) Id = id\n",
+            ),
+            ("b.mob", "pub distinct Id = u64\n"),
+            (
+                "main.mob",
+                r#"import distinct_query.a as left
+import distinct_query.b as right
+fn useIds() {
+    let good = left.echo(7 as left.Id)
+    let bad = 8 as right.Id
+    left.echo(bad)
+    let raw = good as u64
+}
+"#,
+            ),
+        ],
+    );
+    for (at, ty) in [
+        ("src/main.mob:4:9", "distinct_query.a.Id"),
+        ("src/main.mob:5:9", "distinct_query.b.Id"),
+        ("src/main.mob:7:9", "u64"),
+    ] {
+        let o = mobius(&dir, &["query", "type-at", at, "--json"]);
+        assert_eq!(o.code, Some(0), "{at}");
+        assert_eq!(o.json.get("result").get("type").str(), ty);
+        let [d] = o.json.get("diagnostics").arr() else {
+            panic!("expected one diagnostic")
+        };
+        assert_eq!(d.get("code").str(), "E0401");
+        assert_eq!(
+            d.get("message").str(),
+            "mismatched types: expected distinct_query.a.Id, found distinct_query.b.Id"
+        );
+        let start = d.get("span").get("start");
+        assert_eq!(
+            (start.get("line").num(), start.get("col").num()),
+            (6.0, 15.0)
+        );
+    }
+}

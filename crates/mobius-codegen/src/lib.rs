@@ -188,7 +188,7 @@ impl<'p> Codegen<'p> {
 
     fn layout_into(&self, t: &Ty, out: &mut Vec<Type>) {
         match t {
-            Ty::Int(i) => out.push(match i.bits {
+            Ty::Int(i) | Ty::Distinct(_, _, i) => out.push(match i.bits {
                 8 => types::I8,
                 16 => types::I16,
                 32 => types::I32,

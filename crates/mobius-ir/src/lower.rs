@@ -557,6 +557,13 @@ impl Lower {
             for item in root.children() {
                 let name = name_of(&item);
                 match item.kind() {
+                    K::DISTINCT_DECL => {
+                        let base = item.children().find(|c| is_type(c.kind()));
+                        if let Some(i) = base.and_then(|t| int_ty(t.text().to_string().trim())) {
+                            let ty = Ty::Distinct(m, name.clone(), i);
+                            self.type_names.insert((m, name), TypeRef::Ty(ty));
+                        }
+                    }
                     K::STRUCT_DECL => {
                         if child(&item, K::GENERIC_PARAMS).is_some() {
                             continue;
@@ -832,6 +839,10 @@ impl Lower {
     fn ty_name(&self, t: &Ty) -> String {
         match t {
             Ty::Struct(i) => self.structs[*i as usize].name.clone(),
+            Ty::Distinct(m, name, _) => {
+                let module = &self.mods[*m];
+                format!("{}.{}.{name}", module.package, module.name)
+            }
             Ty::Enum(i) => self.enums[*i as usize].name.clone(),
             other => format!("{other:?}"),
         }

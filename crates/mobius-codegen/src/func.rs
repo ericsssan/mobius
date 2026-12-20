@@ -106,7 +106,9 @@ impl<'p> Gen<'_, '_, '_, 'p> {
         if from.is_never() {
             return self.c.zeros(&lay);
         }
-        if v.len() != lay.len() {
+        let distinct_mismatch =
+            from != to && (matches!(from, Ty::Distinct(..)) || matches!(to, Ty::Distinct(..)));
+        if distinct_mismatch || v.len() != lay.len() {
             self.bad = Some(format!("a {from:?} value used as {to:?}"));
             return self.c.zeros(&lay);
         }
@@ -338,10 +340,16 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 if x.ty.is_never() {
                     return Ok(Vec::new());
                 }
-                let (Ty::Int(from), Ty::Int(to)) = (&x.ty, &e.ty) else {
-                    return Err("cast".into());
-                };
-                vec![self.cast(v[0], *from, *to, loc())?]
+                match (&x.ty, &e.ty) {
+                    (Ty::Int(from), Ty::Int(to)) => vec![self.cast(v[0], *from, *to, loc())?],
+                    (Ty::Int(from), Ty::Distinct(_, _, to))
+                    | (Ty::Distinct(_, _, from), Ty::Int(to))
+                        if from == to =>
+                    {
+                        v
+                    }
+                    _ => return Err("cast".into()),
+                }
             }
             ExprKind::StructLit(fs) => {
                 let mut out = Vec::new();

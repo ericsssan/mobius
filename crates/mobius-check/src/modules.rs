@@ -104,7 +104,8 @@ pub(crate) fn item_name(i: &SyntaxNode) -> Option<SyntaxToken> {
         | K::ERROR_DECL
         | K::TRAIT_DECL
         | K::CONST_DECL
-        | K::TYPE_ALIAS => i
+        | K::TYPE_ALIAS
+        | K::DISTINCT_DECL => i
             .children_with_tokens()
             .filter_map(|e| e.into_token())
             .find(|t| t.kind() == K::IDENT),
