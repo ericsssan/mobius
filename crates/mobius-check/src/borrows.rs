@@ -16,7 +16,10 @@ use std::collections::HashMap;
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode};
 
-use super::{Mover, Owner, child, exprs, first_token, is_expr, is_type, span, strip_parens};
+use super::{
+    Mover, Owner, SelfMode, child, exprs, first_token, is_expr, is_type, ret_type, self_mode, span,
+    strip_parens,
+};
 
 /// Std methods whose result borrows the receiver (spec §7.7, issue #41).
 const BORROW_RESULT: &[&str] = &[
@@ -154,13 +157,6 @@ pub(super) enum Src {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum SelfMode {
-    Value,
-    Shared,
-    Mut,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MethodInfo {
     pub(super) mode: SelfMode,
@@ -212,27 +208,6 @@ pub(super) fn carrying(t: &SyntaxNode) -> bool {
         }
         _ => t.children().any(|c| is_type(c.kind()) && carrying(&c)),
     }
-}
-
-/// A function's written return type.
-pub(super) fn ret_type(f: &SyntaxNode) -> Option<SyntaxNode> {
-    child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())))
-}
-
-pub(super) fn self_mode(f: &SyntaxNode) -> Option<SelfMode> {
-    let s = child(f, K::PARAM_LIST).and_then(|l| child(&l, K::SELF_PARAM))?;
-    let toks: Vec<K> = s
-        .descendants_with_tokens()
-        .filter_map(|x| x.into_token())
-        .map(|t| t.kind())
-        .collect();
-    Some(if toks.contains(&K::AMP_MUT) {
-        SelfMode::Mut
-    } else if toks.contains(&K::AMP) {
-        SelfMode::Shared
-    } else {
-        SelfMode::Value
-    })
 }
 
 pub(super) fn fn_sig(f: &SyntaxNode) -> FnSig {

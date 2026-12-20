@@ -1111,6 +1111,22 @@ fn enumerate_element_keeps_its_borrowed_source() {
 }
 
 #[test]
+fn inherent_method_result_preserves_shared_receiver_loans() {
+    let setup = "struct P { n: i64 }\nstruct Q { n: i64 }\nimpl P { fn read(self: &Self) &str = \"view\" }\nimpl Q { fn read(self: &Self) bool = true }\nfn see(s: &str) {}\nfn f(var p: P) {\n";
+    for receiver in ["p", "((&p))"] {
+        let setup = format!("{setup} let view = {receiver}.read()\n");
+        assert_eq!(
+            codes(&format!("{setup} p.n = 2\n see(view)\n}}\n")),
+            ["E0709"],
+            "{receiver}"
+        );
+        assert_eq!(codes(&format!("{setup} see(view)\n p.n = 2\n}}\n")), NONE);
+    }
+    let owned = "struct P { n: i64 }\nstruct Q { n: i64 }\nimpl P { fn read(self: &Self) bool = true }\nimpl Q { fn read(self: &Self) &str = \"view\" }\nfn f(var p: P) bool {\n let result = ((&p)).read()\n p.n = 2\n result\n}\n";
+    assert_eq!(codes(owned), NONE);
+}
+
+#[test]
 fn explicit_user_clone_preserves_result_loans() {
     let setup = "struct P { n: i64 }\nimpl P { fn clone(self: &P) &i64 = &self.n }\nfn see(n: &i64) {}\nfn f(var p: P) {\n";
     for receiver in ["p", "((&p))"] {
