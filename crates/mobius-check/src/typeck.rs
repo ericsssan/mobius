@@ -81,6 +81,7 @@ pub enum Ty {
     Int(Int),
     /// An integer literal whose type is not fixed yet (defaults to `int`).
     IntLit,
+    F64,
     Bool,
     Char,
     /// `&str`
@@ -259,6 +260,7 @@ impl Ty {
         match self {
             Ty::Int(i) => i.name(),
             Ty::IntLit => "integer",
+            Ty::F64 => "f64",
             Ty::Bool => "bool",
             Ty::Char => "char",
             Ty::Str => "&str",
@@ -337,6 +339,7 @@ fn prim(name: &str) -> Option<Ty> {
         "u64" => Ty::Int(U64),
         "u128" => Ty::Int(U128),
         "usize" => Ty::Int(Usize),
+        "f64" => Ty::F64,
         "bool" => Ty::Bool,
         "char" => Ty::Char,
         "String" => Ty::String,
@@ -4417,9 +4420,14 @@ parameter without a default and let the caller pass it (spec §3, §10)",
     /// borrow-carrying (§7.6) and so copies like `&T`.
     fn copy_of(&self, t: Ty) -> Option<bool> {
         match t {
-            Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Char | Ty::Str | Ty::Void | Ty::Never => {
-                Some(true)
-            }
+            Ty::Int(_)
+            | Ty::IntLit
+            | Ty::F64
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Void
+            | Ty::Never => Some(true),
             Ty::Func(f) => Some(!self.fn_tys[f as usize].escaping),
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
             Ty::Cap(_) => Some(true),
@@ -4522,6 +4530,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 };
                 match t.kind() {
                     K::INT => Ty::IntLit,
+                    K::FLOAT => Ty::F64,
                     K::STRING | K::RAW_STRING => Ty::Str,
                     K::TRUE_KW | K::FALSE_KW => Ty::Bool,
                     K::CHAR => Ty::Char,
@@ -7297,7 +7306,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ));
                     t
                 }
-                Ty::Int(_) | Ty::IntLit | Ty::Unknown => t,
+                Ty::Int(_) | Ty::IntLit | Ty::F64 | Ty::Unknown => t,
                 _ => {
                     self.expect(Ty::IntLit, t, &inner);
                     Ty::Unknown
@@ -7358,6 +7367,23 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.mismatch_operands(lt, rt, r);
                 }
                 Ty::Bool
+            }
+            "+" | "-" | "*" | "/" if matches!((lt, rt), (Ty::F64, Ty::List(_))) => {
+                self.type_mismatch(Ty::F64, rt, r);
+                Ty::Unknown
+            }
+            "+" | "-" | "*" | "/" if matches!((lt, rt), (Ty::List(_), Ty::F64)) => {
+                self.type_mismatch(Ty::F64, lt, l);
+                Ty::Unknown
+            }
+            "+" | "-" | "*" | "/" if matches!(lt, Ty::F64) || matches!(rt, Ty::F64) => {
+                match join(lt, rt) {
+                    Some(t) => t,
+                    None => {
+                        self.mismatch_operands(lt, rt, r);
+                        Ty::Unknown
+                    }
+                }
             }
             "+" | "-" | "*" | "/" | "%" | "+%" | "-%" | "*%" | "&" | "|" | "^" | "<<" | ">>" => {
                 for (t, n) in [(lt, l), (rt, r)] {
@@ -7561,7 +7587,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     scrut_ty,
                     Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Char | Ty::Str | Ty::String
                 )
-                && bodies.iter().any(|(t, _)| matches!(t, Ty::List(_)))
+                && bodies
+                    .iter()
+                    .any(|(t, _)| matches!(t, Ty::List(_) | Ty::F64))
             {
                 return self.join_match_bodies(&bodies);
             }
@@ -9293,6 +9321,11 @@ fn has_positional_args(call: &SyntaxNode, count: usize) -> bool {
 }
 
 fn has_matching_positional_arg(call: &SyntaxNode, args: &[Ty], want: Ty) -> bool {
+    // These collection queries rely on equality support. Floats do not
+    // implement Eq, so leave their existing method fallback in place.
+    if want == Ty::F64 {
+        return false;
+    }
     want != Ty::Unknown
         && matches!(args, [arg] if arg.defaulted() == want)
         && has_single_positional_arg(call)
