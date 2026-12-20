@@ -1520,3 +1520,121 @@ fn mutating_std_methods_borrow_not_move() {
 fn escaping_fn_elements_are_owned() {
     assert_eq!(codes("fn g(fs: List<escaping fn(i32) i32>) {}\n"), NONE);
 }
+
+#[test]
+fn split_retains_both_input_loans_until_iterator_last_use() {
+    for separator in ["&sep", "view"] {
+        let setup = format!(
+            "fn f(input: String, pattern: String) {{
+ var s = input
+ var sep = pattern
+ let view = sep.asStr()
+ let it = s.split({separator})
+ let alias = it
+"
+        );
+        for owner in ["s", "sep"] {
+            assert_eq!(
+                codes(&format!(
+                    "{setup} for part in alias {{ {owner}.push(\"x\") }}
+}}
+"
+                )),
+                ["E0709"]
+            );
+            for adapter in ["filter(x => true)", "map(x => x)"] {
+                let adapted = format!(
+                    "{setup} let result = alias.{adapter}
+ let saved = result
+"
+                );
+                assert_eq!(
+                    codes(&format!(
+                        "{adapted} {owner}.push(\"x\")
+ print(saved.count())
+}}
+"
+                    )),
+                    ["E0709"]
+                );
+                assert_eq!(
+                    codes(&format!(
+                        "{adapted} print(saved.count())
+ {owner}.push(\"x\")
+}}
+"
+                    )),
+                    NONE
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn split_items_retain_only_the_receiver_loan() {
+    for (receiver, separator) in [("s", "&sep"), ("s", "&s"), ("shared", "shared")] {
+        for adapter in ["", ".filter(x => true)"] {
+            let setup = format!(
+                "fn f(input: String, pattern: String) {{
+ var s = input
+ var sep = pattern
+ var saved: &str = \"\"
+ let shared = &s
+ let it = {receiver}.split({separator}){adapter}
+ let alias = it
+ for part in alias {{ saved = part }}
+ sep.push(\"x\")
+"
+            );
+            assert_eq!(
+                codes(&format!(
+                    "{setup} s.push(\"x\")
+ print(saved)
+}}
+"
+                )),
+                ["E0709"],
+                "{setup}"
+            );
+            assert_eq!(
+                codes(&format!(
+                    "{setup} print(saved)
+ s.push(\"x\")
+}}
+"
+                )),
+                NONE,
+                "{setup}"
+            );
+        }
+    }
+}
+
+#[test]
+fn split_iterator_cannot_escape_a_local_separator() {
+    assert_eq!(
+        codes(
+            "fn f(s: &str) Iter<&str> {
+ let sep = \",\".toString()
+ s.split(&sep)
+}
+"
+        ),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(s: &str, sep: &str) Iter<&str> = s.split(sep)
+"
+        ),
+        ["E0706"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(s: &str) Iter<&str> = s.split(\",\")
+"
+        ),
+        NONE
+    );
+}

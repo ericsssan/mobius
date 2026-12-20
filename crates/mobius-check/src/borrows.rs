@@ -108,11 +108,13 @@ pub(super) enum LoanKind {
     Temp,
 }
 
+#[derive(Clone)]
 pub(super) struct Loan {
     /// The borrowed binding (`None` for a temporary).
     owner: Option<usize>,
     path: Vec<String>,
     kind: LoanKind,
+    separator_only: bool,
     at: Span,
 }
 
@@ -145,6 +147,8 @@ pub(super) enum Src {
     Temp(Span),
     /// A borrow from outside the function (a borrow parameter).
     Ext,
+    /// Override a loan's role in the split result, independently of its owner.
+    SplitInput { source: Box<Src>, separator: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -574,6 +578,21 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e));
                     return out;
                 }
+                if self.facts.split_calls.contains(&span(e)) {
+                    let mut out = self
+                        .borrow_of(&recv, false)
+                        .into_iter()
+                        .map(|src| Src::SplitInput {
+                            source: Box::new(src),
+                            separator: false,
+                        })
+                        .collect::<Vec<_>>();
+                    out.extend(self.args_srcs(e).into_iter().map(|src| Src::SplitInput {
+                        source: Box::new(src),
+                        separator: true,
+                    }));
+                    return out;
+                }
                 if BORROW_RESULT.contains(&m.as_str()) {
                     let mutable = matches!(m.as_str(), "iterMut" | "getMut");
                     return self.borrow_of(&recv, mutable);
@@ -728,10 +747,26 @@ impl Mover<'_> {
         }
     }
 
+    pub(super) fn string_view_item_srcs(&self, srcs: &[Src]) -> Vec<Src> {
+        srcs.iter()
+            .filter(|src| match src {
+                Src::SplitInput { separator, .. } => !separator,
+                Src::Loan(id) => !self.bw.loans[*id].separator_only,
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Give holder `h` the loans `srcs` describe.
     pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
         let mut ids = Vec::new();
         for s in srcs {
+            let (s, split_role) = match s {
+                Src::SplitInput { source, separator } => (source.as_ref(), Some(*separator)),
+                _ => (s, None),
+            };
+            let separator_only = split_role.unwrap_or(false);
             match s {
                 Src::Place(v, f, m) => {
                     ids.push(self.bw.loans.len());
@@ -739,12 +774,20 @@ impl Mover<'_> {
                         owner: Some(*v),
                         path: f.clone(),
                         kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
+                        separator_only,
                         at: at.clone(),
                     });
                 }
                 Src::Loan(l) => {
                     if temps || self.bw.loans[*l].kind != LoanKind::Temp {
-                        ids.push(*l);
+                        if split_role.is_some_and(|role| role != self.bw.loans[*l].separator_only) {
+                            let mut loan = self.bw.loans[*l].clone();
+                            loan.separator_only = separator_only;
+                            ids.push(self.bw.loans.len());
+                            self.bw.loans.push(loan);
+                        } else {
+                            ids.push(*l);
+                        }
                     }
                 }
                 Src::Temp(sp) if temps => {
@@ -753,11 +796,13 @@ impl Mover<'_> {
                         owner: None,
                         path: Vec::new(),
                         kind: LoanKind::Temp,
+                        separator_only,
                         at: sp.clone(),
                     });
                 }
                 Src::Temp(_) => {}
                 Src::Ext => self.vars[h].carry = true,
+                Src::SplitInput { .. } => unreachable!("split source already unwrapped"),
             }
         }
         if !srcs.is_empty() {
@@ -797,11 +842,16 @@ impl Mover<'_> {
             return;
         }
         for s in self.srcs(e) {
+            let s = match s {
+                Src::SplitInput { source, .. } => *source,
+                src => src,
+            };
             let (owner, at) = match s {
                 Src::Place(v, _, _) => (Some(v), span(e)),
                 Src::Loan(l) => (self.bw.loans[l].owner, self.bw.loans[l].at.clone()),
                 Src::Temp(sp) => (None, sp),
                 Src::Ext => continue,
+                Src::SplitInput { .. } => unreachable!("split source already unwrapped"),
             };
             let what = match owner {
                 Some(v) => format!(

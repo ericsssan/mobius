@@ -2785,7 +2785,7 @@ fn split_whitespace_infers_borrowed_str_items_for_direct_calls() {
             NONE.as_slice(),
         ),
         ("Set<i64>", "s.splitWhitespace()", "bool", NONE.as_slice()),
-        ("String", "s.split(\",\")", "bool", NONE.as_slice()),
+        ("String", r#"s.split(",")"#, "bool", &["E0401"][..]),
     ] {
         let main = format!(
             "fn f(s: {receiver}) {{\n for word in {iterable} {{ let value: {ty} = word }}\n}}\n"
@@ -3409,4 +3409,40 @@ fn collection_extrema_leave_unresolved_receivers_conservative() {
         );
         assert_eq!(with_p(&main), ["E1505"]);
     }
+}
+
+#[test]
+fn split_checks_resolved_positional_separators_and_items() {
+    for (receiver, separator, item, expected) in [
+        ("String", "\",\"", "&str", NONE.as_slice()),
+        ("&str", "view", "bool", &["E0401"][..]),
+        ("&String", "(&sep)", "&str", NONE.as_slice()),
+        ("String", "sep", "&str", &["E0401"][..]),
+        ("String", "true", "&str", &["E0401"][..]),
+        ("String", "&flag", "&str", &["E0401"][..]),
+        ("String", "','", "&str", &["E0401"][..]),
+        ("String", "s.opaque()", "bool", NONE.as_slice()),
+        ("String", "separator: view", "bool", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "fn f(s: {receiver}, sep: String, view: &str, flag: bool) {{
+ let it = (s).split({separator})
+ let alias = it
+ for part in alias {{ let value: {item} = part }}
+}}
+"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let unresolved = "fn f<T>(s: T) { for part in s.split(\",\") { let value: bool = part } }";
+    assert_eq!(all(&[("app", "main", unresolved)]), NONE);
+    let user = "pub struct String { pub n: i64 }
+impl String { fn split(self: &String, sep: bool) List<i64> = [self.n] }
+";
+    let main = "import app.m
+fn f(s: m.String) { let result = s.split(true) }
+";
+    assert_eq!(all(&[("app", "main", main), ("app", "m", user)]), ["E1505"]);
+    let visible = user.replace("fn split", "pub fn split");
+    assert_eq!(all(&[("app", "main", main), ("app", "m", &visible)]), NONE);
 }
