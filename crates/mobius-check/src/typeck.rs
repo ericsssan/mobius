@@ -5173,6 +5173,7 @@ impl Checker<'_> {
             }
         }
         let mut shared_list = None;
+        let mut owned_scalar = false;
         let mut reference_expectation = None;
         if root.kind() == K::PATH_EXPR {
             if let Some(name) = single_ident(&root) {
@@ -5184,6 +5185,9 @@ impl Checker<'_> {
                         && !through_field
                         && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
                     {
+                        owned_scalar = local.reference_expectation.is_none()
+                            && local.assignment_ref.is_none()
+                            && Self::scalar_copies(target_ty);
                         if let Some(AssignmentRef::Shared(t @ Ty::List(_))) = local.assignment_ref {
                             if matches!(
                                 local.assignment_sequence,
@@ -5225,6 +5229,15 @@ impl Checker<'_> {
             }
         }
         if let Some(v) = value {
+            if owned_scalar {
+                let rhs = Self::ungroup_expr(&v);
+                if matches!(
+                    self.iterator_value(&rhs),
+                    Some(IteratorValue::Item(IteratorItem::Value(ty, Some(_)))) if ty == target_ty
+                ) {
+                    self.scalar_reference_reads.insert(span(&rhs));
+                }
+            }
             let compound = op.is_some_and(|t| t.kind() != K::EQ);
             if compound && !target_ty.is_int() && target_ty != Ty::Unknown {
                 self.diags.push(Diagnostic::error(

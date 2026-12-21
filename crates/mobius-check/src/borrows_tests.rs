@@ -8023,3 +8023,89 @@ fn checked_filter_map_payload_retains_the_callback_source() {
         assert_eq!(body(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_scalar_loop_assignment_copies_into_owned_binding() {
+    let results = ["iter", "iterMut"].map(|iter| {
+        let source = format!(
+            "var xs = [1]
+             var saved = 0
+             for n in xs.{iter}() {{ saved = n }}
+             xs.push(2)
+             use(saved)"
+        );
+        body(&source)
+    });
+    assert_eq!(results, [Vec::<&str>::new(), Vec::new()]);
+}
+
+#[test]
+fn checked_scalar_loop_assignment_alias_and_active_cursor() {
+    for (iter, conflict) in [("iter", "E0709"), ("iterMut", "E0708")] {
+        for (inside, expected) in [("", &NONE[..]), ("xs.push(2)", &[conflict][..])] {
+            let source = format!(
+                "var xs = [1]
+                 var saved: i64 = 0
+                 let n = 3
+                 for n in xs.{iter}() {{
+                     let alias = n
+                     saved = (alias)
+                     use(alias)
+                     {inside}
+                 }}
+                 xs.push(3)
+                 use(saved)
+                 use(n)"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        body(
+            "var xs = users()\nvar saved = 0\nfor row in xs.iterMut() { saved = row.age }\nxs.clear()\nuse(saved)"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn checked_scalar_loop_assignment_preserves_reference_and_unresolved_destinations() {
+    for (iter, reference, conflict) in [
+        ("iter", "&seed", "E0709"),
+        ("iterMut", "&mut seed", "E0708"),
+    ] {
+        for (use_first, expected) in [(true, &NONE[..]), (false, &[conflict][..])] {
+            let tail = if use_first {
+                "useRef(saved)\nxs.push(2)"
+            } else {
+                "xs.push(2)\nuseRef(saved)"
+            };
+            let source = format!(
+                "var xs = [1]
+                 var seed = 0
+                 var saved = {reference}
+                 for n in xs.{iter}() {{ saved = n }}
+                 {tail}"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        body(
+            "var xs = [1]\nvar saved = 0.opaque()\nfor n in xs.iter() { saved = n }\nxs.push(2)\nuse(saved)"
+        ),
+        ["E0709", "E0713"]
+    );
+    assert_eq!(
+        body(
+            "var xs = users()\nlet seed = mk()\nvar saved = &seed\nfor item in xs.iter() { saved = item }\nxs.clear()\nshow(saved)"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "var xs = users()\nvar saved = mk()\nfor item in xs.intoIter() { saved = item\ntake(item) }\ntake(saved)"
+        ),
+        ["E0701"]
+    );
+}
