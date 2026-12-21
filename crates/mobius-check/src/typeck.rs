@@ -669,7 +669,7 @@ struct FnSig {
     option_ref_result: Option<((u32, BorrowAccess), usize, bool)>,
     /// The sole borrow parameter of a generic function with a concrete mutable result.
     exclusive_source: Option<usize>,
-    returns_std_iter: bool,
+    iterator_result: Option<IteratorValue>,
     named_iter_list_unshadowed: bool,
 }
 
@@ -817,7 +817,21 @@ struct GenericEnum {
     module: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IteratorItem {
+    Value(Ty, Option<BorrowAccess>),
+    Tuple(usize),
+}
+
+#[derive(Clone, Copy)]
+enum IteratorValue {
+    Cursor(IteratorItem),
+    Payload(IteratorItem),
+    Item(IteratorItem),
+}
+
 struct Local {
+    iterator_value: Option<IteratorValue>,
     /// Receiver evidence for argument checks through simple reference aliases.
     method_receiver: Option<(Ty, BorrowAccess)>,
     projected_param: Option<(Ty, Option<BorrowAccess>)>,
@@ -1023,6 +1037,12 @@ const ELEM_LAMBDA: &[&str] = &[
 ];
 
 struct Checker<'a> {
+    option_predicate_calls: HashSet<Span>,
+    iterator_producers: HashMap<Span, Option<BorrowAccess>>,
+    iterator_values: HashMap<Span, IteratorValue>,
+    iterator_tuples: Vec<Vec<IteratorItem>>,
+    option_clone_calls: HashSet<Span>,
+    borrowed_field_receivers: HashMap<Span, (Ty, BorrowAccess)>,
     checked_option_reads: &'a std::collections::HashSet<Span>,
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
@@ -1149,7 +1169,7 @@ struct Checker<'a> {
     call_ref_access: HashMap<Span, CallRefResult>,
     option_call_results: HashMap<Span, OptionRefResult>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
-    mutable_method_args: HashSet<Span>,
+    reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
     method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
@@ -1158,7 +1178,7 @@ struct Checker<'a> {
     string_view_filters: std::collections::HashSet<Span>,
     string_view_iterables: std::collections::HashSet<Span>,
     string_view_receivers: std::collections::HashSet<Span>,
-    owned_loop_bindings: std::collections::HashSet<Span>,
+    owned_pattern_bindings: std::collections::HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
@@ -1178,7 +1198,7 @@ pub enum Owner {
     Cap,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BorrowAccess {
     Shared,
     Exclusive,
@@ -1241,10 +1261,13 @@ pub struct Facts {
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
     pub(crate) option_call_results: HashMap<Span, OptionRefResult>,
     pub(crate) prelude_some_calls: HashSet<Span>,
+    pub(crate) option_predicate_calls: HashSet<Span>,
+    pub(crate) iterator_producers: HashMap<Span, Option<BorrowAccess>>,
     pub(crate) list_method_callees: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
-    pub(crate) mutable_method_args: HashSet<Span>,
+    pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
+    pub(crate) option_clone_calls: HashSet<Span>,
     pub(crate) owned_call_results: HashSet<Span>,
     /// Written modes of resolved reference-returning calls with checked arguments.
     pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
@@ -1258,8 +1281,9 @@ pub struct Facts {
     pub string_view_filters: std::collections::HashSet<Span>,
     /// For-loop iterables whose items exclude separator-only loans.
     pub string_view_iterables: std::collections::HashSet<Span>,
-    /// Binding tokens for owned loop values that do not carry iterator loans.
-    pub owned_loop_bindings: std::collections::HashSet<Span>,
+    /// Scalar bindings whose iterator slot type has no reference access.
+    /// Loan checking still requires ownership evidence from the slot storage.
+    pub owned_pattern_bindings: std::collections::HashSet<Span>,
     /// While-let conditions that produce an owned prelude Option.
     pub owned_while_conditions: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
@@ -1280,6 +1304,12 @@ pub(crate) fn check_module(
 ) -> (Vec<Diagnostic>, Facts) {
     let root = &pkg.mods[me].root;
     let mut c = Checker {
+        option_predicate_calls: HashSet::new(),
+        iterator_producers: HashMap::new(),
+        iterator_values: HashMap::new(),
+        iterator_tuples: Vec::new(),
+        option_clone_calls: HashSet::new(),
+        borrowed_field_receivers: HashMap::new(),
         checked_option_reads,
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
@@ -1360,7 +1390,7 @@ pub(crate) fn check_module(
         call_ref_access: HashMap::new(),
         option_call_results: HashMap::new(),
         option_unwrap_access: HashMap::new(),
-        mutable_method_args: HashSet::new(),
+        reference_method_args: HashMap::new(),
         owned_call_results: HashSet::new(),
         method_ref_results: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
@@ -1369,7 +1399,7 @@ pub(crate) fn check_module(
         string_view_filters: std::collections::HashSet::new(),
         string_view_iterables: std::collections::HashSet::new(),
         string_view_receivers: std::collections::HashSet::new(),
-        owned_loop_bindings: std::collections::HashSet::new(),
+        owned_pattern_bindings: std::collections::HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
@@ -1407,13 +1437,16 @@ pub(crate) fn check_module(
         call_ref_access: c.call_ref_access,
         option_call_results: c.option_call_results,
         prelude_some_calls: c.prelude_some_calls,
+        option_predicate_calls: c.option_predicate_calls,
+        iterator_producers: c.iterator_producers,
         list_method_callees: c
             .method_recv
             .into_iter()
             .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
             .collect(),
         option_unwrap_access: c.option_unwrap_access,
-        mutable_method_args: c.mutable_method_args,
+        reference_method_args: c.reference_method_args,
+        option_clone_calls: c.option_clone_calls,
         owned_call_results: c.owned_call_results,
         method_ref_results: c.method_ref_results,
         named_call_arg_slots: c.named_call_arg_slots,
@@ -1421,7 +1454,7 @@ pub(crate) fn check_module(
         split_calls: c.split_calls,
         string_view_filters: c.string_view_filters,
         string_view_iterables: c.string_view_iterables,
-        owned_loop_bindings: c.owned_loop_bindings,
+        owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
@@ -3288,9 +3321,9 @@ impl Checker<'_> {
                 .map_or(Ty::Unknown, |t| self.concrete_ref_pointee(t, None)),
             exclusive_source,
             option_ref_result,
-            returns_std_iter: written_ret
+            iterator_result: written_ret
                 .as_ref()
-                .is_some_and(|t| self.is_written_std_iter(t)),
+                .and_then(|t| self.written_iterator_value(t)),
             named_iter_list_unshadowed: self.prelude_name_unshadowed("List"),
         }
     }
@@ -3723,6 +3756,7 @@ impl Checker<'_> {
                     None
                 };
                 let tuple_references: Box<[bool]> = written
+                    .as_ref()
                     .filter(|t| {
                         !mutable
                             && child(&p, K::IDENT_PAT).is_some()
@@ -3736,6 +3770,10 @@ impl Checker<'_> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let iterator_value = written
+                    .as_ref()
+                    .filter(|_| child(&p, K::IDENT_PAT).is_some())
+                    .and_then(|t| self.written_iterator_value(t));
                 for t in idents_of_pat(&p) {
                     if option_payload_reference.is_some() {
                         self.reference_option_holders.insert(tspan(&t));
@@ -3743,6 +3781,7 @@ impl Checker<'_> {
                     scope.insert(
                         t.text().to_string(),
                         Local {
+                            iterator_value,
                             method_receiver: None,
                             projected_param: None,
                             generic_self: None,
@@ -3761,7 +3800,7 @@ impl Checker<'_> {
                             call_sequence: call_sequence.clone(),
                             named_iter_value: !mutable && child(&p, K::IDENT_PAT).is_some(),
                             string_item: None,
-                            std_iter: false,
+                            std_iter: matches!(iterator_value, Some(IteratorValue::Cursor(_))),
                             checked_callback_return: false,
                             hint,
                         },
@@ -3941,6 +3980,7 @@ impl Checker<'_> {
                 self.declare(
                     b.text(),
                     Local {
+                        iterator_value: None,
                         method_receiver: None,
                         projected_param: None,
                         generic_self: None,
@@ -4123,6 +4163,7 @@ impl Checker<'_> {
                     self.declare(
                         t.text(),
                         Local {
+                            iterator_value: None,
                             method_receiver: None,
                             projected_param: None,
                             generic_self: None,
@@ -4400,6 +4441,21 @@ impl Checker<'_> {
                 self.inferred_reference_bindings.insert(tspan(&name));
             }
         }
+        let iterator_value = if single {
+            written
+                .as_ref()
+                .and_then(|t| self.written_iterator_value(t))
+                .or_else(|| {
+                    (written.is_none()
+                        && (!mutable
+                            || first_token(&pats[0], K::IDENT)
+                                .is_some_and(|name| Self::binding_is_unrebound(s, name.text()))))
+                    .then(|| init.as_ref().and_then(|e| self.iterator_value(e)))
+                    .flatten()
+                })
+        } else {
+            None
+        };
         let method_receiver = if single
             && declared.is_none()
             && !self.diags[start_diags..]
@@ -4598,6 +4654,12 @@ impl Checker<'_> {
             .as_ref()
             .map(|e| self.tuple_reference_elements(e))
             .unwrap_or_default();
+        let iterator_item = init
+            .as_ref()
+            .and_then(|init| match self.iterator_value(init) {
+                Some(IteratorValue::Item(item)) if written.is_none() => Some(item),
+                _ => None,
+            });
         for p in &pats {
             if p.kind() == K::TUPLE_PAT && p.children().count() == tuple_references.len() {
                 for (element, &reference) in p.children().zip(&tuple_references) {
@@ -4620,6 +4682,7 @@ impl Checker<'_> {
                 self.declare(
                     t.text(),
                     Local {
+                        iterator_value,
                         method_receiver,
                         projected_param,
                         generic_self,
@@ -4654,6 +4717,11 @@ impl Checker<'_> {
                         hint,
                     },
                 );
+            }
+            if p.kind() == K::TUPLE_PAT {
+                if let Some(item) = iterator_item {
+                    self.project_iterator_item(p, item, false);
+                }
             }
         }
     }
@@ -5358,6 +5426,10 @@ impl Checker<'_> {
             }
         }
         let reference = ty == Ty::Str
+            || matches!(
+                self.iterator_value(e),
+                Some(IteratorValue::Item(IteratorItem::Value(_, Some(_))))
+            )
             || self.option_unwrap_access.contains_key(&at)
             || self
                 .param_values
@@ -5588,6 +5660,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     return Ty::Unknown;
                 };
                 let t = self.expr(&value);
+                if let Some(IteratorValue::Payload(item)) = self.iterator_value(&value) {
+                    self.iterator_values
+                        .insert(span(e), IteratorValue::Item(item));
+                    if let IteratorItem::Value(ty, None) = item {
+                        return ty;
+                    }
+                }
                 if let Ty::Union(u) = t {
                     return self.unions[u as usize].ok;
                 }
@@ -5732,17 +5811,16 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .find(|c| !is_expr(c.kind()) && !is_type(c.kind()));
         let scrutinee = cond.children().find(|c| is_expr(c.kind()));
         let (ty, hint) = self.pattern_scrutinee(cond);
+        let iterator_payload = self.iterator_pattern_payload(cond);
         let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
-            p.kind() == K::CASE_PAT
-                && case_qualifier(p).is_none()
-                && case_name(p).is_some_and(|name| name.text() == "Some")
-                && matches!(case_fields(p).as_slice(), [field] if field.kind() == K::IDENT_PAT)
-                && self.owned_option_condition(s, ty)
+            self.simple_some_binding(p).is_some() && self.owned_option_condition(s, ty)
         });
+        let payload = self
+            .value_option_match_payload(cond)
+            .or_else(|| self.borrowed_match_payload(cond));
         self.scopes.push(HashMap::new());
         if let Some(pat) = pat {
-            self.declare_pattern(&pat, ty);
-            self.hint_pattern(&pat, hint);
+            self.declare_option_pattern(&pat, ty, hint, payload, iterator_payload);
             if owned {
                 self.owned_while_conditions.insert(span(cond));
             }
@@ -5796,41 +5874,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         self.loose += 1;
         // Check the iterable before introducing the loop and body bindings.
         // Resolve element hints here as well, while the same names are visible.
-        let iterable_types = iterable.as_ref().map(|c| {
-            let it = self.expr(c);
-            let shared_collection = self.shared_collection(c);
-            let it = if it == Ty::Unknown {
-                shared_collection
-            } else {
-                it
-            };
-            let string_item = if it == Ty::StrIter {
-                self.string_view_iterables.insert(span(c));
-                Some(Ty::Str)
-            } else {
-                self.string_iterator_item(c)
-            };
-            let el = match it {
-                Ty::List(l) => self.lists[l as usize],
-                _ => string_item.unwrap_or(Ty::Unknown),
-            };
-            let hint = if el == Ty::Unknown {
-                self.expr_elem(c)
-            } else {
-                Hint::None
-            };
-            let call = Self::ungroup_expr(c);
-            let reference_item = matches!(shared_collection, Ty::List(_))
-                || (call.kind() == K::CALL_EXPR
-                    && has_positional_args(&call, 0)
-                    && self
-                        .std_callee(call.children().find(|n| is_expr(n.kind())).as_ref())
-                        .is_some_and(|(recv, method)| {
-                            matches!(recv, Ty::List(_))
-                                && matches!(method.as_str(), "iter" | "iterMut")
-                        }));
-            (el, hint, string_item, reference_item)
-        });
+        if let Some(iterable) = iterable {
+            self.for_pattern(e, &iterable);
+            self.loose -= 1;
+            return;
+        }
         self.scopes.push(HashMap::new());
         for d in e.descendants() {
             if d.kind() == K::IDENT_PAT || d.kind() == K::LAMBDA_PARAM {
@@ -5838,6 +5886,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     self.declare(
                         t.text(),
                         Local {
+                            iterator_value: None,
                             method_receiver: None,
                             projected_param: None,
                             generic_self: None,
@@ -5869,6 +5918,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         self.declare(
                             t.text(),
                             Local {
+                                iterator_value: None,
                                 method_receiver: None,
                                 projected_param: None,
                                 generic_self: None,
@@ -5897,54 +5947,66 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             }
         }
         for c in e.children() {
-            if e.kind() == K::FOR_EXPR && c.kind() == K::IDENT_PAT {
-                // A range yields integers (copy).
-                let range = iterable.as_ref().is_some_and(|x| x.kind() == K::RANGE_EXPR);
-                if range {
-                    if let Some(t) = first_token(&c, K::IDENT) {
-                        self.bind_copy.insert(tspan(&t), Some(true));
-                    }
-                }
-            } else if is_expr(c.kind()) {
-                if let Some((el, hint, string_item, reference_item)) =
-                    iterable_types.filter(|_| iterable.as_ref() == Some(&c))
-                {
-                    // `for (i, v) in xs.enumerate()`: an index and an element.
-                    let call = Self::ungroup_expr(&c);
-                    if let Some(&et) = self.enumerated.get(&span(&call)) {
-                        if let Some(tp) = child(e, K::TUPLE_PAT) {
-                            self.type_enumerated_bindings(&tp, et);
-                        }
-                    }
-                    let name = child(e, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT));
-                    if let (Some(n), Some(item)) = (name.as_ref(), string_item) {
-                        if matches!(item, Ty::Int(Int::U8) | Ty::Char) {
-                            self.owned_loop_bindings.insert(tspan(n));
-                        }
-                        self.bind_copy.insert(tspan(n), Some(true));
-                        self.record_type(tspan(n), el);
-                    }
-                    if let (Some(n), Some(scope)) = (name, self.scopes.last_mut()) {
-                        if let Some(l) = scope.get_mut(n.text()) {
-                            l.hint = hint;
-                            l.ty = el;
-                            if reference_item {
-                                l.reference_expectation = Some(ReferenceExpectation::Direct {
-                                    written: "a reference".into(),
-                                    target: None,
-                                });
-                                self.inferred_reference_bindings.insert(tspan(&n));
-                            }
-                        }
-                    }
-                } else {
-                    self.expr(&c);
-                }
+            if is_expr(c.kind()) {
+                self.expr(&c);
             } else {
                 self.walk(&c);
             }
         }
         self.loose -= 1;
+        self.scopes.pop();
+    }
+
+    fn for_pattern(&mut self, e: &SyntaxNode, iterable: &SyntaxNode) {
+        let ty = self.expr(iterable);
+        let shared = self.shared_collection(iterable);
+        let collection = if ty == Ty::Unknown { shared } else { ty };
+        let item = self.iterable_item(iterable);
+        if ty == Ty::StrIter {
+            self.string_view_iterables.insert(span(iterable));
+        }
+        let hint = self.expr_elem(iterable);
+        self.scopes.push(HashMap::new());
+        if let Some(pat) = e
+            .children()
+            .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+        {
+            if let Some(item) = item {
+                self.declare_pattern(&pat, Ty::Unknown);
+                self.project_iterator_item(&pat, item, true);
+            } else if let Some(&ty) = self.enumerated.get(&span(&Self::ungroup_expr(iterable))) {
+                self.declare_pattern(&pat, Ty::Unknown);
+                self.type_enumerated_bindings(&pat, ty);
+            } else {
+                let el = match collection {
+                    Ty::List(id) => self.lists[id as usize],
+                    _ if iterable.kind() == K::RANGE_EXPR => Ty::Int(Int::I64),
+                    _ => Ty::Unknown,
+                };
+                self.declare_pattern(&pat, el);
+                if let Some(name) = single_ident(&pat) {
+                    if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
+                    {
+                        if el == Ty::Unknown {
+                            local.hint = hint;
+                        }
+                        if matches!(shared, Ty::List(_)) {
+                            local.reference_expectation = Some(ReferenceExpectation::Direct {
+                                written: "a reference".into(),
+                                target: None,
+                            });
+                            self.inferred_reference_bindings.insert(tspan(&name));
+                        }
+                    }
+                }
+            }
+        }
+        for body in e
+            .children()
+            .filter(|c| *c != *iterable && is_expr(c.kind()))
+        {
+            self.expr(&body);
+        }
         self.scopes.pop();
     }
 
@@ -5969,7 +6031,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             let at = tspan(&name);
             if slot == index {
                 self.bind_copy.insert(at.clone(), Some(true));
-                self.owned_loop_bindings.insert(at.clone());
             }
             self.record_type(at, ty);
         }
@@ -6611,6 +6672,65 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        let projected = recv.as_ref().and_then(|r| {
+            self.borrowed_field_receivers
+                .get(&span(&Self::ungroup_expr(r)))
+                .copied()
+                .or_else(|| match self.iterator_value(r) {
+                    Some(IteratorValue::Item(IteratorItem::Value(ty, Some(access)))) => {
+                        Some((ty, access))
+                    }
+                    _ => None,
+                })
+        });
+        let receiver_projection = !callee && Self::is_method_receiver(e);
+        if let Some((ty, access)) = projected {
+            if let Some(recv) = recv
+                .as_ref()
+                .filter(|r| self.hidden_exprs.contains(&span(&Self::ungroup_expr(r))))
+            {
+                self.hidden_exprs.insert(span(recv));
+                self.hidden_exprs.insert(span(e));
+                if receiver_projection {
+                    self.borrowed_field_receivers.insert(span(e), (ty, access));
+                }
+                return Ty::Unknown;
+            }
+        }
+        if receiver_projection {
+            let base = projected.or_else(|| {
+                let (id, binding, _) = self.option_payload_view(recv.as_ref()?)?;
+                let at = span(e);
+                self.borrowed_option_reads
+                    .insert(at.clone(), binding.clone());
+                self.checked_option_reads.contains(&at).then(|| {
+                    (
+                        Ty::Struct(id),
+                        self.borrowed_option_bindings[&binding].access,
+                    )
+                })
+            });
+            if let Some((ty, access)) = base {
+                let field_ty = if let Ty::Struct(id) = ty {
+                    if self.member_visible(id, &tok, false) {
+                        self.structs[id as usize]
+                            .fields
+                            .iter()
+                            .find(|f| f.name == tok.text())
+                            .map_or(Ty::Unknown, |field| field.ty)
+                    } else {
+                        self.hidden_exprs.insert(span(e));
+                        Ty::Unknown
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                self.expr_copy.insert(span(e), self.copy_of(field_ty));
+                self.borrowed_field_receivers
+                    .insert(span(e), (field_ty, access));
+                return Ty::Unknown;
+            }
+        }
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
@@ -6621,7 +6741,26 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let reference_receiver = recv
             .as_ref()
             .and_then(|r| self.method_ref_results.get(&span(&Self::ungroup_expr(r))));
-        let (rt, through_shared) = if let Some(result) = reference_receiver {
+        let (rt, through_shared) = if let Some((ty, access)) = projected {
+            let receiver = recv.as_ref().expect("projected receiver");
+            let owner = match ty {
+                Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
+                Ty::Enum(id) if !self.is_prelude_option(ty) => {
+                    let def = &self.enums[id as usize];
+                    let name = def
+                        .generic
+                        .as_ref()
+                        .map_or(&def.name, |(g, _)| &self.generics[*g as usize].name);
+                    Some(Owner::Named(name.clone()))
+                }
+                Ty::String | Ty::Str | Ty::List(_) | Ty::Map(_) => Some(Owner::Std),
+                _ => None,
+            };
+            if let Some(owner) = owner {
+                self.expr_owner.insert(span(receiver), owner);
+            }
+            (ty, access == BorrowAccess::Shared)
+        } else if let Some(result) = reference_receiver {
             (result.pointee, result.access == BorrowAccess::Shared)
         } else if rt != Ty::Unknown {
             (rt, false)
@@ -6707,6 +6846,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 if let Some(method) = self.user_method(id, tok.text()) {
                     if !self.member_visible(id, &tok, true) {
                         self.hidden_exprs.insert(span(e));
+                        if let Some(recv) = recv.as_ref().filter(|_| projected.is_some()) {
+                            self.hidden_exprs.insert(span(recv));
+                        }
                     } else {
                         let result = method.inherent_result.filter(|&(mode, _)| {
                             !argument_only
@@ -6746,6 +6888,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     return Ty::Unknown;
                 }
             }
+            if projected.is_some() && matches!(rt, Ty::Enum(_)) && !self.is_prelude_option(rt) {
+                if let Some(receiver) = &recv {
+                    if let Some(Owner::Named(name)) = self.expr_owner.get(&span(receiver)).cloned()
+                    {
+                        if !self.method_visible(&name, &tok) {
+                            self.hidden_exprs.insert(span(receiver));
+                            self.hidden_exprs.insert(span(e));
+                        }
+                    }
+                }
+                return Ty::Unknown;
+            }
             if recv
                 .as_ref()
                 .is_some_and(|r| self.expr_owner.get(&span(r)) == Some(&Owner::StdIter))
@@ -6755,9 +6909,19 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             let map_or_option = matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt);
             if map_or_option {
                 self.method_recv.insert(span(e), rt);
+                if projected.is_some()
+                    && self.is_prelude_option(rt)
+                    && zero_args
+                    && matches!(tok.text(), "isSome" | "isNone")
+                {
+                    self.option_predicate_calls.insert(span(&call));
+                }
             }
             if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Never) {
                 if zero_arg_clone {
+                    if projected.is_some() && self.is_prelude_option(rt) {
+                        self.option_clone_calls.insert(span(&call));
+                    }
                     self.cap_rets.insert(span(e), rt);
                 } else {
                     self.diags.push(Diagnostic::error(
@@ -6978,6 +7142,20 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// Whether this field is part of a method receiver projection.
+    fn is_method_receiver(e: &SyntaxNode) -> bool {
+        let mut receiver = e.clone();
+        while let Some(parent) = receiver.parent() {
+            let first = parent.children().find(|c| is_expr(c.kind())).as_ref() == Some(&receiver);
+            match parent.kind() {
+                K::PAREN_EXPR | K::FIELD_EXPR if first => receiver = parent,
+                K::CALL_EXPR => return first && receiver.kind() == K::FIELD_EXPR,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn borrowed_option_copy_field(
@@ -7659,6 +7837,122 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let c = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
         let rt = *self.method_recv.get(&span(c))?;
         Some((rt, first_token(c, K::IDENT)?.text().to_string()))
+    }
+
+    fn written_iterator_value(&mut self, written: &SyntaxNode) -> Option<IteratorValue> {
+        if !self.is_written_std_iter(written) {
+            return None;
+        }
+        let item = child(written, K::GENERIC_ARGS)?
+            .children()
+            .find(|t| is_type(t.kind()))?;
+        Some(IteratorValue::Cursor(self.written_iterator_item(&item)))
+    }
+
+    fn written_iterator_item(&mut self, item: &SyntaxNode) -> IteratorItem {
+        if item.kind() == K::TUPLE_TYPE {
+            let elements: Vec<_> = item.children().filter(|c| is_type(c.kind())).collect();
+            if first_token(item, K::COMMA).is_some() {
+                let items = elements
+                    .iter()
+                    .map(|t| self.written_iterator_item(t))
+                    .collect();
+                return self.iterator_tuple(items);
+            }
+            if let [inner] = elements.as_slice() {
+                return self.written_iterator_item(inner);
+            }
+        }
+        if item.kind() == K::REF_TYPE {
+            return IteratorItem::Value(self.ref_pointee(item, None), ref_access(item));
+        }
+        if item.kind() == K::SLICE_TYPE {
+            return IteratorItem::Value(self.lower(item), Some(BorrowAccess::Shared));
+        }
+        let ty = self.lower(item);
+        IteratorItem::Value(ty, (ty == Ty::Str).then_some(BorrowAccess::Shared))
+    }
+
+    fn iterator_tuple(&mut self, items: Vec<IteratorItem>) -> IteratorItem {
+        let id = self.iterator_tuples.len();
+        self.iterator_tuples.push(items);
+        IteratorItem::Tuple(id)
+    }
+
+    fn iterable_item(&self, expr: &SyntaxNode) -> Option<IteratorItem> {
+        if let Some(IteratorValue::Cursor(item)) = self.iterator_value(expr) {
+            return Some(item);
+        }
+        let ty = self.string_iterator_item(expr).or_else(|| {
+            self.string_view_receivers
+                .contains(&span(expr))
+                .then_some(Ty::Str)
+        })?;
+        Some(IteratorItem::Value(
+            ty,
+            (ty == Ty::Str).then_some(BorrowAccess::Shared),
+        ))
+    }
+
+    fn project_iterator_item(&mut self, pat: &SyntaxNode, item: IteratorItem, for_loop: bool) {
+        match (pat.kind(), item) {
+            (K::TUPLE_PAT, IteratorItem::Tuple(id))
+                if pat.children().count() == self.iterator_tuples[id].len() =>
+            {
+                for (index, pat) in pat.children().enumerate() {
+                    self.project_iterator_item(&pat, self.iterator_tuples[id][index], for_loop);
+                }
+            }
+            (K::IDENT_PAT, IteratorItem::Value(ty, access)) => {
+                let Some(name) = single_ident(pat) else {
+                    return;
+                };
+                let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
+                else {
+                    return;
+                };
+                let at = tspan(&name);
+                let copy = if let Some(access) = access {
+                    local.iterator_value = Some(IteratorValue::Item(item));
+                    if ty == Ty::Str || for_loop {
+                        local.ty = ty;
+                    }
+                    self.inferred_reference_bindings.insert(at.clone());
+                    Some(access == BorrowAccess::Shared)
+                } else {
+                    local.ty = ty;
+                    if matches!(
+                        ty,
+                        Ty::Int(_) | Ty::Distinct(..) | Ty::Bool | Ty::Char | Ty::F64
+                    ) {
+                        self.owned_pattern_bindings.insert(at.clone());
+                    }
+                    self.copy_of(ty)
+                };
+                self.bind_copy.insert(at.clone(), copy);
+                self.record_type(at, ty);
+            }
+            (K::STRUCT_PAT, IteratorItem::Value(ty, _)) if for_loop => {
+                self.declare_pattern(pat, ty);
+            }
+            _ => {}
+        }
+    }
+
+    fn iterator_value(&self, expr: &SyntaxNode) -> Option<IteratorValue> {
+        let expr = Self::ungroup_expr(expr);
+        if let Some(name) = single_ident(&expr) {
+            return self.lookup(name.text())?.iterator_value;
+        }
+        self.iterator_values.get(&span(&expr)).copied()
+    }
+
+    fn iterator_pattern_payload(&self, condition: &SyntaxNode) -> Option<IteratorItem> {
+        let expr = condition.children().find(|c| is_expr(c.kind()))?;
+        let IteratorValue::Payload(item) = self.iterator_value(&expr)? else {
+            return None;
+        };
+        Some(item)
     }
 
     /// The item type can be known even though the iterator itself is not typed.
@@ -8429,28 +8723,32 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
     }
 
-    /// E1505 for a field or method of struct `id` hidden from here.
-    fn member_visible(&mut self, id: u32, tok: &SyntaxToken, callee: bool) -> bool {
-        let def = &self.structs[id as usize];
-        if let Some(&MethodDecl { module: m, vis, .. }) = self
+    fn method_visible(&mut self, owner: &str, tok: &SyntaxToken) -> bool {
+        if let Some(&MethodDecl { module, vis, .. }) = self
             .method_vis
-            .get(&(def.name.clone(), tok.text().to_string()))
+            .get(&(owner.to_string(), tok.text().to_string()))
         {
-            if callee && !self.pkg.visible(self.me, m, vis) {
-                let d = Diagnostic::error(
-                    "E1505",
-                    format!(
-                        "method `{}` of `{}` is not visible here",
-                        tok.text(),
-                        def.name
-                    ),
-                    tspan(tok),
-                )
-                .with_note(self.pkg.hidden_note(m, vis));
-                self.diags.push(d);
+            if !self.pkg.visible(self.me, module, vis) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E1505",
+                        format!("method `{}` of `{owner}` is not visible here", tok.text()),
+                        tspan(tok),
+                    )
+                    .with_note(self.pkg.hidden_note(module, vis)),
+                );
                 return false;
             }
         }
+        true
+    }
+
+    /// E1505 for a field or method of struct `id` hidden from here.
+    fn member_visible(&mut self, id: u32, tok: &SyntaxToken, callee: bool) -> bool {
+        if callee && !self.method_visible(&self.structs[id as usize].name.clone(), tok) {
+            return false;
+        }
+        let def = &self.structs[id as usize];
         if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
             if !self.pkg.visible(self.me, def.module, f.vis) {
                 let d = Diagnostic::error(
@@ -8806,6 +9104,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             scope.insert(
                 t.text().to_string(),
                 Local {
+                    iterator_value: None,
                     method_receiver: None,
                     projected_param: None,
                     generic_self: None,
@@ -9196,7 +9495,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn if_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
         self.loose += 1;
         let (ty, hint) = self.pattern_scrutinee(cond);
-        let payload = self.value_option_match_payload(cond);
+        let iterator_payload = self.iterator_pattern_payload(cond);
+        let payload = self
+            .value_option_match_payload(cond)
+            .or_else(|| self.borrowed_match_payload(cond));
         let mut branches = e.children().filter(|c| is_expr(c.kind()));
         if let Some(success) = branches.next() {
             self.scopes.push(HashMap::new());
@@ -9204,7 +9506,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .children()
                 .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
             {
-                self.declare_option_pattern(&pat, ty, hint, payload);
+                self.declare_option_pattern(&pat, ty, hint, payload, iterator_payload);
             }
             self.expr(&success);
             self.scopes.pop();
@@ -9221,6 +9523,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// the missing arms) and flag arms that can never be reached (W0502).
     fn match_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let (scrut_ty, scrut_hint) = self.pattern_scrutinee(e);
+        let iterator_payload = self.iterator_pattern_payload(e);
         let borrowed_payload = self
             .value_option_match_payload(e)
             .or_else(|| self.borrowed_match_payload(e));
@@ -9252,7 +9555,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
-                    self.declare_option_pattern(&pat, scrut_ty, scrut_hint, borrowed_payload);
+                    self.declare_option_pattern(
+                        &pat,
+                        scrut_ty,
+                        scrut_hint,
+                        borrowed_payload,
+                        iterator_payload,
+                    );
                 }
                 for c in arm.children() {
                     if c.kind() == K::MATCH_GUARD {
@@ -9331,9 +9640,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         ty: Ty,
         hint: Hint,
         payload: Option<(u32, BorrowAccess, OptionBindingSource)>,
+        iterator_payload: Option<IteratorItem>,
     ) {
         let name = payload.and_then(|_| self.simple_some_binding(pat));
         self.declare_pattern(pat, ty);
+        if let (Some(item), Some(binding)) = (iterator_payload, self.some_payload_pattern(pat)) {
+            self.project_iterator_item(&binding, item, false);
+        }
         if let (Some(name), Some((id, access, source))) = (name, payload) {
             if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
                 let binding = tspan(&name);
@@ -9504,6 +9817,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     fn simple_some_binding(&self, pat: &SyntaxNode) -> Option<SyntaxToken> {
+        let binding = self.some_payload_pattern(pat)?;
+        (binding.kind() == K::IDENT_PAT).then(|| single_ident(&binding))?
+    }
+
+    fn some_payload_pattern(&self, pat: &SyntaxNode) -> Option<SyntaxNode> {
         if pat.kind() != K::CASE_PAT
             || single_ident(&child(pat, K::PATH)?)
                 .as_ref()
@@ -9518,7 +9836,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let [binding] = fields.as_slice() else {
             return None;
         };
-        (binding.kind() == K::IDENT_PAT).then(|| single_ident(binding))?
+        Some(binding.clone())
     }
 
     fn join_match_bodies(&mut self, bodies: &[(Ty, SyntaxNode)]) -> Ty {
@@ -9690,6 +10008,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.declare(
             name,
             Local {
+                iterator_value: None,
                 method_receiver: None,
                 projected_param: None,
                 generic_self: None,
@@ -10678,10 +10997,44 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
 
     fn call(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let start_diags = self.diags.len();
+        self.iterator_values.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
+        if c.kind() == K::FIELD_EXPR
+            && !self.diags[start_diags..]
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+        {
+            if let Some(reference) = self.iterator_call_reference(e, &c) {
+                self.iterator_values.insert(span(e), reference);
+                if matches!(reference, IteratorValue::Cursor(_)) {
+                    self.expr_owner.insert(span(e), Owner::StdIter);
+                }
+                if let IteratorValue::Item(IteratorItem::Value(ty, None)) = reference {
+                    return ty;
+                }
+            }
+        }
+        let item_access = match self.string_iterator_item(e) {
+            Some(Ty::Str) => Some(Some(BorrowAccess::Shared)),
+            Some(_) => Some(None),
+            None if self.split_calls.contains(&span(e)) => Some(Some(BorrowAccess::Shared)),
+            None => match self.std_callee(Some(&c)) {
+                Some((Ty::List(_), method))
+                    if matches!(method.as_str(), "windows" | "chunks")
+                        && has_single_positional_arg(e) =>
+                {
+                    Some(Some(BorrowAccess::Shared))
+                }
+                _ => None,
+            },
+        };
+        if let Some(access) = item_access {
+            self.iterator_producers.insert(span(e), access);
+            self.expr_owner.insert(span(e), Owner::StdIter);
+        }
         if self.std_iter_adapter(e, &c) {
             self.expr_owner.insert(span(e), Owner::StdIter);
             if first_token(&c, K::IDENT).is_some_and(|m| m.text() == "filter")
@@ -10727,21 +11080,121 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t)
     }
 
+    fn iterator_call_reference(
+        &mut self,
+        call: &SyntaxNode,
+        callee: &SyntaxNode,
+    ) -> Option<IteratorValue> {
+        use IteratorValue::{Cursor, Item, Payload};
+        let receiver = callee.children().find(|c| is_expr(c.kind()))?;
+        let method = first_token(callee, K::IDENT)?;
+        let method = method.text();
+        let zero = has_positional_args(call, 0);
+        let one = has_single_positional_arg(call);
+        if let Some(Payload(item)) = self.iterator_value(&receiver) {
+            return (method == "unwrap" && zero).then_some(Item(item));
+        }
+        if let Some(item) = self.iterable_item(&receiver) {
+            return match method {
+                "next" | "last" | "min" | "max" if zero => Some(Payload(item)),
+                "nth" | "find" if one => Some(Payload(item)),
+                "rev" | "peekable" if zero => Some(Cursor(item)),
+                "filter" if one && self.iterator_filter_callback(call) => Some(Cursor(item)),
+                "skip" | "take" | "stepBy" | "takeWhile" | "skipWhile" | "inspect" if one => {
+                    Some(Cursor(item))
+                }
+                "enumerate" if zero => Some(Cursor(self.enumerate_iterator_item(item))),
+                "chain" | "zip" if one => {
+                    let arg = first_call_argument(call)?;
+                    let other = self.iterable_item(&arg).or_else(|| {
+                        // Some iterator adapters still lower to List in
+                        // ordinary type inference. That cannot prove that
+                        // their items are owned.
+                        if self.expr_owner.get(&span(&Self::ungroup_expr(&arg)))
+                            == Some(&Owner::StdIter)
+                        {
+                            return None;
+                        }
+                        let [Ty::List(id)] = self.call_args.get(&span(call))?.as_slice() else {
+                            return None;
+                        };
+                        Some(IteratorItem::Value(self.lists[*id as usize], None))
+                    });
+                    if method == "zip" {
+                        let other = other.unwrap_or(IteratorItem::Value(Ty::Unknown, None));
+                        Some(Cursor(self.iterator_tuple(vec![item, other])))
+                    } else {
+                        self.same_iterator_item(item, other?)
+                            .then_some(Cursor(item))
+                    }
+                }
+                "copied" | "cloned" if zero => match item {
+                    IteratorItem::Value(ty, Some(_)) => Some(Cursor(IteratorItem::Value(ty, None))),
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
+        let (Ty::List(list), _) = self.std_callee(Some(callee))? else {
+            return None;
+        };
+        let ty = self.lists[list as usize];
+        let access = match method {
+            "iter" if zero => Some(BorrowAccess::Shared),
+            "iterMut" if zero => Some(BorrowAccess::Exclusive),
+            "intoIter" if zero => None,
+            "windows" | "chunks" if one => {
+                return Some(Cursor(IteratorItem::Value(
+                    Ty::List(list),
+                    Some(BorrowAccess::Shared),
+                )));
+            }
+            _ => return None,
+        };
+        Some(Cursor(IteratorItem::Value(ty, access)))
+    }
+
+    fn enumerate_iterator_item(&mut self, item: IteratorItem) -> IteratorItem {
+        self.iterator_tuple(vec![IteratorItem::Value(Ty::Int(Int::I64), None), item])
+    }
+
+    fn same_iterator_item(&self, left: IteratorItem, right: IteratorItem) -> bool {
+        match (left, right) {
+            (IteratorItem::Tuple(a), IteratorItem::Tuple(b)) if a != b => {
+                let a = &self.iterator_tuples[a];
+                let b = &self.iterator_tuples[b];
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(&l, &r)| self.same_iterator_item(l, r))
+            }
+            _ => left == right,
+        }
+    }
+
     /// A supported adapter keeps its receiver's iterator identity for
     /// ownership checks. Its callback and item types still use normal inference.
     fn std_iter_adapter(&self, call: &SyntaxNode, callee: &SyntaxNode) -> bool {
-        if !self.has_std_iter_receiver(callee) || !has_single_positional_arg(call) {
-            return false;
-        }
-        let Some(method) = first_token(callee, K::IDENT) else {
-            return false;
-        };
+        self.has_std_iter_receiver(callee)
+            && has_single_positional_arg(call)
+            && first_token(callee, K::IDENT).is_some_and(|method| match method.text() {
+                "filter" => self.iterator_filter_callback(call),
+                "map" => self.iterator_callback(call, false),
+                _ => false,
+            })
+    }
+
+    fn iterator_filter_callback(&self, call: &SyntaxNode) -> bool {
+        self.iterator_callback(call, true)
+    }
+
+    fn iterator_callback(&self, call: &SyntaxNode, predicate: bool) -> bool {
         let argument = child(call, K::ARG_LIST)
             .and_then(|args| child(&args, K::ARG))
             .and_then(|arg| arg.children().find(|c| is_expr(c.kind())));
         let (arity, result) = match self.call_args.get(&span(call)).map(Vec::as_slice) {
             Some([Ty::Func(f)]) => {
-                if method.text() == "filter"
+                if predicate
                     && !argument
                         .as_ref()
                         .is_some_and(|arg| self.has_checked_callback_return(arg))
@@ -10759,7 +11212,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 };
                 // An explicit return is unchecked here. Its expression is
                 // Never even when the value returned by the callback is not bool.
-                if method.text() == "filter" && lambda_has_explicit_return(&lambda) {
+                if predicate && lambda_has_explicit_return(&lambda) {
                     return false;
                 }
                 let params = child(&lambda, K::PARAM_LIST).unwrap_or_else(|| lambda.clone());
@@ -10775,12 +11228,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 (arity, result)
             }
         };
-        arity == 1
-            && match method.text() {
-                "map" => true,
-                "filter" => matches!(result, Ty::Bool | Ty::Never),
-                _ => false,
-            }
+        arity == 1 && (!predicate || matches!(result, Ty::Bool | Ty::Never))
     }
 
     /// Keep return evidence on the callable because function types are interned.
@@ -10989,14 +11437,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
             .map(|s| s.shared_params.clone());
         let mut named_iter = named_sig.is_some_and(|s| {
-            s.returns_std_iter
+            s.iterator_result.is_some()
                 && (s.named_iter_list_unshadowed
                     || s.shared_params.iter().all(|(_, shape)| shape.is_empty()))
         }) && shared_params
             .as_ref()
             .is_some_and(|params| params.iter().filter(|(ty, _)| *ty != Ty::Unknown).count() == 1);
-        let std_iter =
-            named_sig.is_some_and(|s| s.returns_std_iter && has_positional_args(e, s.params.len()));
+        let iterator_result = named_sig.and_then(|s| s.iterator_result);
+        let std_iter = named_sig
+            .is_some_and(|s| s.iterator_result.is_some() && has_positional_args(e, s.params.len()));
         let mut sig = named_sig.map(|s| {
             (
                 s.params.clone(),
@@ -11006,8 +11455,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 s.ret,
             )
         });
-        if std_iter {
+        if let Some(reference) = iterator_result.filter(|_| std_iter) {
             self.expr_owner.insert(span(e), Owner::StdIter);
+            self.iterator_values.insert(span(e), reference);
         }
         // A function value (§3): its type has no parameter names or
         // defaults, so every argument is positional and required.
@@ -11185,15 +11635,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             for (&slot, value) in slots.iter().zip(&arg_tys) {
                 if let Some((found, value)) = value {
                     let reference = references[slot + 1].as_ref();
-                    if matches!(
-                        reference,
-                        Some(ReferenceExpectation::Direct {
-                            target: Some((BorrowAccess::Exclusive, _)),
-                            ..
-                        })
-                    ) {
-                        self.mutable_method_args
-                            .insert(span(&Self::ungroup_expr(value)));
+                    if let Some(ReferenceExpectation::Direct {
+                        target: Some((access, _)),
+                        ..
+                    }) = reference
+                    {
+                        self.reference_method_args
+                            .insert(span(&Self::ungroup_expr(value)), *access);
                     }
                     self.check_reference(reference, *found, value);
                 }
@@ -11384,8 +11832,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
             if first_named.is_some() {
-                if named_iter && filled.iter().all(Option::is_some) {
+                if let Some(reference) =
+                    iterator_result.filter(|_| named_iter && filled.iter().all(Option::is_some))
+                {
                     self.expr_owner.insert(span(e), Owner::StdIter);
+                    self.iterator_values.insert(span(e), reference);
                 }
                 self.named_call_arg_slots.extend(
                     filled

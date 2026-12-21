@@ -415,6 +415,79 @@ fn f(value: Option<payloads.Payload>) {
 }
 
 #[test]
+fn while_let_reference_payload_checks_its_own_member_visibility() {
+    let main = "import app.payloads
+struct Other { pub age: String }
+fn f(opt: Option<&payloads.Payload>) {
+    while let Some(opt) = opt {
+        let alias = opt
+        let n: i64 = alias.age
+        break
+    }
+}";
+    for (field, expected) in [("pub age", &NONE[..]), ("age", &["E1505"][..])] {
+        let payload = format!("pub struct Payload {{ {field}: i64 }}");
+        let other = "pub struct Unrelated { age: String }";
+        let sources = pkg(&[
+            ("app", "main", main),
+            ("app", "payloads", &payload),
+            ("app", "other", other),
+        ]);
+        let result = crate::check_package(&sources);
+        let codes: Vec<_> = result[0].diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, expected);
+    }
+}
+
+#[test]
+fn option_payload_string_method_uses_the_field_visibility() {
+    let main = "import app.payloads
+struct Other { pub name: String }
+fn f(value: Option<payloads.Payload>) {
+    while let Some(item) = &value {
+        let name: String = item.name.clone()
+        break
+    }
+}";
+    for (field, expected) in [("pub name", &NONE[..]), ("name", &["E1505"][..])] {
+        let payload = format!("pub struct Payload {{ {field}: String }}");
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "payloads", &payload)]),
+            expected
+        );
+    }
+}
+
+#[test]
+fn option_payload_field_methods_check_every_members_visibility() {
+    let main = "import app.payloads
+fn f(value: Option<payloads.Wrap>) {
+    while let Some(item) = &value {
+        let n: i64 = (item.inner.user).age()
+        break
+    }
+}";
+    for (inner, user, method, expected) in [
+        ("pub", "pub", "pub", &NONE[..]),
+        ("", "pub", "pub", &["E1505"][..]),
+        ("pub", "", "pub", &["E1505"][..]),
+        ("pub", "pub", "", &["E1505"][..]),
+    ] {
+        let payload = format!(
+            "pub struct Wrap {{ {inner} inner: Inner }}
+             pub struct Inner {{ {user} user: User }}
+             pub struct User {{ name: String }}
+             impl User {{ {method} fn age(self: &User) i64 = 0 }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "payloads", &payload)]),
+            expected,
+            "{payload}",
+        );
+    }
+}
+
+#[test]
 fn option_reference_payload_resolves_visibility_and_copy_on_its_owner() {
     for if_let in [false, true] {
         let branch = if if_let {
@@ -4582,4 +4655,78 @@ fn written_shared_list_parameter_receiver_requires_a_body_wide_proof() {
     }
     let shadow = "struct List<T> { value: T }\nimpl<T> List<T> { fn filter(self: &List<T>) bool = true }\nfn f(var xs: &List<i64>) i64 = xs.filter()\n";
     assert_eq!(all(&[("app", "main", shadow)]), NONE);
+}
+
+#[test]
+fn borrowed_option_payload_checks_projected_enum_method_visibility() {
+    for (visibility, expected) in [("", &["E1505"][..]), ("pub ", NONE.as_slice())] {
+        let model = format!(
+            "pub enum Color {{ Red, Blue(value: String) }}
+            impl Color {{ {visibility}fn isRed(self: &Self) bool = true }}
+            pub struct Item {{ pub color: Color }}"
+        );
+        let main = "import app.model
+            struct Other { name: String }
+            impl Other { fn isRed(self) bool = false }
+            fn f(opt: Option<&model.Item>) {
+                while let Some(item) = opt { item.color.isRed() }
+            }";
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "model", &model)]),
+            expected,
+            "{model}",
+        );
+    }
+}
+
+#[test]
+fn iterator_item_receivers_respect_visibility() {
+    for (field_vis, method_vis, action, expected) in [
+        (
+            "pub ",
+            "pub ",
+            "let n: i64 = item.name.len()",
+            NONE.as_slice(),
+        ),
+        (
+            "pub ",
+            "pub ",
+            r#"item.rename("a".toString())"#,
+            NONE.as_slice(),
+        ),
+        ("", "pub ", "let n: i64 = item.name.len()", &["E1505"][..]),
+        ("pub ", "", r#"item.rename("a".toString())"#, &["E1505"][..]),
+    ] {
+        let model = format!(
+            "pub struct Item {{ {field_vis}name: String }}
+             impl Item {{ {method_vis}fn rename(self: &mut Self, name: String) {{}} }}
+             pub fn items(xs: &mut List<Item>) Iter<&mut Item> = xs.iterMut()"
+        );
+        for body in [
+            format!("for item in it {{ {action} }}"),
+            format!(
+                "while let Some((_, item)) = it.take(1).enumerate().next() {{ {action}
+break }}"
+            ),
+            format!(
+                "let (_, item) = model.items(xs).enumerate().next()!
+{action}"
+            ),
+        ] {
+            let main = format!(
+                "import app.model
+                 struct Item {{ pub name: String }}
+                 impl Item {{ fn rename(self) {{}} }}
+                 fn f(it: Iter<&mut model.Item>, xs: &mut List<model.Item>) {{
+                     {body}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "model", &model)]),
+                expected,
+                "{main}
+{model}",
+            );
+        }
+    }
 }

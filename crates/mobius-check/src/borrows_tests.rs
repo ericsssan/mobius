@@ -1513,6 +1513,463 @@ let age: bool = item.age"
 }
 
 #[test]
+fn while_let_borrowed_option_keeps_access_and_source() {
+    for (setup, scrutinee, mutable, conflict) in [
+        ("", "&value", false, "E0709"),
+        ("", "&mut value", true, "E0708"),
+        ("let r: &Option<User> = &value", "(r)", false, "E0709"),
+        ("let r = &mut value", "r", true, "E0708"),
+        ("let r = &mut value", "&r", false, "E0708"),
+    ] {
+        let program = |inside: &str| {
+            format!(
+                "var value: Option<User> = Some(mk())
+                 {setup}
+                 while let Some(value) = {scrutinee} {{ {inside} }}
+                 value = None"
+            )
+        };
+        assert_eq!(body(&program("let n: i64 = value.age\nuse(n)")), NONE);
+        assert_eq!(body(&program("let n: bool = value.age")), ["E0401"]);
+        assert_eq!(
+            body(&program("let alias = value\nbump(alias)")),
+            if mutable { &NONE[..] } else { &["E0301"][..] },
+            "{scrutinee}"
+        );
+        assert_eq!(body(&program("let name = value.name")), ["E0702"]);
+
+        let program = |inside: &str| {
+            format!(
+                "var value: Option<User> = Some(mk())
+                 {setup}
+                 while let Some(item) = {scrutinee} {{ {inside} }}"
+            )
+        };
+        assert_eq!(
+            body(&program("value = None\nshow(item)\nbreak")),
+            [conflict]
+        );
+        assert_eq!(body(&program("show(item)\nvalue = None\nbreak")), NONE);
+    }
+}
+
+#[test]
+fn option_payload_string_receivers_borrow_the_field() {
+    for (params, setup, source) in [
+        ("", "var value: Option<User> = Some(mk())", "&value"),
+        ("", "var value: Option<User> = Some(mk())", "&mut value"),
+        ("opt: Option<&User>", "", "opt"),
+        ("", "let user = mk()", "pick(&user)"),
+    ] {
+        for (read, expected) in [
+            ("let name: String = item.name.clone()", &NONE[..]),
+            ("let len: i64 = (item.name).len()", &NONE[..]),
+            ("let name = item.name", &["E0702"][..]),
+        ] {
+            for branch in [
+                format!("match {source} {{ Some(item) => {{ {read} }}, None => {{}} }}"),
+                format!("if let Some(item) = {source} {{ {read} }}"),
+                format!("while let Some(item) = {source} {{ {read}\nbreak }}"),
+            ] {
+                assert_eq!(
+                    codes(&format!(
+                        "fn pick(user: &User) Option<&User> = Some(user)
+                         struct Other {{ name: bool }}
+                         impl Other {{
+                             fn clone(self) Other = self
+                             fn len(self) i64 = 0
+                         }}
+                         fn f({params}) {{ {setup}\n{branch} }}"
+                    )),
+                    expected,
+                    "{branch}",
+                );
+            }
+        }
+    }
+    assert_eq!(
+        codes(
+            "struct Label { text: String }
+             impl Label { fn len(self) i64 = 0 }
+             struct Message { name: Label }
+             fn f(opt: Option<&Message>) {
+                 while let Some(item) = opt {
+                     let n = item.name.len()
+                     break
+                 }
+             }"
+        ),
+        ["E0702"]
+    );
+}
+
+#[test]
+fn iterator_next_keeps_the_cursor_available() {
+    for (params, init) in [
+        ("xs: List<i64>", "xs.iter()"),
+        ("xs: List<i64>", "xs.intoIter()"),
+        ("text: String", "text.chars()"),
+        ("text: String", "text.chars().peekable()"),
+        ("xs: List<i64>", "xs.iter().peekable()"),
+        ("input: Iter<i64>", "input"),
+    ] {
+        for binding in ["let", "var"] {
+            for statement in [
+                "while let Some(x) = it.next() {}",
+                "while let Some(x) = it.next() { continue }",
+                "match it.next() { Some(x) => {}, None => {} }",
+                "if let Some(x) = it.next() {}",
+            ] {
+                let source = format!(
+                    "fn f({params}) {{
+                        {binding} it = {init}
+                        {statement}
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), NONE, "{source}");
+            }
+        }
+    }
+
+    for (setup, call) in [
+        ("let it = ints().intoIter()", "it.peekable()"),
+        (
+            r#"let it = Cursor { name: "cursor".toString() }"#,
+            "it.next()",
+        ),
+        (
+            r#"var it = "a".chars()
+             it = Cursor { name: "cursor".toString() }"#,
+            "it.next()",
+        ),
+    ] {
+        let source = format!(
+            r#"struct Cursor {{ name: String }}
+             impl Cursor {{ fn next(self) Option<i64> = Some(1) }}
+             fn f() {{ {setup}
+                 let _ = {call}
+                 while let Some(x) = it.next() {{ break }}
+             }}"#
+        );
+        assert_eq!(codes(&source), ["E0701"], "{source}");
+    }
+
+    for (last_use, expected) in [
+        (
+            "xs = users()
+show(saved)",
+            &["E0709"][..],
+        ),
+        (
+            "show(saved)
+xs = users()",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.iter()
+             let other = mk()
+             var saved = &other
+             while let Some(x) = it.next() {{
+                 saved = x
+                 continue
+             }}
+             {last_use}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn rebindable_option_holder_still_moves_on_match() {
+    for prefix in ["&", "&mut "] {
+        let source = format!(
+            "var user = mk()
+             var opt = Some({prefix}user)
+             while let Some(item) = opt {{ continue }}"
+        );
+        assert_eq!(body(&source), ["E0701"], "{source}");
+    }
+}
+
+#[test]
+fn option_payload_field_methods_use_the_resolved_receiver() {
+    for (params, setup, source, mutable) in [
+        ("", "var w: Option<Wrap> = Some(wrap())", "&w", false),
+        ("", "var w: Option<Wrap> = Some(wrap())", "&mut w", true),
+        ("opt: Option<&Wrap>", "", "opt", false),
+        ("opt: Option<&mut Wrap>", "", "opt", true),
+    ] {
+        for (action, expected) in [
+            ("item.u.greet()", &NONE[..]),
+            (
+                "let view: &str = (item.u).nameRef()
+print(view)",
+                &NONE[..],
+            ),
+            ("let n: i64 = item.u.name.len()", &NONE[..]),
+            (
+                r#"item.u.rename("new".toString())"#,
+                if mutable { &NONE[..] } else { &["E0301"][..] },
+            ),
+            ("item.u.consume()", &["E0702"][..]),
+            ("let name = item.u.name", &["E0702"][..]),
+        ] {
+            for branch in [
+                format!("match {source} {{ Some(item) => {{ {action} }}, None => {{}} }}"),
+                format!("if let Some(item) = {source} {{ {action} }}"),
+                format!(
+                    "while let Some(item) = {source} {{ {action}
+break }}"
+                ),
+            ] {
+                let program = format!(
+                    "struct Wrap {{ u: User }}
+                     struct Other {{ name: bool }}
+                     impl Other {{
+                         fn greet(self) {{}}
+                         fn nameRef(self) bool = false
+                         fn len(self) bool = false
+                     }}
+                     impl User {{ fn consume(self) {{}} }}
+                     fn wrap() Wrap = Wrap {{ u: mk() }}
+                     fn f({params}) {{ {setup}
+{branch} }}"
+                );
+                assert_eq!(codes(&program), expected, "{program}");
+            }
+        }
+    }
+}
+
+#[test]
+fn option_payload_field_method_results_keep_the_source_loan() {
+    for (last_use, expected) in [
+        ("w = None\nprint(saved)", &["E0709"][..]),
+        ("print(saved)\nw = None", &NONE[..]),
+    ] {
+        let source = format!(
+            r#"struct Wrap {{ u: User }}
+               fn f() {{
+                   var w: Option<Wrap> = Some(Wrap {{ u: mk() }})
+                   var saved = "initial"
+                   while let Some(item) = &w {{
+                       saved = item.u.nameRef()
+                       break
+                   }}
+                   {last_use}
+               }}"#
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn while_let_fallback_patterns_keep_source_loans() {
+    for (setup, pattern, read) in [
+        (
+            "var value: Option<User> = Some(mk())",
+            "Option.Some(item)",
+            "show(item)",
+        ),
+        (
+            "var value: Option<Option<User>> = Some(Some(mk()))",
+            "Some(Some(item))",
+            "show(item)",
+        ),
+        (
+            "var value: Option<User> = Some(mk())",
+            "Some({ name: item, .. })",
+            "print(item)",
+        ),
+    ] {
+        for edge in ["break", "continue"] {
+            for (statements, expected) in [
+                (format!("value = None\n{read}"), &["E0709"][..]),
+                (format!("{read}\nvalue = None"), &NONE[..]),
+            ] {
+                assert_eq!(
+                    body(&format!(
+                        "{setup}\nwhile let {pattern} = &value {{ {statements}\n{edge} }}"
+                    )),
+                    expected,
+                    "{pattern} / {statements} / {edge}",
+                );
+            }
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn f(external: &User) &User {
+                let user = mk()
+                var opt = Some(&user)
+                while let Some(item) = opt { return item }
+                panic(\"empty\")
+            }"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn while_let_reference_options_read_shared_holders_and_move_exclusive_holders() {
+    for (ty, use_item, repeated) in [
+        ("&User", "show(item)", &NONE[..]),
+        ("&mut User", "bump(item)", &["E0701"][..]),
+    ] {
+        let program = |setup: &str, param: &str, edge: &str| {
+            codes(&format!(
+                "fn f({param}) {{
+                    {setup}
+                    while let Some(item) = alias {{
+                        {use_item}
+                        {edge}
+                    }}
+                }}"
+            ))
+        };
+        let local = format!(
+            "var user = mk()\nlet opt: Option<{ty}> = Some({ty_prefix}user)\nlet alias = opt",
+            ty_prefix = if ty == "&User" { "&" } else { "&mut " }
+        );
+        for (setup, param) in [
+            (&local[..], ""),
+            ("let alias = opt", &format!("opt: Option<{ty}>")),
+        ] {
+            assert_eq!(program(setup, param, "break"), NONE);
+            assert_eq!(program(setup, param, "continue"), repeated);
+            assert_eq!(program(setup, param, ""), repeated);
+        }
+    }
+}
+
+#[test]
+fn while_let_call_loans_follow_condition_and_last_use() {
+    for (edge, expected) in [
+        ("break", &NONE[..]),
+        ("return", &NONE[..]),
+        ("continue", &["E0709"][..]),
+        ("", &["E0709"][..]),
+    ] {
+        assert_eq!(
+            codes(&format!(
+                "fn pick(user: &User) Option<&User> = Some(user)
+                 fn f() {{
+                     var user = mk()
+                     let holder = &user
+                     while let Some(holder) = pick(holder) {{
+                         show(holder)
+                         user = mk()
+                         {edge}
+                     }}
+                 }}"
+            )),
+            expected,
+            "{edge}"
+        );
+    }
+    assert_eq!(
+        codes(
+            "fn pick(user: &mut User) Option<&mut User> = Some(user)
+             fn f() {
+                 var user = mk()
+                 while let Some(item) = pick(&mut user) {
+                     bump(item)
+                     user = mk()
+                     continue
+                 }
+             }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn while_let_payload_escapes_follow_the_referent() {
+    for (tail, expected) in [
+        ("show(saved)\nvalue = None", &NONE[..]),
+        ("value = None\nshow(saved)", &["E0709"][..]),
+    ] {
+        assert_eq!(
+            body(&format!(
+                "var value: Option<User> = Some(mk())
+                 let other = mk()
+                 var saved: &User = &other
+                 while let Some(item) = &value {{
+                     let alias = item
+                     saved = alias
+                     break
+                 }}
+                 {tail}"
+            )),
+            expected
+        );
+    }
+    for (setup, scrutinee, expected) in [
+        ("", "external", &NONE[..]),
+        ("let user = mk()", "&user", &["E0707"][..]),
+    ] {
+        assert_eq!(
+            codes(&format!(
+                "fn pick(user: &User) Option<&User> = Some(user)
+                 fn f(external: &User) &User {{
+                     {setup}
+                     while let Some(item) = pick({scrutinee}) {{ return item }}
+                     panic(\"None\")
+                 }}"
+            )),
+            expected
+        );
+    }
+    for edge in ["", "continue", "break"] {
+        assert_eq!(
+            codes(&format!(
+                "fn step() Option<i64> = Some(1)
+                 fn f() {{
+                     let other = mk()
+                     var saved: &User = &other
+                     while let Some(n) = step() {{
+                         let value: Option<User> = Some(mk())
+                         while let Some(item) = &value {{
+                             saved = item
+                             break
+                         }}
+                         {edge}
+                     }}
+                     show(saved)
+                 }}"
+            )),
+            ["E0707"],
+            "{edge}"
+        );
+    }
+}
+
+#[test]
+fn while_let_unsupported_reference_patterns_keep_fallback() {
+    for (setup, pattern, scrutinee) in [
+        ("let opt = Some(&user)", "Option.Some(item)", "opt"),
+        ("var opt = Some(&user)", "Some(item)", "opt"),
+        ("let opt = Some(Some(&user))", "Some(Some(item))", "opt"),
+    ] {
+        assert_eq!(
+            body(&format!(
+                "let user = mk()
+                 {setup}
+                 while let {pattern} = {scrutinee} {{
+                     let n: bool = item.age
+                     break
+                 }}"
+            )),
+            NONE,
+            "{pattern} / {setup}"
+        );
+    }
+}
+
+#[test]
 fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
     for (initial, change, expected) in [
         ("item", "alias = &item", &["E0301"][..]),
@@ -4777,4 +5234,701 @@ fn iterator_map_item_loans_follow_the_callback_result() {
         );
         assert_eq!(codes(&source), expected, "{source}");
     }
+}
+
+#[test]
+fn shared_iterator_items_copy_across_pattern_forms() {
+    let reads = "show(x)
+                 show(x)
+                 var alias = x
+                 alias.greet()
+                 alias.greet()
+                 for n in [1, 2] { show(alias) }
+                 show(x)";
+    for branch in [
+        format!("while let Some(x) = it.next() {{ {reads} }}"),
+        format!("if let Some(x) = it.next() {{ {reads} }}"),
+        format!("match it.next() {{ Some(x) => {{ {reads} }}, None => {{}} }}"),
+        format!("for x in it {{ {reads} }}"),
+    ] {
+        assert_eq!(
+            body(&format!(
+                "let xs = users()
+let it = xs.iter()
+{branch}"
+            )),
+            NONE,
+            "{branch}"
+        );
+    }
+    for iter in ["xs.intoIter()", "xs.iterMut()"] {
+        let source = format!(
+            "var xs = users()
+            let it = {iter}
+            while let Some(x) = it.next() {{
+                let alias = x
+                x.greet()
+                alias.greet()
+            }}"
+        );
+        assert_eq!(body(&source), ["E0701"], "{source}");
+    }
+    assert_eq!(
+        body(
+            "var xs = users()
+        let it = xs.iterMut()
+        while let Some(x) = it.next() { bump(x) }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        body(
+            "let xs = users()
+        let it = xs.iter()
+        while let Some(x) = it.next() { bump(x) }"
+        ),
+        ["E0301"]
+    );
+}
+
+#[test]
+fn resolved_iterator_cursors_advance_through_locals_and_tuples() {
+    for (params, init) in [
+        ("s: String", "s.lines()"),
+        ("s: String", "s.splitWhitespace()"),
+        ("s: String", "s.bytes()"),
+        ("xs: List<i64>", "xs.windows(2)"),
+        ("xs: List<i64>", "xs.chunks(2)"),
+        ("xs: &List<i64>", "xs.windows(2).peekable()"),
+    ] {
+        let source = format!(
+            "fn f({params}) {{
+            let it = {init}
+            while let Some(x) = it.next() {{}}
+            while let Some(x) = it.next() {{}}
+        }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+    assert_eq!(
+        codes(
+            "fn byte(x: u8) {}
+        fn f(var s: String) {
+            let it = s.bytes()
+            if let Some(x) = it.next() {
+                s = \"new\".toString()
+                byte(x)
+                byte(x)
+            }
+        }"
+        ),
+        NONE
+    );
+    for (tail, expected) in [
+        (
+            "show(saved)
+xs.push(mk())",
+            &NONE[..],
+        ),
+        (
+            "xs.push(mk())
+show(saved)",
+            &["E0709"][..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+            let t = (xs.iter(), 0)
+            let other = mk()
+            var saved = &other
+            while let Some(x) = t.0.next() {{ show(x)
+saved = x }}
+            {tail}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn while_let_backedge_preserves_reassigned_iterator_item_loans() {
+    for (tail, expected) in [
+        (
+            "ys.push(mk())
+show(saved)",
+            &["E0709"][..],
+        ),
+        (
+            "show(saved)
+ys.push(mk())",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "fn f(rebind: bool) {{
+            let xs = users()
+            var ys = users()
+            let other = mk()
+            var saved = &other
+            var it = xs.iter()
+            while let Some(x) = it.next() {{
+                saved = x
+                if rebind {{ it = ys.iter() }}
+            }}
+            {tail}
+        }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_option_payload_resolves_projected_enum_methods() {
+    for (action, expected) in [
+        (
+            "let present: bool = item.o.isSome()
+item.c.isRed()",
+            &NONE[..],
+        ),
+        ("let copy: Option<String> = item.o.clone()", &NONE[..]),
+        ("let name = item.o.unwrap()", &["E0702"][..]),
+        ("item.c.consume()", &["E0702"][..]),
+        ("item.c.reset()", &["E0301"][..]),
+    ] {
+        for branch in [
+            format!(
+                "while let Some(item) = opt {{ {action}
+break }}"
+            ),
+            format!("if let Some(item) = opt {{ {action} }}"),
+            format!("match opt {{ Some(item) => {{ {action} }}, None => {{}} }}"),
+        ] {
+            let source = format!(
+                "enum Color {{ Red, Blue(value: String) }}
+                impl Color {{
+                    fn isRed(self: &Self) bool = true
+                    fn consume(self) {{}}
+                    fn reset(self: &mut Self) {{}}
+                }}
+                struct Item {{ o: Option<String>, c: Color }}
+                fn f(opt: Option<&Item>) {{ {branch} }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn iterator_item_projected_receivers() {
+    for action in [
+        "let n: i64 = x.name.len()
+         let name: String = x.name.clone()
+         let tags = x.tags.iter()
+         tags.count()
+         let o: Option<String> = x.note.clone()",
+        "let name = x.name",
+    ] {
+        let expected = if action.starts_with("let n:") {
+            &NONE[..]
+        } else {
+            &["E0702"][..]
+        };
+        for (params, setup, branch) in [
+            (
+                "",
+                "let xs = entries()\nlet it = xs.iter()",
+                format!("let x = it.next()!\n{action}"),
+            ),
+            (
+                "",
+                "let xs = entries()\nlet it = xs.iter()",
+                format!("let x = it.next().unwrap()\n{action}"),
+            ),
+            (
+                "",
+                "let xs = entries()\nlet it = xs.iter()",
+                format!("while let Some(x) = it.next() {{ {action} }}"),
+            ),
+            (
+                "",
+                "let xs = entries()\nlet it = xs.iter()",
+                format!("if let Some(x) = it.next() {{ {action} }}"),
+            ),
+            (
+                "",
+                "let xs = entries()\nlet it = xs.iter()",
+                format!("match it.next() {{ Some(x) => {{ {action} }}, None => {{}} }}"),
+            ),
+            (
+                "it: Iter<&Entry>",
+                "",
+                format!("for x in it {{ {action} }}"),
+            ),
+        ] {
+            let source = format!(
+                "struct Entry {{ name: String, tags: List<String>, note: Option<String> }}
+                 fn entries() List<Entry> = todo()
+                 fn f({params}) {{
+                     {setup}
+                     {branch}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn iterator_item_reference_calls_reborrow() {
+    for (iter, actions, expected) in [
+        (
+            "iterMut",
+            "x.greet()\nx.greet()\nx.rename(\"n\".toString())\nx.rename(\"m\".toString())\nbump(x)\nbump(x)",
+            &NONE[..],
+        ),
+        ("iter", "x.rename(\"n\".toString())", &["E0301"][..]),
+        (
+            "iterMut",
+            "let alias = x\nx.greet()\nalias.greet()",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.{iter}()
+             while let Some(x) = it.next() {{ {actions} }}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn written_iterator_primitive_shadowing_preserves_moves() {
+    for (decl, generic, expected) in [
+        ("", "", &NONE[..]),
+        ("struct u8 { name: String }", "", &["E0701"][..]),
+        ("", "<u8>", &["E0701"][..]),
+    ] {
+        let source = format!(
+            "{decl}
+             fn f{generic}(it: Iter<u8>) {{
+                 for x in it {{
+                     let a = x
+                     let b = x
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn while_let_backedge_propagates_iterator_loans_across_bindings() {
+    for transfer in [
+        "a = b\nb = ys.iter()",
+        "match rebind { true => { a = b\nb = ys.iter() }, false => {} }",
+    ] {
+        for (tail, expected) in [
+            ("ys.push(mk())\nshow(saved)", &["E0709"][..]),
+            ("show(saved)\nys.push(mk())", &NONE[..]),
+        ] {
+            let source = format!(
+                "fn f(rebind: bool) {{
+                    let xs = users()
+                    var ys = users()
+                    let other = mk()
+                    var saved = &other
+                    var a = xs.iter()
+                    var b = xs.iter()
+                    while let Some(x) = a.next() {{
+                        saved = x
+                        {transfer}
+                    }}
+                    {tail}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn loop_match_backedge_propagates_conditionally_reassigned_iterator_loans() {
+    for (tail, expected) in [
+        ("ys.push(mk())\nshow(saved)", &["E0709"][..]),
+        ("show(saved)\nys.push(mk())", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(rebind: bool) {{
+                let xs = users()
+                var ys = users()
+                let other = mk()
+                var saved = &other
+                var a = xs.iter()
+                var b = xs.iter()
+                loop {{
+                    match a.next() {{
+                        Some(x) => {{
+                            saved = x
+                            if rebind {{ a = b
+                                b = ys.iter() }}
+                        }},
+                        None => break,
+                    }}
+                }}
+                {tail}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn iterator_adapter_tuple_receivers() {
+    for (action, expected) in [
+        (
+            "let n: i64 = x.name.len()
+let a = i
+let b = i",
+            &NONE[..],
+        ),
+        ("let name = x.name", &["E0702"][..]),
+    ] {
+        for branch in [
+            format!("while let Some((i, x)) = it.next() {{ {action} }}"),
+            format!("if let Some((i, x)) = it.next() {{ {action} }}"),
+            format!("match it.next() {{ Some((i, x)) => {{ {action} }}, None => {{}} }}"),
+            format!("for (i, x) in it {{ {action} }}"),
+            format!(
+                "let (i, x) = it.next()!
+{action}"
+            ),
+            format!(
+                "let (i, x) = it.next().unwrap()
+{action}"
+            ),
+        ] {
+            let source = format!(
+                "let xs = users()
+                 let it = xs.iter().enumerate()
+                 {branch}"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn iterator_adapters_preserve_reference_receivers() {
+    for adapter in [
+        "filter(u => true)",
+        "peekable()",
+        "chain(ys.iter())",
+        "skip(1)",
+        "take(2)",
+        "rev()",
+        "stepBy(2)",
+        "takeWhile(u => true)",
+        "skipWhile(u => false)",
+        "inspect(u => {})",
+    ] {
+        for (action, expected) in [
+            (
+                "let n: i64 = x.name.len()
+show(x)
+show(x)",
+                &NONE[..],
+            ),
+            ("let name = x.name", &["E0702"][..]),
+            ("x.rename(\"n\".toString())", &["E0301"][..]),
+        ] {
+            let source = format!(
+                "let xs = users()
+                 let ys = users()
+                 let it = xs.iter().{adapter}
+                 let pending = it.next()
+                 if let Some(x) = pending {{ {action} }}"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn nested_zip_slots_keep_their_declarations_and_access() {
+    for (actions, expected) in [
+        (
+            "let n: i64 = x.name.len()
+             let flag: bool = y.flag
+             show(x)
+             show(x)
+             bump(x)
+             bump(x)
+             x.rename(\"n\".toString())",
+            &NONE[..],
+        ),
+        (
+            "let alias = x
+x.greet()
+alias.greet()",
+            &["E0701"][..],
+        ),
+        ("let name = x.name", &["E0702"][..]),
+    ] {
+        let source = format!(
+            "struct Other {{ flag: bool }}
+             fn others() List<Other> = todo()
+             fn f() {{
+                 var xs = users()
+                 let ys = others()
+                 let it = xs.iterMut().take(2).enumerate().zip(ys.iter()).peekable()
+                 while let Some(((_, x), y)) = it.next() {{ {actions} }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn adapted_items_keep_source_loans_through_last_use() {
+    for (iter, pat, live) in [
+        (
+            "xs.iter().chain(ys.iter()).enumerate()",
+            "(_, x)",
+            "show(x)",
+        ),
+        (
+            "xs.iter().zip(ys.iter())",
+            "(x, y)",
+            "show(x)
+show(y)",
+        ),
+    ] {
+        for owner in ["xs", "ys"] {
+            for (tail, expected) in [
+                (
+                    format!(
+                        "{live}
+{owner}.push(mk())"
+                    ),
+                    &NONE[..],
+                ),
+                (
+                    format!(
+                        "{owner}.push(mk())
+{live}"
+                    ),
+                    &["E0709"][..],
+                ),
+            ] {
+                let source = format!(
+                    "var xs = users()
+                     var ys = users()
+                     let it = {iter}.peekable()
+                     let {pat} = it.next().unwrap()
+                     {tail}"
+                );
+                assert_eq!(body(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn iterator_owned_slots_follow_copy_and_move_rules() {
+    for (decl, item, tail, expected) in [
+        (
+            "distinct UserId = u64",
+            "UserId",
+            "let a = x
+let b = x",
+            &NONE[..],
+        ),
+        (
+            "",
+            "u8",
+            "let a = x
+let b = x",
+            &NONE[..],
+        ),
+        (
+            "",
+            "User",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+        (
+            "struct u8 { v: String }",
+            "u8",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "{decl}
+             fn f(it: Iter<{item}>) {{
+                 while let Some((i, x)) = it.skip(1).enumerate().next() {{
+                     let a = i
+                     let b = i
+                     {tail}
+                     break
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (adapter, action, expected) in [
+        ("cloned()", "let name: String = x.name", &NONE[..]),
+        (
+            "cloned()",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+        ("map(x => mk())", "let name = x.name", &NONE[..]),
+        (
+            "map(x => mk())",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.iter().{adapter}.enumerate()
+             let (_, x) = it.next()!
+             xs.push(mk())
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn zip_item_loans_survive_incomplete_item_types() {
+    for (rhs, prefix, adapter, conflict, code) in [
+        ("ys.iter().map(n => n)", "", "", "ys.push(2)", "E0709"),
+        (
+            "ys.iter().map(n => n)",
+            "",
+            ".take(1)",
+            "ys.push(2)",
+            "E0709",
+        ),
+        (
+            "rhs",
+            "var rhs = ints().intoIter()\nrhs = ys.iter().map(n => n)",
+            "",
+            "ys.push(2)",
+            "E0709",
+        ),
+        (
+            "rhs",
+            "var rhs = ys.iter().copied()\nif flag { rhs = ys.iter().map(n => n) }",
+            ".take(1)",
+            "ys.push(2)",
+            "E0709",
+        ),
+        ("ys.iterMut().map(n => n)", "", "", "use(ys.len())", "E0708"),
+        ("ys.iter().copied()", "", "", "ys.push(2)", ""),
+        ("ys.iter().copied()", "", "", "xs.push(mk())", ""),
+        ("ys.iter().map(n => 1)", "", "", "xs.push(mk())", ""),
+    ] {
+        for conflict_first in [true, false] {
+            let last_use = "let sum = n + 1";
+            let tail = if conflict_first {
+                format!("{conflict}\n{last_use}")
+            } else {
+                format!("{last_use}\n{conflict}")
+            };
+            let source = format!(
+                "fn f(flag: bool) {{
+                     var xs = users()
+                     var ys = ints()
+                     {prefix}
+                     let (u, n) = xs.iter().zip({rhs}){adapter}.next()!
+                     {tail}
+                 }}"
+            );
+            let expected = if conflict_first && !code.is_empty() {
+                vec![code]
+            } else {
+                vec![]
+            };
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn for_reference_items_keep_their_element_types() {
+    let simple = [
+        ("var xs = users()", "User"),
+        ("var xs = [\"abc\".toString()]", "String"),
+    ]
+    .into_iter()
+    .flat_map(|(setup, ty)| {
+        [
+            ("xs.iter()", "x"),
+            ("xs.iter().enumerate()", "(_, x)"),
+            ("xs.iter().filter(u => true)", "x"),
+            ("xs.iterMut()", "x"),
+            ("&xs", "x"),
+        ]
+        .map(|(iterable, pattern)| (setup, iterable, pattern, ty))
+    });
+    let structs = [
+        ("let xs = users()", "xs.iter()", "{name: x, ..}", "String"),
+        (
+            "let xs = users()",
+            "xs.iter().enumerate()",
+            "(_, {name: x, ..})",
+            "String",
+        ),
+        ("let xs = users()", "&xs", "{name: x, ..}", "String"),
+    ];
+    for (setup, iterable, pattern, ty) in simple.chain(structs) {
+        for (expected_ty, expected) in [("i64", &["E0401"][..]), (ty, &NONE[..])] {
+            for (action, tail) in [
+                ("accept(x)".to_owned(), ""),
+                (format!("let item: {expected_ty} = x"), ""),
+                ("return x".into(), "\npanic(\"empty\")"),
+            ] {
+                let ret = if tail.is_empty() { "" } else { expected_ty };
+                let source = format!(
+                    "fn accept(x: {expected_ty}) {{}}
+                     fn f() {ret} {{
+                         {setup}
+                         for {pattern} in {iterable} {{ {action} }}{tail}
+                     }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn iterator_tuple_copy_fields_can_be_read_twice() {
+    assert_eq!(
+        codes(
+            "fn f(it: Iter<(&User, i64)>) {
+                let p = it.next()!
+                use(p.1)
+                use(p.1)
+            }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(it: Iter<(&User, User)>) {
+                let p = it.next()!
+                take(p.1)
+                take(p.1)
+            }"
+        ),
+        ["E0701"]
+    );
 }

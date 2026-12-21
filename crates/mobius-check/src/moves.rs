@@ -20,7 +20,7 @@ use crate::typeck::{
 #[path = "borrows.rs"]
 mod borrows;
 pub(crate) use borrows::check_signature;
-use borrows::{Acc, Borrows, FnSig, MethodInfo};
+use borrows::{Acc, Borrows, FnSig, LoopLoanOrigins, MethodInfo};
 pub(super) use borrows::{carrying, tails};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -242,18 +242,18 @@ struct State {
     slots: HashMap<usize, Slot>,
     /// No path reaches here (after `return`, `break`, `continue`).
     dead: bool,
-    /// Current tuple storage, tracked through rebinding and control-flow joins.
-    tuples: HashMap<usize, Storage>,
-    /// Captured tuples written on any path, or fully replaced on every path.
-    tuple_writes: HashSet<usize>,
-    tuple_replacements: HashSet<usize>,
+    /// Current tuple and iterator storage, tracked through rebinding and control-flow joins.
+    storage: HashMap<usize, Storage>,
+    /// Captured bindings written on any path, or fully replaced on every path.
+    storage_writes: HashSet<usize>,
+    storage_replacements: HashSet<usize>,
     /// Per binding, the loans it holds (§7.4).
     holds: HashMap<usize, Vec<usize>>,
     /// The access mode of a reference value, independent of its source loans.
     borrow_values: HashMap<usize, BorrowValue>,
     /// Loans retained by an outer holder after their local owner died.
     expired_loans: HashMap<usize, usize>,
-    /// Borrow accesses on paths that reach this point inside an owned while-let.
+    /// Borrow accesses on paths that reach this point inside a while-let.
     condition_accesses: HashSet<usize>,
 }
 
@@ -309,7 +309,7 @@ impl State {
         loans: &[borrows::Loan],
     ) {
         self.slots.retain(|&id, _| !is_local(id));
-        self.tuples.retain(|&id, _| !is_local(id));
+        self.storage.retain(|&id, _| !is_local(id));
         self.holds.retain(|&id, _| !is_local(id));
         self.borrow_values.retain(|&id, _| !is_local(id));
         for &loan in self.holds.values().flatten() {
@@ -347,17 +347,17 @@ fn join(a: State, mut b: State) -> State {
         return a;
     }
     let mut out = a;
-    out.tuples.retain(|id, storage| {
-        if let Some(other) = b.tuples.get(id) {
+    out.storage.retain(|id, storage| {
+        if let Some(other) = b.storage.get(id) {
             *storage = storage.common(other);
             true
         } else {
             false
         }
     });
-    out.tuple_writes.extend(b.tuple_writes);
-    out.tuple_replacements
-        .retain(|id| b.tuple_replacements.contains(id));
+    out.storage_writes.extend(b.storage_writes);
+    out.storage_replacements
+        .retain(|id| b.storage_replacements.contains(id));
     out.expired_loans.extend(b.expired_loans);
     out.condition_accesses.extend(b.condition_accesses);
     out.borrow_values.retain(|v, value| {
@@ -417,7 +417,9 @@ pub(super) enum Storage {
     #[default]
     Unknown,
     Reference,
+    IteratorReference(BorrowAccess),
     Owned,
+    OwnedCopy,
     Tuple(Box<[Self]>),
     Option(Box<Self>),
     List(Box<Self>),
@@ -426,12 +428,24 @@ pub(super) enum Storage {
 
 impl Storage {
     pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Self {
+        Self::written_value(ty, shadowed, false)
+    }
+
+    fn written_value(ty: &SyntaxNode, shadowed: &HashSet<String>, iterator_item: bool) -> Self {
+        let reference = |access| {
+            if iterator_item {
+                Self::IteratorReference(access)
+            } else {
+                Self::Reference
+            }
+        };
         match ty.kind() {
-            K::REF_TYPE | K::SLICE_TYPE => Self::Reference,
+            K::REF_TYPE => reference(ref_access(ty).unwrap_or(BorrowAccess::Shared)),
+            K::SLICE_TYPE => reference(BorrowAccess::Shared),
             K::PATH_TYPE => {
                 let head = path_head(ty);
                 if std_named(ty, &["str"], shadowed).is_some() {
-                    return Self::Reference;
+                    return reference(BorrowAccess::Shared);
                 }
                 if generic_in_scope(ty, &head) {
                     return Self::Unknown;
@@ -440,7 +454,8 @@ impl Storage {
                     if let Some(payload) = child(ty, K::GENERIC_ARGS)
                         .and_then(|args| args.children().find(|c| is_type(c.kind())))
                     {
-                        let payload = Box::new(Self::written(&payload, shadowed));
+                        let payload =
+                            Box::new(Self::written_value(&payload, shadowed, head == "Iter"));
                         return match head.as_str() {
                             "Option" => Self::Option(payload),
                             "Iter" => Self::Iter(payload),
@@ -448,19 +463,45 @@ impl Storage {
                         };
                     }
                 }
-                Self::Owned
+                if iterator_item && std_named(ty, PRIMS, shadowed).is_some() {
+                    Self::OwnedCopy
+                } else {
+                    Self::Owned
+                }
             }
             K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::Tuple(
                 ty.children()
                     .filter(|c| is_type(c.kind()))
-                    .map(|c| Self::written(&c, shadowed))
+                    .map(|c| Self::written_value(&c, shadowed, iterator_item))
                     .collect(),
             ),
             K::TUPLE_TYPE => ty
                 .children()
                 .find(|c| is_type(c.kind()))
-                .map_or(Self::Owned, |c| Self::written(&c, shadowed)),
+                .map_or(Self::Owned, |c| {
+                    Self::written_value(&c, shadowed, iterator_item)
+                }),
             _ => Self::Owned,
+        }
+    }
+
+    pub(super) fn is_reference(&self) -> bool {
+        matches!(self, Self::Reference | Self::IteratorReference(_))
+    }
+
+    pub(super) fn owned_iterator_item(&self) -> bool {
+        match self {
+            Self::Owned | Self::OwnedCopy => true,
+            Self::Tuple(items) => items.iter().all(Self::owned_iterator_item),
+            _ => false,
+        }
+    }
+
+    fn contains_iterator(&self) -> bool {
+        match self {
+            Self::Iter(_) => true,
+            Self::Tuple(items) => items.iter().any(Self::contains_iterator),
+            _ => false,
         }
     }
 
@@ -473,6 +514,8 @@ impl Storage {
             (Self::List(a), Self::List(b)) => Self::List(Box::new(a.common(b))),
             (Self::Iter(a), Self::Iter(b)) => Self::Iter(Box::new(a.common(b))),
             _ if self == other => self.clone(),
+            (Self::Owned | Self::OwnedCopy, Self::Owned | Self::OwnedCopy) => Self::Owned,
+            _ if self.is_reference() && other.is_reference() => Self::Reference,
             _ => Self::Unknown,
         }
     }
@@ -497,8 +540,8 @@ impl Storage {
             (Self::Option(a), Self::Option(b))
             | (Self::List(a), Self::List(b))
             | (Self::Iter(a), Self::Iter(b)) => a.conflicts(b),
-            (Self::Reference, Self::Reference) => false,
-            (Self::Reference, _) | (_, Self::Reference) => true,
+            (a, b) if a.is_reference() && b.is_reference() => false,
+            (a, b) if a.is_reference() || b.is_reference() => true,
             _ => false,
         }
     }
@@ -583,11 +626,11 @@ struct LambdaCtx {
     captures: Vec<(usize, Mv)>,
     shared_return: bool,
     map_result: Option<CallbackResult>,
-    tuple_exits: Option<Vec<State>>,
+    storage_exits: Option<Vec<State>>,
 }
 
 #[derive(Clone)]
-struct TupleWrite {
+struct StorageWrite {
     binding: usize,
     storage: Storage,
     loans: Vec<usize>,
@@ -626,7 +669,7 @@ struct Mover<'a> {
     /// While collecting another module: its resolved-name prefix.
     prefix: Option<String>,
     facts: &'a Facts,
-    checked_match_bindings: HashMap<Span, bool>,
+    checked_option_bindings: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
     seen: HashSet<(&'static str, Span)>,
@@ -640,7 +683,7 @@ struct Mover<'a> {
     map_results: HashMap<Span, CallbackResult>,
     cx: FnCtx,
     lambdas: Vec<LambdaCtx>,
-    local_tuple_writes: HashMap<usize, Vec<TupleWrite>>,
+    local_storage_writes: HashMap<usize, Vec<StorageWrite>>,
     /// Inside a defer body run at an exit.
     in_defer: usize,
     /// Top-level functions: per parameter, its name and whether it is a
@@ -679,7 +722,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         me,
         prefix: None,
         facts,
-        checked_match_bindings: HashMap::new(),
+        checked_option_bindings: HashMap::new(),
         src: root.text().to_string(),
         diags: Vec::new(),
         seen: HashSet::new(),
@@ -692,7 +735,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         map_results: HashMap::new(),
         cx: FnCtx::default(),
         lambdas: Vec::new(),
-        local_tuple_writes: HashMap::new(),
+        local_storage_writes: HashMap::new(),
         in_defer: 0,
         fns: HashMap::new(),
         typed_methods: HashMap::new(),
@@ -729,7 +772,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
     let checked_reads = facts
         .borrowed_option_reads
         .iter()
-        .filter(|(_, binding)| m.checked_match_bindings.get(*binding) == Some(&true))
+        .filter(|(_, binding)| m.checked_option_bindings.get(*binding) == Some(&true))
         .map(|(read, _)| read.clone())
         .collect();
     (m.diags, checked_reads)
@@ -787,7 +830,7 @@ impl Mover<'_> {
                 K::FN_DECL | K::IMPL_DECL | K::CONST_DECL | K::TEST_DECL | K::IMPORT
             ) {
                 if let Some(n) = first_token(&item, K::IDENT) {
-                    if STD_TYPES.contains(&n.text()) {
+                    if STD_TYPES.contains(&n.text()) || PRIMS.contains(&n.text()) {
                         self.shadowed
                             .entry(self.prefix.clone())
                             .or_default()
@@ -940,7 +983,7 @@ impl Mover<'_> {
         self.map_results.clear();
         self.cx = FnCtx::default();
         self.lambdas.clear();
-        self.local_tuple_writes.clear();
+        self.local_storage_writes.clear();
         self.bw = Borrows::default();
     }
 
@@ -1110,7 +1153,7 @@ impl Mover<'_> {
                     self.declare(t.text(), false, c, None)
                 };
                 let at = tspan(&t);
-                self.vars[id].storage = storage.remove(&at).unwrap_or_default();
+                self.set_storage(id, storage.remove(&at).unwrap_or_default());
                 self.vars[id].decl = at;
             }
         }
@@ -1290,20 +1333,34 @@ impl Mover<'_> {
     }
 
     fn set_storage(&mut self, id: usize, storage: Storage) {
-        if matches!(storage, Storage::Tuple(_)) {
-            self.state.tuples.insert(id, storage.clone());
+        if matches!(storage, Storage::Tuple(_) | Storage::Iter(_)) {
+            self.state.storage.insert(id, storage.clone());
         }
         self.vars[id].storage = storage;
     }
 
-    fn expression_storage(&self, e: &SyntaxNode) -> Storage {
+    fn establish_iterator_item_access(&mut self, id: usize) {
+        if let Storage::IteratorReference(access) = self.vars[id].storage {
+            self.vars[id].borrow = true;
+            self.set_borrow_value(
+                id,
+                BorrowValue {
+                    access: Some(access),
+                    checked: true,
+                    ..BorrowValue::default()
+                },
+            );
+        }
+    }
+
+    pub(super) fn expression_storage(&self, e: &SyntaxNode) -> Storage {
         let e = strip_parens(e);
         match e.kind() {
             K::PATH_EXPR | K::FIELD_EXPR => {
                 if let Some((id, fields)) = self.place(&e) {
                     let mut storage = self
                         .state
-                        .tuples
+                        .storage
                         .get(&id)
                         .unwrap_or(&self.vars[id].storage)
                         .clone();
@@ -1322,6 +1379,16 @@ impl Mover<'_> {
                 .cloned()
                 .unwrap_or_default(),
             K::STRUCT_LIT | K::LAMBDA => Storage::Owned,
+            K::LITERAL
+                if e.children_with_tokens().any(|c| {
+                    matches!(
+                        c.kind(),
+                        K::INT | K::FLOAT | K::CHAR | K::TRUE_KW | K::FALSE_KW
+                    )
+                }) =>
+            {
+                Storage::OwnedCopy
+            }
             K::PREFIX_EXPR if ref_access(&e).is_some() => Storage::Reference,
             K::LIST_EXPR => {
                 let mut items = exprs(&e).map(|item| self.expression_storage(&item));
@@ -1379,8 +1446,13 @@ impl Mover<'_> {
                         }
                     }
                 }
+                if let Some(access) = self.facts.iterator_producers.get(&span(&e)) {
+                    return Storage::Iter(Box::new(
+                        access.map_or(Storage::OwnedCopy, Storage::IteratorReference),
+                    ));
+                }
                 if matches!(self.facts.expr_owner.get(&span(&e)), Some(Owner::StdIter)) {
-                    return Storage::Owned;
+                    return Storage::Iter(Box::new(Storage::Unknown));
                 }
                 Storage::Unknown
             }
@@ -1443,10 +1515,27 @@ impl Mover<'_> {
             });
         if list && !matches!(receiver_storage, Storage::Iter(_)) {
             match method {
-                "iter" | "iterMut" => return Some(Storage::Iter(Box::new(Storage::Reference))),
+                "iter" | "iterMut" => {
+                    let access = if method == "iter" {
+                        BorrowAccess::Shared
+                    } else {
+                        BorrowAccess::Exclusive
+                    };
+                    return Some(Storage::Iter(Box::new(Storage::IteratorReference(access))));
+                }
                 "first" | "last" => return Some(Storage::Option(Box::new(Storage::Reference))),
                 "find" if receiver_storage == Storage::Reference => {
                     return Some(Storage::Option(Box::new(Storage::Reference)));
+                }
+                "enumerate" => {
+                    let item = match receiver_storage {
+                        Storage::List(item) => *item,
+                        _ => Storage::Unknown,
+                    };
+                    return Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
+                        Storage::OwnedCopy,
+                        item,
+                    ])))));
                 }
                 _ => {}
             }
@@ -1476,7 +1565,7 @@ impl Mover<'_> {
             }
             (Storage::Iter(item), "enumerate") => {
                 Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
-                    Storage::Owned,
+                    Storage::OwnedCopy,
                     *item,
                 ])))))
             }
@@ -1549,7 +1638,7 @@ impl Mover<'_> {
         let pat = s
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
-        let mut tuple_writes = Vec::new();
+        let mut storage_writes = Vec::new();
         let mut borrow_init = false;
         let mut ty_name = ty.as_ref().and_then(|t| self.tname(t));
         if let Some(e) = &init {
@@ -1573,7 +1662,11 @@ impl Mover<'_> {
                 if f.is_empty() {
                     ty_name = ty_name.or_else(|| self.vars[v].ty_name.clone());
                     borrow_init = self.vars[v].borrow;
-                    tuple_writes = self.local_tuple_writes.get(&v).cloned().unwrap_or_default();
+                    storage_writes = self
+                        .local_storage_writes
+                        .get(&v)
+                        .cloned()
+                        .unwrap_or_default();
                 }
             }
             match &pat {
@@ -1585,7 +1678,7 @@ impl Mover<'_> {
                 _ if e.kind() == K::LAMBDA => {
                     let track = s.kind() == K::LET_STMT
                         && pat.as_ref().is_some_and(|p| p.kind() == K::IDENT_PAT);
-                    (_, tuple_writes) = self.lambda(&e, true, None, track);
+                    (_, storage_writes) = self.lambda(&e, true, None, track);
                 }
                 _ => self.expr(&e, Mode::Move),
             }
@@ -1639,9 +1732,9 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
-                    if !var_kw && !tuple_writes.is_empty() {
-                        self.local_tuple_writes
-                            .insert(id, std::mem::take(&mut tuple_writes));
+                    if !var_kw && !storage_writes.is_empty() {
+                        self.local_storage_writes
+                            .insert(id, std::mem::take(&mut storage_writes));
                     }
                     if let Some(value) = borrow_value {
                         self.set_borrow_value(id, value);
@@ -1658,11 +1751,16 @@ impl Mover<'_> {
                     self.declare(t.text(), false, c, None)
                 };
                 let at = tspan(&t);
-                self.set_storage(id, bindings.remove(&at).unwrap_or_default());
+                let storage = bindings.remove(&at).unwrap_or_default();
+                let owned_slot = !single && self.owned_pattern_slot(&at, &storage);
+                self.set_storage(id, storage);
+                self.establish_iterator_item_access(id);
                 self.vars[id].decl = at;
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
-                self.hold(id, &srcs, span(s), true);
+                if !owned_slot {
+                    self.hold(id, &srcs, span(s), true);
+                }
             }
         }
     }
@@ -2014,7 +2112,7 @@ impl Mover<'_> {
                     let mut rhs = borrow_value.unwrap_or_default();
                     rhs.checked |= checked;
                     self.set_borrow_value(v, rhs);
-                    if !self.captured(v) || self.state.tuples.contains_key(&v) {
+                    if !self.captured(v) || self.state.storage.contains_key(&v) {
                         if let Some(e) = value.as_ref().filter(|_| rhs.checked) {
                             srcs.extend(self.fallback_result_srcs(e));
                         }
@@ -2036,7 +2134,7 @@ impl Mover<'_> {
                     // A use of a moved parent field is still an error.
                     let parent = &fields[..fields.len() - 1];
                     self.check_use(v, parent, &target);
-                    if self.state.tuples.contains_key(&v) {
+                    if self.state.storage.contains_key(&v) {
                         // Captured writes keep the caller's existing loans at
                         // call time, so only accumulate new loans here.
                         let held = if self.captured(v) {
@@ -2049,11 +2147,11 @@ impl Mover<'_> {
                     }
                 }
                 if let Some(value) = &value {
-                    self.assign_tuple_storage(v, &fields, value);
-                    if self.captured(v) && self.state.tuples.contains_key(&v) {
-                        self.state.tuple_writes.insert(v);
+                    self.assign_storage(v, &fields, value);
+                    if self.captured(v) && self.state.storage.contains_key(&v) {
+                        self.state.storage_writes.insert(v);
                         if fields.is_empty() {
-                            self.state.tuple_replacements.insert(v);
+                            self.state.storage_replacements.insert(v);
                         }
                     }
                 }
@@ -2067,7 +2165,14 @@ impl Mover<'_> {
         }
     }
 
-    fn assign_tuple_storage(&mut self, v: usize, fields: &[String], value: &SyntaxNode) {
+    fn assign_storage(&mut self, v: usize, fields: &[String], value: &SyntaxNode) {
+        if matches!(self.vars[v].storage, Storage::Iter(_)) {
+            if fields.is_empty() {
+                let rhs = self.expression_storage(value);
+                self.state.storage.insert(v, rhs);
+            }
+            return;
+        }
         if !matches!(self.vars[v].storage, Storage::Tuple(_)) {
             return;
         }
@@ -2086,7 +2191,7 @@ impl Mover<'_> {
         let written = expected.common(&rhs);
         if let Some(current) = self
             .state
-            .tuples
+            .storage
             .entry(v)
             .or_insert(declared)
             .at_fields_mut(fields)
@@ -2306,6 +2411,15 @@ impl Mover<'_> {
 
     /// Whether the value at `e` (a place) copies.
     fn place_copy(&self, e: &SyntaxNode, v: usize, fields: &[String]) -> Option<bool> {
+        if fields.is_empty() {
+            match self.vars[v].storage {
+                Storage::IteratorReference(access) => return Some(access == BorrowAccess::Shared),
+                Storage::OwnedCopy => return Some(true),
+                _ => {}
+            }
+        } else if self.expression_storage(e) == Storage::OwnedCopy {
+            return Some(true);
+        }
         if let Some(c) = self.facts.expr_copy.get(&span(e)).copied().flatten() {
             return Some(c);
         }
@@ -2485,8 +2599,10 @@ impl Mover<'_> {
                 let saved = self.state.clone();
                 self.run_exits(0, true);
                 if !self.state.dead {
-                    if let Some(exits) =
-                        self.lambdas.last_mut().and_then(|l| l.tuple_exits.as_mut())
+                    if let Some(exits) = self
+                        .lambdas
+                        .last_mut()
+                        .and_then(|l| l.storage_exits.as_mut())
                     {
                         exits.push(self.state.clone());
                     }
@@ -2752,7 +2868,7 @@ impl Mover<'_> {
 
     fn call(&mut self, e: &SyntaxNode) {
         let callee = exprs(e).next();
-        let mut tuple_writes = None;
+        let mut storage_writes = None;
         let mut fn_name = None;
         let mut fn_type = None;
         if let Some(c) = &callee {
@@ -2762,7 +2878,7 @@ impl Mover<'_> {
                     if let Some((v, f)) = self.place(&c) {
                         self.check_use(v, &f, &c);
                         fn_type = self.vars[v].ty.clone().filter(|t| t.kind() == K::FN_TYPE);
-                        tuple_writes = self.local_tuple_writes.get(&v).cloned();
+                        storage_writes = self.local_storage_writes.get(&v).cloned();
                     } else {
                         fn_name = Some(c.text().to_string().trim().to_string());
                     }
@@ -2778,14 +2894,24 @@ impl Mover<'_> {
                         .last()
                         .map(|t| t.text().to_string());
                     if let Some(recv) = exprs(&c).next() {
+                        let advances_iterator = method.as_deref() == Some("next")
+                            && self.extraction_storage(e, &c, &recv, "next").is_some();
                         let resolved = self.facts.method_ref_results.get(&span(e));
-                        let consuming = resolved.is_none()
+                        let consuming = !advances_iterator
+                            && !self.facts.option_predicate_calls.contains(&span(e))
+                            && !self.facts.option_clone_calls.contains(&span(e))
+                            && resolved.is_none()
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         let mutates = resolved.map_or_else(
                             || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
                             |result| result.mode == SelfMode::Mut,
                         );
-                        if !consuming && mutates {
+                        if advances_iterator {
+                            // Advancing changes the cursor, even in a let binding.
+                            if self.place(&recv).is_some() {
+                                self.bw.next_acc = Some(Acc::Write);
+                            }
+                        } else if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
                                 let owned = !self.borrowish(v) || self.reference_option_holder(v);
                                 if self.checked_access(v).is_some() || owned {
@@ -2890,25 +3016,30 @@ impl Mover<'_> {
                         s.params.get(i)?.1
                     }
                 });
-                let requires_mut = r == Some(true)
-                    || self.facts.mutable_method_args.contains(&span(&x))
-                    || fn_param.as_ref().is_some_and(|t| {
-                        t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Exclusive)
-                    });
+                let access = self
+                    .facts
+                    .reference_method_args
+                    .get(&span(&x))
+                    .copied()
+                    .or_else(|| fn_param.as_ref().and_then(ref_access));
+                let requires_mut = r == Some(true) || access == Some(BorrowAccess::Exclusive);
                 if let Some(m) = r {
                     self.check_arg(&x, m);
                 } else if requires_mut {
                     self.check_checked_mut_arg(&x);
                 }
-                self.expr(&x, Mode::Move);
+                let reborrow = (r.is_some() || access.is_some())
+                    && matches!(self.expression_storage(&x), Storage::IteratorReference(_));
+                self.expr(&x, if reborrow { Mode::Read } else { Mode::Move });
+                self.bw.next_acc = None;
                 if requires_mut && self.place(&x).is_none() {
                     self.check_shared_mut_arg(&x);
                 }
             }
         }
-        for write in tuple_writes.into_iter().flatten() {
+        for write in storage_writes.into_iter().flatten() {
             let v = write.binding;
-            if let Some(current) = self.state.tuples.get_mut(&v) {
+            if let Some(current) = self.state.storage.get_mut(&v) {
                 *current = current.common(&write.storage);
             }
             let mut loans = write.loans;
@@ -2925,9 +3056,9 @@ impl Mover<'_> {
                 true,
             );
             if self.captured(v) {
-                self.state.tuple_writes.insert(v);
+                self.state.storage_writes.insert(v);
                 if write.replaces {
-                    self.state.tuple_replacements.insert(v);
+                    self.state.storage_replacements.insert(v);
                 }
             }
         }
@@ -3002,12 +3133,12 @@ impl Mover<'_> {
         e: &SyntaxNode,
         nonescaping: bool,
         map_input: Option<(Storage, Vec<borrows::Src>, bool)>,
-        track_tuple_writes: bool,
-    ) -> (Option<CallbackResult>, Vec<TupleWrite>) {
+        track_storage_writes: bool,
+    ) -> (Option<CallbackResult>, Vec<StorageWrite>) {
         let first_access = self.bw.accesses.len();
         let outer = std::mem::take(&mut self.state);
         self.state.borrow_values = outer.borrow_values.clone();
-        self.state.tuples = outer.tuples.clone();
+        self.state.storage = outer.storage.clone();
         let cx = std::mem::take(&mut self.cx);
         let strict = self.bw.escaping_lambdas.contains(&span(e));
         self.lambdas.push(LambdaCtx {
@@ -3021,7 +3152,7 @@ impl Mover<'_> {
                 escaping: strict,
                 ..CallbackResult::default()
             }),
-            tuple_exits: track_tuple_writes.then(Vec::new),
+            storage_exits: track_storage_writes.then(Vec::new),
         });
         self.scopes.push(Vec::new());
         let params = child(e, K::PARAM_LIST).map_or_else(
@@ -3036,7 +3167,7 @@ impl Mover<'_> {
                 if self.vars.len() == first + 1 && child(p, K::IDENT_PAT).is_some() {
                     if t.is_none() {
                         self.set_storage(first, storage.clone());
-                        if *storage == Storage::Reference {
+                        if storage.is_reference() {
                             self.vars[first].copy = Some(true);
                         }
                     }
@@ -3074,19 +3205,19 @@ impl Mover<'_> {
                 ..BorrowValue::default()
             }),
         );
-        let tuple_writes = l.tuple_exits.take().map_or_else(Vec::new, |mut exits| {
+        let storage_writes = l.storage_exits.take().map_or_else(Vec::new, |mut exits| {
             exits.push(std::mem::take(&mut self.state));
             let state = exits.into_iter().reduce(join).unwrap_or_default();
             state
-                .tuple_writes
+                .storage_writes
                 .iter()
                 .filter(|&&id| id < l.var_base)
                 .filter_map(|&binding| {
-                    Some(TupleWrite {
+                    Some(StorageWrite {
                         binding,
-                        storage: state.tuples.get(&binding)?.clone(),
+                        storage: state.storage.get(&binding)?.clone(),
                         loans: state.holds.get(&binding).cloned().unwrap_or_default(),
-                        replaces: state.tuple_replacements.contains(&binding),
+                        replaces: state.storage_replacements.contains(&binding),
                     })
                 })
                 .collect()
@@ -3107,7 +3238,7 @@ impl Mover<'_> {
             }
             self.state.slots.insert(v, Slot::Moved(mv));
         }
-        (l.map_result, tuple_writes)
+        (l.map_result, storage_writes)
     }
 
     fn if_expr(&mut self, e: &SyntaxNode) {
@@ -3238,12 +3369,22 @@ impl Mover<'_> {
             let c = self.binder_copy(&t);
             let id = self.declare(t.text(), false, c, None);
             let at = tspan(&t);
-            self.set_storage(id, bindings.remove(&at).unwrap_or_default());
+            let storage = bindings.remove(&at).unwrap_or_default();
+            let owned = self.owned_pattern_slot(&at, &storage);
+            self.set_storage(id, storage);
+            self.establish_iterator_item_access(id);
             self.vars[id].decl = at.clone();
-            if !self.facts.owned_loop_bindings.contains(&at) {
+            if !owned {
                 self.hold(id, srcs, at, false);
             }
         }
+    }
+
+    fn owned_pattern_slot(&self, at: &Span, storage: &Storage) -> bool {
+        // The inferred element type can be a scalar even when the slot is
+        // a reference to that scalar or its storage is unknown.
+        *storage == Storage::OwnedCopy
+            || (*storage == Storage::Owned && self.facts.owned_pattern_bindings.contains(at))
     }
 
     fn pattern_binders(&self, p: &SyntaxNode) -> Vec<SyntaxToken> {
@@ -3482,7 +3623,7 @@ impl Mover<'_> {
             };
             let at = tspan(&token);
             if !self.state.dead {
-                self.checked_match_bindings
+                self.checked_option_bindings
                     .entry(at.clone())
                     .and_modify(|checked| *checked &= proven)
                     .or_insert(proven);
@@ -3514,12 +3655,15 @@ impl Mover<'_> {
         false
     }
 
-    /// Loops run their body twice: the second pass sees what the first
-    /// moved, which is what the next iteration would see.
+    /// Revisit moves on the second iteration, and propagate iterator loans
+    /// across further backedges when outer bindings acquire new sources.
     fn loop_expr(&mut self, e: &SyntaxNode) {
         if let Some(cond) = child(e, K::LET_COND) {
-            if self.facts.owned_while_conditions.contains(&span(&cond)) {
-                self.owned_while_let(e, &cond);
+            if let Some(pattern) = cond
+                .children()
+                .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+            {
+                self.while_let(e, &cond, &pattern);
                 return;
             }
         }
@@ -3541,17 +3685,25 @@ impl Mover<'_> {
                 srcs.extend(self.srcs(h));
             }
         }
-        let item_srcs = head
-            .first()
-            .filter(|h| self.facts.string_view_iterables.contains(&span(h)))
-            .map(|_| self.iterator_item_srcs(&srcs));
-        let item_storage = head
+        let iterable_storage = head
             .first()
             .filter(|_| pat.is_some())
-            .map_or(Storage::Unknown, |e| match self.expression_storage(e) {
-                Storage::List(item) => *item,
-                _ => Storage::Unknown,
-            });
+            .map_or(Storage::Unknown, |e| self.expression_storage(e));
+        let item_srcs = match &iterable_storage {
+            Storage::Iter(item) if item.owned_iterator_item() => Vec::new(),
+            Storage::Iter(_) => self.iterator_item_srcs(&srcs),
+            _ if head
+                .first()
+                .is_some_and(|h| self.facts.string_view_iterables.contains(&span(h))) =>
+            {
+                self.iterator_item_srcs(&srcs)
+            }
+            _ => srcs.clone(),
+        };
+        let item_storage = match iterable_storage {
+            Storage::List(item) | Storage::Iter(item) => *item,
+            _ => Storage::Unknown,
+        };
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
@@ -3560,7 +3712,10 @@ impl Mover<'_> {
             tracks_condition: false,
         });
         let mut exit = if is_loop { None } else { Some(entry.clone()) };
-        for _ in 0..2 {
+        let outer_bindings = self.vars.len();
+        let mut replay = false;
+        let mut origins = LoopLoanOrigins::default();
+        loop {
             if e.kind() == K::WHILE_EXPR {
                 for h in &head {
                     self.expr(h, Mode::Move);
@@ -3584,11 +3739,7 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
-                self.declare_binders(
-                    p,
-                    item_srcs.as_deref().unwrap_or(&srcs),
-                    item_storage.clone(),
-                );
+                self.declare_binders(p, &item_srcs, item_storage.clone());
             }
             if let Some(b) = &body {
                 self.block(b);
@@ -3606,6 +3757,11 @@ impl Mover<'_> {
                 });
             }
             self.state = join(entry.clone(), end);
+            let grew = self.loop_loans_grew(&mut origins, outer_bindings);
+            if replay && !grew {
+                break;
+            }
+            replay = true;
         }
         let l = self.cx.loops.pop().expect("loop");
         let mut out = exit;
@@ -3621,17 +3777,15 @@ impl Mover<'_> {
         });
     }
 
-    fn owned_while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
+    fn while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode, pattern: &SyntaxNode) {
         let Some(body) = child(e, K::BLOCK) else {
             return;
         };
         let Some(scrutinee) = exprs(cond).next() else {
             return;
         };
-        let Some(pattern) = child(cond, K::CASE_PAT) else {
-            return;
-        };
         let entry = self.state.clone();
+        let owned = self.facts.owned_while_conditions.contains(&span(cond));
         let mut exit = State {
             dead: true,
             ..State::default()
@@ -3642,19 +3796,37 @@ impl Mover<'_> {
             frames: self.cx.frames.len(),
             tracks_condition: true,
         });
-        for _ in 0..2 {
+        let outer_bindings = self.vars.len();
+        let mut replay = false;
+        let mut final_condition = false;
+        let mut origins = LoopLoanOrigins::default();
+        loop {
             let first_local = self.vars.len();
-            self.scrutinee(&scrutinee, std::slice::from_ref(&pattern), None);
+            let patterns = std::slice::from_ref(pattern);
+            let (sources, live_holder) = if owned {
+                self.scrutinee(&scrutinee, patterns, None);
+                (Vec::new(), false)
+            } else {
+                self.pattern_sources(Some(&scrutinee), patterns)
+            };
             let end = span(&body).end;
             let mut failed = self.state.clone();
             failed.end_iteration(first_local, end, &self.bw.loans);
             exit = join(exit, failed);
+            if final_condition {
+                break;
+            }
 
+            let first_payload = self.vars.len();
             self.scopes.push(Vec::new());
-            self.declare_binders(&pattern, &[], Storage::Unknown);
+            self.declare_option_binders(pattern, Some(&scrutinee), &sources, live_holder);
+            let payloads = first_payload..self.vars.len();
             let first_access = self.bw.accesses.len();
             self.block(&body);
             self.scopes.pop();
+            for id in payloads {
+                self.vars[id].scope_end = Some(end);
+            }
 
             let mut back = std::mem::take(&mut self.state);
             back.end_iteration(first_local, end, &self.bw.loans);
@@ -3675,6 +3847,11 @@ impl Mover<'_> {
             self.bw
                 .record_condition_backedge(&back.condition_accesses, first_access, cond);
             self.state = join(entry.clone(), back);
+            // Run the usual second body for moves. Replay new loans that
+            // can reach a later condition or an exit through an outer binding.
+            let grew = self.loop_loans_grew(&mut origins, outer_bindings);
+            final_condition = replay && !grew;
+            replay = true;
         }
         self.cx.loops.pop();
         if !self.cx.loops.iter().any(|l| l.tracks_condition) {
