@@ -2708,6 +2708,10 @@ impl Mover<'_> {
             && !returned
             && self.facts.owned_value_uses.contains(&at)
             && (view
+                || (self.facts.borrowed_option_reads.contains_key(&at)
+                    && self.place(e).is_some_and(|(v, fields)| {
+                        fields.is_empty() && self.checked_access(v).is_some()
+                    }))
                 || matches!(
                     self.expression_storage(e),
                     Storage::CheckedIteratorReference(_)

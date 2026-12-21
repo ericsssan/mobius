@@ -4824,7 +4824,13 @@ impl Checker<'_> {
         };
         let option_reference = if single && !mutable {
             init.as_ref()
-                .and_then(|e| self.option_borrow(e))
+                .and_then(|e| {
+                    self.option_borrow(e).or_else(|| {
+                        self.lookup(single_ident(&Self::ungroup_expr(e))?.text())?
+                            .option_reference
+                            .filter(|(_, access)| *access == BorrowAccess::Shared)
+                    })
+                })
                 .filter(|(ty, access)| {
                     written.as_ref().is_none_or(|t| {
                         t.kind() == K::REF_TYPE
@@ -4881,9 +4887,7 @@ impl Checker<'_> {
             ty
         };
         let borrowed_option_payload = if inferred_immutable {
-            init.as_ref()
-                .and_then(|e| self.option_payload_view(e))
-                .filter(|(_, _, source)| source.is_value_payload())
+            init.as_ref().and_then(|e| self.option_payload_view(e))
         } else {
             None
         };
@@ -5506,6 +5510,14 @@ impl Checker<'_> {
                     }
                     if found == Ty::Unknown {
                         self.expect(expected, actual, &result);
+                    }
+                } else if let Some((id, binding, source)) = self.option_payload_view(&result) {
+                    if !source.is_value_payload() && expected == Ty::Struct(id) {
+                        let at = span(&result);
+                        self.borrowed_option_reads.insert(at.clone(), binding);
+                        if self.checked_option_reads.contains(&at) {
+                            self.owned_value_uses.insert(at);
+                        }
                     }
                 }
             }
@@ -7578,10 +7590,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Ty::Struct(id) = rt else {
             // The payload's declaration supplies members once the move pass
             // verifies its source loan.
-            if let Some((id, binding, _)) = recv
-                .as_ref()
-                .and_then(|r| self.option_payload_view(r))
-                .filter(|(_, _, source)| source.is_value_payload())
+            if let Some((id, binding, _)) = recv.as_ref().and_then(|r| self.option_payload_view(r))
             {
                 let at = span(e);
                 self.borrowed_option_reads.insert(at.clone(), binding);
@@ -7637,22 +7646,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 if let Some(Some(copy)) = copies.next() {
                     if copies.all(|c| c == Some(copy)) {
                         self.expr_copy.insert(span(e), Some(copy));
-                    }
-                }
-            }
-            // Refine only reads the ownership checker already treats as copies.
-            if !callee && self.expr_copy.get(&span(e)) == Some(&Some(true)) {
-                if let Some((id, ty, binding)) = recv
-                    .as_ref()
-                    .and_then(|recv| self.borrowed_option_copy_field(e, recv, tok.text()))
-                {
-                    self.borrowed_option_reads.insert(span(e), binding);
-                    if self.checked_option_reads.contains(&span(e)) {
-                        if self.member_visible(id, &tok, false) {
-                            return ty;
-                        }
-                        self.hidden_exprs.insert(span(e));
-                        return Ty::Unknown;
                     }
                 }
             }

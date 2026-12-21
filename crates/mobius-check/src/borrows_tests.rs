@@ -8192,3 +8192,65 @@ fn flat_map_list_with_reference_elements_keeps_the_existing_source_loan() {
         assert_eq!(body(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_borrowed_option_cannot_supply_an_owned_payload() {
+    for (setup, scrutinee, conflict) in [
+        ("", "&value", "E0709"),
+        (
+            "let reference: &Option<User> = &value\nlet option_alias = reference",
+            "option_alias",
+            "E0709",
+        ),
+        ("", "&mut value", "E0708"),
+        (
+            "let reference: &mut Option<User> = &mut value",
+            "reference",
+            "E0708",
+        ),
+    ] {
+        for (form, close) in [
+            (
+                format!("match {scrutinee} {{ Some(item) => {{"),
+                "}, None => {} }",
+            ),
+            (format!("if let Some(item) = {scrutinee} {{"), "}"),
+            (
+                format!("while let Some(item) = {scrutinee} {{"),
+                "\nbreak }",
+            ),
+        ] {
+            for (action, expected) in [
+                ("take(item)", &["E0702"][..]),
+                ("let alias = item\ntake(alias)", &["E0702"][..]),
+                ("let alias = item\nshow(alias)", &NONE[..]),
+                (
+                    "value = None\nlet alias = item\nshow(alias)",
+                    &[conflict][..],
+                ),
+                ("let alias = item\nshow(alias)\nvalue = None", &NONE[..]),
+            ] {
+                let source = format!(
+                    "var value: Option<User> = Some(mk())
+                     let item = 0
+                     {setup}
+                     {form} {action} {close}
+                     use(item)"
+                );
+                assert_eq!(body(&source), expected, "{source}");
+            }
+        }
+    }
+    assert_eq!(
+        body(
+            "let value: Option<User> = Some(mk())\nmatch value { Some(item) => take(item), None => {} }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        body(
+            "let owner = mk()\nlet value: Option<&User> = Some(&owner)\nmatch value { Some(item) => show(item), None => {} }"
+        ),
+        NONE
+    );
+}
