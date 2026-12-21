@@ -533,7 +533,7 @@ impl Mover<'_> {
             self.state.condition_accesses.insert(self.bw.accesses.len());
         }
         self.bw.accesses.push(Access {
-            v: self.list_alias_source(v),
+            v: self.collection_alias_source(v),
             path,
             kind,
             node: node.clone(),
@@ -887,7 +887,7 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
-                if let Some(payload) = self.facts.checked_list_lookups.get(&span(e)) {
+                if let Some(payload) = self.facts.checked_collection_lookups.get(&span(e)) {
                     let Storage::IteratorView(access) = payload else {
                         return Vec::new();
                     };
@@ -896,7 +896,7 @@ impl Mover<'_> {
                     if matches!(sources.as_slice(), [Src::Ext]) {
                         if let Some((holder, path)) = self.borrow_place(&recv) {
                             sources.push(self.holder_source(
-                                self.list_alias_source(holder),
+                                self.collection_alias_source(holder),
                                 path,
                                 mutable,
                             ));

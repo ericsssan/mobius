@@ -604,7 +604,7 @@ struct Var {
     /// Its value carries a borrow (from its type or its initializer).
     carry: bool,
     storage: Storage,
-    checked_list_alias_of: Option<usize>,
+    checked_collection_alias_of: Option<usize>,
     /// Where it is declared.
     decl: Span,
     /// End of the lexical scope, once traversal leaves it.
@@ -1109,7 +1109,7 @@ impl Mover<'_> {
             mutable: false,
             carry: false,
             storage: Storage::Unknown,
-            checked_list_alias_of: None,
+            checked_collection_alias_of: None,
             decl: 0..0,
             scope_end: None,
             fn_nonesc: false,
@@ -1380,8 +1380,8 @@ impl Mover<'_> {
         self.vars[id].storage = storage;
     }
 
-    fn list_alias_source(&self, mut id: usize) -> usize {
-        while let Some(source) = self.vars[id].checked_list_alias_of {
+    fn collection_alias_source(&self, mut id: usize) -> usize {
+        while let Some(source) = self.vars[id].checked_collection_alias_of {
             id = source;
         }
         id
@@ -1405,6 +1405,9 @@ impl Mover<'_> {
         let e = strip_parens(e);
         if self.facts.scalar_reference_reads.contains(&span(&e)) {
             return Storage::OwnedCopy;
+        }
+        if let Some(&access) = self.facts.option_unwrap_views.get(&span(&e)) {
+            return Storage::IteratorView(access);
         }
         match e.kind() {
             K::PATH_EXPR | K::FIELD_EXPR => {
@@ -1536,7 +1539,7 @@ impl Mover<'_> {
         receiver: &SyntaxNode,
         method: &str,
     ) -> Option<Storage> {
-        if let Some(payload) = self.facts.checked_list_lookups.get(&span(call)) {
+        if let Some(payload) = self.facts.checked_collection_lookups.get(&span(call)) {
             return Some(Storage::Option(Box::new(payload.clone())));
         }
         let arity = match method {
@@ -1823,9 +1826,9 @@ impl Mover<'_> {
             (Some(_), _) => srcs,
             _ => Vec::new(),
         };
-        let list_alias_of = init
+        let collection_alias_of = init
             .as_ref()
-            .filter(|_| self.facts.checked_list_aliases.contains(&span(s)))
+            .filter(|_| self.facts.checked_collection_aliases.contains(&span(s)))
             .and_then(|e| self.place(e))
             .and_then(|(v, path)| path.is_empty().then_some(v));
         let var_kw = s.kind() == K::VAR_STMT;
@@ -1875,7 +1878,7 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
-                    self.vars[id].checked_list_alias_of = list_alias_of;
+                    self.vars[id].checked_collection_alias_of = collection_alias_of;
                     if let Some(access) = fn_arg_access {
                         self.vars[id].fn_arg_access = access;
                     }
@@ -1887,7 +1890,7 @@ impl Mover<'_> {
                         self.set_borrow_value(id, value);
                     }
                     if ty.is_none() {
-                        self.vars[id].std = list_alias_of.is_some()
+                        self.vars[id].std = collection_alias_of.is_some()
                             || init.as_ref().is_some_and(|e| {
                                 strip_parens(e).kind() == K::LIST_EXPR
                                     || matches!(
@@ -3142,6 +3145,11 @@ impl Mover<'_> {
             self.facts.tuple_field_storage.get(&span(&expr))
         {
             return Some(*access);
+        }
+        if matches!(expr.kind(), K::CALL_EXPR | K::UNWRAP_EXPR) {
+            if let Storage::IteratorView(access) = self.expression_storage(&expr) {
+                return Some(access);
+            }
         }
         let (v, fields) = self.place(&expr)?;
         match (fields.as_slice(), &self.vars[v].storage) {

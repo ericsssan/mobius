@@ -1534,12 +1534,12 @@ fn match_witness_names_payload_and_fix() {
 }
 
 #[test]
-fn unwrap_needs_error_union() {
+fn unwrap_needs_error_union_or_prelude_option() {
     let src = "fn f(x: i64) i64 = x!\n";
     assert_eq!(codes(src), ["E0401"]);
     assert_eq!(
         check_source(src).diagnostics[0].message,
-        "mismatched types: `!` unwraps an error union, found i64"
+        "mismatched types: `!` unwraps an error union or prelude Option, found i64"
     );
 }
 
