@@ -2262,14 +2262,131 @@ fn inferred_option_reference_patterns_move_only_exclusive_payloads() {
             } else {
                 format!("match opt {{ Some(item) => {{ {use_item} }}, None => {{}} }}")
             };
-            assert_eq!(
-                body(&format!(
-                    "var user = mk()\nlet opt = Some({borrow}user)\n{pattern}\n{pattern}"
-                )),
-                expected,
-                "{if_let} {borrow}"
-            );
+            for annotation in [String::new(), format!(": Option<{borrow}User>")] {
+                let setup = format!("var user = mk()\nlet opt{annotation} = Some({borrow}user)");
+                assert_eq!(
+                    body(&format!("{setup}\n{pattern}\n{pattern}")),
+                    expected,
+                    "{if_let} {borrow} {annotation}"
+                );
+                if borrow == "&" {
+                    assert_eq!(
+                        body(&format!("{setup}\n{pattern}\nuser = mk()\n{pattern}")),
+                        ["E0709"],
+                        "{if_let} {borrow} {annotation}"
+                    );
+                }
+            }
         }
+    }
+}
+
+#[test]
+fn option_reference_parameters_check_pattern_access_and_moves() {
+    for if_let in [false, true] {
+        let branch = |body: &str| {
+            if if_let {
+                format!("if let Some(item) = (opt) {{ {body} }}")
+            } else {
+                format!("match (opt) {{ Some(item) => {{ {body} }}, None => {{}} }}")
+            }
+        };
+        for (reference, write_errors) in [("&", &["E0301"][..]), ("&mut ", &NONE[..])] {
+            let check =
+                |body: &str| codes(&format!("fn f(opt: Option<{reference}User>) {{ {body} }}"));
+            for op in [
+                "item.age = 1",
+                "let r = &mut item.age",
+                "bump(item)",
+                "item.rename(\"name\".toString())",
+                "let alias = item\nbump(alias)",
+                "var alias = item\nalias.age = 1",
+            ] {
+                assert_eq!(
+                    check(&branch(op)),
+                    write_errors,
+                    "{if_let} {reference} {op}"
+                );
+            }
+            assert_eq!(
+                check(&branch("let alias = item\nlet age: bool = alias.age")),
+                ["E0401"]
+            );
+            assert_eq!(check(&branch("let name = item.name")), ["E0702"]);
+            let read = branch("let alias = item\nuse(alias.age)");
+            assert_eq!(
+                check(&format!("let b: bool = opt.isSome()\n{read}\n{read}")),
+                if reference == "&" {
+                    &NONE[..]
+                } else {
+                    &["E0701"][..]
+                }
+            );
+            assert_eq!(check("let n: i64 = opt.isSome()"), ["E0401"]);
+            assert_eq!(
+                check("match opt { Some(item) => { show(item) } }"),
+                ["E0501"]
+            );
+            assert_eq!(check("let r = &mut opt"), ["E0301"]);
+        }
+        let op = branch("let age = &item.age\nbump(item)\nuseRef(age)");
+        assert_eq!(
+            codes(&format!("fn f(opt: Option<&mut User>) {{ {op} }}")),
+            ["E0709"]
+        );
+        let returning = branch("return item");
+        assert_eq!(
+            codes(&format!(
+                "fn f(opt: Option<&User>) &User {{ {returning}\npanic(\"None\") }}"
+            )),
+            NONE
+        );
+        let caller = format!(
+            "fn get(opt: Option<&User>) &User {{ {returning}\npanic(\"None\") }}
+             fn f() {{
+                 var user = mk()
+                 let item = get(Some(&user))
+                 user = mk()
+                 show(item)
+             }}"
+        );
+        assert_eq!(codes(&caller), ["E0709"]);
+    }
+}
+
+#[test]
+fn option_reference_parameters_keep_unproven_patterns_on_fallback() {
+    for (params, setup, scrutinee, pattern) in [
+        (
+            "opt: Option<&User>",
+            "let alias = opt",
+            "alias",
+            "Some(item)",
+        ),
+        (
+            "opt: Option<&User>",
+            "let opt = todo()",
+            "opt",
+            "Some(item)",
+        ),
+        ("opt: Option<&User>", "let Some = 1", "opt", "Some(item)"),
+        ("opt: Option<&User>", "", "opt", "Option.Some(item)"),
+        ("opt: Option<&User>", "", "opt", "Some(item) | Some(item)"),
+        ("opt: Option<&User>", "", "&opt", "Some(item)"),
+        ("var opt: Option<&User>", "", "opt", "Some(item)"),
+    ] {
+        let src = format!(
+            "{PRELUDE}\nfn f({params}) {{
+                {setup}
+                match {scrutinee} {{ {pattern} => {{ let age = item.age }}, _ => {{}} }}
+            }}"
+        );
+        let start = src.rfind("item.age").unwrap();
+        let result = option_match_type_at(src, start + "item.".len());
+        assert!(
+            !result.found.is_some_and(|(at, _)| at.start == start),
+            "{params} / {setup} / {scrutinee} / {pattern}"
+        );
     }
 }
 

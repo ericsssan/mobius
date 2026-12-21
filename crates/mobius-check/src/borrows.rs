@@ -113,7 +113,7 @@ pub(super) enum LoanKind {
 
 #[derive(Clone)]
 pub(super) struct Loan {
-    /// The borrowed binding (`None` for a temporary).
+    /// The borrowed binding, absent for temporaries and external referents.
     pub(super) owner: Option<usize>,
     path: Vec<String>,
     kind: LoanKind,
@@ -512,7 +512,7 @@ impl Mover<'_> {
                 out.push(Src::Place(v, f, mutable));
                 return out;
             }
-            if self.vars[v].borrow || self.vars[v].carry {
+            if (self.vars[v].borrow || self.vars[v].carry) && !self.reference_option_holder(v) {
                 return vec![Src::Ext];
             }
             return vec![Src::Place(v, f, mutable)];
@@ -940,6 +940,24 @@ impl Mover<'_> {
             .collect()
     }
 
+    /// Keep the external referent through aliases and create ordinary local
+    /// holder loans when the view is reborrowed.
+    pub(super) fn hold_external_option_payload(&mut self, h: usize, mutable: bool, at: Span) {
+        let id = self.bw.loans.len();
+        self.bw.loans.push(Loan {
+            owner: None,
+            path: Vec::new(),
+            kind: if mutable {
+                LoanKind::Mut
+            } else {
+                LoanKind::Shared
+            },
+            iterator_only: false,
+            at: at.clone(),
+        });
+        self.hold(h, &[Src::Loan(id)], at, false);
+    }
+
     /// Give holder `h` the loans `srcs` describe.
     pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
         let mut ids = Vec::new();
@@ -1048,7 +1066,13 @@ impl Mover<'_> {
             let (s, _) = s.split_role();
             let (owner, at) = match s {
                 Src::Place(v, _, _) => (Some(*v), span(e)),
-                Src::Loan(l) => (self.bw.loans[*l].owner, self.bw.loans[*l].at.clone()),
+                Src::Loan(l) => {
+                    let loan = &self.bw.loans[*l];
+                    if loan.owner.is_none() && loan.kind != LoanKind::Temp {
+                        continue;
+                    }
+                    (loan.owner, loan.at.clone())
+                }
                 Src::Temp(sp) => (None, sp.clone()),
                 Src::Ext => continue,
                 Src::SplitInput { .. } => unreachable!("split source already unwrapped"),
@@ -1106,7 +1130,7 @@ impl Mover<'_> {
         let Some((v, f)) = self.place(&x) else {
             return;
         };
-        if f.is_empty() && self.borrowish(v) && !self.reference_option_local(v) {
+        if f.is_empty() && self.borrowish(v) && !self.reference_option_holder(v) {
             if mutable && self.tracks_borrow_access(v) {
                 if self.checked_access(v).is_some() {
                     self.check_mut_borrow(v, &x);
@@ -1160,7 +1184,7 @@ impl Mover<'_> {
             }
             return;
         }
-        if !self.reference_option_local(v)
+        if !self.reference_option_holder(v)
             && (var.mutable
                 || self
                     .holds_of(v)
