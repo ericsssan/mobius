@@ -993,6 +993,13 @@ impl Mover<'_> {
     }
 
     fn fn_call_arg_srcs(&self, arg: &SyntaxNode, mutable: bool) -> Vec<Src> {
+        if self
+            .facts
+            .scalar_reference_reads
+            .contains(&span(&strip_parens(arg)))
+        {
+            return Vec::new();
+        }
         let mut srcs = self.srcs(arg);
         // Reborrow the holder itself as long as the result is live.
         if let Some((v, path)) = self.place(arg) {

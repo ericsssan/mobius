@@ -1295,6 +1295,8 @@ pub struct Facts {
     pub(super) owned_value_uses: HashSet<Span>,
     /// By-value reads of checked scalar referents.
     pub(super) scalar_reference_reads: HashSet<Span>,
+    /// Expressions that refer to a checked copy scalar with exclusive access.
+    pub(super) exclusive_scalar_referents: HashSet<Span>,
     /// Scalar bindings whose iterator slot type has no reference access.
     /// Loan checking still requires ownership evidence from the slot storage.
     pub owned_pattern_bindings: std::collections::HashSet<Span>,
@@ -1491,6 +1493,7 @@ pub(crate) fn check_module(
         borrowed_match_tuples: c.borrowed_match_tuples,
         owned_value_uses: c.owned_value_uses,
         scalar_reference_reads: c.scalar_reference_reads,
+        exclusive_scalar_referents: c.scalar_referents.into_keys().collect(),
         owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
@@ -5400,14 +5403,16 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
-        if reference.is_none() && Self::scalar_copies(expected) {
+        if reference.is_none() && expected != Ty::Unknown {
             let mut results = Vec::new();
             tails(value, &mut results);
             for result in results {
                 let result = Self::ungroup_expr(&result);
                 if let Some(&actual) = self.scalar_referents.get(&span(&result)) {
                     self.scalar_reference_reads.insert(span(&result));
-                    if found == Ty::Unknown || found == expected {
+                    if !matches!(expected, Ty::Param(_))
+                        && (found == Ty::Unknown || found == expected)
+                    {
                         self.expect(expected, actual, &result);
                     }
                 }
@@ -5461,7 +5466,25 @@ impl Checker<'_> {
         match reference {
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
-                let (actual, access) = self.param_values.get(&at).copied().unwrap_or((found, None));
+                let (actual, access) = self
+                    .param_values
+                    .get(&at)
+                    .copied()
+                    .or_else(|| {
+                        let result = Self::ungroup_expr(result);
+                        if result.kind() == K::PREFIX_EXPR {
+                            let IteratorItem::Value(ty, Some(access)) =
+                                self.expression_item(&result, found)?
+                            else {
+                                return None;
+                            };
+                            return Self::scalar_copies(ty).then_some((ty, Some(access)));
+                        }
+                        self.scalar_referents
+                            .get(&span(&result))
+                            .map(|&ty| (ty, Some(BorrowAccess::Exclusive)))
+                    })
+                    .unwrap_or((found, None));
                 let actual = self.incompatible_reference(*target, actual, access)?;
                 Some((at, written, actual))
             }
@@ -10032,10 +10055,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             self.expect(Ty::IntLit, t, &inner);
             Ty::Unknown
         } else if first_token(e, K::AMP).is_some() {
-            self.shared_pointees.insert(span(e), t);
+            let pointee = self
+                .scalar_referents
+                .get(&span(&Self::ungroup_expr(&inner)))
+                .copied()
+                .unwrap_or(t);
+            self.shared_pointees.insert(span(e), pointee);
             Ty::Unknown
         } else if first_token(e, K::AMP_MUT).is_some() {
-            self.exclusive_pointees.insert(span(e), t);
+            let pointee = self
+                .scalar_referents
+                .get(&span(&Self::ungroup_expr(&inner)))
+                .copied()
+                .unwrap_or(t);
+            self.exclusive_pointees.insert(span(e), pointee);
             Ty::Unknown
         } else {
             Ty::Unknown
@@ -12545,7 +12578,17 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     want = w;
                 }
             }
-            let t = v.as_ref().map(|v| (self.expr_as(v, want), v.clone()));
+            let t = v.as_ref().map(|v| {
+                let mut found = self.expr_as(v, want);
+                if matches!(raw, Ty::Param(_)) {
+                    let at = span(&Self::ungroup_expr(v));
+                    if let Some(&pointee) = self.scalar_referents.get(&at) {
+                        self.scalar_reference_reads.insert(at);
+                        found = pointee;
+                    }
+                }
+                (found, v.clone())
+            });
             if let (Some(callback), Some((found, at))) = (fold_callback, &t) {
                 if *found != Ty::Unknown {
                     self.expect(callback, *found, at);
@@ -12618,6 +12661,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .map_or(Ty::Unknown, |(ty, _)| ty.defaulted());
         }
         if let Some(n) = name.as_deref() {
+            if AMBIENT_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {
+                for (_, arg) in arg_tys.iter().flatten() {
+                    let at = span(&Self::ungroup_expr(arg));
+                    if self.scalar_referents.contains_key(&at) {
+                        self.scalar_reference_reads.insert(at);
+                    }
+                }
+            }
             if BUILTIN_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {
                 match n {
                     "assert" => {}

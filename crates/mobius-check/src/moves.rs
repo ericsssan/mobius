@@ -1403,6 +1403,9 @@ impl Mover<'_> {
 
     pub(super) fn expression_storage(&self, e: &SyntaxNode) -> Storage {
         let e = strip_parens(e);
+        if self.facts.scalar_reference_reads.contains(&span(&e)) {
+            return Storage::OwnedCopy;
+        }
         match e.kind() {
             K::PATH_EXPR | K::FIELD_EXPR => {
                 if let Some(storage) = self.facts.tuple_field_storage.get(&span(&e)) {
@@ -1693,6 +1696,41 @@ impl Mover<'_> {
         let pat = s
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
+        let scalar_view = init.as_ref().and_then(|init| {
+            if !pat.as_ref().is_some_and(|pat| pat.kind() == K::IDENT_PAT) {
+                return None;
+            }
+            let init = strip_parens(init);
+            let explicit_access = (init.kind() == K::PREFIX_EXPR)
+                .then(|| ref_access(&init))
+                .flatten();
+            let source = if explicit_access.is_some() {
+                strip_parens(&exprs(&init).next()?)
+            } else {
+                init.clone()
+            };
+            if !self
+                .facts
+                .exclusive_scalar_referents
+                .contains(&span(&source))
+                || self.expression_storage(&source)
+                    != Storage::IteratorView(BorrowAccess::Exclusive)
+            {
+                return None;
+            }
+            let access = match ty.as_ref() {
+                Some(ty) if ty.kind() == K::REF_TYPE => ref_access(ty)?,
+                Some(_) => return None,
+                None => explicit_access.unwrap_or(BorrowAccess::Exclusive),
+            };
+            let access = if explicit_access == Some(BorrowAccess::Shared) {
+                BorrowAccess::Shared
+            } else {
+                access
+            };
+            let implicit_reborrow = explicit_access.is_none() && self.place(&source).is_some();
+            Some((access, implicit_reborrow))
+        });
         let mut storage_writes = Vec::new();
         let mut borrow_init = false;
         let mut ty_name = ty.as_ref().and_then(|t| self.tname(t));
@@ -1748,20 +1786,35 @@ impl Mover<'_> {
                         && pat.as_ref().is_some_and(|p| p.kind() == K::IDENT_PAT);
                     (_, storage_writes) = self.lambda(&e, true, None, track);
                 }
-                _ => self.expr(
-                    &e,
-                    if ty
-                        .as_ref()
-                        .is_some_and(|ty| !Storage::written(ty, self.shadow(None)).is_reference())
-                    {
-                        Mode::Own
-                    } else {
-                        Mode::Move
-                    },
-                ),
+                _ => {
+                    if let Some((access, true)) = scalar_view {
+                        self.bw.next_acc = Some(if access == BorrowAccess::Exclusive {
+                            Acc::Mut
+                        } else {
+                            Acc::Shared
+                        });
+                    }
+                    self.expr(
+                        &e,
+                        if ty.as_ref().is_some_and(|ty| {
+                            !Storage::written(ty, self.shadow(None)).is_reference()
+                        }) {
+                            Mode::Own
+                        } else {
+                            Mode::Move
+                        },
+                    );
+                    self.bw.next_acc = None;
+                }
             }
         }
-        let mut srcs = init.as_ref().map(|e| self.srcs(e)).unwrap_or_default();
+        let mut srcs = init
+            .as_ref()
+            .map(|e| match scalar_view {
+                Some((access, true)) => self.borrow_of(e, access == BorrowAccess::Exclusive),
+                _ => self.srcs(e),
+            })
+            .unwrap_or_default();
         let borrow_value = init.as_ref().and_then(|e| self.borrow_value(e));
         if let Some(e) = init
             .as_ref()
@@ -1790,20 +1843,24 @@ impl Mover<'_> {
             let init_storage = init
                 .as_ref()
                 .map_or(Storage::Unknown, |e| self.expression_storage(e));
-            let storage = ty.as_ref().map_or_else(
-                || init_storage.clone(),
-                |ty| {
-                    let written = Storage::written(ty, self.shadow(None));
-                    if matches!(
-                        (&written, &init_storage),
-                        (Storage::Tuple(_), Storage::Tuple(_))
-                    ) {
-                        written.common(&init_storage)
-                    } else {
-                        written
-                    }
-                },
-            );
+            let storage = if let Some((access, _)) = scalar_view {
+                Storage::IteratorView(access)
+            } else {
+                ty.as_ref().map_or_else(
+                    || init_storage.clone(),
+                    |ty| {
+                        let written = Storage::written(ty, self.shadow(None));
+                        if matches!(
+                            (&written, &init_storage),
+                            (Storage::Tuple(_), Storage::Tuple(_))
+                        ) {
+                            written.common(&init_storage)
+                        } else {
+                            written
+                        }
+                    },
+                )
+            };
             let borrowed_aggregate = !single
                 && (storage.is_reference()
                     || init
@@ -2636,10 +2693,9 @@ impl Mover<'_> {
     fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
         let returned = self.bw.ret_carry && self.bw.returned.contains(&span(e));
         // A place returned as a borrow is borrowed, not moved (§4.3).
-        let scalar_read = self
-            .facts
-            .scalar_reference_reads
-            .contains(&span(&strip_parens(e)));
+        let at = span(&strip_parens(e));
+        let scalar_read = self.facts.scalar_reference_reads.contains(&at)
+            || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
         let view = !scalar_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
         if view
             && !returned

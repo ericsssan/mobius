@@ -1389,6 +1389,83 @@ fn checked_list_exclusive_scalar_payloads_can_be_read_by_value() {
 }
 
 #[test]
+fn checked_scalar_payloads_copy_in_print_and_generic_calls() {
+    for (ty, value) in [("i64", "1"), ("bool", "true")] {
+        for test_body in [
+            "if let Some(k) = xs.getMut(0) { print(k) }".to_string(),
+            "if let Some(k) = xs.getMut(0) { let n = id(k)\n xs.push(VALUE)\n print(n) }"
+                .replace("VALUE", value),
+            format!(
+                "if let Some(k) = xs.getMut(0) {{ let child: &mut {ty} = k\n let n: {ty} = id(child)\n xs.push({value})\n print(n) }}"
+            ),
+            "match xs.getMut(0) { Some(k) => print(k), _ => {} }".to_string(),
+            "print(xs.getMut(0)!)".to_string(),
+            "print(xs.getMut(0).unwrap())".to_string(),
+            "let k = xs.getMut(0).unwrap()\n take(k)".to_string(),
+            format!("let k: &mut {ty} = xs.getMut(0)!\n take(k)"),
+        ] {
+            let expected = if test_body.contains("take(k)") {
+                &["E0401"][..]
+            } else {
+                NONE.as_slice()
+            };
+            let source =
+                format!("fn id<T>(x: T) T = x\nfn f(xs: &mut List<{ty}>) {{\n{test_body}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        codes("fn f(xs: &mut List<User>) { if let Some(k) = xs.getMut(0) { take(k) } }"),
+        ["E0702"]
+    );
+}
+
+#[test]
+fn checked_scalar_payload_reborrows_restrict_the_parent_until_last_use() {
+    for initializer in ["xs.getMut(0)!", "xs.getMut(0).unwrap()"] {
+        for (scope, expected) in [
+            (
+                "let a: &mut i64 = k\n let b: &mut i64 = k\n touch(a)\n touch(b)",
+                &["E0708"][..],
+            ),
+            ("let a: &mut i64 = k\n print(k)\n touch(a)", &["E0708"]),
+            ("let a = k\n let b = k\n touch(a)\n touch(b)", &["E0708"]),
+            (
+                "let a: &mut i64 = k\n let b = a\n print(k)\n touch(b)",
+                &["E0708"],
+            ),
+            (
+                "let a: &mut i64 = k\n let b = &mut a\n print(a)\n touch(b)",
+                &["E0708"],
+            ),
+            ("let a: &mut i64 = k\n xs.push(1)\n touch(a)", &["E0708"]),
+            ("let a: &mut bool = k", &["E0401"]),
+            ("let a: &mut i64 = &k", &["E0401"]),
+            ("let a: &mut i64 = k\n touch(a)\n print(k)", NONE.as_slice()),
+            (
+                "let a: &mut i64 = k\n touch(a)\n let b: &mut i64 = k\n touch(b)",
+                NONE.as_slice(),
+            ),
+            (
+                "let a: &mut i64 = k\n let b = &mut a\n touch(b)\n touch(a)\n print(k)",
+                NONE.as_slice(),
+            ),
+            (
+                "touch(k)\n touch(k)\n let n: i64 = k\n xs.push(1)\n print(n)",
+                NONE.as_slice(),
+            ),
+        ] {
+            let setup = "fn touch(n: &mut i64) {}\nfn f(xs: &mut List<i64>)";
+            let source = format!("{setup} {{\n let k = {initializer}\n {scope}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+            let source =
+                format!("{setup} {{\n if let Some(k) = xs.getMut(0) {{\n {scope}\n }}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
 fn checked_scalar_reads_preserve_exclusive_reference_controls() {
     for (src, expected) in [
         (
