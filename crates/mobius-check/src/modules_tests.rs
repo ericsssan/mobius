@@ -31,6 +31,32 @@ fn all(files: &[(&str, &str, &str)]) -> Vec<&'static str> {
 const NONE: [&str; 0] = [];
 
 #[test]
+fn checked_tuple_lookup_patterns_respect_member_visibility() {
+    let library = "pub struct User { pub id: i64, privateId: i64 }";
+    for (input, setup, scrutinee) in [
+        ("List<(m.User, i64)>", "let r = &xs[0]", "r"),
+        ("List<(m.User, i64)>", "", "xs.first()!"),
+        ("List<(m.User, i64)>", "", "xs.get(0).unwrap()"),
+        ("Map<i64, (m.User, i64)>", "", "xs.get(0)!"),
+    ] {
+        for (field, expected) in [("id", &NONE[..]), ("privateId", &["E1505"][..])] {
+            let main = format!(
+                "import app.m
+                 fn f(xs: {input}) {{
+                     {setup}
+                     match {scrutinee} {{ (u, _) => {{ let id: i64 = u.{field} }} }}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "m", library), ("app", "main", &main)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
 fn generic_method_arguments_respect_receiver_visibility() {
     let library = "
         pub struct User { age: i64 }
@@ -4726,6 +4752,86 @@ break }}"
                 expected,
                 "{main}
 {model}",
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_use_field_visibility_from_the_declaration() {
+    let defs = "pub struct Public { pub value: String }
+                pub struct Hidden { value: String }";
+    for (ty, expected) in [("Public", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+        for setup in [
+            format!(
+                "pair: (m.{ty}, bool)) {{ let ({{
+                value: item
+            }}, _) = pair"
+            ),
+            format!("it: Iter<m.{ty}>) {{ let {{ value: item }} = it.next()!"),
+        ] {
+            let main = format!(
+                "import app.lib as m
+                 fn f({setup}
+                     let alias = item
+                     print(alias.len())
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "lib", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+
+    let hidden = "pub struct Hidden { value: String }";
+    let main = "import app.lib as m
+                fn f(pair: (Set<i64>, bool)) {
+                    let (unknown, _) = pair
+                    let value = unknown.value
+                }";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "lib", hidden)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn checked_local_patterns_missing_field_diagnostic_hides_private_names() {
+    let defs = "pub struct Item { pub age: i64, pub count: i64, private_name: String }";
+    for (fields, visible_missing) in [("age", true), ("age, count", false), ("age, ..", false)] {
+        let main = format!("import app.lib as m\nfn f(x: m.Item) {{ let {{ {fields} }} = x }}");
+        let results = check_package(&pkg(&[("app", "main", &main), ("app", "lib", defs)]));
+        let diagnostics = &results[0].diagnostics;
+        if fields.ends_with("..") {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        } else {
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic.code, "E0503");
+            assert_eq!(diagnostic.message.contains("count"), visible_missing);
+            assert!(!diagnostic.message.contains("private_name"));
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_nested_borrowed_fields_use_declared_visibility() {
+    let defs = "pub struct User { pub age: i64, name: String }
+                pub struct Inner { pub u: User, t: (i64, i64) }
+                pub struct Outer { pub v: Inner }";
+    for (operation, expected) in [
+        ("let { age, .. } = w.v.u", &NONE[..]),
+        ("let { name, .. } = w.v.u", &["E1505"][..]),
+        ("let (_, n) = w.v.t", &["E1505"][..]),
+    ] {
+        for access in ["&", "&mut "] {
+            let main = format!("import app.lib as m\nfn f(w: {access}m.Outer) {{ {operation} }}");
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "lib", defs)]),
+                expected,
+                "{main}"
             );
         }
     }

@@ -5932,3 +5932,1120 @@ fn iterator_tuple_copy_fields_can_be_read_twice() {
         ["E0701"]
     );
 }
+
+#[test]
+fn checked_local_patterns_borrowed_tuple_fields() {
+    for (item, action, expected) in [
+        ("i64", "use(p.1)\nuse(p.1)", &NONE[..]),
+        ("User", "take(p.1)", &["E0702"][..]),
+    ] {
+        for setup in [
+            format!("fn f(pair: &(bool, {item})) {{ let p = pair"),
+            format!("fn f(pair: (bool, {item})) {{ let p = &pair"),
+            format!("fn f(it: Iter<&(bool, {item})>) {{ let p = it.next()!"),
+        ] {
+            let src = format!("{setup}\n{action}\n}}");
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_struct_iterator_fields() {
+    for (pattern, expected) in [
+        ("{ age, .. }", &NONE[..]),
+        ("{ age }", &["E0503"][..]),
+        ("{ missing: age, .. }", &["E0308"][..]),
+    ] {
+        for body in [
+            format!("let {pattern} = it.next()!\nuse(age)"),
+            format!("let item = it.next().unwrap()\nlet {pattern} = item\nuse(age)"),
+            format!("for {pattern} in it {{ use(age) }}"),
+        ] {
+            for item in ["User", "&User"] {
+                let src = format!("fn f(it: Iter<{item}>) {{ {body} }}");
+                assert_eq!(codes(&src), expected, "{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_resolve_receivers_before_shadowing() {
+    for (item, use_receiver, expected) in [
+        (
+            "String",
+            "print(alias.len())\nprint(alias.len())",
+            &NONE[..],
+        ),
+        (
+            "Fake",
+            "print(alias.len())\nprint(alias.len())",
+            &["E0701"][..],
+        ),
+    ] {
+        for (param, setup) in [
+            (
+                format!("pair: ({item}, i64)"),
+                "let (pair, _) = pair".to_owned(),
+            ),
+            (
+                format!("pair: {item}"),
+                "let (pair, _) = (pair, 1)".to_owned(),
+            ),
+            (
+                format!("pair: ({item}, i64)"),
+                "let alias = pair\nlet (pair, _) = alias".to_owned(),
+            ),
+            (
+                format!("pair: ({item}, i64)"),
+                "let ((pair, _), _) = (pair, true)".to_owned(),
+            ),
+            (
+                "pair: Holder".into(),
+                "let { field: pair, .. } = pair".to_owned(),
+            ),
+        ] {
+            let src = format!(
+                "struct Fake {{ value: i64 }}
+                 impl Fake {{ fn len(self: Fake) i64 = 0 }}
+                 struct Holder {{ field: {item}, other: i64 }}
+                 fn f({param}) {{
+                     {{
+                         {setup}
+                         let alias = pair
+                         {use_receiver}
+                     }}
+                 }}"
+            );
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_keep_reference_access_and_source_loans() {
+    for (tail, expected) in [
+        ("show(alias)\nu = mk()", &NONE[..]),
+        ("u = mk()\nshow(alias)", &["E0709"][..]),
+        ("alias.rename(\"new\".toString())", &["E0301"][..]),
+        ("let moved = alias.name", &["E0702"][..]),
+    ] {
+        let src = format!(
+            "var u = mk()
+                           let pair = (&u, true)
+                           let (r, _) = pair
+                           let alias = r
+                           {tail}"
+        );
+        assert_eq!(body(&src), expected, "{src}");
+    }
+    for (tail, expected) in [
+        ("let used: bool = alias.isEmpty()\nxs.push(1)", &NONE[..]),
+        (
+            "xs.push(1)\nlet used: bool = alias.isEmpty()",
+            &["E0709"][..],
+        ),
+    ] {
+        let src = format!(
+            "var xs = ints()
+                           let r = &xs
+                           let (alias, _) = (r, true)
+                           {tail}"
+        );
+        assert_eq!(body(&src), expected, "{src}");
+    }
+    for (item, expected) in [("User", &NONE[..]), ("&User", &["E0702"][..])] {
+        let src = format!(
+            "fn f(it: Iter<{item}>) {{
+            let {{ name, .. }} = it.next()!
+            print(name.len())
+        }}"
+        );
+        assert_eq!(codes(&src), expected, "{src}");
+    }
+}
+
+#[test]
+fn checked_local_patterns_borrowed_struct_projections() {
+    for borrow in ["&", "&mut "] {
+        for (pattern, expected) in [("(a, n)", &["E0702"][..]), ("(_, n)", &NONE[..])] {
+            for body in [
+                format!("fn f(w: {borrow}W) {{ let {pattern} = w.t\nuse(n) }}"),
+                format!("fn f(w: {borrow}W) {{ let alias = w\nlet {pattern} = alias.t\nuse(n) }}"),
+                format!(
+                    "impl W {{ fn f(self: {borrow}Self) {{ let {pattern} = self.t\nuse(n) }} }}"
+                ),
+            ] {
+                let source = format!("struct W {{ t: (User, i64) }}\n{body}");
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+        for (pattern, expected) in [
+            ("((a, n), { name, .. })", &["E0702", "E0702"][..]),
+            ("((_, n), { age, .. })", &NONE[..]),
+        ] {
+            let source = format!(
+                "struct W {{ t: ((User, i64), User) }}
+                 fn f(w: {borrow}W) {{ let {pattern} = w.t\nuse(n) }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_require_copy_evidence_for_borrowed_slots() {
+    for (item, pattern, expected) in [
+        ("(bool, i64)", "(a, _)", &NONE[..]),
+        ("(User, i64)", "(a, _)", &["E0702"][..]),
+        ("Set<i64>", "(a, _)", &["E0702"][..]),
+        ("Set<i64>", "(_, _)", &NONE[..]),
+    ] {
+        let source = format!(
+            "struct W {{ t: ({item}, i64) }}
+             fn f(w: &mut W) {{ let {pattern} = w.t }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_local_patterns_require_struct_inputs() {
+    for (ty, expected) in [
+        ("i64", &["E0401"][..]),
+        ("(i64, bool)", &["E0401"][..]),
+        ("User", &NONE[..]),
+    ] {
+        for body in [
+            format!("fn f(x: {ty}) {{ let {{ age, .. }} = x }}"),
+            format!("fn f(it: Iter<{ty}>) {{ for {{ age, .. }} in it {{}} }}"),
+        ] {
+            assert_eq!(codes(&body), expected, "{body}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_borrowed_iterator_tuple_reference_fields() {
+    for binding in ["let a = p.1", "let (_, a) = p"] {
+        for (slot, use_slot, expected) in [
+            ("&User", "use(a.age)\nuse(a.age)", &NONE[..]),
+            ("&User", "let name = a.name", &["E0702"][..]),
+            ("&mut User", "", &["E0702"][..]),
+        ] {
+            let source = format!(
+                "fn f(it: Iter<&(bool, {slot})>) {{
+                    let p = it.next()!
+                    {binding}
+                    {use_slot}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_for_borrowed_tuple_slots() {
+    for iter in ["iter", "iterMut"] {
+        for (pattern, operation, expected) in [
+            ("(u, n)", "show(u)\nuse(n)", &NONE[..]),
+            ("(u, n)", "u.greet()", &NONE[..]),
+            ("(u, n)", "", &NONE[..]),
+            ("(u, n)", "use(n)", &NONE[..]),
+            ("(_, n)", "use(n)", &NONE[..]),
+            ("({ age, .. }, _)", "use(age)", &NONE[..]),
+            ("({ name, .. }, _)", "", &["E0702"][..]),
+            ("(u, _)", "let name = u.name", &["E0702"][..]),
+            ("(u, _)", "u.consume()", &["E0702"][..]),
+            ("(u, _)", "take(u)", &["E0702"][..]),
+            ("(u, _)", "let alias = u\ntake(alias)", &["E0702"][..]),
+            ("(u, _)", "let owned: User = u", &["E0702"][..]),
+            (
+                "(u, _)",
+                "bump(u)",
+                if iter == "iter" {
+                    &["E0301"][..]
+                } else {
+                    &NONE[..]
+                },
+            ),
+            (
+                "(u, _)",
+                "xs.clear()\nshow(u)",
+                if iter == "iter" {
+                    &["E0709"][..]
+                } else {
+                    &["E0708"][..]
+                },
+            ),
+        ] {
+            let source = format!(
+                "impl User {{ fn consume(self: User) {{}} }}
+                fn f(input: List<(User, i64)>) {{
+                    var xs = input
+                    for {pattern} in xs.{iter}() {{ {operation} }}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_for_borrowed_tuple_reference_slots_keep_access() {
+    for (outer, slot, expected) in [
+        ("&", "&User", &["E0301"][..]),
+        ("&mut ", "&User", &["E0301"][..]),
+        ("&", "&mut User", &["E0301"][..]),
+        ("&mut ", "&mut User", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(it: Iter<{outer}({slot}, i64)>) {{
+                for (u, _) in it {{ show(u)\nbump(u) }}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_for_borrowed_tuple_slot_loans_outlive_the_cursor() {
+    for (tail, expected) in [
+        ("show(saved)\nxs.clear()", &NONE[..]),
+        ("xs.clear()\nshow(saved)", &["E0709"][..]),
+    ] {
+        let source = format!(
+            "fn f(input: List<(User, i64)>, fallback: &User) {{
+                var xs = input
+                var saved = fallback
+                for (u, _) in xs.iter() {{ saved = u
+                    break }}
+                {tail}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_for_borrowed_tuple_slot_types_and_fallback() {
+    for iter in ["iter", "iterMut"] {
+        for (operation, expected) in [
+            ("let size: i64 = s.len()\nuse(n)", &NONE[..]),
+            ("let wrong: bool = s.len()", &["E0401"][..]),
+            ("takeString(s)", &["E0702"][..]),
+        ] {
+            let source = format!(
+                "fn takeString(s: String) {{}}
+                 fn f(input: List<(String, i64)>) {{
+                    var xs = input
+                    for (s, n) in xs.{iter}() {{ {operation} }}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+
+        for source in [
+            format!("var xs = []\nxs.push((1, 2))\nfor (a, n) in xs.{iter}() {{ use(a)\nuse(n) }}"),
+            format!("var xs = singleton((1, 2))\nfor (_, n) in xs.{iter}() {{ use(n) }}"),
+        ] {
+            assert_eq!(
+                codes(&format!(
+                    "fn singleton<T>(x: T) List<T> = [x]\nfn f() {{ {source} }}"
+                )),
+                NONE,
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_for_tuple_patterns_preserve_other_iterator_forms() {
+    for (setup, pattern, action, expected) in [
+        (
+            "xs.iter().enumerate()",
+            "(i, (u, n))",
+            "use(i)\nshow(u)\nuse(n)",
+            &NONE[..],
+        ),
+        (
+            "xs.iter().zip(users().intoIter())",
+            "((u, n), owned)",
+            "show(u)\nuse(n)\ntake(owned)",
+            &NONE[..],
+        ),
+        ("xs.intoIter()", "(u, n)", "take(u)\nuse(n)", &NONE[..]),
+        ("xs", "(u, n)", "take(u)\nuse(n)", &NONE[..]),
+    ] {
+        let source =
+            format!("fn f(xs: List<(User, i64)>) {{ for {pattern} in {setup} {{ {action} }} }}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    for branch in ["if", "while"] {
+        for iter in ["iter", "iterMut"] {
+            let source = format!(
+                "fn f(input: List<(User, i64)>) {{
+                    var xs = input
+                    let it = xs.{iter}()
+                    {branch} let Some((u, n)) = it.next() {{ show(u)\nuse(n) }}
+                }}"
+            );
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_list_iterator_tuple_slots() {
+    for (slot, read, expected) in [
+        ("i64", "use(p.0)", &NONE[..]),
+        ("User", "take(p.0)", &["E0702"][..]),
+    ] {
+        for iter in ["iter", "iterMut"] {
+            for body in [
+                format!("let (_, n) = xs.{iter}().next()!\nuse(n)"),
+                format!("let cursor = xs.{iter}()\nlet (_, n) = cursor.next()!\nuse(n)"),
+                format!("let p = xs.{iter}().next().unwrap()\nlet p = p\nuse(p.1)"),
+                format!("for p in xs.{iter}() {{ use(p.1) }}"),
+                format!("let (a, n) = xs.{iter}().next()!\nuse(n)"),
+                format!("let p = xs.{iter}().next()!\n{read}\nuse(p.1)"),
+                format!("for p in xs.{iter}() {{ {read}\nuse(p.1) }}"),
+            ] {
+                let expected = if body.contains("(a, n)") || body.contains(read) {
+                    expected
+                } else {
+                    &NONE
+                };
+                let source =
+                    format!("fn f(input: List<({slot}, i64)>) {{ var xs = input\n{body} }}");
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+    assert_eq!(
+        body("let xs = [(1, 2), (3, 4)]\nlet (a, n) = xs.iter().next()!\nuse(a)\nuse(n)"),
+        NONE,
+    );
+    let source = "fn f(xs: List<(i64, i64)>) {
+        let (_, n) = xs.iter().next()!
+        let wrong: bool = n
+        for p in xs.iter() { let wrong: bool = p.1 }
+    }";
+    assert_eq!(codes(source), ["E0401", "E0401"]);
+}
+
+#[test]
+fn checked_local_patterns_nested_borrowed_fields() {
+    for borrow in ["&", "&mut "] {
+        for (operation, expected) in [
+            ("let (_, n) = BASE.v.t\nuse(n)", &NONE[..]),
+            ("let (a, n) = BASE.v.t\nuse(n)", &["E0702"][..]),
+            ("use(BASE.v.t.1)", &NONE[..]),
+            ("take(BASE.v.t.0)", &["E0702"][..]),
+            ("let { age, .. } = BASE.u\nuse(age)", &NONE[..]),
+            ("let { age, .. } = BASE.v.u\nuse(age)", &NONE[..]),
+            ("let { name, age } = BASE.v.u\nuse(age)", &["E0702"][..]),
+            ("let u = BASE.v.u", &["E0702"][..]),
+            (
+                "let { age, .. } = BASE.v.u\nlet wrong: bool = age",
+                &["E0401"][..],
+            ),
+            ("let wrong: bool = BASE.v.t.1", &["E0401"][..]),
+        ] {
+            for (head, base) in [
+                (format!("fn f(w: {borrow}W) {{"), "w"),
+                (format!("fn f(w: {borrow}W) {{ let alias = w\n"), "alias"),
+                (format!("impl W {{ fn f(self: {borrow}Self) {{"), "self"),
+            ] {
+                let source = format!(
+                    "struct V {{ t: (User, i64), u: User }}
+                     struct W {{ v: V, u: User }}
+                     {head}{} }} {}",
+                    operation.replace("BASE", base),
+                    if base == "self" { "}" } else { "" },
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_copy_iterator_tuple_slots_without_extending_loans() {
+    for iter in ["iter", "iterMut"] {
+        let source = format!(
+            "fn f(input: List<(i64, i64)>) {{
+                var xs = input
+                let (a, n) = xs.{iter}().next()!
+                xs.push((1, 2))
+                use(a)
+                use(n)
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn checked_generic_list_tuple_results_substitute_inferred_arguments() {
+    for iter in ["iter", "iterMut"] {
+        for (value, action, expected) in [
+            ("mk()", "show(u)\nuse(n)", &NONE[..]),
+            ("mk()", "take(u)", &["E0702"][..]),
+            ("1", "use(u)\nuse(n)", &NONE[..]),
+            ("1", "let wrong: bool = u", &["E0401"][..]),
+        ] {
+            for body in [
+                format!("for (u, n) in xs.{iter}() {{ {action} }}"),
+                format!("let p = xs.{iter}().next().unwrap()\nlet u = p.0\nlet n = p.1\n{action}"),
+            ] {
+                let source = format!(
+                    "fn pairOf<T>(value: T) List<(T, i64)> = [(value, 0)]
+                     fn f() {{ var xs = pairOf({value})\n{body} }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+        let source = format!(
+            "fn pairOf<T>(value: T) List<(T, i64)> = [(value, 0)]
+             fn f() {{
+                 var xs = pairOf(mk())
+                 let (u, n) = xs.{iter}().next().unwrap()
+                 use(n)
+             }}"
+        );
+        assert_eq!(codes(&source), ["E0702"], "{source}");
+        let source = format!(
+            "fn unknownPair<T>() List<(T, i64)> = todo()
+             fn f() {{
+                 var xs = unknownPair()
+                 for (_, n) in xs.{iter}() {{ let fallback: bool = n }}
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn checked_borrowed_tuple_views_follow_owned_use_contexts() {
+    for iter in ["iter", "iterMut"] {
+        for (operation, control) in [
+            ("out.push(u)", "out.push(mk())"),
+            ("let w = Wrap { u: u }", "let w = Wrap { u: mk() }"),
+            ("let w = Wrap { u }", "let u = mk()\nlet w = Wrap { u }"),
+            ("let pair = (u, n)", "let pair = (mk(), n)"),
+            ("let list = [u]", "let list = [mk()]"),
+            ("let opt = Some(u)", "let opt = Some(mk())"),
+            ("let value = Value.One(u)", "let value = Value.One(mk())"),
+            ("owned = u", "owned = mk()"),
+            ("identity(u)", "identity(mk())"),
+            ("take((if true { u } else { mk() }))", "take(mk())"),
+            (
+                "let callback = take\ncallback(u)",
+                "let callback = take\ncallback(mk())",
+            ),
+            (
+                "let callback = take\ncallback(u)",
+                "let callback = show\nlet callback = callback\ncallback(u)",
+            ),
+            (
+                "match u { { name, .. } => {} }",
+                "match u { { age, .. } => { use(age) } }",
+            ),
+            (
+                "let alias = u\nout.push(alias)",
+                "let alias = u\nshow(alias)",
+            ),
+        ] {
+            for (operation, expected) in [(operation, &["E0702"][..]), (control, &NONE[..])] {
+                let source = format!(
+                    "struct Wrap {{ u: User }}
+                     enum Value {{ One(u: User) }}
+                     fn identity<T>(value: T) T = value
+                     fn f(input: List<(User, i64)>) {{
+                         var xs = input
+                         var out = users()
+                         var owned = mk()
+                         for (u, n) in xs.{iter}() {{ {operation} }}
+                     }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_borrowed_nested_tuple_views_follow_owned_use_contexts() {
+    for iter in ["iter", "iterMut"] {
+        for view in ["slot", "p.0"] {
+            let pattern = if view == "slot" { "(slot, _)" } else { "p" };
+            for (operation, expected) in [
+                (format!("takePair({view})"), &["E0702"][..]),
+                (
+                    format!("match {view} {{ (u, _) => {{ show(u) }} }}"),
+                    &NONE[..],
+                ),
+                (format!("showPair({view})"), &NONE[..]),
+                (format!("let alias = {view}\nshowPair(alias)"), &NONE[..]),
+                (format!("showPair(&{view})"), &NONE[..]),
+            ] {
+                let source = format!(
+                    "fn takePair(p: (User, i64)) {{}}
+                     fn showPair(p: &(User, i64)) {{}}
+                     fn f(input: List<((User, i64), i64)>) {{
+                         var xs = input
+                         for {pattern} in xs.{iter}() {{ {operation} }}
+                     }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_tuple_view_projections_keep_iterator_access_and_last_use() {
+    for (iter, conflict, mutation) in [
+        ("iter", "E0709", &["E0301"][..]),
+        ("iterMut", "E0708", &NONE[..]),
+    ] {
+        for (action, expected) in [
+            ("bump(p.0)", mutation),
+            ("let alias = p.0\nshow(alias)\nxs.clear()", &NONE[..]),
+            ("let alias = p.0\nxs.clear()\nshow(alias)", &[conflict][..]),
+        ] {
+            let source = format!(
+                "fn f(input: List<(User, i64)>) {{
+                     var xs = input
+                     let p = xs.{iter}().next().unwrap()
+                     {action}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_borrowed_tuple_match_patterns() {
+    for (access, iter, mutation) in [
+        ("&", "iter", &["E0301"][..]),
+        ("&mut ", "iterMut", &NONE[..]),
+    ] {
+        for (setup, scrutinee) in [
+            (String::new(), "p".to_string()),
+            (String::new(), "ps[0]".to_string()),
+            (
+                format!("let it = xs.{iter}()"),
+                "it.next().unwrap()".to_string(),
+            ),
+            (format!("let it = xs.{iter}()"), "it.next()!".to_string()),
+        ] {
+            for (pattern, action, expected) in [
+                ("((u, n), _)", "show(u)\nu.greet()\nuse(n)", &NONE[..]),
+                ("((_, n), _)", "use(n)", &NONE[..]),
+                ("_", "", &NONE[..]),
+                ("((u, _), _)", "take(u)", &["E0702"][..]),
+                ("((u, _), _)", "let name = u.name", &["E0702"][..]),
+                ("((u, _), _)", "bump(u)", mutation),
+                ("((u, _), _)", "let copy: User = u", &["E0702"][..]),
+                ("((_, n), _)", "let wrong: bool = n", &["E0401"][..]),
+                ("(({ name, .. }, _), _)", "", &["E0702"][..]),
+                ("(({ age, .. }, _), _)", "use(age)", &NONE[..]),
+            ] {
+                for statement in [
+                    format!("match {scrutinee} {{ {pattern} => {{ {action} }} }}"),
+                    format!("if let {pattern} = {scrutinee} {{ {action} }}"),
+                    format!("while let {pattern} = {scrutinee} {{ {action}\nbreak }}"),
+                ] {
+                    let source = format!(
+                        "fn f(p: {access}((User, i64), bool), ps: {access}List<((User, i64), bool)>,
+                              input: List<((User, i64), bool)>) {{
+                            var xs = input
+                            {setup}
+                            {statement}
+                        }}"
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_borrowed_tuple_match_loans_follow_slots() {
+    for (iter, conflict) in [("iter", "E0709"), ("iterMut", "E0708")] {
+        for (pattern, action, expected) in [
+            ("(_, n)", "xs.clear()\nuse(n)", &NONE[..]),
+            ("(u, _)", "show(u)\nxs.clear()", &NONE[..]),
+            (
+                "(u, _)",
+                "let alias = u\nxs.clear()\nshow(alias)",
+                &[conflict][..],
+            ),
+        ] {
+            for statement in [
+                format!("match xs.{iter}().next().unwrap() {{ {pattern} => {{ {action} }} }}"),
+                format!("if let {pattern} = xs.{iter}().next()! {{ {action} }}"),
+                format!("while let Some({pattern}) = xs.{iter}().next() {{ {action}\nbreak }}"),
+                format!("if let {pattern} = ps[0] {{ {action} }}"),
+            ] {
+                let borrow = if iter == "iter" { "&" } else { "&mut " };
+                let source = format!(
+                    "fn f(input: List<(User, i64)>) {{
+                        var xs = input
+                        let ps = {borrow}xs
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+        let source = format!(
+            "fn f(input: List<(i64, i64)>) {{
+                var xs = input
+                if let Some((a, n)) = xs.{iter}().next() {{ xs.clear()\nuse(a)\nuse(n) }}
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn checked_index_borrow_tuple_patterns() {
+    for (access, mutation, conflict) in [
+        ("&", &["E0301"][..], "E0709"),
+        ("&mut ", &NONE[..], "E0708"),
+    ] {
+        for (first, pattern, action, expected) in [
+            ("i64", "(a, n)", "xs.clear()\nuse(a)\nuse(n)", &NONE[..]),
+            ("i64", "(a, _)", "let wrong: bool = a", &["E0401"][..]),
+            ("User", "(u, n)", "show(u)\nuse(n)", &NONE[..]),
+            ("User", "(u, _)", "take(u)", &["E0702"][..]),
+            ("User", "(u, _)", "bump(u)", mutation),
+            ("User", "(_, n)", "xs.clear()\nuse(n)", &NONE[..]),
+            (
+                "User",
+                "(u, _)",
+                "let view = u\nxs.clear()\nshow(view)",
+                &[conflict][..],
+            ),
+        ] {
+            for statement in [
+                format!("match r {{ {pattern} => {{ {action} }} }}"),
+                format!("if let {pattern} = alias {{ {action} }}"),
+                format!("while let {pattern} = alias {{ {action}\nbreak }}"),
+            ] {
+                let source = format!(
+                    "fn f(input: List<({first}, i64)>) {{
+                        var xs = input
+                        let r = {access}xs[0]
+                        let alias = r
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+        let source = format!(
+            "fn f(input: List<((User, i64), bool)>) {{
+                var xs = input
+                let r: {access}((User, i64), bool) = {access}xs[0]
+                if let ((u, n), _) = r {{ show(u)\nuse(n) }}
+                let ((u, n), _) = r
+            }}"
+        );
+        assert_eq!(codes(&source), ["E0702"], "{source}");
+    }
+}
+
+#[test]
+fn checked_map_lookup_tuple_patterns() {
+    for (method, mutation, conflict) in [
+        ("get", &["E0301"][..], "E0709"),
+        ("getMut", &NONE[..], "E0708"),
+    ] {
+        for (first, pattern, action, expected) in [
+            ("i64", "(a, n)", "xs.clear()\nuse(a)\nuse(n)", &NONE[..]),
+            ("i64", "(a, _)", "let wrong: bool = a", &["E0401"][..]),
+            ("User", "(u, n)", "show(u)\nuse(n)", &NONE[..]),
+            ("User", "(u, _)", "take(u)", &["E0702"][..]),
+            ("User", "(u, _)", "bump(u)", mutation),
+            ("User", "(_, n)", "xs.clear()\nuse(n)", &NONE[..]),
+            (
+                "User",
+                "(u, _)",
+                "let view = u\nxs.clear()\nshow(view)",
+                &[conflict][..],
+            ),
+        ] {
+            for (setup, statement) in [
+                (
+                    "".to_string(),
+                    format!("match xs.{method}(k)! {{ {pattern} => {{ {action} }} }}"),
+                ),
+                (
+                    format!("let found = xs.{method}(k)"),
+                    format!("if let {pattern} = found.unwrap() {{ {action} }}"),
+                ),
+                (
+                    "".to_string(),
+                    format!("while let Some({pattern}) = xs.{method}(k) {{ {action}\nbreak }}"),
+                ),
+            ] {
+                let source = format!(
+                    "fn f(input: Map<i64, ({first}, i64)>, k: i64) {{
+                        var xs = input
+                        {setup}
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+        let source = format!(
+            "fn f(input: Map<i64, ((User, i64), bool)>, k: i64) {{
+                var xs = input
+                let entry = xs.{method}(k)!
+                let alias = entry
+                match alias {{ ((u, n), _) => {{ show(u)\nuse(n) }} }}
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn checked_map_lookup_tuple_patterns_use_substituted_types() {
+    for (value, ty, expected) in [("1", "i64", &NONE[..]), ("mk()", "User", &["E0702"][..])] {
+        let source = format!(
+            "fn pairs<T>(value: T) Map<i64, (T, i64)> = todo()
+             fn f() {{
+                 if let (a, n) = pairs({value}).get(0)! {{ use(n)\nlet owned: {ty} = a }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (access, method, action) in [("&", "get", "show(u)"), ("&mut ", "getMut", "bump(u)")] {
+        let source = format!(
+            "fn f(xs: {access}Map<i64, (User, i64)>) {{
+                match xs.{method}(0)! {{ (u, n) => {{ {action}\nuse(n) }} }}
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+
+    assert_eq!(
+        codes(
+            "fn f(xs: &Map<i64, (User, i64)>) {
+            match xs.getMut(0)! { (_, _) => {} }
+        }"
+        ),
+        ["E0301"]
+    );
+}
+
+#[test]
+fn checked_tuple_patterns_keep_unresolved_iterator_fallback() {
+    for iter in ["iter", "iterMut"] {
+        for statement in [
+            format!(
+                "match singleton((1, 2)).{iter}().next()! {{ (a, n) => {{ use(a)\nuse(n) }} }}"
+            ),
+            format!("if let (a, n) = xs.{iter}().next().unwrap() {{ use(a)\nuse(n) }}"),
+            format!("while let Some((a, n)) = xs.{iter}().next() {{ use(a)\nuse(n)\nbreak }}"),
+        ] {
+            let source = format!(
+                "fn singleton<T>(x: T) List<T> = [x]
+                 fn f() {{
+                     var xs = singleton((1, 2))
+                     {statement}
+                 }}"
+            );
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+        let source = format!(
+            "fn singleton<T>(x: T) List<T> = [x]
+             fn f() {{
+                 var xs = singleton((1, 2))
+                 if let (_, n) = xs.{iter}().next()! {{ xs.clear()\nuse(n) }}
+             }}"
+        );
+        let conflict = if iter == "iter" { "E0709" } else { "E0708" };
+        assert_eq!(codes(&source), [conflict], "{source}");
+
+        let source = format!(
+            "fn f<T>(input: List<(T, i64)>, flag: bool) {{
+                var xs = input
+                if let (a, n) = xs.{iter}().next()! {{ use(n)\nif flag {{ print(a) }} }}
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn checked_local_patterns_copy_list_lookup_tuple_slots() {
+    for lookup in ["first()", "get(0)", "last()", "getMut(0)"] {
+        for unwrap in ["!", ".unwrap()"] {
+            let access = if lookup == "getMut(0)" { "&mut " } else { "&" };
+            for (first, pat, tail, expected) in [
+                ("1", "(a, _)", "xs.clear()\nlet n: i64 = a", &NONE[..]),
+                ("1", "(a, _)", "let wrong: bool = a", &["E0401"][..]),
+                ("mk()", "(_, n)", "xs.clear()\nuse(n)", &NONE[..]),
+                ("mk()", "(u, _)", "take(u)", &["E0702"][..]),
+            ] {
+                for (setup, item) in [
+                    (String::new(), format!("xs.{lookup}{unwrap}")),
+                    (
+                        format!("let r = {access}xs\nlet alias = r"),
+                        format!("alias.{lookup}{unwrap}"),
+                    ),
+                    (
+                        format!("let result = xs.{lookup}\nlet alias = result"),
+                        format!("alias{unwrap}"),
+                    ),
+                    (
+                        format!("let item = xs.{lookup}{unwrap}"),
+                        "item".to_string(),
+                    ),
+                ] {
+                    let source = format!(
+                        "fn pairs<T>(value: T) List<(T, i64)> = [(value, 0)]
+                         fn f() {{
+                             var xs = pairs({first})
+                             {setup}
+                             let {pat} = {item}
+                             {tail}
+                         }}"
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_list_tuple_lookup_patterns_keep_access_and_loans() {
+    for (access, lookup, mutation, conflict) in [
+        ("&", "first()", &["E0301"][..], "E0709"),
+        ("&", "get(0)", &["E0301"][..], "E0709"),
+        ("&", "last()", &["E0301"][..], "E0709"),
+        ("&mut ", "getMut(0)", &NONE[..], "E0708"),
+    ] {
+        for (action, expected) in [
+            ("show(u)\nuse(n)", &NONE[..]),
+            ("bump(u)", mutation),
+            ("take(u)", &["E0702"][..]),
+            ("xs.clear()\nshow(u)", &[conflict][..]),
+        ] {
+            for statement in [
+                format!("match alias.{lookup}! {{ (u, n) => {{ {action} }} }}"),
+                format!("if let (u, n) = alias.{lookup}.unwrap() {{ {action} }}"),
+                format!("while let Some((u, n)) = alias.{lookup} {{ {action}\nbreak }}"),
+            ] {
+                let source = format!(
+                    "fn f(input: List<(User, i64)>) {{
+                        var xs = input
+                        let r = {access}xs
+                        let alias = r
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unchecked_local_tuple_lookup_patterns_still_require_copy_evidence() {
+    for source in [
+        "fn f(xs: List<(i64, i64)>) { let (a, _) = xs.get(true)! }",
+        "fn singleton<T>(x: T) List<T> = [x]
+         fn f() { let (a, _) = singleton((1, 2)).first()! }",
+        "struct List<T> { value: i64 }
+         impl<T> List<T> { fn first(self: &List<T>) &i64 = &self.value }
+         fn f(xs: List<(i64, i64)>) { let (a, _) = xs.first() }",
+    ] {
+        assert_eq!(codes(source), ["E0702"], "{source}");
+    }
+}
+
+#[test]
+fn unchecked_borrowed_tuple_patterns_keep_source_loans() {
+    for (init, scrutinee) in [
+        ("var xs = input", "xs.get(true)!"),
+        ("var xs = []\nxs.push((1, 2))\nlet r = &xs[0]", "r"),
+    ] {
+        for (action, expected) in [
+            ("use(a)\nuse(n)\nxs.clear()", &NONE[..]),
+            ("xs.clear()\nuse(a)\nuse(n)", &["E0709"][..]),
+        ] {
+            for statement in [
+                format!("match {scrutinee} {{ (a, n) => {{ {action} }} }}"),
+                format!("if let (a, n) = {scrutinee} {{ {action} }}"),
+                format!("while let (a, n) = {scrutinee} {{ {action}\nbreak }}"),
+            ] {
+                let source = format!(
+                    "fn f(input: List<(i64, i64)>) {{
+                        {init}
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_tuple_match_owned_and_unresolved_controls() {
+    for (pattern, action, expected) in [
+        ("(u, _)", "take(u)", &NONE[..]),
+        ("(u, _)", "take(u)\ntake(u)", &["E0701"][..]),
+    ] {
+        for statement in [
+            format!("match p {{ {pattern} => {{ {action} }} }}"),
+            format!("if let {pattern} = p {{ {action} }}"),
+        ] {
+            let source = format!("fn f(p: (User, i64)) {{ {statement} }}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        codes("fn f(p: &(User, i64)) { let (u, n) = p\nshow(u)\nuse(n) }"),
+        ["E0702"]
+    );
+    assert_eq!(codes("fn f<T>(p: &T) { match p { (u, _) => {} } }"), NONE);
+    for (value, ty, expected) in [("1", "i64", &NONE[..]), ("mk()", "User", &["E0702"][..])] {
+        let source = format!(
+            "fn pairs<T>(x: T) List<(T, i64)> = [(x, 0)]
+             fn f() {{
+                 if let (a, n) = pairs({value}).iter().next()! {{ use(n)\nlet owned: {ty} = a }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_tuple_views_reborrow_for_local_lambda_parameters() {
+    for (setup, action, expected) in [
+        (
+            "let callback = (x: &User) => show(x)",
+            "callback(u)",
+            &NONE[..],
+        ),
+        (
+            "let callback = (x: &User) => show(x)\nlet alias = callback",
+            "alias(u)",
+            &NONE[..],
+        ),
+        (
+            "let callback = (x: User) => take(x)",
+            "callback(u)",
+            &["E0702"][..],
+        ),
+        (
+            "let callback: fn(&User) void = (x: &User) => show(x)",
+            "callback(u)",
+            &NONE[..],
+        ),
+        ("let callback = show", "callback(u)", &NONE[..]),
+        (
+            "let callback = (x: &User) => mk()",
+            "let result = callback(u)\ntake(result)",
+            &NONE[..],
+        ),
+        (
+            "let callback: fn(&User) &User = (x: &User) => x",
+            "show(callback(u))",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "fn f(input: List<(User, i64)>, cb: fn(&User) void) {{
+                {setup}
+                for (u, _) in input.iter() {{ cb(u)\n{action} }}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_tuple_lambda_owned_and_reference_result_loans() {
+    for (callback, tail, expected) in [
+        ("(x: &User) => mk()", "xs.clear()\ntake(result)", &NONE[..]),
+        ("(x: &User) => x", "show(result)\nxs.clear()", &NONE[..]),
+        (
+            "(x: &User) => x",
+            "xs.clear()\nshow(result)",
+            &["E0709"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn f(input: List<(User, i64)>) {{
+                var xs = input
+                let callback = {callback}
+                match xs.iter().next()! {{
+                    (u, _) => {{
+                        let result = callback(u)
+                        {tail}
+                    }}
+                }}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_tuple_match_reference_slots_and_loop_backedges() {
+    for (outer, slot, expected) in [
+        ("&", "&User", &["E0301"][..]),
+        ("&mut ", "&User", &["E0301"][..]),
+        ("&", "&mut User", &["E0301"][..]),
+        ("&mut ", "&mut User", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(it: Iter<{outer}({slot}, i64)>) {{
+                while let Some((u, n)) = it.next() {{ show(u)\nuse(n)\nbump(u) }}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_borrowed_nested_copy_tuple_match_releases_loan() {
+    let source = "fn f(input: List<((i64, bool), User)>) {
+        var xs = input
+        match xs.iter().next()! {
+            (pair, _) => {
+                xs.clear()
+                use(pair.0)
+            }
+        }
+    }";
+    assert_eq!(codes(source), NONE);
+}
+
+#[test]
+#[ignore = "requires the checked lambda receiver implementation from the separate lambda branch"]
+fn checked_tuple_view_reborrows_for_contextually_typed_lambda() {
+    let source = "fn f(input: List<(User, i64)>) {
+        let callback: fn(&User) void = (x) => show(x)
+        let alias = callback
+        match input.iter().next()! { (u, _) => { alias(u) } }
+    }";
+    assert_eq!(codes(source), NONE);
+}

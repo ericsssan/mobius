@@ -697,6 +697,14 @@ impl Mover<'_> {
     /// What the value of `e` borrows.
     pub(super) fn srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         let e = strip_parens(e);
+        if matches!(
+            self.facts.tuple_field_storage.get(&span(&e)),
+            Some(Storage::IteratorView(_))
+        ) {
+            if let Some(tuple) = exprs(&e).next() {
+                return self.srcs(&tuple);
+            }
+        }
         if let Some((v, f)) = self.place(&e) {
             // A field read through a borrow is owned (fields hold no
             // borrows, §7.2). An iterator in a tuple can still carry the
@@ -1380,6 +1388,12 @@ impl Mover<'_> {
         let Some((v, f)) = self.place(&x) else {
             return;
         };
+        if self.iterator_view_access(&x).is_some() {
+            if mutable {
+                self.check_checked_mut_arg(&x);
+            }
+            return;
+        }
         if f.is_empty() && self.borrowish(v) && !self.reference_option_holder(v) {
             if mutable {
                 self.check_checked_mut_arg(&x);
@@ -1412,7 +1426,10 @@ impl Mover<'_> {
 
     pub(super) fn check_checked_mut_arg(&mut self, x: &SyntaxNode) {
         if let Some((v, path)) = self.place(x) {
-            if path.is_empty() && self.tracks_borrow_access(v) {
+            if self.iterator_view_access(x).is_some() {
+                self.check_shared_mut_arg(x);
+                self.bw.next_acc = Some(Acc::Mut);
+            } else if path.is_empty() && self.tracks_borrow_access(v) {
                 if self.checked_access(v).is_some() {
                     self.check_mut_borrow(v, x);
                 }
