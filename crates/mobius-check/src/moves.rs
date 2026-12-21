@@ -13,7 +13,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::Pkg;
-use crate::typeck::{BorrowAccess, Facts, Owner, ref_access};
+use crate::typeck::{BorrowAccess, Facts, OptionBindingSource, Owner, ref_access};
 
 #[path = "borrows.rs"]
 mod borrows;
@@ -2139,7 +2139,7 @@ impl Mover<'_> {
                         );
                         if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
-                                let owned = !self.borrowish(v);
+                                let owned = !self.borrowish(v) || self.written_option_local(v);
                                 if self.checked_access(v).is_some() || owned {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
                                 }
@@ -2328,10 +2328,22 @@ impl Mover<'_> {
         let mut branches = Vec::new();
         for c in e.children() {
             match c.kind() {
-                K::LET_COND => success_binding = self.let_cond(&c),
+                K::LET_COND => {
+                    if let Some(pat) = c
+                        .children()
+                        .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
+                    {
+                        let scrutinee = exprs(&c).next();
+                        let (srcs, live_holder) =
+                            self.pattern_sources(scrutinee.as_ref(), std::slice::from_ref(&pat));
+                        success_binding = Some((pat, scrutinee, srcs, live_holder));
+                    } else if let Some(scrutinee) = exprs(&c).next() {
+                        self.scrutinee(&scrutinee, &[]);
+                    }
+                }
                 K::BLOCK => {
                     let before = self.state.clone();
-                    if let Some((pat, srcs)) = success_binding.take() {
+                    if let Some((pat, scrutinee, srcs, live_holder)) = success_binding.take() {
                         let first_payload = self.vars.len();
                         let (breaks, conts) = self
                             .cx
@@ -2339,7 +2351,7 @@ impl Mover<'_> {
                             .last()
                             .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
                         self.scopes.push(Vec::new());
-                        self.declare_binders(&pat, &srcs);
+                        self.declare_option_binders(&pat, scrutinee.as_ref(), &srcs, live_holder);
                         let payloads = first_payload..self.vars.len();
                         self.block(&c);
                         self.scopes.pop();
@@ -2408,20 +2420,6 @@ impl Mover<'_> {
         self.state = out;
     }
 
-    /// `if let pat = scrutinee`: the scrutinee moves when the pattern binds
-    /// a value that does not copy.
-    fn let_cond(&mut self, c: &SyntaxNode) -> Option<(SyntaxNode, Vec<borrows::Src>)> {
-        let pat = c
-            .children()
-            .find(|x| !is_expr(x.kind()) && !is_type(x.kind()));
-        let mut srcs = Vec::new();
-        if let Some(s) = exprs(c).next() {
-            srcs = self.srcs(&s);
-            self.scrutinee(&s, pat.as_slice());
-        }
-        pat.map(|p| (p, srcs))
-    }
-
     /// Declare a pattern's bindings; they hold what the matched value
     /// borrows (a temporary lives through the whole `if`, `match` or `for`).
     fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src]) {
@@ -2487,21 +2485,7 @@ impl Mover<'_> {
             })
             .collect();
         let scrutinee = exprs(e).next();
-        let srcs = scrutinee.as_ref().map_or_else(Vec::new, |s| self.srcs(s));
-        if let Some(s) = &scrutinee {
-            // A borrowed local is read through its holder even when a
-            // different arm would make an owned scrutinee move.
-            let local_match = self.place(s).is_some()
-                && pats
-                    .iter()
-                    .flat_map(|p| self.pattern_binders(p))
-                    .any(|t| self.facts.borrowed_option_bindings.contains_key(&tspan(&t)));
-            if local_match {
-                self.expr(s, Mode::Read);
-            } else {
-                self.scrutinee(s, &pats);
-            }
-        }
+        let (srcs, live_holder) = self.pattern_sources(scrutinee.as_ref(), &pats);
         let start = self.state.clone();
         let mut out: Option<State> = None;
         let mut yielded = Vec::new();
@@ -2525,7 +2509,8 @@ impl Mover<'_> {
                     self.expr(&c, Mode::Move);
                     value = self.borrow_value(&c);
                 } else {
-                    checked_pattern |= self.declare_match_binders(&c, scrutinee.as_ref(), &srcs);
+                    checked_pattern |=
+                        self.declare_option_binders(&c, scrutinee.as_ref(), &srcs, live_holder);
                 }
             }
             if !self.state.dead {
@@ -2556,11 +2541,47 @@ impl Mover<'_> {
         self.state = out.unwrap_or(start);
     }
 
-    fn declare_match_binders(
+    pub(super) fn written_option_local(&self, v: usize) -> bool {
+        self.facts
+            .written_option_locals
+            .contains(&self.vars[v].decl)
+    }
+
+    fn pattern_sources(
+        &mut self,
+        scrutinee: Option<&SyntaxNode>,
+        pats: &[SyntaxNode],
+    ) -> (Vec<borrows::Src>, bool) {
+        let Some(s) = scrutinee else {
+            return (Vec::new(), false);
+        };
+        let srcs = self.srcs(s);
+        let place = self.place(s);
+        let live_holder = place.as_ref().is_some_and(|(v, path)| {
+            path.is_empty() && !self.captured(*v) && !self.state.slots.contains_key(v)
+        });
+        // A borrowed Option is read through its holder. An Option that
+        // contains a reference still moves as an enum.
+        let borrowed = place.is_some()
+            && pats
+                .iter()
+                .flat_map(|p| self.pattern_binders(p))
+                .filter_map(|t| self.facts.borrowed_option_bindings.get(&tspan(&t)))
+                .any(|b| b.source == OptionBindingSource::Reborrow);
+        if borrowed {
+            self.expr(s, Mode::Read);
+        } else {
+            self.scrutinee(s, pats);
+        }
+        (srcs, live_holder)
+    }
+
+    fn declare_option_binders(
         &mut self,
         pat: &SyntaxNode,
         scrutinee: Option<&SyntaxNode>,
         srcs: &[borrows::Src],
+        live_holder: bool,
     ) -> bool {
         if let Some((token, binding, scrutinee)) =
             self.pattern_binders(pat).into_iter().find_map(|token| {
@@ -2570,13 +2591,24 @@ impl Mover<'_> {
         {
             let mutable = binding.access == BorrowAccess::Exclusive;
             let reborrow;
-            let sources = if self.place(scrutinee).is_some() {
+            let sources = if binding.source == OptionBindingSource::Reborrow
+                && self.place(scrutinee).is_some()
+            {
                 reborrow = self.borrow_of(scrutinee, mutable);
                 &reborrow
             } else {
                 srcs
             };
-            let proven = self.proves_option_match_source(sources, mutable, binding.reborrow);
+            let proven = match binding.source {
+                OptionBindingSource::WrittenPayload => {
+                    live_holder && self.proves_written_option_source(sources, mutable)
+                }
+                source => self.proves_option_match_source(
+                    sources,
+                    mutable,
+                    source == OptionBindingSource::Reborrow,
+                ),
+            };
             let at = tspan(&token);
             if !self.state.dead {
                 self.checked_match_bindings
