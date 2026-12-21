@@ -225,6 +225,11 @@ match the enum: an unknown case name, a payload with the wrong number of fields,
 tuple or slice pattern.",
     },
     CodeInfo {
+        code: "E0503",
+        title: "missing fields in struct pattern",
+        explain: "A struct pattern must name all fields or end with `..` to ignore the remaining fields (spec §2).",
+    },
+    CodeInfo {
         code: "E0701",
         title: "use of moved value",
         explain: "Assignment, argument passing, returning and capturing move a value that is not copy \

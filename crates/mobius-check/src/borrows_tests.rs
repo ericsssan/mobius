@@ -5932,3 +5932,136 @@ fn iterator_tuple_copy_fields_can_be_read_twice() {
         ["E0701"]
     );
 }
+
+#[test]
+fn checked_local_patterns_borrowed_tuple_fields() {
+    for (item, action, expected) in [
+        ("i64", "use(p.1)\nuse(p.1)", &NONE[..]),
+        ("User", "take(p.1)", &["E0702"][..]),
+    ] {
+        for setup in [
+            format!("fn f(pair: &(bool, {item})) {{ let p = pair"),
+            format!("fn f(pair: (bool, {item})) {{ let p = &pair"),
+            format!("fn f(it: Iter<&(bool, {item})>) {{ let p = it.next()!"),
+        ] {
+            let src = format!("{setup}\n{action}\n}}");
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_struct_iterator_fields() {
+    for (pattern, expected) in [
+        ("{ age, .. }", &NONE[..]),
+        ("{ age }", &["E0503"][..]),
+        ("{ missing: age, .. }", &["E0308"][..]),
+    ] {
+        for body in [
+            format!("let {pattern} = it.next()!\nuse(age)"),
+            format!("let item = it.next().unwrap()\nlet {pattern} = item\nuse(age)"),
+            format!("for {pattern} in it {{ use(age) }}"),
+        ] {
+            for item in ["User", "&User"] {
+                let src = format!("fn f(it: Iter<{item}>) {{ {body} }}");
+                assert_eq!(codes(&src), expected, "{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_resolve_receivers_before_shadowing() {
+    for (item, use_receiver, expected) in [
+        (
+            "String",
+            "print(alias.len())\nprint(alias.len())",
+            &NONE[..],
+        ),
+        (
+            "Fake",
+            "print(alias.len())\nprint(alias.len())",
+            &["E0701"][..],
+        ),
+    ] {
+        for (param, setup) in [
+            (
+                format!("pair: ({item}, i64)"),
+                "let (pair, _) = pair".to_owned(),
+            ),
+            (
+                format!("pair: {item}"),
+                "let (pair, _) = (pair, 1)".to_owned(),
+            ),
+            (
+                format!("pair: ({item}, i64)"),
+                "let alias = pair\nlet (pair, _) = alias".to_owned(),
+            ),
+            (
+                format!("pair: ({item}, i64)"),
+                "let ((pair, _), _) = (pair, true)".to_owned(),
+            ),
+            (
+                "pair: Holder".into(),
+                "let { field: pair, .. } = pair".to_owned(),
+            ),
+        ] {
+            let src = format!(
+                "struct Fake {{ value: i64 }}
+                 impl Fake {{ fn len(self: Fake) i64 = 0 }}
+                 struct Holder {{ field: {item}, other: i64 }}
+                 fn f({param}) {{
+                     {{
+                         {setup}
+                         let alias = pair
+                         {use_receiver}
+                     }}
+                 }}"
+            );
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_keep_reference_access_and_source_loans() {
+    for (tail, expected) in [
+        ("show(alias)\nu = mk()", &NONE[..]),
+        ("u = mk()\nshow(alias)", &["E0709"][..]),
+        ("alias.rename(\"new\".toString())", &["E0301"][..]),
+        ("let moved = alias.name", &["E0702"][..]),
+    ] {
+        let src = format!(
+            "var u = mk()
+                           let pair = (&u, true)
+                           let (r, _) = pair
+                           let alias = r
+                           {tail}"
+        );
+        assert_eq!(body(&src), expected, "{src}");
+    }
+    for (tail, expected) in [
+        ("let used: bool = alias.isEmpty()\nxs.push(1)", &NONE[..]),
+        (
+            "xs.push(1)\nlet used: bool = alias.isEmpty()",
+            &["E0709"][..],
+        ),
+    ] {
+        let src = format!(
+            "var xs = ints()
+                           let r = &xs
+                           let (alias, _) = (r, true)
+                           {tail}"
+        );
+        assert_eq!(body(&src), expected, "{src}");
+    }
+    for (item, expected) in [("User", &NONE[..]), ("&User", &["E0702"][..])] {
+        let src = format!(
+            "fn f(it: Iter<{item}>) {{
+            let {{ name, .. }} = it.next()!
+            print(name.len())
+        }}"
+        );
+        assert_eq!(codes(&src), expected, "{src}");
+    }
+}

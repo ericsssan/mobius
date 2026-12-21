@@ -1673,6 +1673,19 @@ impl Mover<'_> {
                 Some(p) if p.kind() == K::STRUCT_PAT && self.place(&e).is_some() => {
                     self.destructure(&e, p);
                 }
+                Some(p) if matches!(p.kind(), K::STRUCT_PAT | K::TUPLE_PAT) => {
+                    let storage = self.expression_storage(&e);
+                    let borrowed_place = self.place(&e).is_some_and(|(v, _)| self.vars[v].borrow);
+                    self.expr(
+                        &e,
+                        if borrowed_place {
+                            Mode::Read
+                        } else {
+                            Mode::Move
+                        },
+                    );
+                    self.check_reference_destructure(p, &storage, borrowed_place);
+                }
                 // A lambda kept in a local is non-escaping (§7.6): it
                 // borrows its captures.
                 _ if e.kind() == K::LAMBDA => {
@@ -1751,7 +1764,20 @@ impl Mover<'_> {
                     self.declare(t.text(), false, c, None)
                 };
                 let at = tspan(&t);
-                let storage = bindings.remove(&at).unwrap_or_default();
+                let mut storage = bindings.remove(&at).unwrap_or_default();
+                if !single
+                    && storage == Storage::Reference
+                    && self.facts.inferred_reference_bindings.contains(&at)
+                {
+                    if let Some(copy) = self.binder_copy(&t) {
+                        let access = if copy {
+                            BorrowAccess::Shared
+                        } else {
+                            BorrowAccess::Exclusive
+                        };
+                        storage = Storage::IteratorReference(access);
+                    }
+                }
                 let owned_slot = !single && self.owned_pattern_slot(&at, &storage);
                 self.set_storage(id, storage);
                 self.establish_iterator_item_access(id);
@@ -1773,6 +1799,9 @@ impl Mover<'_> {
         };
         self.check_use(v, &base, e);
         for fp in p.children().filter(|c| c.kind() == K::FIELD_PAT) {
+            if self.facts.hidden_exprs.contains(&span(&fp)) {
+                continue;
+            }
             let Some(fname) = first_token(&fp, K::IDENT) else {
                 continue;
             };
@@ -1800,6 +1829,31 @@ impl Mover<'_> {
             self.check_use(v, &path, &fp);
             if copy != Some(true) {
                 self.move_place(v, path, &fp, copy.is_none(), span(&fp));
+            }
+        }
+    }
+
+    /// A borrowed aggregate can supply copies of its fields, but cannot
+    /// transfer owned values into a destructuring pattern.
+    fn check_reference_destructure(&mut self, pat: &SyntaxNode, storage: &Storage, borrowed: bool) {
+        if !matches!(pat.kind(), K::STRUCT_PAT | K::TUPLE_PAT) {
+            return;
+        }
+        if borrowed || storage.is_reference() {
+            for tok in binders(pat) {
+                if self.facts.bind_copy.get(&tspan(&tok)) == Some(&Some(false)) {
+                    self.push(Diagnostic::error(
+                        "E0702",
+                        format!("cannot move `{}` out of a borrowed value", tok.text()),
+                        tspan(&tok),
+                    ));
+                }
+            }
+        } else if let Storage::Tuple(items) = storage {
+            if pat.kind() == K::TUPLE_PAT && pat.children().count() == items.len() {
+                for (sub, item) in pat.children().zip(items) {
+                    self.check_reference_destructure(&sub, item, false);
+                }
             }
         }
     }

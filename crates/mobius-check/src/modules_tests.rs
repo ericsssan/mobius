@@ -4730,3 +4730,43 @@ break }}"
         }
     }
 }
+
+#[test]
+fn checked_local_patterns_use_field_visibility_from_the_declaration() {
+    let defs = "pub struct Public { pub value: String }
+                pub struct Hidden { value: String }";
+    for (ty, expected) in [("Public", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+        for setup in [
+            format!(
+                "pair: (m.{ty}, bool)) {{ let ({{
+                value: item
+            }}, _) = pair"
+            ),
+            format!("it: Iter<m.{ty}>) {{ let {{ value: item }} = it.next()!"),
+        ] {
+            let main = format!(
+                "import app.lib as m
+                 fn f({setup}
+                     let alias = item
+                     print(alias.len())
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "lib", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+
+    let hidden = "pub struct Hidden { value: String }";
+    let main = "import app.lib as m
+                fn f(pair: (Set<i64>, bool)) {
+                    let (unknown, _) = pair
+                    let value = unknown.value
+                }";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "lib", hidden)]),
+        ["E1505"]
+    );
+}
