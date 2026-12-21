@@ -1759,6 +1759,9 @@ fn borrowed_option_match_generic_concrete_reference_results_use_exclusive_source
         ("gpick(&mut other, &k)", "k = 2", "", &["E0709"][..]),
         ("u.gen(&k)", "", "k = 2", &NONE[..]),
         ("u.gen(&k)", "u.age = 3", "", &["E0708"][..]),
+        ("u.gen(&k)", "", "u.age = 3", &NONE[..]),
+        ("gpick(&mut other, &k)", "other.age = 3", "", &["E0708"][..]),
+        ("gpick(&mut other, &k)", "", "other.age = 3", &NONE[..]),
         ("u.dependent(&k)", "", "", &["E0301"][..]),
         ("dependent(&mut u, &k)", "", "", &["E0301"][..]),
         ("gpick(&u, &k)", "", "", &["E0301"][..]),
@@ -1827,10 +1830,13 @@ fn borrowed_option_match_generic_reference_results_keep_checked_payload_access()
                     format!("let alias = {call}"),
                     format!("var alias = &mut spare\nif flag {{ alias = {call} }}"),
                 ] {
-                    for action in ["alias.age = 2", "bump(alias)"] {
-                        let src = format!(
-                            "fn gpick<T>(u: &mut User, x: T) &mut User = x
-                            impl User {{ fn gen<T>(self: &mut User, x: T) &mut User = x }}
+                    for (ret, function_result, method_result) in
+                        [("T", "x", "x"), ("&mut User", "u", "self")]
+                    {
+                        for action in ["alias.age = 2", "bump(alias)"] {
+                            let src = format!(
+                                "fn gpick<T>(u: &mut User, x: T) {ret} = {function_result}
+                            impl User {{ fn gen<T>(self: &mut User, x: T) {ret} = {method_result} }}
                             fn exercise(flag: bool) {{
                                 var value: Option<User> = Some(mk())
                                 var other = mk()
@@ -1845,12 +1851,13 @@ fn borrowed_option_match_generic_reference_results_keep_checked_payload_access()
                                     None => {{}}
                                 }}
                             }}"
-                        );
-                        assert_eq!(
-                            codes(&src),
-                            expected,
-                            "{borrow} / {setup} / {result} / {action}"
-                        );
+                            );
+                            assert_eq!(
+                                codes(&src),
+                                expected,
+                                "{ret} / {borrow} / {setup} / {result} / {action}"
+                            );
+                        }
                     }
                 }
             }

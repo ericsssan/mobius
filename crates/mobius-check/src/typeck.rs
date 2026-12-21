@@ -17,7 +17,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::{Pkg, Vis, vis_of};
-use crate::moves::{SelfMode, check_signature, ret_type, self_mode};
+use crate::moves::{SelfMode, check_signature, ret_type, self_mode, tails};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
@@ -1062,6 +1062,8 @@ struct Checker<'a> {
     prelude_root: SyntaxNode,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
+    written_ref_return: Option<SyntaxNode>,
+    param_values: HashMap<Span, Ty>,
     unions: Vec<UnionDef>,
     union_ids: HashMap<UnionDef, u32>,
     /// The enum that stands for a union in pattern matching: `ok(T)` and
@@ -1244,6 +1246,8 @@ pub(crate) fn check_module(
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
+        written_ref_return: None,
+        param_values: HashMap::new(),
         unions: Vec::new(),
         union_ids: HashMap::new(),
         union_enums: HashMap::new(),
@@ -3561,10 +3565,11 @@ impl Checker<'_> {
         }
         self.prove_shared_list_parameters(f, &mut scope);
         self.scopes.push(scope);
+        self.written_ref_return = ret_type(f).filter(|t| t.kind() == K::REF_TYPE);
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
-                Some(tail) => self.expect(sig.ret, ty, &tail),
+                Some(tail) => self.expect_return(ty, &tail),
                 None if ty != Ty::Never && !self.fits(sig.ret, Ty::Void) => {
                     let at = body
                         .last_token()
@@ -3589,9 +3594,11 @@ impl Checker<'_> {
         } else if let Some(body) = child(f, K::FN_BODY) {
             if let Some(e) = body.children().find(|c| is_expr(c.kind())) {
                 let ty = self.expr_as(&e, sig.ret);
-                self.expect(sig.ret, ty, &e);
+                self.expect_return(ty, &e);
             }
         }
+        self.written_ref_return = None;
+        self.param_values.clear();
         self.scopes.pop();
     }
 
@@ -4672,6 +4679,42 @@ impl Checker<'_> {
         self.type_mismatch(expected, found, at);
     }
 
+    fn expect_return(&mut self, found: Ty, value: &SyntaxNode) {
+        // Lowering erases most references, but a known type parameter
+        // cannot supply a written reference. Check branch tails too, since
+        // an unresolved scrutinee can erase the type of the whole match.
+        if let Some(written) = &self.written_ref_return
+            && self.lambdas == 0
+            && !value
+                .ancestors()
+                .take_while(|n| n.kind() != K::FN_DECL)
+                .any(|n| n.kind() == K::DEFER_STMT)
+        {
+            let mut results = Vec::new();
+            if matches!(found, Ty::Param(_)) {
+                results.push(value.clone());
+            } else {
+                tails(value, &mut results);
+            }
+            if let Some((result, ty)) = results
+                .iter()
+                .find_map(|e| self.param_values.get(&span(e)).map(|ty| (e, *ty)))
+            {
+                self.diags.push(Diagnostic::error(
+                    "E0401",
+                    format!(
+                        "mismatched types: expected {}, found {}",
+                        written.text().to_string().trim(),
+                        self.tn(ty)
+                    ),
+                    span(result),
+                ));
+                return;
+            }
+        }
+        self.expect(self.ret, found, value);
+    }
+
     fn type_mismatch(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
         let mut d = Diagnostic::error(
             "E0401",
@@ -4796,6 +4839,7 @@ impl Checker<'_> {
     /// enum case such as `None`.
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
+        self.record_param_value(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
@@ -4808,6 +4852,12 @@ impl Checker<'_> {
         self.note_union(e, t);
         self.default_cap(e, t);
         t
+    }
+
+    fn record_param_value(&mut self, e: &SyntaxNode, ty: Ty) {
+        if self.written_ref_return.is_some() && matches!(ty, Ty::Param(_)) {
+            self.param_values.insert(span(e), ty);
+        }
     }
 
     fn record_type(&mut self, at: Span, t: Ty) {
@@ -5027,7 +5077,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 let operand = e.children().find(|c| is_expr(c.kind()));
                 let found = if let Some(v) = &operand {
                     let t = self.expr_as(v, self.ret);
-                    self.expect(self.ret, t, v);
+                    self.expect_return(t, v);
                     t
                 } else {
                     self.expect(self.ret, Ty::Void, e);

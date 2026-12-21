@@ -18,6 +18,7 @@ use crate::typeck::{BorrowAccess, Facts, Owner, ref_access};
 #[path = "borrows.rs"]
 mod borrows;
 pub(crate) use borrows::check_signature;
+pub(super) use borrows::tails;
 use borrows::{Acc, Borrows, FnSig, MethodInfo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1386,9 +1387,8 @@ impl Mover<'_> {
                 value.restrict(source);
             }
         }
-        // Reference modes are erased during type checking, so a generic
-        // body can return a checked shared argument even with a separate
-        // exclusive receiver or parameter.
+        // Keep checked shared access when a generic call has multiple
+        // possible borrow sources and reference provenance is unresolved.
         if let Some(method) = method.filter(|m| compatible && !(m.generic && checked_shared_arg)) {
             value.access = Some(method.access);
         } else if let Some(result) = direct_result {

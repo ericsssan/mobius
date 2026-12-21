@@ -262,6 +262,56 @@ fn e0401_returns_and_calls() {
 }
 
 #[test]
+fn generic_bodies_check_reference_returns() {
+    for (declaration, reference, source) in [
+        (
+            "fn pick<T>(u: &mut User, x: T, flag: bool)",
+            "&mut User",
+            "u",
+        ),
+        ("fn pick<T>(u: &User, x: T, flag: bool)", "&User", "u"),
+        ("fn pick<T>(u: &str, x: T, flag: bool)", "&str", "u"),
+        (
+            "impl User { fn pick<T>(self: &mut Self, x: T, flag: bool)",
+            "&mut Self",
+            "self",
+        ),
+    ] {
+        let end = if source == "self" { " }" } else { "" };
+        for body in [
+            "= VALUE",
+            "{ let result = VALUE\n result }",
+            "{ return (VALUE) }",
+            "{ if flag { return VALUE }\n SOURCE }",
+            "= match flag { true => VALUE, false => SOURCE }",
+        ] {
+            for (value, expected) in [(source, &[][..]), ("x", &["E0401"][..])] {
+                let body = body.replace("VALUE", value).replace("SOURCE", source);
+                let src =
+                    format!("struct User {{ age: i64 }}\n{declaration} {reference} {body}{end}");
+                assert_eq!(codes(&src), expected, "{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_bodies_can_return_generic_references() {
+    assert!(
+        codes(
+            "struct User { age: i64 }
+         fn pick<T>(value: &T) &T = value
+         fn pick_mut<T>(value: &mut T) &mut T { return value }
+         impl User { fn pick<T>(self: &mut Self, value: T) &mut Self {
+             let identity = () => { return value }
+             self
+         } }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn e0101_literal_out_of_range() {
     assert_eq!(codes("fn f() {\n    let a: u8 = 256\n}\n"), ["E0101"]);
     assert_eq!(codes("fn f() {\n    let a: i8 = -129\n}\n"), ["E0101"]);
