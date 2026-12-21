@@ -1385,7 +1385,21 @@ fn borrowed_option_match_copy_field_reads() {
 fn borrowed_option_match_copy_field_fallbacks() {
     for (setup, scrutinee, pattern, read, field) in [
         (
-            "let reference = &value",
+            "var reference = &value",
+            "reference",
+            "Some(item)",
+            "item.age",
+            "age",
+        ),
+        (
+            "let reference: &Option<User> = todo()",
+            "reference",
+            "Some(item)",
+            "item.age",
+            "age",
+        ),
+        (
+            "let reference: &Option<User> = &mut value",
             "reference",
             "Some(item)",
             "item.age",
@@ -1420,6 +1434,136 @@ fn borrowed_option_match_copy_field_fallbacks() {
             !result.found.is_some_and(|(at, _)| at == (start..end)),
             "{setup} / {scrutinee} / {pattern} / {read}"
         );
+    }
+}
+
+#[test]
+fn borrowed_option_match_locals_keep_mode_and_source_loan() {
+    for (setup, scrutinee, exclusive, conflict) in [
+        ("", "&value", false, "E0709"),
+        ("", "&mut value", true, "E0708"),
+        ("let r: &Option<User> = &value", "r", false, "E0709"),
+        ("let r = &value", "(r)", false, "E0709"),
+        ("let r: &mut Option<User> = &mut value", "r", true, "E0708"),
+        ("let r = &mut value", "&r", false, "E0708"),
+        ("let r = &mut value", "&mut r", true, "E0708"),
+    ] {
+        let program = |arm: &str| {
+            format!(
+                "var value: Option<User> = Some(mk())
+{setup}
+match {scrutinee} {{
+                Some(item) => {{ {arm} }},
+                _ => {{ value = None }}
+            }}
+value = None"
+            )
+        };
+        let read = "let age = item.age
+use(age)
+use(age)";
+        assert_eq!(body(&program(read)), NONE, "{scrutinee} / {setup}");
+        assert_eq!(
+            body(&program("let age: bool = item.age")),
+            ["E0401"],
+            "{scrutinee} / {setup}"
+        );
+        assert_eq!(
+            body(&program(&format!(
+                "value = None
+{read}"
+            ))),
+            [conflict]
+        );
+        assert_eq!(
+            body(&program(&format!(
+                "{read}
+value = None"
+            ))),
+            NONE
+        );
+        for op in [
+            "item.age = 2",
+            "let write = &mut item.age",
+            "bump(item)",
+            "item.rename(\"x\".toString())",
+            "let alias = item
+bump(alias)",
+        ] {
+            let found = body(&program(op));
+            if exclusive {
+                assert_eq!(found, NONE, "{setup} / {scrutinee} / {op}");
+            } else {
+                assert_eq!(found, ["E0301"], "{setup} / {scrutinee} / {op}");
+            }
+        }
+        assert_eq!(body(&program("let name = item.name")), ["E0702"]);
+        assert_eq!(
+            body(&program(
+                "let item = mk()
+let age: bool = item.age"
+            )),
+            ["E0401"]
+        );
+    }
+}
+
+#[test]
+fn borrowed_option_match_reborrows_respect_last_use() {
+    for (before, after, expected) in [
+        ("bump(item)", "", &["E0709"][..]),
+        ("", "bump(item)", &NONE[..]),
+    ] {
+        let src = format!(
+            "var value: Option<User> = Some(mk())
+             match &mut value {{
+                 Some(item) => {{
+                     let age = &item.age
+                     {before}
+                     useRef(age)
+                     {after}
+                 }},
+                 _ => {{}}
+             }}"
+        );
+        assert_eq!(body(&src), expected, "{before} / {after}");
+    }
+
+    for (before, after, expected) in [
+        ("later = &item.age", "", &["E0707"][..]),
+        (
+            "",
+            "later = &item.age\nuseRef(later)\nlater = &other",
+            &NONE[..],
+        ),
+    ] {
+        let src = format!(
+            "let value: Option<User> = Some(mk())
+             let other = 0
+             var later: &i64 = &other
+             match &value {{ Some(item) => {{ {before}\n{after} }}, _ => {{}} }}
+             useRef(later)"
+        );
+        assert_eq!(body(&src), expected, "{before} / {after}");
+    }
+}
+
+#[test]
+fn borrowed_option_match_arm_loans_join_only_via_outer_holders() {
+    for (alternate, expected) in [("", &["E0709"][..]), ("later = &other", &NONE[..])] {
+        let src = format!(
+            "var value: Option<User> = Some(mk())
+             let other = mk()
+             var later: &User = &other
+             match &value {{
+                 Some(item) => {{ later = item
+ {alternate} }},
+                 None => {{}}
+             }}
+             value = None
+             show(later)"
+        );
+        assert_eq!(body(&src), expected, "{alternate}");
     }
 }
 

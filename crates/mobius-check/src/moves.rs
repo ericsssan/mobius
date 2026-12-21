@@ -13,7 +13,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::Pkg;
-use crate::typeck::{Facts, Owner};
+use crate::typeck::{BorrowAccess, Facts, Owner};
 
 #[path = "borrows.rs"]
 mod borrows;
@@ -338,6 +338,8 @@ struct Var {
     /// Declared as a borrow (`&T`, `[]T`, `&x`): it copies, and nothing
     /// may be moved out of it.
     borrow: bool,
+    /// Access through a checked pattern borrow, regardless of the loans it retains.
+    pattern_access: Option<BorrowAccess>,
     /// Copyness from the written type, when the checker's type is unknown.
     copy: Option<bool>,
     /// The struct it holds (through a borrow), for field copyness.
@@ -399,8 +401,7 @@ struct Mover<'a> {
     /// While collecting another module: its resolved-name prefix.
     prefix: Option<String>,
     facts: &'a Facts,
-    candidate_scrutinees: HashSet<&'a Span>,
-    direct_match_loans: HashMap<Span, bool>,
+    checked_match_bindings: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
     seen: HashSet<(&'static str, Span)>,
@@ -447,8 +448,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         me,
         prefix: None,
         facts,
-        candidate_scrutinees: facts.borrowed_option_reads.values().collect(),
-        direct_match_loans: HashMap::new(),
+        checked_match_bindings: HashMap::new(),
         src: root.text().to_string(),
         diags: Vec::new(),
         seen: HashSet::new(),
@@ -493,7 +493,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
     let checked_reads = facts
         .borrowed_option_reads
         .iter()
-        .filter(|(_, scrutinee)| m.direct_match_loans.get(*scrutinee) == Some(&true))
+        .filter(|(_, binding)| m.checked_match_bindings.get(*binding) == Some(&true))
         .map(|(read, _)| read.clone())
         .collect();
     (m.diags, checked_reads)
@@ -770,6 +770,7 @@ impl Mover<'_> {
         self.vars.push(Var {
             name: name.to_string(),
             borrow,
+            pattern_access: None,
             copy: if borrow { Some(true) } else { copy },
             ty_name,
             std: false,
@@ -1035,6 +1036,25 @@ impl Mover<'_> {
             _ => Vec::new(),
         };
         let var_kw = s.kind() == K::VAR_STMT;
+        let pattern_access = init.as_ref().and_then(|init| {
+            let init = strip_parens(init);
+            if init.kind() == K::PREFIX_EXPR {
+                let mutable = first_token(&init, K::AMP_MUT).is_some();
+                if !mutable && first_token(&init, K::AMP).is_none() {
+                    return None;
+                }
+                let (v, _) = self.borrow_place(&exprs(&init).next()?)?;
+                let source = self.vars[v].pattern_access?;
+                Some(if mutable && source == BorrowAccess::Exclusive {
+                    BorrowAccess::Exclusive
+                } else {
+                    BorrowAccess::Shared
+                })
+            } else {
+                let (v, path) = self.place(&init)?;
+                path.is_empty().then_some(self.vars[v].pattern_access)?
+            }
+        });
         let mut_ty = ty
             .as_ref()
             .is_some_and(|t| first_token(t, K::AMP_MUT).is_some());
@@ -1049,6 +1069,9 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
+                    // A rebindable alias cannot prove exclusive access after assignment.
+                    self.vars[id].pattern_access = pattern_access
+                        .map(|access| if var_kw { BorrowAccess::Shared } else { access });
                     if ty.is_none() {
                         self.vars[id].std = init.as_ref().is_some_and(|e| {
                             strip_parens(e).kind() == K::LIST_EXPR
@@ -1120,7 +1143,14 @@ impl Mover<'_> {
         }
         let target = strip_parens(&target);
         if let Some((v, fields)) = self.place(&target) {
+            if !fields.is_empty() && self.vars[v].pattern_access.is_some() {
+                self.check_mut_borrow(v, &target);
+            }
             self.access(v, fields, Acc::Write, &target);
+        } else if let Some((v, _)) = self.borrow_place(&target) {
+            if self.vars[v].pattern_access.is_some() {
+                self.check_mut_borrow(v, &target);
+            }
         }
         match self.place(&target) {
             Some((v, fields)) if plain => {
@@ -1803,7 +1833,7 @@ impl Mover<'_> {
                         let consuming = method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         if !consuming && method.as_ref().is_some_and(|m| self.mutates(&recv, m)) {
                             if let Some((v, _)) = self.borrow_place(&recv) {
-                                if !self.borrowish(v) {
+                                if self.vars[v].pattern_access.is_some() || !self.borrowish(v) {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
                                     self.bw.next_acc = Some(Acc::Write);
                                 }
@@ -2114,29 +2144,34 @@ impl Mover<'_> {
                     .find(|c| !is_expr(c.kind()) && c.kind() != K::MATCH_GUARD)
             })
             .collect();
-        let mut srcs = Vec::new();
-        if let Some(s) = exprs(e).next() {
-            srcs = self.srcs(&s);
-            let at = span(&s);
-            if !self.state.dead && self.candidate_scrutinees.contains(&at) {
-                // The normal match binder will hold this source. Reject
-                // reborrows and external sources, and require the same
-                // evidence on all visits (e.g. across loop backedges).
-                let direct = matches!(srcs.as_slice(), [borrows::Src::Place(owner, path, mutable)]
-                    if path.is_empty() && !self.captured(*owner)
-                        && (!*mutable || self.vars[*owner].mutable));
-                self.direct_match_loans
-                    .entry(at)
-                    .and_modify(|checked| *checked &= direct)
-                    .or_insert(direct);
+        let scrutinee = exprs(e).next();
+        let srcs = scrutinee.as_ref().map_or_else(Vec::new, |s| self.srcs(s));
+        if let Some(s) = &scrutinee {
+            // A borrowed local is read through its holder even when a
+            // different arm would make an owned scrutinee move.
+            let local_match = self.place(s).is_some()
+                && pats
+                    .iter()
+                    .flat_map(|p| self.pattern_binders(p))
+                    .any(|t| self.facts.borrowed_option_bindings.contains_key(&tspan(&t)));
+            if local_match {
+                self.expr(s, Mode::Read);
+            } else {
+                self.scrutinee(s, &pats);
             }
-            self.scrutinee(&s, &pats);
         }
         let start = self.state.clone();
         let mut out: Option<State> = None;
         for arm in &arms {
             self.state = start.clone();
             self.scopes.push(Vec::new());
+            let first_binding = self.vars.len();
+            let (breaks, conts) = self
+                .cx
+                .loops
+                .last()
+                .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
+            let mut checked_pattern = false;
             for c in arm.children() {
                 if c.kind() == K::MATCH_GUARD {
                     for x in exprs(&c) {
@@ -2145,10 +2180,21 @@ impl Mover<'_> {
                 } else if is_expr(c.kind()) {
                     self.expr(&c, Mode::Move);
                 } else {
-                    self.declare_binders(&c, &srcs);
+                    checked_pattern |= self.declare_match_binders(&c, scrutinee.as_ref(), &srcs);
                 }
             }
+            let bindings = first_binding..self.vars.len();
             self.scopes.pop();
+            if checked_pattern {
+                let end = span(arm).end;
+                let is_local = |id| bindings.contains(&id);
+                self.state.end_local_scope(is_local, end, &self.bw.loans);
+                if let Some(l) = self.cx.loops.last_mut() {
+                    for state in l.breaks[breaks..].iter_mut().chain(&mut l.conts[conts..]) {
+                        state.end_local_scope(is_local, end, &self.bw.loans);
+                    }
+                }
+            }
             let after = std::mem::take(&mut self.state);
             out = Some(match out {
                 None => after,
@@ -2156,6 +2202,46 @@ impl Mover<'_> {
             });
         }
         self.state = out.unwrap_or(start);
+    }
+
+    fn declare_match_binders(
+        &mut self,
+        pat: &SyntaxNode,
+        scrutinee: Option<&SyntaxNode>,
+        srcs: &[borrows::Src],
+    ) -> bool {
+        if let Some((token, binding, scrutinee)) =
+            self.pattern_binders(pat).into_iter().find_map(|token| {
+                let binding = self.facts.borrowed_option_bindings.get(&tspan(&token))?;
+                Some((token, binding, scrutinee?))
+            })
+        {
+            let mutable = binding.access == BorrowAccess::Exclusive;
+            let reborrow;
+            let sources = if self.place(scrutinee).is_some() {
+                reborrow = self.borrow_of(scrutinee, mutable);
+                &reborrow
+            } else {
+                srcs
+            };
+            let proven = self.proves_option_match_source(sources, mutable, binding.reborrow);
+            let at = tspan(&token);
+            if !self.state.dead {
+                self.checked_match_bindings
+                    .entry(at.clone())
+                    .and_modify(|checked| *checked &= proven)
+                    .or_insert(proven);
+            }
+            if proven {
+                let id = self.declare(token.text(), true, None, Some(binding.owner.clone()));
+                self.vars[id].decl = at.clone();
+                self.vars[id].pattern_access = Some(binding.access);
+                self.hold(id, sources, at, false);
+                return true;
+            }
+        }
+        self.declare_binders(pat, srcs);
+        false
     }
 
     /// Loops run their body twice: the second pass sees what the first

@@ -17,8 +17,8 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode};
 
 use super::{
-    Mover, Owner, SelfMode, child, exprs, first_token, is_expr, is_type, ret_type, self_mode, span,
-    strip_parens,
+    BorrowAccess, Mover, Owner, SelfMode, child, exprs, first_token, is_expr, is_type, ret_type,
+    self_mode, span, strip_parens,
 };
 
 /// Std methods whose result borrows the receiver (spec §7.7, issue #41).
@@ -482,7 +482,7 @@ impl Mover<'_> {
     }
 
     /// Borrowing `e` (explicitly or as a method receiver).
-    fn borrow_of(&self, e: &SyntaxNode, mutable: bool) -> Vec<Src> {
+    pub(super) fn borrow_of(&self, e: &SyntaxNode, mutable: bool) -> Vec<Src> {
         let e = strip_parens(e);
         if let Some((v, f)) = self.borrow_place(&e) {
             let held = self.holds_of(v);
@@ -510,6 +510,39 @@ impl Mover<'_> {
             vec![Src::Temp(span(&e))]
         } else {
             s
+        }
+    }
+
+    /// Require a whole-local loan or a reborrow of one such loan.
+    pub(super) fn proves_option_match_source(
+        &self,
+        sources: &[Src],
+        mutable: bool,
+        reborrow: bool,
+    ) -> bool {
+        let live = |v| !self.captured(v) && !self.state.slots.contains_key(&v);
+        match sources {
+            [Src::Place(v, path, m)] if !reborrow => {
+                path.is_empty() && *m == mutable && live(*v) && (!mutable || self.vars[*v].mutable)
+            }
+            [Src::Loan(id), Src::Place(holder, path, m)] if reborrow => {
+                let loan = &self.bw.loans[*id];
+                path.is_empty()
+                    && *m == mutable
+                    && live(*holder)
+                    && !self.state.expired_loans.contains_key(id)
+                    && loan.path.is_empty()
+                    && !loan.iterator_only
+                    && loan.owner.is_some_and(|v| {
+                        live(v)
+                            && match loan.kind {
+                                LoanKind::Mut => self.vars[v].mutable,
+                                LoanKind::Shared => !mutable,
+                                LoanKind::Temp => false,
+                            }
+                    })
+            }
+            _ => false,
         }
     }
 
@@ -976,6 +1009,10 @@ impl Mover<'_> {
             return;
         };
         if f.is_empty() && self.borrowish(v) {
+            if mutable && self.vars[v].pattern_access.is_some() {
+                self.check_mut_borrow(v, &x);
+                self.bw.next_acc = Some(Acc::Mut);
+            }
             return;
         }
         let amp = if mutable { "&mut " } else { "&" };
@@ -1010,14 +1047,25 @@ impl Mover<'_> {
 
     pub(super) fn check_mut_borrow_via(&mut self, v: usize, e: &SyntaxNode, via: Option<&str>) {
         let var = &self.vars[v];
-        if var.mutable {
+        if let Some(access) = var.pattern_access {
+            if access == BorrowAccess::Shared {
+                self.push(Diagnostic::error(
+                    "E0301",
+                    format!(
+                        "cannot access `{}` exclusively through a shared borrow",
+                        var.name
+                    ),
+                    span(e),
+                ));
+            }
             return;
         }
-        let held_mut = self
-            .holds_of(v)
-            .iter()
-            .any(|l| self.bw.loans[*l].kind == LoanKind::Mut);
-        if held_mut {
+        if var.mutable
+            || self
+                .holds_of(v)
+                .iter()
+                .any(|l| self.bw.loans[*l].kind == LoanKind::Mut)
+        {
             return;
         }
         let name = var.name.clone();
