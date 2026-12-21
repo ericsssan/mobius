@@ -588,8 +588,8 @@ impl Mover<'_> {
             })
     }
 
-    /// Checked call results can retain an external source, or both the loan
-    /// and the local reference holder when the source argument is reborrowed.
+    /// Checked call results can retain external and existing loans as well as
+    /// the places borrowed by arguments in a direct scrutinee.
     pub(super) fn proves_option_call_sources(&self, sources: &[Src]) -> bool {
         let live = |v| !self.captured(v) && !self.state.slots.contains_key(&v);
         !sources.is_empty()
@@ -601,6 +601,7 @@ impl Mover<'_> {
                         && !self.state.expired_loans.contains_key(id)
                         && loan.owner.is_none_or(live)
                 }
+                Src::Place(v, _, _) => live(*v),
                 Src::Ext => true,
                 _ => false,
             })

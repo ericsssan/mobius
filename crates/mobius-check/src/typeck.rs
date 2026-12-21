@@ -9329,9 +9329,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         &self,
         holder: &SyntaxNode,
     ) -> Option<(u32, BorrowAccess, OptionBindingSource)> {
-        let scrutinee = Self::ungroup_expr(&holder.children().find(|c| is_expr(c.kind()))?);
-        let local = self.lookup(single_ident(&scrutinee)?.text())?;
-        local.option_payload_reference
+        let scrutinee = holder.children().find(|c| is_expr(c.kind()))?;
+        self.checked_option_value(&scrutinee)
     }
 
     fn option_payload_view(&self, e: &SyntaxNode) -> Option<(u32, Span, OptionBindingSource)> {
