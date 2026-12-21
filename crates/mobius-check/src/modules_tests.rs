@@ -4603,6 +4603,95 @@ fn checked_map_and_option_results_supply_local_types() {
 }
 
 #[test]
+fn checked_map_value_lookups_use_their_resolved_declaration() {
+    let model = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }";
+    for (param, init, method) in [
+        ("input: Map<String, model.Value>", "var map = input", "get"),
+        (
+            "input: Map<String, model.Value>",
+            "var map = input",
+            "getMut",
+        ),
+        ("map: &Map<String, model.Value>", "", "get"),
+        ("map: &mut Map<String, model.Value>", "", "get"),
+        ("map: &mut Map<String, model.Value>", "", "getMut"),
+        ("var map: &mut Map<String, model.Value>", "", "getMut"),
+    ] {
+        for (value, ty, expected) in [
+            ("P", "i64", NONE.as_slice()),
+            ("P", "bool", &["E0401"]),
+            ("Hidden", "i64", &["E1505"]),
+        ] {
+            for lookup in [
+                format!("let n: {ty} = map.{method}(key)!.n"),
+                format!("let holder = map.{method}(key)\n let n: {ty} = holder.unwrap().n"),
+                format!("if let Some(item) = map.{method}(key) {{ let n: {ty} = item.n }}"),
+            ] {
+                let parameter = param.replace("model.Value", &format!("model.{value}"));
+                let lookup = lookup.replace("map.", "alias.");
+                let binding = if param.starts_with("input:") && method == "getMut" {
+                    "var"
+                } else {
+                    "let"
+                };
+                let main = format!(
+                    "import app.model\nfn f({parameter}, key: String) {{\n {init}\n {binding} alias = map\n {lookup}\n}}"
+                );
+                assert_eq!(
+                    all(&[("app", "main", &main), ("app", "model", model)]),
+                    expected,
+                    "{main}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unproved_map_value_lookups_keep_strict_visibility() {
+    for (declaration, parameter, init, lookup) in [
+        ("", "map: &mut Map<i8, om.O>", "", "map.get(128)"),
+        ("", "map: &mut Map<i8, om.O>", "", "map.getMut(true)"),
+        ("", "map: &mut Map<i8, om.O>", "", "map.get(index: 0)"),
+        ("", "map: &mut Map<i8, om.O>", "", "map.get(0, 1)"),
+        (
+            "",
+            "var map: &mut Map<i8, om.O>, other: &mut Map<i8, om.O>",
+            "map = other",
+            "map.get(0)",
+        ),
+        (
+            "struct Map<K, V> { value: V }",
+            "map: &mut Map<i8, om.O>",
+            "",
+            "map.get(0)",
+        ),
+        (
+            "enum Option<T> { Some(value: T), None }",
+            "map: &mut Map<i8, om.O>",
+            "",
+            "map.getMut(0)",
+        ),
+    ] {
+        let main = format!(
+            "import app.om\n{declaration}\nfn f({parameter}) {{\n {init}\n let n = {lookup}.unwrap().id\n}}"
+        );
+        assert_eq!(
+            all(&[
+                ("app", "main", &main),
+                ("app", "om", OM),
+                ("app", "other", "pub struct Other { id: i64 }"),
+            ]),
+            ["E1505"],
+            "{main}"
+        );
+    }
+    let mismatch =
+        "import app.om\nfn f(map: &mut Map<i8, om.O>) { let alias: &mut Map<bool, om.O> = map }";
+    assert_eq!(with_o(mismatch), ["E0401"]);
+}
+
+#[test]
 fn checked_map_and_option_chains_require_supported_arguments() {
     for (parameters, supported, unsupported) in [
         (

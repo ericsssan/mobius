@@ -3920,6 +3920,12 @@ impl Checker<'_> {
                         {
                             Some((*ty, BorrowAccess::Exclusive))
                         }
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((access, ty @ Ty::Map(_))),
+                            ..
+                        }) if !mutable || Self::binding_is_unrebound(&p, t.text()) => {
+                            Some((*ty, *access))
+                        }
                         _ => None,
                     };
                     scope.insert(
@@ -4675,7 +4681,6 @@ impl Checker<'_> {
             None
         };
         let method_receiver = if single
-            && declared.is_none()
             && !self.diags[start_diags..]
                 .iter()
                 .any(|d| d.severity == Severity::Error)
@@ -4683,11 +4688,30 @@ impl Checker<'_> {
                 || first_token(&pats[0], K::IDENT)
                     .is_some_and(|name| Self::binding_is_unrebound(s, name.text())))
         {
-            init.as_ref().and_then(|e| self.method_argument_receiver(e))
+            let source = init.as_ref().and_then(|e| self.method_argument_receiver(e));
+            if declared.is_none() {
+                source
+            } else {
+                match (&reference_expectation, source) {
+                    (
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((access, ty @ Ty::Map(_))),
+                            ..
+                        }),
+                        Some((pointee, source_access)),
+                    ) if *ty == pointee
+                        && (*access == BorrowAccess::Shared || *access == source_access) =>
+                    {
+                        Some((*ty, *access))
+                    }
+                    _ => None,
+                }
+            }
         } else {
             None
         };
-        if (!mutable && matches!(method_receiver, Some((Ty::List(_), _))))
+        if matches!(method_receiver, Some((Ty::Map(_), _)))
+            || (!mutable && matches!(method_receiver, Some((Ty::List(_), _))))
             || (declared.is_none()
                 && matches!(iterator_value, Some(IteratorValue::Set(_, Some(_)))))
         {
@@ -5471,6 +5495,10 @@ impl Checker<'_> {
                     .param_values
                     .get(&at)
                     .copied()
+                    .or_else(|| {
+                        let (ty, access) = self.method_argument_receiver(result)?;
+                        matches!(ty, Ty::Map(_)).then_some((ty, Some(access)))
+                    })
                     .or_else(|| {
                         let result = Self::ungroup_expr(result);
                         if result.kind() == K::PREFIX_EXPR {
@@ -7331,31 +7359,30 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             {
                 return Ty::Unknown;
             }
-            let (rt, through_shared) =
-                if rt == Ty::Unknown && matches!(tok.text(), "first" | "last" | "get" | "getMut") {
-                    match recv.as_ref().and_then(|r| self.expression_item(r, rt)) {
-                        Some(IteratorItem::Value(ty, Some(access)))
-                            if self.tuple_lookup_slot(ty, tok.text()).is_some() =>
-                        {
-                            (ty, access == BorrowAccess::Shared)
-                        }
-                        _ => {
-                            match recv.as_ref().and_then(|r| {
-                                single_ident(&Self::ungroup_expr(r))?;
-                                self.method_argument_receiver(r)
-                            }) {
-                                Some((ty @ Ty::List(_), BorrowAccess::Exclusive)) => (ty, false),
-                                _ => (rt, through_shared),
-                            }
+            let (rt, through_shared) = if rt == Ty::Unknown
+                && matches!(tok.text(), "first" | "last" | "get" | "getMut")
+            {
+                match recv.as_ref().and_then(|r| self.expression_item(r, rt)) {
+                    Some(IteratorItem::Value(ty, Some(access)))
+                        if (matches!(ty, Ty::Map(_)) && matches!(tok.text(), "get" | "getMut"))
+                            || self.tuple_lookup_slot(ty, tok.text()).is_some() =>
+                    {
+                        (ty, access == BorrowAccess::Shared)
+                    }
+                    _ => {
+                        match recv.as_ref().and_then(|r| {
+                            single_ident(&Self::ungroup_expr(r))?;
+                            self.method_argument_receiver(r)
+                        }) {
+                            Some((ty @ Ty::List(_), BorrowAccess::Exclusive)) => (ty, false),
+                            _ => (rt, through_shared),
                         }
                     }
-                } else {
-                    (rt, through_shared)
-                };
-            if through_shared
-                && tok.text() == "getMut"
-                && (matches!(rt, Ty::List(_)) || self.tuple_lookup_slot(rt, tok.text()).is_some())
-            {
+                }
+            } else {
+                (rt, through_shared)
+            };
+            if through_shared && tok.text() == "getMut" && matches!(rt, Ty::List(_) | Ty::Map(_)) {
                 self.diags.push(Diagnostic::error(
                     "E0301",
                     "cannot call getMut through a shared reference",
@@ -9209,11 +9236,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     if let Some(id) = self.tuple_lookup_slot(rt, method) {
                         return self.tuple_lookup_result(call, id, method);
                     }
-                    if value == Ty::Unknown {
-                        return None;
-                    }
-                    let option = self.prelude_option_id()?;
-                    self.instantiate(option, vec![value]).map(Ty::Enum)
+                    let option = self.option_of(value)?;
+                    let access = if method == "getMut" {
+                        BorrowAccess::Exclusive
+                    } else {
+                        BorrowAccess::Shared
+                    };
+                    self.record_collection_lookup(call, value, access);
+                    Some(option)
                 }
                 _ => None,
             };
