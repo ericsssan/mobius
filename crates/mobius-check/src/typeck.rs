@@ -941,8 +941,8 @@ enum SharedPointee {
     Resolved(Ty),
     /// A written var parameter proved stable for receiver resolution only.
     StableListParameter(Ty),
-    /// Inferred struct aliases provide field types without typing calls.
-    StructFields(u32),
+    /// An inferred shared struct pointee for fields and supported methods.
+    InferredStruct(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4686,7 +4686,7 @@ impl Checker<'_> {
                 .as_ref()
                 .map_or(Ty::Unknown, |e| self.shared_pointee(e))
             {
-                Ty::Struct(id) => SharedPointee::StructFields(id),
+                Ty::Struct(id) => SharedPointee::InferredStruct(id),
                 t @ (Ty::List(_) | Ty::Map(_) | Ty::String) => SharedPointee::Resolved(t),
                 _ => SharedPointee::Unknown,
             }
@@ -4824,9 +4824,6 @@ impl Checker<'_> {
             if let Some(e) = &init {
                 if hint == Hint::None {
                     hint = self.expr_hint(e);
-                }
-                if hint == Hint::None {
-                    hint = self.hint_of_ty(ty);
                 }
             }
         }
@@ -6889,6 +6886,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// Resolve fields and supported method callees on a struct value.
     fn field(&mut self, e: &SyntaxNode) -> Ty {
         let start_diags = self.diags.len();
+        self.cap_rets.remove(&span(e));
         let recv = e.children().find(|c| is_expr(c.kind()));
         if let Some(head) = recv.as_ref().and_then(single_ident) {
             if let Some(m) = self.std_alias(head.text()).map(str::to_string) {
@@ -6929,9 +6927,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return Ty::Unknown;
         };
         let projected = recv.as_ref().and_then(|r| {
+            let at = span(&Self::ungroup_expr(r));
             self.borrowed_field_receivers
-                .get(&span(&Self::ungroup_expr(r)))
+                .get(&at)
                 .copied()
+                .or_else(|| {
+                    self.borrowed_struct_places
+                        .get(&at)
+                        .map(|&(id, access)| (Ty::Struct(id), access))
+                })
                 .or_else(|| match self.iterator_value(r) {
                     Some(IteratorValue::Item(IteratorItem::Value(ty, Some(access)))) => {
                         Some((ty, access))
@@ -7101,6 +7105,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .bound_method(param, tok.text(), &call)
                     .filter(|_| !zero_arg_clone)
                 {
+                    self.checked_method_results.insert(span(&call), Ty::Unknown);
                     if (access != BorrowAccess::Shared || mode == SelfMode::Shared)
                         && !self.diags[start_diags..]
                             .iter()
@@ -7149,6 +7154,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .unwrap_or((rt, through_shared));
             if let Ty::Struct(id) = rt {
                 if let Some(method) = self.user_method(id, tok.text()) {
+                    let mut checked_result = Ty::Unknown;
                     if !self.member_visible(id, &tok, true) {
                         self.hidden_exprs.insert(span(e));
                         if let Some(recv) = recv.as_ref().filter(|_| projected.is_some()) {
@@ -7163,11 +7169,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                                     || !through_shared
                                     || mode == SelfMode::Shared)
                         });
-                        if (tok.text() == "clone"
-                            && !argument_only
-                            && borrowed_method_receiver.is_none())
-                            || result.is_some()
-                        {
+                        if !argument_only && borrowed_method_receiver.is_none() {
                             if let Some(recv) = &recv {
                                 self.expr_owner.insert(
                                     span(recv),
@@ -7176,6 +7178,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             }
                         }
                         if let Some((_, ret)) = result {
+                            checked_result = ret;
                             self.cap_rets.insert(span(e), ret);
                         }
                         if let Some(index) = method.signature {
@@ -7190,20 +7193,30 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             }
                         }
                     }
+                    self.checked_method_results
+                        .insert(span(&call), checked_result);
                     return Ty::Unknown;
                 }
             }
-            if projected.is_some() && matches!(rt, Ty::Enum(_)) && !self.is_prelude_option(rt) {
+            if matches!(rt, Ty::Enum(_)) && !self.is_prelude_option(rt) {
                 if let Some(receiver) = &recv {
                     if let Some(Owner::Named(name)) = self.expr_owner.get(&span(receiver)).cloned()
                     {
-                        if !self.method_visible(&name, &tok) {
-                            self.hidden_exprs.insert(span(receiver));
-                            self.hidden_exprs.insert(span(e));
+                        if tok.text() != "clone"
+                            || projected.is_some()
+                            || self
+                                .method_vis
+                                .contains_key(&(name.clone(), tok.text().to_string()))
+                        {
+                            self.checked_method_results.insert(span(&call), Ty::Unknown);
+                            if !self.method_visible(&name, &tok) {
+                                self.hidden_exprs.insert(span(receiver));
+                                self.hidden_exprs.insert(span(e));
+                            }
+                            return Ty::Unknown;
                         }
                     }
                 }
-                return Ty::Unknown;
             }
             if recv
                 .as_ref()
@@ -7656,6 +7669,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .and_then(|n| self.lookup(n.text()))
                     .map_or(Ty::Unknown, |l| match l.pointee {
                         SharedPointee::Resolved(t) | SharedPointee::StableListParameter(t) => t,
+                        SharedPointee::InferredStruct(id) if struct_method(id) => Ty::Struct(id),
                         _ => Ty::Unknown,
                     })
             }
@@ -7694,7 +7708,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .and_then(|n| self.lookup(n.text()))
                     .map_or(Ty::Unknown, |l| match l.pointee {
                         SharedPointee::Resolved(t) => t,
-                        SharedPointee::StructFields(id) => Ty::Struct(id),
+                        SharedPointee::InferredStruct(id) => Ty::Struct(id),
                         SharedPointee::Unknown | SharedPointee::StableListParameter(_) => {
                             Ty::Unknown
                         }
@@ -7705,6 +7719,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .get(&span(e))
                 .copied()
                 .unwrap_or(Ty::Unknown),
+            K::CALL_EXPR => self
+                .method_ref_results
+                .get(&span(e))
+                .filter(|result| result.access == BorrowAccess::Shared)
+                .map_or(Ty::Unknown, |result| result.pointee),
             _ => Ty::Unknown,
         }
     }
@@ -9673,13 +9692,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
 
     /// What an expression holds or borrows, for receivers of unknown type.
     fn expr_hint(&self, e: &SyntaxNode) -> Hint {
-        let e = match e.kind() {
-            K::PAREN_EXPR => match e.children().find(|c| is_expr(c.kind())) {
-                Some(i) => i,
-                None => return Hint::None,
-            },
-            _ => e.clone(),
-        };
+        let e = Self::ungroup_expr(e);
         if let Some(t) = single_ident(&e) {
             if let Some(l) = self.lookup(t.text()) {
                 // Resolved locals carry receiver identity in their type.
@@ -9776,8 +9789,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if callee.kind() != K::FIELD_EXPR {
             return None;
         }
-        let recv = callee.children().find(|c| is_expr(c.kind()))?;
-        if single_ident(&recv).is_some_and(|h| self.module_alias(h.text()).is_some()) {
+        let recv = Self::ungroup_expr(&callee.children().find(|c| is_expr(c.kind()))?);
+        if single_ident(&recv).is_some_and(|h| {
+            self.module_alias(h.text()).is_some() || self.std_alias(h.text()).is_some()
+        }) || self.param_values.contains_key(&span(&recv))
+        {
             return None;
         }
         let m = first_token(&callee, K::IDENT)?;
@@ -11777,6 +11793,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn call(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let start_diags = self.diags.len();
         self.iterator_values.remove(&span(e));
+        self.checked_method_results.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;

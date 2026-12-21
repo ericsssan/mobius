@@ -1125,9 +1125,14 @@ fn enumerate_element_keeps_its_borrowed_source() {
 
 #[test]
 fn inherent_method_result_preserves_shared_receiver_loans() {
-    let setup = "struct P { n: i64 }\nstruct Q { n: i64 }\nimpl P { fn read(self: &Self) &str = \"view\" }\nimpl Q { fn read(self: &Self) bool = true }\nfn see(s: &str) {}\nfn f(var p: P) {\n";
-    for receiver in ["p", "((&p))"] {
-        let setup = format!("{setup} let view = {receiver}.read()\n");
+    let setup = "struct P { n: i64 }\nstruct Q { n: i64 }\nimpl P {\n fn read(self: &Self) &str = \"view\"\n fn view(self: &Self) &Self = self\n}\nimpl Q { fn read(self: &Self) bool = true }\nfn see(s: &str) {}\nfn f(var p: P) {\n";
+    for (binding, receiver) in [
+        ("", "p"),
+        ("", "((&p))"),
+        ("let shared = &p\n let alias = (shared)\n", "alias"),
+        ("let shared = p.view()\n let alias = (shared)\n", "alias"),
+    ] {
+        let setup = format!("{setup} {binding} let view = {receiver}.read()\n");
         assert_eq!(
             codes(&format!("{setup} p.n = 2\n see(view)\n}}\n")),
             ["E0709"],
