@@ -17,8 +17,8 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode};
 
 use super::{
-    BorrowAccess, Mover, Owner, SelfMode, child, exprs, first_token, is_expr, is_type, ret_type,
-    self_mode, span, strip_parens,
+    BorrowAccess, Mover, Owner, SelfMode, Storage, child, exprs, first_token, is_expr, is_type,
+    ret_type, self_mode, span, strip_parens,
 };
 
 /// Std methods whose result borrows the receiver (spec §7.7, issue #41).
@@ -173,10 +173,11 @@ pub(super) enum Src {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct MethodInfo {
     pub(super) mode: SelfMode,
     pub(super) ret_carry: bool,
+    pub(super) result_storage: Storage,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -186,6 +187,7 @@ pub(super) struct FnSig {
     pub(super) params: Vec<(Option<String>, Option<bool>, bool)>,
     pub(super) ret_carry: bool,
     pub(super) shared_result: bool,
+    pub(super) result_storage: Storage,
 }
 
 /// The per-function borrow records.
@@ -271,6 +273,9 @@ pub(super) fn fn_sig(f: &SyntaxNode) -> FnSig {
         shared_result,
         params,
         ret_carry: ret_type(f).is_some_and(|t| carrying(&t)),
+        result_storage: ret_type(f)
+            .as_ref()
+            .map_or(Storage::Unknown, Storage::written),
     }
 }
 
@@ -410,7 +415,10 @@ impl Mover<'_> {
     }
 
     fn holder_source(&self, v: usize, path: Vec<String>, mutable: bool) -> Src {
-        if self.reference_holder(v) {
+        // Carried loans say what a value borrows, but do not establish that
+        // the holder itself owns the storage reached by this access.
+        let var = &self.vars[v];
+        if self.reference_holder(v) || (var.carry && !var.storage.is_owned()) {
             Src::Reborrow(v, path, mutable)
         } else {
             Src::Place(v, path, mutable)
@@ -541,7 +549,7 @@ impl Mover<'_> {
             if self.reference_holder(v) {
                 return vec![Src::Ext];
             }
-            return vec![Src::Place(v, f, mutable)];
+            return vec![self.holder_source(v, f, mutable)];
         }
         if e.kind() == K::LITERAL && e.text().to_string().trim_start().starts_with('"') {
             return vec![Src::Ext];
@@ -967,11 +975,12 @@ impl Mover<'_> {
     /// name when every declaration agrees enough to be safe.
     pub(super) fn method_info(&self, recv: &SyntaxNode, m: &str) -> Option<MethodInfo> {
         match self.recv_owner(recv) {
-            Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).copied(),
+            Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).cloned(),
             Some(Owner::Std | Owner::StdIter) => None,
             Some(Owner::Cap) => Some(MethodInfo {
                 mode: SelfMode::Value,
                 ret_carry: false,
+                result_storage: Storage::Unknown,
             }),
             None => {
                 let all = self.method_names.get(m)?;
@@ -984,6 +993,7 @@ impl Mover<'_> {
                         SelfMode::Value
                     },
                     ret_carry: all.iter().any(|i| i.ret_carry),
+                    result_storage: Storage::Unknown,
                 })
             }
         }

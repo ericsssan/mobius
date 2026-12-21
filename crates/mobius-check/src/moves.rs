@@ -393,6 +393,84 @@ fn join(a: State, mut b: State) -> State {
     out
 }
 
+/// Storage evidence independent of the loans a value carries. Preserve the
+/// shape of tuples and Option payloads so patterns can use per-element evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Storage {
+    #[default]
+    Unknown,
+    Owned,
+    Tuple(Box<[Self]>),
+    Option(Box<Self>),
+    List(Box<Self>),
+}
+
+impl Storage {
+    pub(super) fn written(ty: &SyntaxNode) -> Self {
+        match ty.kind() {
+            K::REF_TYPE | K::SLICE_TYPE => Self::Unknown,
+            K::PATH_TYPE => {
+                let head = path_head(ty);
+                if head == "str" || generic_in_scope(ty, &head) {
+                    return Self::Unknown;
+                }
+                if matches!(head.as_str(), "Option" | "List") {
+                    if let Some(payload) = child(ty, K::GENERIC_ARGS)
+                        .and_then(|args| args.children().find(|c| is_type(c.kind())))
+                    {
+                        let payload = Box::new(Self::written(&payload));
+                        return if head == "Option" {
+                            Self::Option(payload)
+                        } else {
+                            Self::List(payload)
+                        };
+                    }
+                }
+                Self::Owned
+            }
+            K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::Tuple(
+                ty.children()
+                    .filter(|c| is_type(c.kind()))
+                    .map(|c| Self::written(&c))
+                    .collect(),
+            ),
+            K::TUPLE_TYPE => ty
+                .children()
+                .find(|c| is_type(c.kind()))
+                .map_or(Self::Owned, |c| Self::written(&c)),
+            _ => Self::Owned,
+        }
+    }
+
+    pub(super) fn is_owned(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    fn project(&self, pat: &SyntaxNode, bindings: &mut HashMap<Span, Self>) {
+        match (pat.kind(), self) {
+            (K::IDENT_PAT, _) => {
+                if let Some(name) = first_token(pat, K::IDENT) {
+                    bindings.insert(tspan(&name), self.clone());
+                }
+            }
+            (K::TUPLE_PAT, Self::Tuple(elements)) if elements.len() == pat.children().count() => {
+                for (p, element) in pat.children().zip(elements) {
+                    element.project(&p, bindings);
+                }
+            }
+            (K::CASE_PAT, Self::Option(payload))
+                if child(pat, K::PATH).is_some_and(|path| path.text() == "Some") =>
+            {
+                if let Some(p) = pat.children().find(|c| c.kind() != K::PATH) {
+                    payload.project(&p, bindings);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Var {
     name: String,
     /// Declared as a borrow (`&T`, `[]T`, `&x`): it copies, and nothing
@@ -415,6 +493,7 @@ struct Var {
     mutable: bool,
     /// Its value carries a borrow (from its type or its initializer).
     carry: bool,
+    storage: Storage,
     /// Where it is declared.
     decl: Span,
     /// End of the lexical scope, once traversal leaves it.
@@ -664,11 +743,14 @@ impl Mover<'_> {
                             let info = MethodInfo {
                                 mode: self_mode(&f).unwrap_or(SelfMode::Value),
                                 ret_carry: ret_type(&f).is_some_and(|t| borrows::carrying(&t)),
+                                result_storage: ret_type(&f)
+                                    .as_ref()
+                                    .map_or(Storage::Unknown, Storage::written),
                             };
                             self.method_names
                                 .entry(n.text().to_string())
                                 .or_default()
-                                .push(info);
+                                .push(info.clone());
                             if let Some(target) = impl_target(&item).map(|t| self.key(&t)) {
                                 self.method_infos
                                     .insert((target.clone(), n.text().to_string()), info);
@@ -868,6 +950,7 @@ impl Mover<'_> {
             param: false,
             mutable: false,
             carry: false,
+            storage: Storage::Unknown,
             decl: 0..0,
             scope_end: None,
             fn_nonesc: false,
@@ -912,7 +995,11 @@ impl Mover<'_> {
             .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        let mut storage = HashMap::new();
         for p in &pats {
+            if let Some(ty) = ty {
+                Storage::written(ty).project(p, &mut storage);
+            }
             for t in binders(p) {
                 let id = if single {
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
@@ -922,7 +1009,9 @@ impl Mover<'_> {
                     let c = self.binder_copy(&t);
                     self.declare(t.text(), false, c, None)
                 };
-                self.vars[id].decl = tspan(&t);
+                let at = tspan(&t);
+                self.vars[id].storage = storage.remove(&at).unwrap_or_default();
+                self.vars[id].decl = at;
             }
         }
     }
@@ -1095,6 +1184,80 @@ impl Mover<'_> {
         }
     }
 
+    fn expression_storage(&self, e: &SyntaxNode) -> Storage {
+        let e = strip_parens(e);
+        match e.kind() {
+            K::PATH_EXPR => self
+                .place(&e)
+                .map_or(Storage::Unknown, |(id, _)| self.vars[id].storage.clone()),
+            K::STRUCT_LIT | K::LAMBDA => Storage::Owned,
+            K::LIST_EXPR => {
+                let mut items = exprs(&e).map(|item| self.expression_storage(&item));
+                let first = items.next().unwrap_or_default();
+                let item = if items.all(|item| item == first) {
+                    first
+                } else {
+                    Storage::Unknown
+                };
+                Storage::List(Box::new(item))
+            }
+            K::TUPLE_EXPR => {
+                Storage::Tuple(exprs(&e).map(|c| self.expression_storage(&c)).collect())
+            }
+            K::CALL_EXPR => {
+                let Some(callee) = exprs(&e).next().map(|c| strip_parens(&c)) else {
+                    return Storage::Unknown;
+                };
+                if let Some(name) = self.module_fn(&callee) {
+                    return self
+                        .sigs
+                        .get(&name)
+                        .map_or(Storage::Unknown, |sig| sig.result_storage.clone());
+                }
+                if callee.kind() == K::PATH_EXPR && self.place(&callee).is_none() {
+                    let name = callee.text().to_string();
+                    if let Some(sig) = self.sigs.get(name.trim()) {
+                        return sig.result_storage.clone();
+                    }
+                    if name.trim() == "Some"
+                        && !self.shadow(None).contains("Option")
+                        && !self.cases.contains_key("Some")
+                    {
+                        let arg = child(&e, K::ARG_LIST)
+                            .and_then(|args| child(&args, K::ARG))
+                            .and_then(|arg| exprs(&arg).next());
+                        if let Some(arg) = arg {
+                            return Storage::Option(Box::new(self.expression_storage(&arg)));
+                        }
+                    }
+                }
+                if callee.kind() == K::FIELD_EXPR {
+                    if let (Some(receiver), Some(method)) =
+                        (exprs(&callee).next(), last_ident(&callee))
+                    {
+                        if let Some(info) = self.method_info(&receiver, &method) {
+                            return info.result_storage;
+                        }
+                        if self.std_collection(&receiver)
+                            && matches!(method.as_str(), "get" | "getMut" | "first" | "last")
+                        {
+                            return Storage::Option(Box::new(Storage::Unknown));
+                        }
+                    }
+                }
+                if matches!(self.facts.expr_owner.get(&span(&e)), Some(Owner::StdIter)) {
+                    return Storage::Owned;
+                }
+                Storage::Unknown
+            }
+            K::UNWRAP_EXPR => match exprs(&e).next().map(|c| self.expression_storage(&c)) {
+                Some(Storage::Option(payload)) => *payload,
+                _ => Storage::Unknown,
+            },
+            _ => Storage::Unknown,
+        }
+    }
+
     fn binding(&mut self, s: &SyntaxNode) {
         let ty = s.children().find(|c| is_type(c.kind()));
         let init = exprs(s).next();
@@ -1157,6 +1320,15 @@ impl Mover<'_> {
             .is_some_and(|t| first_token(t, K::AMP_MUT).is_some());
         if let Some(p) = &pat {
             let single = p.kind() == K::IDENT_PAT;
+            let storage = ty.as_ref().map_or_else(
+                || {
+                    init.as_ref()
+                        .map_or(Storage::Unknown, |e| self.expression_storage(e))
+                },
+                Storage::written,
+            );
+            let mut bindings = HashMap::new();
+            storage.project(p, &mut bindings);
             for t in binders(p) {
                 let id = if single {
                     let borrow = borrow_init
@@ -1180,7 +1352,9 @@ impl Mover<'_> {
                     let c = self.binder_copy(&t);
                     self.declare(t.text(), false, c, None)
                 };
-                self.vars[id].decl = tspan(&t);
+                let at = tspan(&t);
+                self.vars[id].storage = bindings.remove(&at).unwrap_or_default();
+                self.vars[id].decl = at;
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
                 self.hold(id, &srcs, span(s), true);
@@ -2551,11 +2725,14 @@ impl Mover<'_> {
 
     /// Declare a pattern's bindings; they hold what the matched value
     /// borrows (a temporary lives through the whole `if`, `match` or `for`).
-    fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src]) {
+    fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src], storage: Storage) {
+        let mut bindings = HashMap::new();
+        storage.project(p, &mut bindings);
         for t in self.pattern_binders(p) {
             let c = self.binder_copy(&t);
             let id = self.declare(t.text(), false, c, None);
             let at = tspan(&t);
+            self.vars[id].storage = bindings.remove(&at).unwrap_or_default();
             self.vars[id].decl = at.clone();
             if !self.facts.owned_loop_bindings.contains(&at) {
                 self.hold(id, srcs, at, false);
@@ -2817,7 +2994,8 @@ impl Mover<'_> {
                 return true;
             }
         }
-        self.declare_binders(pat, srcs);
+        let storage = scrutinee.map_or(Storage::Unknown, |e| self.expression_storage(e));
+        self.declare_binders(pat, srcs, storage);
         false
     }
 
@@ -2852,6 +3030,13 @@ impl Mover<'_> {
             .first()
             .filter(|h| self.facts.string_view_iterables.contains(&span(h)))
             .map(|_| self.string_view_item_srcs(&srcs));
+        let item_storage = head
+            .first()
+            .filter(|_| pat.is_some())
+            .map_or(Storage::Unknown, |e| match self.expression_storage(e) {
+                Storage::List(item) => *item,
+                _ => Storage::Unknown,
+            });
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
@@ -2884,7 +3069,11 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
-                self.declare_binders(p, item_srcs.as_deref().unwrap_or(&srcs));
+                self.declare_binders(
+                    p,
+                    item_srcs.as_deref().unwrap_or(&srcs),
+                    item_storage.clone(),
+                );
             }
             if let Some(b) = &body {
                 self.block(b);
@@ -2947,7 +3136,7 @@ impl Mover<'_> {
             exit = join(exit, failed);
 
             self.scopes.push(Vec::new());
-            self.declare_binders(&pattern, &[]);
+            self.declare_binders(&pattern, &[], Storage::Unknown);
             let first_access = self.bw.accesses.len();
             self.block(&body);
             self.scopes.pop();

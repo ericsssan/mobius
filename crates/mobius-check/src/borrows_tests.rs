@@ -3053,6 +3053,95 @@ fn reference_holder_scope_distinguishes_destructured_tuple_elements() {
 }
 
 #[test]
+fn reference_holder_scope_preserves_tuple_provenance() {
+    let prelude = "fn showS(s: &String) {}\nfn pair(u: &User) (&User, User) = (u, mk())";
+    for (setup, init) in [
+        ("", "{ let (a, b) = pair(o)\n (&a.name) }"),
+        ("", "match (o, mk()) { (a, b) => &a.name }"),
+        (
+            "",
+            "if let Some((a, b)) = Some((o, mk())) { (&a.name) } else { (&fallback.name) }",
+        ),
+        ("var p = (o, mk())", "{ let (a, b) = p\n (&a.name) }"),
+        ("", "{ let (a, b) = tuple\n (&a.name) }"),
+        ("", "{ let ((a, b), c) = ((o, mk()), mk())\n (&a.name) }"),
+        ("", "{ let (c, (a, b)) = (mk(), (o, mk()))\n (&a.name) }"),
+    ] {
+        for (field, expected) in [("a", &NONE[..]), ("b", &["E0707"][..])] {
+            let init = init.replace("&a.name", &format!("&{field}.name"));
+            let source = format!(
+                "{prelude}
+                 fn f(o: &User, fallback: &User, var tuple: (&User, User)) {{
+                     {setup}
+                     let r = {init}
+                     showS(r)
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_retains_local_tuple_referents() {
+    let setup = "fn showS(s: &String) {}
+        fn pair(u: &User) (&User, User) = (u, mk())
+        fn f() {
+            var local = mk()
+            let r = { let (a, b) = pair(&local)
+                (&a.name) }
+";
+    for (tail, expected) in [
+        ("local = mk()\n showS(r)", &["E0709"][..]),
+        ("showS(r)\n local = mk()", &NONE[..]),
+    ] {
+        assert_eq!(codes(&format!("{setup}{tail}\n}}")), expected);
+    }
+    assert_eq!(
+        codes(
+            "fn showS(s: &String) {}
+             fn f() {
+                 let r = { let local = mk()
+                     let ((a, b), c) = ((&local, mk()), mk())
+                     (&a.name) }
+                 showS(r)
+             }"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn reference_holder_scope_preserves_map_lookup_provenance() {
+    for (map, setup, expected) in [
+        ("&Map<String, User>", "", &NONE[..]),
+        ("Map<String, User>", "let local = m", &["E0707"][..]),
+    ] {
+        let receiver = if setup.is_empty() { "m" } else { "local" };
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(m: {map}, k: String) {{
+                 let r = {{ {setup}
+                     let t = {receiver}.get(k)!
+                     (&t.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    assert_eq!(
+        codes(
+            "fn f(m: &Map<String, User>, k: String) {
+                 let r = { let t = m.get(k)
+                     (&t) }
+                 r.isSome()
+             }"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
 fn reference_holder_scope_distinguishes_borrowed_and_owned_list_items() {
     for (list, setup, item, expected) in [
         ("&List<User>", "", "x", &NONE[..]),
