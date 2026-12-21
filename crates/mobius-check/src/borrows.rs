@@ -565,6 +565,27 @@ impl Mover<'_> {
         }
     }
 
+    /// A by-value option pattern transfers the payload loan, without
+    /// borrowing the enum holder. A mutable loan can back a shared view.
+    pub(super) fn proves_written_option_source(&self, sources: &[Src], mutable: bool) -> bool {
+        let [Src::Loan(id)] = sources else {
+            return false;
+        };
+        let loan = &self.bw.loans[*id];
+        loan.path.is_empty()
+            && !loan.iterator_only
+            && !self.state.expired_loans.contains_key(id)
+            && loan.owner.is_some_and(|v| {
+                !self.captured(v)
+                    && !self.state.slots.contains_key(&v)
+                    && match loan.kind {
+                        LoanKind::Mut => self.vars[v].mutable,
+                        LoanKind::Shared => !mutable,
+                        LoanKind::Temp => false,
+                    }
+            })
+    }
+
     /// What the value of `e` borrows.
     pub(super) fn srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         let e = strip_parens(e);
@@ -1085,7 +1106,7 @@ impl Mover<'_> {
         let Some((v, f)) = self.place(&x) else {
             return;
         };
-        if f.is_empty() && self.borrowish(v) {
+        if f.is_empty() && self.borrowish(v) && !self.written_option_local(v) {
             if mutable && self.tracks_borrow_access(v) {
                 if self.checked_access(v).is_some() {
                     self.check_mut_borrow(v, &x);
@@ -1139,11 +1160,12 @@ impl Mover<'_> {
             }
             return;
         }
-        if var.mutable
-            || self
-                .holds_of(v)
-                .iter()
-                .any(|l| self.bw.loans[*l].kind == LoanKind::Mut)
+        if !self.written_option_local(v)
+            && (var.mutable
+                || self
+                    .holds_of(v)
+                    .iter()
+                    .any(|l| self.bw.loans[*l].kind == LoanKind::Mut))
         {
             return;
         }

@@ -2114,6 +2114,208 @@ fn borrowed_option_match_arm_loans_join_only_via_outer_holders() {
     }
 }
 
+#[test]
+fn written_option_reference_payload_reads_and_access() {
+    for if_let in [false, true] {
+        for (written, borrow, conflict) in [
+            ("&", "&", "E0709"),
+            ("&", "&mut ", "E0708"),
+            ("&mut ", "&mut ", "E0708"),
+        ] {
+            let program = |arm: &str| {
+                let head = format!(
+                    "var user = mk()\nlet opt: Option<{written}User> = (Some({borrow}user))"
+                );
+                let branch = if if_let {
+                    format!("if let Some(item) = (opt) {{ {arm} }} else {{ user = mk() }}")
+                } else {
+                    format!(
+                        "match (opt) {{ Some(item) => {{ {arm} }}, None => {{ user = mk() }} }}"
+                    )
+                };
+                format!("{head}\n{branch}\nuser = mk()")
+            };
+            let read = "let alias = item\nlet age = alias.age\nuse(age)\nuse(age)";
+            assert_eq!(body(&program(read)), NONE, "{if_let} {written} {borrow}");
+            assert_eq!(
+                body(&program("let age: bool = (item).age")),
+                ["E0401"],
+                "{if_let} {written} {borrow}"
+            );
+            assert_eq!(
+                body(&program("let alias = item\nuser = mk()\nuse(alias.age)")),
+                [conflict],
+                "{if_let} {written} {borrow}"
+            );
+            assert_eq!(body(&program(&format!("{read}\nuser = mk()"))), NONE);
+            for op in [
+                "item.age = 2",
+                "let write = &mut item.age",
+                "bump(item)",
+                "item.rename(\"x\".toString())",
+                "let alias = item\nbump(alias)",
+                "var alias = item\nalias.age = 2",
+            ] {
+                let expected = if written == "&" {
+                    &["E0301"][..]
+                } else {
+                    &NONE[..]
+                };
+                assert_eq!(
+                    body(&program(op)),
+                    expected,
+                    "{if_let} {written} {borrow} {op}"
+                );
+            }
+            assert_eq!(
+                body(&program("let age = &item.age\nbump(item)\nuseRef(age)")),
+                if written == "&" {
+                    &["E0301", "E0709"][..]
+                } else {
+                    &["E0709"][..]
+                }
+            );
+            assert_eq!(body(&program("let name = item.name")), ["E0702"]);
+            assert_eq!(
+                body(&program("let item = mk()\nlet age: bool = item.age")),
+                ["E0401"]
+            );
+        }
+    }
+}
+
+#[test]
+fn written_option_reference_payload_scopes_and_escapes() {
+    for if_let in [false, true] {
+        let branch = |arm: &str, failure: &str| {
+            if if_let {
+                format!("if let Some(item) = opt {{ {arm} }} else {{ {failure} }}")
+            } else {
+                format!("match opt {{ Some(item) => {{ {arm} }}, None => {{ {failure} }} }}")
+            }
+        };
+        let setup = "let item = true\nvar user = mk()\nlet opt: Option<&User> = Some(&user)";
+        let shadow = branch("let age: i64 = item.age", "let flag: bool = item");
+        assert_eq!(
+            body(&format!("{setup}\n{shadow}\nlet flag: bool = item")),
+            NONE
+        );
+        let returning = branch("return item", "");
+        assert_eq!(
+            codes(&format!(
+                "fn f(other: &User) &User {{ {setup}\n{returning}\nother }}"
+            )),
+            ["E0707"]
+        );
+        let escaping = branch("later = &item.age", "");
+        assert_eq!(
+            body(&format!(
+                "let other = 0\nvar later: &i64 = &other\n{setup}\n{escaping}\nuseRef(later)"
+            )),
+            ["E0707"]
+        );
+        let transfer = branch("later = item", "");
+        assert_eq!(
+            body(&format!(
+                "let other = mk()\nvar later: &User = &other\n{setup}\n{transfer}\nuser = mk()\nshow(later)"
+            )),
+            ["E0709"]
+        );
+    }
+}
+
+#[test]
+fn written_option_reference_payload_does_not_make_the_holder_mutable() {
+    for written in ["&", "&mut "] {
+        assert_eq!(
+            body(&format!(
+                "var user = mk()\nlet opt: Option<{written}User> = Some(&mut user)\nlet r = &mut opt"
+            )),
+            ["E0301"]
+        );
+    }
+}
+
+#[test]
+fn written_option_reference_payload_moves_the_exclusive_option() {
+    for pattern in [
+        "match opt { Some(item) => { bump(item) }, None => {} }",
+        "if let Some(item) = opt { bump(item) }",
+    ] {
+        assert_eq!(
+            body(&format!(
+                "var user = mk()\nlet opt: Option<&mut User> = Some(&mut user)\n{pattern}\n{pattern}"
+            )),
+            ["E0701"]
+        );
+    }
+}
+
+#[test]
+fn written_option_reference_payload_respects_a_shadowed_prelude_enum() {
+    let src = format!(
+        "{PRELUDE}\nenum Option<T> {{ Some(value: T), None }}
+         fn f() {{
+            let user = mk()
+            let opt: Option<&User> = Some(&user)
+            match opt {{ Some(item) => {{ let n = item.age }}, None => {{}} }}
+         }}"
+    );
+    let start = src.rfind("item.age").unwrap();
+    let result = option_match_type_at(src, start + "item.".len());
+    assert!(!result.found.is_some_and(|(at, _)| at.start == start));
+}
+
+#[test]
+fn written_option_reference_payload_unproven_sources_keep_fallback() {
+    for (setup, pattern, scrutinee) in [
+        ("let opt: Option<&User> = todo()", "Some(item)", "opt"),
+        ("var opt: Option<&User> = Some(&user)", "Some(item)", "opt"),
+        (
+            "let opt: Option<&User> = Some(&user)",
+            "Option.Some(item)",
+            "opt",
+        ),
+        (
+            "let opt: Option<&User> = Some(&user)",
+            "Some(item) | Some(item)",
+            "opt",
+        ),
+        (
+            "let opt: Option<&User> = Some(&user)\nlet Some = 1",
+            "Some(item)",
+            "opt",
+        ),
+        (
+            "let opt: Option<&User> = Some(&user)\nlet opt = todo()",
+            "Some(item)",
+            "opt",
+        ),
+        ("let opt: Option<&User> = Some(&user)", "Some(item)", "&opt"),
+        (
+            "let opt: Option<&User> = Some(&user)\nlet alias = opt",
+            "Some(item)",
+            "alias",
+        ),
+    ] {
+        let src = format!(
+            "{PRELUDE}\nfn f() {{
+                let user = mk()
+                {setup}
+                match {scrutinee} {{ {pattern} => {{ let age = item.age }}, _ => {{}} }}
+            }}"
+        );
+        let start = src.rfind("item.age").unwrap();
+        let result = option_match_type_at(src, start + "item.".len());
+        assert!(
+            !result
+                .found
+                .is_some_and(|(at, _)| at == (start..start + "item.age".len())),
+            "{setup} / {scrutinee} / {pattern}"
+        );
+    }
+}
+
 fn option_match_type_at(src: String, offset: usize) -> crate::TypeAt {
     crate::type_at(
         &[crate::ModuleSource {

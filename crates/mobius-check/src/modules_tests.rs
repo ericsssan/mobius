@@ -415,6 +415,40 @@ fn f(value: Option<payloads.Payload>) {
 }
 
 #[test]
+fn written_option_reference_payload_resolves_visibility_and_copy_on_its_owner() {
+    for if_let in [false, true] {
+        let branch = if if_let {
+            "if let Some(opt) = opt { let alias = opt\n let n: i64 = alias.age }"
+        } else {
+            "match opt { Some(opt) => { let alias = opt\n let n: i64 = alias.age }, None => {} }"
+        };
+        let main = format!(
+            "import app.payloads
+             struct Other {{ pub age: String }}
+             fn f() {{
+                 let user: payloads.Payload = todo()
+                 let opt: Option<&payloads.Payload> = Some(&user)
+                 {branch}
+             }}"
+        );
+        for (field, expected) in [("pub age", &NONE[..]), ("age", &["E1505"][..])] {
+            let payload = format!("pub struct Payload {{ {field}: i64 }}");
+            let sources = pkg(&[("app", "main", &main), ("app", "payloads", &payload)]);
+            let start = main.find("alias.age").unwrap();
+            let result = crate::type_at(&sources, 0, start + "alias.".len());
+            let codes: Vec<_> = result.check.diagnostics.iter().map(|d| d.code).collect();
+            assert_eq!(codes, expected, "{if_let} {field}");
+            if expected.is_empty() {
+                assert_eq!(
+                    result.found,
+                    Some((start..start + "alias.age".len(), "i64".into()))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn private_field_visible_in_own_module() {
     let files = [(
         "app",
