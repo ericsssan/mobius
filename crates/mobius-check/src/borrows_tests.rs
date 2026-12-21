@@ -2751,6 +2751,113 @@ fn option_call_reference_patterns_keep_source_loans_through_aliases() {
 }
 
 #[test]
+fn direct_option_call_patterns_preserve_payload_access_and_loans() {
+    for (mode, mutable_arg, conflict) in [
+        ("&", &["E0301"][..], "E0709"),
+        ("&mut ", &NONE[..], "E0708"),
+    ] {
+        let signature =
+            format!("fn someRef(s: {mode}User, flag: bool) Option<{mode}User> = Some(s)");
+        for (source, live_conflict) in [
+            (
+                format!("someRef({mode}user, true)"),
+                std::slice::from_ref(&conflict),
+            ),
+            (
+                "(someRef(flag: true, s: reference))".into(),
+                std::slice::from_ref(&conflict),
+            ),
+            ("someRef(external, true)".into(), &NONE[..]),
+        ] {
+            for (operation, expected) in [
+                ("bump(item)", mutable_arg),
+                ("let n: bool = item.age", &["E0401"][..]),
+                ("show(item)\nuser = mk()", &NONE[..]),
+                ("let alias = item\nuser = mk()\nshow(alias)", live_conflict),
+            ] {
+                for branch in [
+                    format!("if let Some(item) = {source} {{ {operation} }}"),
+                    format!("match {source} {{ Some(item) => {{ {operation} }}, None => {{}} }}"),
+                ] {
+                    let input = format!(
+                        "{signature}\nfn f(external: {mode}User) {{
+                            var user = mk()
+                            let reference = {mode}user
+                            {branch}
+                            user = mk()
+                        }}"
+                    );
+                    assert_eq!(codes(&input), expected, "{input}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_option_call_pattern_escapes_distinguish_local_and_external_sources() {
+    for (source, expected) in [("&user", &["E0707"][..]), ("external", &NONE[..])] {
+        for branch in [
+            format!("if let Some(item) = someRef({source}) {{ return item }}"),
+            format!("match someRef({source}) {{ Some(item) => {{ return item }}, None => {{}} }}"),
+            format!("return match someRef({source}) {{ Some(item) => item, None => external }}"),
+        ] {
+            let input = format!(
+                "fn someRef(s: &User) Option<&User> = Some(s)
+                 fn f(external: &User) &User {{
+                     let user = mk()
+                     {branch}
+                     external
+                 }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn direct_option_call_pattern_binding_shadows_only_in_the_success_branch() {
+    for branch in [
+        "if let Some(item) = someRef(item) { bump(item) } else { bump(item) }",
+        "match someRef(item) { Some(item) => { bump(item) }, None => { bump(item) } }",
+    ] {
+        let input = format!(
+            "fn someRef(s: &User) Option<&User> = Some(s)
+             fn f(item: &mut User) {{
+                 {branch}
+                 bump(item)
+             }}"
+        );
+        assert_eq!(codes(&input), ["E0301"], "{input}");
+    }
+}
+
+#[test]
+fn direct_option_call_patterns_keep_shadowing_and_unsupported_fallback() {
+    for (header, source, expected) in [
+        (
+            "fn f(s: &mut User, someRef: fn(&mut User) Option<&mut User>)",
+            "someRef(s)",
+            &["E0712"][..],
+        ),
+        ("fn f(s: &mut User)", "genericRef(s)", &NONE[..]),
+        ("fn f()", "someRef(&mk())", &NONE[..]),
+    ] {
+        for branch in [
+            format!("if let Some(item) = {source} {{ bump(item) }}"),
+            format!("match {source} {{ Some(item) => {{ bump(item) }}, None => {{}} }}"),
+        ] {
+            let input = format!(
+                "fn someRef(s: &User) Option<&User> = Some(s)
+                 fn genericRef<T>(s: &T) Option<&T> = Some(s)
+                 {header} {{ {branch} }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
 fn option_call_reference_unwraps_keep_source_loans_and_check_escapes() {
     let signature = "fn someRef(s: &User) Option<&User> = Some(s)";
     for accessor in ["!", ".unwrap()"] {

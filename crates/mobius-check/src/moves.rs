@@ -2739,7 +2739,13 @@ impl Mover<'_> {
                 srcs
             };
             let proven = if binding.source.is_value_payload() {
-                live_holder && self.proves_value_option_source(scrutinee, binding, sources)
+                let direct_call = binding.source == OptionBindingSource::CallPayload
+                    && self
+                        .facts
+                        .option_call_results
+                        .contains_key(&span(&strip_parens(scrutinee)));
+                (live_holder || direct_call)
+                    && self.proves_value_option_source(scrutinee, binding, sources)
             } else {
                 self.proves_option_match_source(
                     sources,
