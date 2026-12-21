@@ -5733,16 +5733,14 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         let scrutinee = cond.children().find(|c| is_expr(c.kind()));
         let (ty, hint) = self.pattern_scrutinee(cond);
         let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
-            p.kind() == K::CASE_PAT
-                && case_qualifier(p).is_none()
-                && case_name(p).is_some_and(|name| name.text() == "Some")
-                && matches!(case_fields(p).as_slice(), [field] if field.kind() == K::IDENT_PAT)
-                && self.owned_option_condition(s, ty)
+            self.simple_some_binding(p).is_some() && self.owned_option_condition(s, ty)
         });
+        let payload = self
+            .value_option_match_payload(cond)
+            .or_else(|| self.borrowed_match_payload(cond));
         self.scopes.push(HashMap::new());
         if let Some(pat) = pat {
-            self.declare_pattern(&pat, ty);
-            self.hint_pattern(&pat, hint);
+            self.declare_option_pattern(&pat, ty, hint, payload);
             if owned {
                 self.owned_while_conditions.insert(span(cond));
             }

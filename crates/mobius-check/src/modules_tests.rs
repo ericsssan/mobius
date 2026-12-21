@@ -415,6 +415,31 @@ fn f(value: Option<payloads.Payload>) {
 }
 
 #[test]
+fn while_let_reference_payload_checks_its_own_member_visibility() {
+    let main = "import app.payloads
+struct Other { pub age: String }
+fn f(opt: Option<&payloads.Payload>) {
+    while let Some(opt) = opt {
+        let alias = opt
+        let n: i64 = alias.age
+        break
+    }
+}";
+    for (field, expected) in [("pub age", &NONE[..]), ("age", &["E1505"][..])] {
+        let payload = format!("pub struct Payload {{ {field}: i64 }}");
+        let other = "pub struct Unrelated { age: String }";
+        let sources = pkg(&[
+            ("app", "main", main),
+            ("app", "payloads", &payload),
+            ("app", "other", other),
+        ]);
+        let result = crate::check_package(&sources);
+        let codes: Vec<_> = result[0].diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, expected);
+    }
+}
+
+#[test]
 fn option_reference_payload_resolves_visibility_and_copy_on_its_owner() {
     for if_let in [false, true] {
         let branch = if if_let {

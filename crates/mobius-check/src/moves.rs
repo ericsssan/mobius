@@ -626,7 +626,7 @@ struct Mover<'a> {
     /// While collecting another module: its resolved-name prefix.
     prefix: Option<String>,
     facts: &'a Facts,
-    checked_match_bindings: HashMap<Span, bool>,
+    checked_option_bindings: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
     seen: HashSet<(&'static str, Span)>,
@@ -679,7 +679,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         me,
         prefix: None,
         facts,
-        checked_match_bindings: HashMap::new(),
+        checked_option_bindings: HashMap::new(),
         src: root.text().to_string(),
         diags: Vec::new(),
         seen: HashSet::new(),
@@ -729,7 +729,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
     let checked_reads = facts
         .borrowed_option_reads
         .iter()
-        .filter(|(_, binding)| m.checked_match_bindings.get(*binding) == Some(&true))
+        .filter(|(_, binding)| m.checked_option_bindings.get(*binding) == Some(&true))
         .map(|(read, _)| read.clone())
         .collect();
     (m.diags, checked_reads)
@@ -3482,7 +3482,7 @@ impl Mover<'_> {
             };
             let at = tspan(&token);
             if !self.state.dead {
-                self.checked_match_bindings
+                self.checked_option_bindings
                     .entry(at.clone())
                     .and_modify(|checked| *checked &= proven)
                     .or_insert(proven);
@@ -3518,9 +3518,16 @@ impl Mover<'_> {
     /// moved, which is what the next iteration would see.
     fn loop_expr(&mut self, e: &SyntaxNode) {
         if let Some(cond) = child(e, K::LET_COND) {
-            if self.facts.owned_while_conditions.contains(&span(&cond)) {
-                self.owned_while_let(e, &cond);
-                return;
+            if let Some(pattern) = child(&cond, K::CASE_PAT) {
+                let borrowed = self.pattern_binders(&pattern).iter().any(|token| {
+                    self.facts
+                        .borrowed_option_bindings
+                        .contains_key(&tspan(token))
+                });
+                if borrowed || self.facts.owned_while_conditions.contains(&span(&cond)) {
+                    self.while_let(e, &cond, &pattern, borrowed);
+                    return;
+                }
             }
         }
         let is_loop = e.kind() == K::LOOP_EXPR;
@@ -3621,14 +3628,17 @@ impl Mover<'_> {
         });
     }
 
-    fn owned_while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
+    fn while_let(
+        &mut self,
+        e: &SyntaxNode,
+        cond: &SyntaxNode,
+        pattern: &SyntaxNode,
+        borrowed: bool,
+    ) {
         let Some(body) = child(e, K::BLOCK) else {
             return;
         };
         let Some(scrutinee) = exprs(cond).next() else {
-            return;
-        };
-        let Some(pattern) = child(cond, K::CASE_PAT) else {
             return;
         };
         let entry = self.state.clone();
@@ -3644,17 +3654,32 @@ impl Mover<'_> {
         });
         for _ in 0..2 {
             let first_local = self.vars.len();
-            self.scrutinee(&scrutinee, std::slice::from_ref(&pattern), None);
+            let patterns = std::slice::from_ref(pattern);
+            let sources = if borrowed {
+                Some(self.pattern_sources(Some(&scrutinee), patterns))
+            } else {
+                self.scrutinee(&scrutinee, patterns, None);
+                None
+            };
             let end = span(&body).end;
             let mut failed = self.state.clone();
             failed.end_iteration(first_local, end, &self.bw.loans);
             exit = join(exit, failed);
 
+            let first_payload = self.vars.len();
             self.scopes.push(Vec::new());
-            self.declare_binders(&pattern, &[], Storage::Unknown);
+            if let Some((srcs, live_holder)) = sources {
+                self.declare_option_binders(pattern, Some(&scrutinee), &srcs, live_holder);
+            } else {
+                self.declare_binders(pattern, &[], Storage::Unknown);
+            }
+            let payloads = first_payload..self.vars.len();
             let first_access = self.bw.accesses.len();
             self.block(&body);
             self.scopes.pop();
+            for id in payloads {
+                self.vars[id].scope_end = Some(end);
+            }
 
             let mut back = std::mem::take(&mut self.state);
             back.end_iteration(first_local, end, &self.bw.loans);

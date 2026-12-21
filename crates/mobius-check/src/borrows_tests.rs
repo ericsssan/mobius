@@ -1513,6 +1513,203 @@ let age: bool = item.age"
 }
 
 #[test]
+fn while_let_borrowed_option_keeps_access_and_source() {
+    for (setup, scrutinee, mutable, conflict) in [
+        ("", "&value", false, "E0709"),
+        ("", "&mut value", true, "E0708"),
+        ("let r: &Option<User> = &value", "(r)", false, "E0709"),
+        ("let r = &mut value", "r", true, "E0708"),
+        ("let r = &mut value", "&r", false, "E0708"),
+    ] {
+        let program = |inside: &str| {
+            format!(
+                "var value: Option<User> = Some(mk())
+                 {setup}
+                 while let Some(value) = {scrutinee} {{ {inside} }}
+                 value = None"
+            )
+        };
+        assert_eq!(body(&program("let n: i64 = value.age\nuse(n)")), NONE);
+        assert_eq!(body(&program("let n: bool = value.age")), ["E0401"]);
+        assert_eq!(
+            body(&program("let alias = value\nbump(alias)")),
+            if mutable { &NONE[..] } else { &["E0301"][..] },
+            "{scrutinee}"
+        );
+        assert_eq!(body(&program("let name = value.name")), ["E0702"]);
+
+        let program = |inside: &str| {
+            format!(
+                "var value: Option<User> = Some(mk())
+                 {setup}
+                 while let Some(item) = {scrutinee} {{ {inside} }}"
+            )
+        };
+        assert_eq!(
+            body(&program("value = None\nshow(item)\nbreak")),
+            [conflict]
+        );
+        assert_eq!(body(&program("show(item)\nvalue = None\nbreak")), NONE);
+    }
+}
+
+#[test]
+fn while_let_reference_options_read_shared_holders_and_move_exclusive_holders() {
+    for (ty, use_item, repeated) in [
+        ("&User", "show(item)", &NONE[..]),
+        ("&mut User", "bump(item)", &["E0701"][..]),
+    ] {
+        let program = |setup: &str, param: &str, edge: &str| {
+            codes(&format!(
+                "fn f({param}) {{
+                    {setup}
+                    while let Some(item) = alias {{
+                        {use_item}
+                        {edge}
+                    }}
+                }}"
+            ))
+        };
+        let local = format!(
+            "var user = mk()\nlet opt: Option<{ty}> = Some({ty_prefix}user)\nlet alias = opt",
+            ty_prefix = if ty == "&User" { "&" } else { "&mut " }
+        );
+        for (setup, param) in [
+            (&local[..], ""),
+            ("let alias = opt", &format!("opt: Option<{ty}>")),
+        ] {
+            assert_eq!(program(setup, param, "break"), NONE);
+            assert_eq!(program(setup, param, "continue"), repeated);
+            assert_eq!(program(setup, param, ""), repeated);
+        }
+    }
+}
+
+#[test]
+fn while_let_call_loans_follow_condition_and_last_use() {
+    for (edge, expected) in [
+        ("break", &NONE[..]),
+        ("return", &NONE[..]),
+        ("continue", &["E0709"][..]),
+        ("", &["E0709"][..]),
+    ] {
+        assert_eq!(
+            codes(&format!(
+                "fn pick(user: &User) Option<&User> = Some(user)
+                 fn f() {{
+                     var user = mk()
+                     let holder = &user
+                     while let Some(holder) = pick(holder) {{
+                         show(holder)
+                         user = mk()
+                         {edge}
+                     }}
+                 }}"
+            )),
+            expected,
+            "{edge}"
+        );
+    }
+    assert_eq!(
+        codes(
+            "fn pick(user: &mut User) Option<&mut User> = Some(user)
+             fn f() {
+                 var user = mk()
+                 while let Some(item) = pick(&mut user) {
+                     bump(item)
+                     user = mk()
+                     continue
+                 }
+             }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn while_let_payload_escapes_follow_the_referent() {
+    for (tail, expected) in [
+        ("show(saved)\nvalue = None", &NONE[..]),
+        ("value = None\nshow(saved)", &["E0709"][..]),
+    ] {
+        assert_eq!(
+            body(&format!(
+                "var value: Option<User> = Some(mk())
+                 let other = mk()
+                 var saved: &User = &other
+                 while let Some(item) = &value {{
+                     let alias = item
+                     saved = alias
+                     break
+                 }}
+                 {tail}"
+            )),
+            expected
+        );
+    }
+    for (setup, scrutinee, expected) in [
+        ("", "external", &NONE[..]),
+        ("let user = mk()", "&user", &["E0707"][..]),
+    ] {
+        assert_eq!(
+            codes(&format!(
+                "fn pick(user: &User) Option<&User> = Some(user)
+                 fn f(external: &User) &User {{
+                     {setup}
+                     while let Some(item) = pick({scrutinee}) {{ return item }}
+                     panic(\"None\")
+                 }}"
+            )),
+            expected
+        );
+    }
+    for edge in ["", "continue", "break"] {
+        assert_eq!(
+            codes(&format!(
+                "fn step() Option<i64> = Some(1)
+                 fn f() {{
+                     let other = mk()
+                     var saved: &User = &other
+                     while let Some(n) = step() {{
+                         let value: Option<User> = Some(mk())
+                         while let Some(item) = &value {{
+                             saved = item
+                             break
+                         }}
+                         {edge}
+                     }}
+                     show(saved)
+                 }}"
+            )),
+            ["E0707"],
+            "{edge}"
+        );
+    }
+}
+
+#[test]
+fn while_let_unsupported_reference_patterns_keep_fallback() {
+    for (setup, pattern, scrutinee) in [
+        ("let opt = Some(&user)", "Option.Some(item)", "opt"),
+        ("var opt = Some(&user)", "Some(item)", "opt"),
+        ("let opt = Some(Some(&user))", "Some(Some(item))", "opt"),
+    ] {
+        assert_eq!(
+            body(&format!(
+                "let user = mk()
+                 {setup}
+                 while let {pattern} = {scrutinee} {{
+                     let n: bool = item.age
+                     break
+                 }}"
+            )),
+            NONE,
+            "{pattern} / {setup}"
+        );
+    }
+}
+
+#[test]
 fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
     for (initial, change, expected) in [
         ("item", "alias = &item", &["E0301"][..]),
