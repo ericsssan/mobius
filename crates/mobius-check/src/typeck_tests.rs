@@ -359,15 +359,63 @@ fn generic_values_cannot_satisfy_reference_expectations() {
 
 #[test]
 fn generic_impl_reference_expectations_use_the_instantiated_field_type() {
-    for (body, expected) in [
-        ("= self.v", &["E0401"][..]),
-        ("{ let alias = self.v\n alias }", &["E0702", "E0401"][..]),
-        ("= &mut self.v", &[][..]),
+    for (receiver, result, body, expected) in [
+        ("&mut Self", "&mut T", "= &mut self.v", &[][..]),
+        ("Self", "&User", "= self.v", &["E0706", "E0401"][..]),
+        ("&Self", "&User", "= self.v", &["E0401"][..]),
+        ("&mut Self", "&mut User", "= self.v", &["E0401"][..]),
+        (
+            "&mut Self",
+            "&mut User",
+            "{ let alias = self\n alias.v }",
+            &["E0401"][..],
+        ),
+        ("&Self", "&mut T", "= self.v", &["E0401"][..]),
     ] {
         let src = format!(
-            "struct Box<V> {{ v: V }}\nimpl<T> Box<T> {{ fn pick(self: &mut Self) &mut T {body} }}"
+            "struct User {{ age: i64 }}\nstruct Box<V> {{ v: V }}\n\
+             impl<T> Box<T> {{ fn pick(self: {receiver}) {result} {body} }}"
         );
         assert_eq!(codes(&src), expected, "{src}");
+    }
+}
+
+#[test]
+fn generic_self_field_returns_follow_receiver_access() {
+    for (receiver, result) in [("Self", "T"), ("&Self", "&T"), ("&mut Self", "&mut T")] {
+        for body in ["= self.v", "{ let alias = (self)\n alias.v }"] {
+            let src = format!(
+                "struct Box<V> {{ v: V }}\nfn free<T>(v: {result}) {result} = v\n\
+                 impl<T> Box<T> {{ fn pick(self: {receiver}) {result} {body} }}"
+            );
+            assert!(codes(&src).is_empty(), "{src}");
+        }
+    }
+}
+
+#[test]
+fn generic_values_cannot_satisfy_resolved_method_reference_parameters() {
+    for call in [
+        "direct(VALUE, true)",
+        "direct(flag: true, u: VALUE)",
+        "h.take(VALUE, true)",
+        "h.take(flag: true, u: VALUE)",
+    ] {
+        for (value, expected) in [("u", &[][..]), ("x", &["E0401"][..])] {
+            let src = format!(
+                "struct User {{ age: i64 }}\nstruct Host {{ id: i64 }}\n\
+                 fn direct(u: &mut User, flag: bool) {{}}\n\
+                 impl Host {{ fn take(self: &Self, u: &mut User, flag: bool) {{}} }}\n\
+                 fn call<T>(h: Host, u: &mut User, x: T) {{ {} }}",
+                call.replace("VALUE", value),
+            );
+            let expected = if value == "x" && call.starts_with("direct") {
+                &["E0401", "E0712"][..]
+            } else {
+                expected
+            };
+            assert_eq!(codes(&src), expected, "{src}");
+        }
     }
 }
 
