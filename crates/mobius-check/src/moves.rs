@@ -417,6 +417,8 @@ struct Var {
     carry: bool,
     /// Where it is declared.
     decl: Span,
+    /// End of the lexical scope, once traversal leaves it.
+    scope_end: Option<usize>,
     /// A non-escaping function parameter (borrow-carrying, §7.6).
     fn_nonesc: bool,
 }
@@ -468,6 +470,8 @@ struct Mover<'a> {
     scopes: Vec<Vec<(String, usize)>>,
     state: State,
     branch_values: HashMap<Span, Option<BorrowValue>>,
+    /// Sources captured before the scope of a yielding branch or block closes.
+    pub(super) branch_sources: HashMap<Span, Vec<borrows::Src>>,
     cx: FnCtx,
     lambdas: Vec<LambdaCtx>,
     /// Inside a defer body run at an exit.
@@ -516,6 +520,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         scopes: Vec::new(),
         state: State::default(),
         branch_values: HashMap::new(),
+        branch_sources: HashMap::new(),
         cx: FnCtx::default(),
         lambdas: Vec::new(),
         in_defer: 0,
@@ -751,6 +756,7 @@ impl Mover<'_> {
         self.scopes = vec![Vec::new()];
         self.state = State::default();
         self.branch_values.clear();
+        self.branch_sources.clear();
         self.cx = FnCtx::default();
         self.lambdas.clear();
         self.bw = Borrows::default();
@@ -863,6 +869,7 @@ impl Mover<'_> {
             mutable: false,
             carry: false,
             decl: 0..0,
+            scope_end: None,
             fn_nonesc: false,
         });
         self.state.slots.remove(&id);
@@ -1007,6 +1014,12 @@ impl Mover<'_> {
         }
         let value = tail.as_ref().and_then(|e| self.borrow_value(e));
         self.branch_values.insert(span(b), value);
+        let sources = tail
+            .as_ref()
+            .filter(|_| !self.state.dead)
+            .map(|e| self.srcs(e))
+            .unwrap_or_default();
+        self.branch_sources.insert(span(b), sources);
         let frame = self.cx.frames.pop().unwrap_or_default();
         if !self.state.dead {
             self.run_frame(&frame);
@@ -1090,7 +1103,6 @@ impl Mover<'_> {
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
         let mut borrow_init = false;
         let mut ty_name = ty.as_ref().and_then(|t| self.tname(t));
-        let mut srcs = init.as_ref().map(|e| self.srcs(e)).unwrap_or_default();
         if let Some(e) = &init {
             let e = strip_parens(e);
             if e.kind() == K::PREFIX_EXPR
@@ -1124,6 +1136,7 @@ impl Mover<'_> {
                 _ => self.expr(&e, Mode::Move),
             }
         }
+        let mut srcs = init.as_ref().map(|e| self.srcs(e)).unwrap_or_default();
         let borrow_value = init.as_ref().and_then(|e| self.borrow_value(e));
         if let Some(e) = init
             .as_ref()
@@ -1497,11 +1510,11 @@ impl Mover<'_> {
             return;
         };
         let plain = first_token(s, K::EQ).is_some();
-        let mut srcs = value.as_ref().map(|v| self.srcs(v)).unwrap_or_default();
         if let Some(v) = &value {
             // `x += v` is arithmetic: `v` is read.
             self.expr(v, if plain { Mode::Move } else { Mode::Read });
         }
+        let mut srcs = value.as_ref().map(|v| self.srcs(v)).unwrap_or_default();
         let borrow_value = value.as_ref().and_then(|e| self.borrow_value(e));
         let target = strip_parens(&target);
         if let Some((v, fields)) = self.place(&target) {
@@ -1806,14 +1819,15 @@ impl Mover<'_> {
     // ---- expressions ----
 
     fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
-        let mut mode = mode;
-        if self.bw.returned.contains(&span(e)) {
+        let returned = self.bw.ret_carry && self.bw.returned.contains(&span(e));
+        // A place returned as a borrow is borrowed, not moved (§4.3).
+        self.expr_inner(e, if returned { Mode::Read } else { mode });
+        if returned {
             self.check_return(e);
-            // A place returned as a borrow is borrowed, not moved (§4.3).
-            if self.bw.ret_carry {
-                mode = Mode::Read;
-            }
         }
+    }
+
+    fn expr_inner(&mut self, e: &SyntaxNode, mode: Mode) {
         if let Some((v, fields)) = self.place(e) {
             if self.captured(v) {
                 self.note_capture(e, v);
@@ -2430,6 +2444,7 @@ impl Mover<'_> {
     fn if_expr(&mut self, e: &SyntaxNode) {
         let mut success_binding = None;
         let mut branches = Vec::new();
+        let mut sources = Vec::new();
         for c in e.children() {
             match c.kind() {
                 K::LET_COND => {
@@ -2472,6 +2487,9 @@ impl Mover<'_> {
                     } else {
                         self.block(&c);
                     }
+                    if !self.state.dead {
+                        sources.extend(self.srcs(&c));
+                    }
                     branches.push((
                         before,
                         std::mem::take(&mut self.state),
@@ -2484,6 +2502,9 @@ impl Mover<'_> {
                     // `else if`
                     let before = self.state.clone();
                     self.if_expr(&c);
+                    if !self.state.dead {
+                        sources.extend(self.srcs(&c));
+                    }
                     branches.push((
                         before,
                         std::mem::take(&mut self.state),
@@ -2521,6 +2542,7 @@ impl Mover<'_> {
             span(e),
             yielded.into_iter().reduce(BorrowValue::join).flatten(),
         );
+        self.branch_sources.insert(span(e), sources);
         self.state = out;
     }
 
@@ -2605,6 +2627,7 @@ impl Mover<'_> {
         let start = self.state.clone();
         let mut out: Option<State> = None;
         let mut yielded = Vec::new();
+        let mut sources = Vec::new();
         for arm in &arms {
             self.state = start.clone();
             self.scopes.push(Vec::new());
@@ -2615,7 +2638,7 @@ impl Mover<'_> {
                 .last()
                 .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
             let mut checked_pattern = false;
-            let mut value = None;
+            let mut tail = None;
             for c in arm.children() {
                 if c.kind() == K::MATCH_GUARD {
                     for x in exprs(&c) {
@@ -2623,17 +2646,25 @@ impl Mover<'_> {
                     }
                 } else if is_expr(c.kind()) {
                     self.expr(&c, Mode::Move);
-                    value = self.borrow_value(&c);
+                    tail = Some(c);
                 } else {
                     checked_pattern |=
                         self.declare_option_binders(&c, scrutinee.as_ref(), &srcs, live_holder);
                 }
             }
             if !self.state.dead {
-                yielded.push(value);
+                if let Some(tail) = tail.filter(|t| !self.facts.never_exprs.contains(&span(t))) {
+                    // Resolve the arm value while its pattern bindings still exist.
+                    yielded.push(self.borrow_value(&tail));
+                    sources.extend(self.srcs(&tail));
+                }
             }
             let bindings = first_binding..self.vars.len();
-            self.scopes.pop();
+            if let Some(scope) = self.scopes.pop() {
+                for (_, id) in scope {
+                    self.vars[id].scope_end = Some(span(arm).end);
+                }
+            }
             if checked_pattern {
                 let end = span(arm).end;
                 let is_local = |id| bindings.contains(&id);
@@ -2654,6 +2685,7 @@ impl Mover<'_> {
             span(e),
             yielded.into_iter().reduce(BorrowValue::join).flatten(),
         );
+        self.branch_sources.insert(span(e), sources);
         self.state = out.unwrap_or(start);
     }
 
@@ -2671,7 +2703,6 @@ impl Mover<'_> {
         let Some(s) = scrutinee else {
             return (Vec::new(), false);
         };
-        let srcs = self.srcs(s);
         let place = self.place(s);
         let live_holder = place.as_ref().is_some_and(|(v, path)| {
             path.is_empty() && !self.captured(*v) && !self.state.slots.contains_key(v)
@@ -2687,9 +2718,10 @@ impl Mover<'_> {
         if borrowed {
             self.expr(s, Mode::Read);
         } else {
-            self.scrutinee(s, pats, live_holder.then_some(srcs.as_slice()));
+            let live_sources = live_holder.then(|| self.srcs(s));
+            self.scrutinee(s, pats, live_sources.as_deref());
         }
-        (srcs, live_holder)
+        (self.srcs(s), live_holder)
     }
 
     fn proves_value_option_source(
@@ -2809,8 +2841,8 @@ impl Mover<'_> {
         let mut srcs = Vec::new();
         if e.kind() == K::FOR_EXPR {
             for h in &head {
-                srcs.extend(self.srcs(h));
                 self.expr(h, Mode::Move);
+                srcs.extend(self.srcs(h));
             }
         }
         let item_srcs = head

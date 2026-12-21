@@ -2858,6 +2858,142 @@ fn direct_option_call_patterns_keep_shadowing_and_unsupported_fallback() {
 }
 
 #[test]
+fn option_match_result_keeps_reference_loans_through_aliases() {
+    let signature = "fn pick(s: &User) Option<&User> = Some(s)";
+    for (setup, scrutinee) in [
+        ("", "pick(&user)"),
+        ("let opt = pick(&user)\nlet holder = opt", "holder"),
+        ("let opt = Some(&user)\nlet holder = opt", "holder"),
+    ] {
+        for other in [r#"panic("absent")"#, "&other"] {
+            for payload in ["item", "{ let alias = item\n alias }"] {
+                let matched =
+                    format!("match {scrutinee} {{ Some(item) => {payload}, None => {other} }}");
+                for (mutation, expected) in [
+                    ("user = mk()\nshow(alias)", &["E0709"][..]),
+                    ("show(alias)\nuser = mk()", &NONE[..]),
+                ] {
+                    let input = format!(
+                        "{signature}\nfn f() {{
+                            var user = mk()
+                            let other = mk()
+                            {setup}
+                            let r = ({matched})
+                            let alias = r
+                            {mutation}
+                        }}"
+                    );
+                    assert_eq!(codes(&input), expected, "{input}");
+                }
+            }
+        }
+    }
+    for (mutation, expected) in [
+        ("user = mk()\nshow(r)", &["E0709"][..]),
+        ("show(r)\nuser = mk()", &NONE[..]),
+    ] {
+        let input = format!(
+            "{signature}\nfn f() {{ var user = mk()\n let r = pick(&user)!\n {mutation} }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn option_match_result_joins_live_sources_and_keeps_access() {
+    let signature = "fn pick(s: &mut User) Option<&mut User> = Some(s)";
+    for (alternative, owner, expected) in [
+        ("&mut other", "user", &["E0708"][..]),
+        ("&mut other", "other", &["E0708"][..]),
+        (r#"panic("absent")"#, "user", &["E0708"][..]),
+        ("&other", "user", &["E0708", "E0301"][..]),
+    ] {
+        let input = format!(
+            "{signature}\nfn f() {{
+                var user = mk()
+                var other = mk()
+                let r = match pick(&mut user) {{ Some(item) => item, None => {alternative} }}
+                show(&{owner})
+                bump(r)
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn option_match_result_returns_distinguish_local_and_external_sources() {
+    let signature = "fn pick(s: &User) Option<&User> = Some(s)";
+    for (source, expected) in [("&user", &["E0707"][..]), ("external", &NONE[..])] {
+        for alternative in ["external", r#"panic("absent")"#] {
+            let input = format!(
+                "{signature}\nfn f(external: &User) &User {{
+                    let user = mk()
+                    let r = match pick({source}) {{ Some(item) => item, None => {alternative} }}
+                    let alias = r
+                    alias
+                }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn option_match_result_reassignment_joins_arm_loans_before_leaving_scope() {
+    let setup = r#"fn pick(s: &User) Option<&User> = Some(s)
+fn f(external: &User, flag: bool) {
+    var user = mk()
+    var other = mk()
+    var r = external
+    r = if flag {
+        match pick(&user) { Some(user) => user, None => &other }
+    } else {
+        external
+    }
+    let alias = r
+"#;
+    for owner in ["user", "other"] {
+        assert_eq!(
+            codes(&format!("{setup} {owner} = mk()\n show(alias)\n}}")),
+            ["E0709"]
+        );
+        assert_eq!(
+            codes(&format!("{setup} show(alias)\n {owner} = mk()\n}}")),
+            NONE
+        );
+    }
+}
+
+#[test]
+fn match_result_cannot_outlive_an_arm_local() {
+    let input = r#"fn pick(s: &User) Option<&User> = Some(s)
+fn f(external: &User) {
+    let r = match pick(external) {
+        Some(item) => item,
+        None => {
+            let local = mk()
+            let borrow = &local
+            borrow
+        }
+    }
+    let alias = r
+    show(alias)
+}"#;
+    assert_eq!(codes(input), ["E0707"]);
+}
+
+#[test]
+fn ordinary_match_result_joins_reference_loans() {
+    let setup = "var user = mk()\nvar other = mk()\n
+        let r = match true { true => &user, false => &other }\n";
+    for owner in ["user", "other"] {
+        assert_eq!(body(&format!("{setup}{owner} = mk()\nshow(r)")), ["E0709"]);
+        assert_eq!(body(&format!("{setup}show(r)\n{owner} = mk()")), NONE);
+    }
+}
+
+#[test]
 fn option_call_reference_unwraps_keep_source_loans_and_check_escapes() {
     let signature = "fn someRef(s: &User) Option<&User> = Some(s)";
     for accessor in ["!", ".unwrap()"] {

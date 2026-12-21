@@ -670,11 +670,11 @@ impl Mover<'_> {
                 out
             }
             K::LAMBDA => self.lambda_srcs(&e),
-            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK => {
-                let mut ts = Vec::new();
-                tails(&e, &mut ts);
-                ts.iter().flat_map(|t| self.srcs(t)).collect()
-            }
+            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK => self
+                .branch_sources
+                .get(&span(&e))
+                .cloned()
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -1047,6 +1047,11 @@ impl Mover<'_> {
             self.vars[h].carry = true;
         }
         ids.dedup();
+        for &id in &ids {
+            if let Some(end) = self.bw.loans[id].owner.and_then(|v| self.vars[v].scope_end) {
+                self.state.expired_loans.entry(id).or_insert(end);
+            }
+        }
         if ids.is_empty() {
             self.state.holds.remove(&h);
         } else {
@@ -1059,6 +1064,7 @@ impl Mover<'_> {
     pub(super) fn scope_end(&mut self, inner: &[usize], end: usize) {
         for id in inner {
             self.state.borrow_values.remove(id);
+            self.vars[*id].scope_end = Some(end);
         }
         if self.state.dead {
             return;
