@@ -5748,3 +5748,55 @@ fn checked_for_elements_use_resolved_declarations() {
         );
     }
 }
+
+#[test]
+fn checked_filter_map_consumers_use_the_callback_payload_declaration() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (setup, params, callback, expected) in [
+        ("", "xs: List<m.Public>", "x => Some(x)", NONE.as_slice()),
+        ("", "xs: List<m.Private>", "x => Some(x)", &["E1505"][..]),
+        (
+            "",
+            "xs: List<m.Public>",
+            "callback: x => Some(x)",
+            &["E1505"][..],
+        ),
+        (
+            "struct Iter<T> { other: i64 }",
+            "xs: Iter<m.Public>",
+            "x => Some(x)",
+            &["E1505"][..],
+        ),
+        (
+            "fn Some(n: i64) m.Public = todo()",
+            "xs: List<i64>",
+            "x => Some(1)",
+            &["E1505"][..],
+        ),
+    ] {
+        let iterator = if params.starts_with("xs: Iter") {
+            "xs"
+        } else {
+            "xs.iter()"
+        };
+        for tail in [
+            "let value = view.next().unwrap()\nlet n: i64 = value.n",
+            "for value in view { let n: i64 = value.n }",
+        ] {
+            let main = format!(
+                "import app.m
+                 {setup}
+                 fn f({params}) {{
+                     let view = {iterator}.filterMap({callback})
+                     {tail}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}

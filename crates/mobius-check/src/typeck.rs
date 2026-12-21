@@ -1050,6 +1050,7 @@ struct Checker<'a> {
     hint_elems: Vec<Hint>,
     /// Checked results of inline callbacks used by iterator adapters.
     callback_items: HashMap<Span, IteratorItem>,
+    callback_option_items: HashMap<Span, IteratorItem>,
     checked_expression_items: HashMap<Span, IteratorItem>,
     /// Storage for parameters checked against a callback signature.
     lambda_bindings: HashMap<Span, (Option<BorrowAccess>, bool)>,
@@ -1348,6 +1349,7 @@ pub(crate) fn check_module(
         hidden_exprs: std::collections::HashSet::new(),
         hint_elems: vec![Hint::Std, Hint::Str],
         callback_items: HashMap::new(),
+        callback_option_items: HashMap::new(),
         checked_expression_items: HashMap::new(),
         lambda_bindings: HashMap::new(),
         borrowed_lambda_patterns: HashSet::new(),
@@ -4232,6 +4234,7 @@ impl Checker<'_> {
     fn lambda_inner(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let start_diags = self.diags.len();
         self.callback_items.remove(&span(e));
+        self.callback_option_items.remove(&span(e));
         let expected = match want {
             Ty::Func(f) => Some(self.fn_tys[f as usize].clone()),
             _ => None,
@@ -4474,6 +4477,20 @@ impl Checker<'_> {
                 .and_then(|operand| self.checked_expression_items.get(&span(operand)).copied())
             {
                 self.callback_items.insert(span(e), item);
+            }
+            if lambda_arity(e) == 1 {
+                if let Some(payload) = operand.as_ref().and_then(|operand| {
+                    self.option_payload_values
+                        .get(&span(&Self::ungroup_expr(operand)))
+                }) {
+                    if let Some(&item @ IteratorItem::Value(ty, _)) =
+                        self.checked_expression_items.get(&span(payload))
+                    {
+                        if !matches!(ty, Ty::Unknown | Ty::Never | Ty::Param(_)) {
+                            self.callback_option_items.insert(span(e), item);
+                        }
+                    }
+                }
             }
         }
         self.scopes.pop();
@@ -11228,7 +11245,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let mut typed = Vec::new();
         for (v, k) in values.iter().zip(&slots) {
             let (Some(v), Some(k)) = (v, k) else { continue };
-            let t = self.expr(v);
+            let t = if self.lambdas > 0 && self.prelude_some_calls.contains(&span(e)) {
+                self.expr_as(v, Ty::Unknown)
+            } else {
+                self.expr(v)
+            };
             if let Some(p) = fields[*k].1 {
                 if t == Ty::IntLit && inferred[p].is_none() {
                     self.literal_range(Int::I64, v);
@@ -12192,6 +12213,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 "map" if one && self.iterator_callback(call, false) => {
                     let lambda = ungrouped_lambda(first_call_argument(call)?)?;
                     self.callback_items.get(&span(&lambda)).copied().map(Cursor)
+                }
+                "filterMap" if one => {
+                    let lambda = ungrouped_lambda(first_call_argument(call)?)?;
+                    self.callback_option_items
+                        .get(&span(&lambda))
+                        .copied()
+                        .map(Cursor)
                 }
                 "skip" | "take" | "stepBy" | "takeWhile" | "skipWhile" | "inspect" if one => {
                     Some(Cursor(item))
