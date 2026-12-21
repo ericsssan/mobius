@@ -8742,8 +8742,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         Some((ty, item))
     }
 
-    /// Infer inline callback parameters only for supported positional calls
-    /// on a resolved standard receiver.
+    /// Infer inline callback parameters from the identified argument slot
+    /// of a resolved standard receiver.
     fn lambda_want(
         &mut self,
         call: &SyntaxNode,
@@ -8752,11 +8752,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     ) -> Option<Ty> {
         let lambda = ungrouped_lambda(arg?.clone())?;
         let callee = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
-        if !has_single_positional_arg(call) {
-            return None;
-        }
         let method = first_token(callee, K::IDENT)?;
         let m = method.text();
+        let positional = has_single_positional_arg(call);
         let receiver = callee.children().find(|c| is_expr(c.kind()))?;
         let set_element = match self.iterator_value(&receiver) {
             Some(IteratorValue::Set(ty)) => Some(ty),
@@ -8766,6 +8764,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             .collection_callback_item(callee)
             .or_else(|| set_element.map(|ty| (ty, None)));
         let (params, items, ret) = if let Some((ty, item)) = element {
+            if !positional {
+                let label = match m {
+                    "reduce" => "callback",
+                    "filter" => "pred",
+                    _ => return None,
+                };
+                let [callback] = standard_callback_args(call, [label])?;
+                if Some(callback) != lambda_argument(&lambda) {
+                    return None;
+                }
+            }
             let (arity, ret) = match m {
                 "reduce" if set_element.is_some() => (2, Ty::Unknown),
                 "reduce" => (2, ty),
@@ -8778,8 +8787,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 }
                 _ => return None,
             };
-            (vec![ty; arity], vec![item; arity], ret)
+            (
+                vec![ty; arity],
+                vec![item; arity],
+                if positional { ret } else { Ty::Unknown },
+            )
         } else {
+            if !positional {
+                return None;
+            }
             let (rt, _) = self.std_callee(Some(callee))?;
             if !self.is_prelude_option(rt) {
                 return None;
@@ -12090,6 +12106,28 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }))
     }
 
+    fn nonpositional_fold_args(
+        &self,
+        call: &SyntaxNode,
+        callee: Option<&SyntaxNode>,
+        args: &[SyntaxNode],
+    ) -> Option<[usize; 2]> {
+        let callee = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
+        if has_positional_args(call, 2) || first_token(callee, K::IDENT)?.text() != "fold" {
+            return None;
+        }
+        self.collection_callback_item(callee)?;
+        let [seed, callback] = standard_callback_args(call, ["init", "callback"])?;
+        let lambda = ungrouped_lambda(callback.children().find(|c| is_expr(c.kind()))?)?;
+        if lambda_arity(&lambda) != 2 {
+            return None;
+        }
+        Some([
+            args.iter().position(|a| *a == seed)?,
+            args.iter().position(|a| *a == callback)?,
+        ])
+    }
+
     /// A contextual prelude option can fix a deferred fold initializer
     /// before the initializer type fixes the inline callback signature.
     fn fold_seed_want(
@@ -12335,11 +12373,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             all.push(*ret);
             self.foreign_params(&all)
         });
-        let mut arg_tys = Vec::new();
+        let mut arg_tys = vec![None; args.len()];
         let mut slots = Vec::new();
         let mut nth = 0;
         let seed_want = self.fold_seed_want(e, callee.as_ref(), &args, expected);
-        for (index, a) in args.iter().enumerate() {
+        let fold_slots = sig
+            .is_none()
+            .then(|| self.nonpositional_fold_args(e, callee.as_ref(), &args))
+            .flatten();
+        // Check a named seed before its callback, retaining source order
+        // in the recorded arguments. A matched fold has two explicit slots.
+        let reordered = fold_slots.filter(|[seed, callback]| seed > callback);
+        for position in 0..args.len() {
+            let index = reordered.map_or(position, |slots| slots[position]);
+            let a = &args[index];
             let v = a.children().find(|c| is_expr(c.kind()));
             // The parameter this argument fills, for its expected type.
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
@@ -12375,7 +12422,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if let Some(seed) = seed_want.filter(|_| index == 0) {
                     want = seed;
                 }
-                let prev: Vec<Ty> = arg_tys
+                let prev: Vec<Ty> = arg_tys[..index]
                     .iter()
                     .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
                     .collect();
@@ -12384,6 +12431,22 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     fold_callback.or_else(|| self.lambda_want(e, callee.as_ref(), v.as_ref()))
                 {
                     want = w;
+                }
+                if let Some([seed, _]) = fold_slots.filter(|slots| slots[1] == index) {
+                    if let Some((item, storage)) = callee
+                        .as_ref()
+                        .and_then(|c| self.collection_callback_item(c))
+                    {
+                        let acc = arg_tys[seed]
+                            .as_ref()
+                            .map_or(Ty::Unknown, |(ty, _)| ty.defaulted());
+                        want = self.intern_fn(FnTy {
+                            params: vec![acc, item],
+                            items: vec![None, storage],
+                            ret: Ty::Unknown,
+                            escaping: false,
+                        });
+                    }
                 }
             }
             let t = v.as_ref().map(|v| (self.expr_as(v, want), v.clone()));
@@ -12395,7 +12458,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
                 slots.push((p, *ty));
             }
-            arg_tys.push(t);
+            arg_tys[index] = t;
         }
         self.call_args.insert(
             span(e),
@@ -12783,6 +12846,49 @@ fn has_positional_args(call: &SyntaxNode, count: usize) -> bool {
                 .is_some_and(|arg| arg.kind() == K::ARG && first_token(&arg, K::COLON).is_none())
         }) && slots.next().is_none()
     })
+}
+
+/// Match explicit standard callback slots. Only a literal empty list spread
+/// has known arity here. It contributes no arguments.
+fn standard_callback_args<const N: usize>(
+    call: &SyntaxNode,
+    names: [&str; N],
+) -> Option<[SyntaxNode; N]> {
+    let mut slots: [Option<SyntaxNode>; N] = std::array::from_fn(|_| None);
+    let mut positional = 0;
+    let mut named = false;
+    for arg in child(call, K::ARG_LIST)?.children() {
+        if arg.kind() == K::SPREAD {
+            let value = arg.children().find(|c| is_expr(c.kind()))?;
+            let value = Checker::ungroup_expr(&value);
+            if value.kind() != K::LIST_EXPR || value.children().next().is_some() {
+                return None;
+            }
+            continue;
+        }
+        if arg.kind() != K::ARG {
+            return None;
+        }
+        let index = if first_token(&arg, K::COLON).is_some() {
+            named = true;
+            let label = first_token(&arg, K::IDENT)?;
+            names.iter().position(|&name| name == label.text())?
+        } else {
+            if named {
+                return None;
+            }
+            positional += 1;
+            positional - 1
+        };
+        if slots.get_mut(index)?.replace(arg).is_some() {
+            return None;
+        }
+    }
+    slots
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?
+        .try_into()
+        .ok()
 }
 
 fn has_matching_positional_arg(call: &SyntaxNode, args: &[Ty], want: Ty) -> bool {

@@ -5007,24 +5007,145 @@ fn set_callbacks_use_resolved_element_declarations() {
             );
         }
     }
-    for (parameter, call) in [
+    let main = "import app.m
+        fn f(xs: Set<Set<m.Public>>) { let result = xs.iter().filter(p => p.n == 0) }";
+    assert_eq!(all(&[("app", "main", main), ("app", "m", defs)]), ["E1505"]);
+}
+
+#[test]
+fn named_and_empty_spread_collection_callbacks_match_main() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (receiver, call) in [
         (
-            "Set<m.Public>",
+            "Set",
             "xs.reduce(callback: (a,b) => if a.n == 0 { a } else { b })",
         ),
         (
-            "Set<m.Public>",
+            "Set",
             "xs.reduce((a,b) => if a.n == 0 { a } else { b }, ...[])",
         ),
-        ("Set<Set<m.Public>>", "xs.iter().filter(p => p.n == 0)"),
+        ("List", "xs.iter().filter(pred: x => x.n > 0)"),
     ] {
         let main = format!(
             "import app.m
-            fn f(xs: {parameter}) {{ let result = {call} }}"
+            fn f(xs: {receiver}<m.Public>) {{ let result = {call} }}"
         );
         assert_eq!(
             all(&[("app", "main", &main), ("app", "m", defs)]),
-            ["E1505"],
+            NONE,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn standard_callback_slots_require_checked_receivers_and_unambiguous_arguments() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (setup, params, call, expected) in [
+        (
+            "",
+            "xs: Set<m.Public>",
+            "alias.reduce(...([]), callback: ((a,b) => if a.n == 0 { a } else { b }))",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "(alias.iter()).filter(pred: (x => x.n > 0), ...[])",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Public>, seed: m.Public",
+            "alias.fold(callback: ((a,x) => if a.n == x.n { a } else { x }), init: seed)",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Public>, seed: m.Public",
+            "alias.fold(seed, callback: ((a,x) => if a.n == x.n { a } else { x }))",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Private>",
+            "alias.iter().filter(pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: Set<m.Private>",
+            "alias.reduce(callback: (a,b) => if a.n == 0 { a } else { b })",
+            &["E1505"][..],
+        ),
+        (
+            "struct Set<T> { value: T }",
+            "xs: Set<m.Public>",
+            "alias.reduce(callback: (a,b) => if a.n == 0 { a } else { b })",
+            &["E1505"][..],
+        ),
+        (
+            "struct List<T> { value: T }",
+            "xs: List<m.Public>",
+            "alias.iter().filter(pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "struct Iter<T> { value: T }",
+            "xs: Iter<m.Public>",
+            "alias.filter(pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "alias.iter().filter(wrong: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: Set<m.Public>",
+            "alias.reduce(wrong: (a,b) => if a.n == 0 { a } else { b })",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: Set<m.Public>, opaque: List<i64>",
+            "alias.reduce(callback: (a,b) => if a.n == 0 { a } else { b }, ...opaque)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "alias.iter().filter(...[1], pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>, seed: m.Public",
+            "alias.fold(callback: (a,x) => if x.n == 0 { a } else { x }, seed)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "alias.iter().filter(pred: x => x.n > 0, pred: x => true)",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+            {setup}
+            fn f({params}) {{
+                let alias = xs
+                let result = {call}
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
             "{main}"
         );
     }

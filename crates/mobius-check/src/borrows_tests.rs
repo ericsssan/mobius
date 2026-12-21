@@ -7102,6 +7102,16 @@ fn checked_tuple_callback_parameter_preserves_borrowed_projection() {
 fn borrowed_tuple_lambda_patterns_preserve_slot_access_and_loans() {
     for (adapter, tail, expected) in [
         (
+            "iter().filter(pred: (((u,n)) => u.name.len() > 0 && n == 0))",
+            "",
+            &NONE[..],
+        ),
+        (
+            "iter().filter(pred: ((u,_)) => { take(u)\ntrue })",
+            "",
+            &["E0702"][..],
+        ),
+        (
             "iter().filter(((u,n)) => u.name.len() > 0 && n == 0)",
             "print(it.count())",
             &NONE[..],
