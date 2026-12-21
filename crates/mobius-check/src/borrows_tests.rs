@@ -2077,7 +2077,7 @@ fn borrowed_option_match_reborrows_respect_last_use() {
     }
 
     for (before, after, expected) in [
-        ("later = &item.age", "", &["E0707"][..]),
+        ("later = &item.age", "", &NONE[..]),
         (
             "",
             "later = &item.age\nuseRef(later)\nlater = &other",
@@ -2205,12 +2205,13 @@ fn option_reference_payload_scopes_and_escapes() {
                 )),
                 ["E0707"]
             );
-            let escaping = branch("later = &item.age", "");
+            let reborrow = branch("later = &item.age", "");
+            let field_setup =
+                format!("let other = 0\nvar later: &i64 = &other\n{setup}\n{reborrow}");
+            assert_eq!(body(&format!("{field_setup}\nuseRef(later)")), NONE);
             assert_eq!(
-                body(&format!(
-                    "let other = 0\nvar later: &i64 = &other\n{setup}\n{escaping}\nuseRef(later)"
-                )),
-                ["E0707"]
+                body(&format!("{field_setup}\nuser = mk()\nuseRef(later)")),
+                ["E0709"]
             );
             let transfer = branch("later = item", "");
             assert_eq!(
@@ -2854,6 +2855,157 @@ fn direct_option_call_patterns_keep_shadowing_and_unsupported_fallback() {
             );
             assert_eq!(codes(&input), expected, "{input}");
         }
+    }
+}
+
+const MATCH_REBORROW_PRELUDE: &str = "struct Wrapper { u: User }
+fn wrap() Wrapper = Wrapper { u: mk() }
+fn someRef(s: &User) Option<&User> = Some(s)
+fn someWrap(s: &Wrapper) Option<&Wrapper> = Some(s)
+fn someMut(s: &mut Wrapper) Option<&mut Wrapper> = Some(s)
+fn idr(s: &User) &User = s
+fn uOf(s: &Wrapper) &User = &s.u
+";
+
+#[test]
+fn reference_holder_scope_preserves_match_and_block_loans() {
+    for (init, owner, access, last, conflict) in [
+        (
+            "match someRef(&user) { Some(i) => idr(i), None => &other }",
+            "mk()",
+            "user = mk()",
+            "show(r)",
+            "E0709",
+        ),
+        (
+            "match someWrap(&user) { Some(i) => uOf(i), None => &other }",
+            "wrap()",
+            "user = wrap()",
+            "show(r)",
+            "E0709",
+        ),
+        (
+            "match someWrap(&user) { Some(i) => &i.u, None => &other }",
+            "wrap()",
+            "user = wrap()",
+            "show(r)",
+            "E0709",
+        ),
+        (
+            r#"match someMut(&mut user) { Some(i) => &mut i.u, None => panic("absent") }"#,
+            "wrap()",
+            "show(&user.u)",
+            "bump(r)",
+            "E0708",
+        ),
+        (
+            "{ let t = &user\n (&t.u) }",
+            "wrap()",
+            "user = wrap()",
+            "show(r)",
+            "E0709",
+        ),
+        (
+            "{ let t = idr(&user)\n idr(t) }",
+            "mk()",
+            "user = mk()",
+            "show(r)",
+            "E0709",
+        ),
+    ] {
+        let setup = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f() {{
+                var user = {owner}
+                let other = mk()
+                let r = {init}
+"
+        );
+        assert_eq!(codes(&format!("{setup}{last}\n}}")), NONE, "{init}");
+        assert_eq!(
+            codes(&format!("{setup}{access}\n{last}\n}}")),
+            [conflict],
+            "{init}"
+        );
+        assert_eq!(
+            codes(&format!("{setup}{last}\n{access}\n}}")),
+            NONE,
+            "{init}"
+        );
+    }
+}
+
+#[test]
+fn reference_holder_scope_preserves_loans_through_if_let_and_loop_exits() {
+    for selection in [
+        "if let Some(i) = someWrap(&user) { saved = uOf(i) }",
+        "saved = if let Some(i) = someWrap(&user) { uOf(i) } else { (&other) }",
+        "loop {
+            if let Some(i) = someWrap(&user) { saved = uOf(i) }
+            break
+        }",
+        "loop {
+            match someWrap(&user) {
+                Some(i) => { saved = (&i.u) }
+                None => {}
+            }
+            break
+        }",
+    ] {
+        let setup = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f() {{
+                var user = wrap()
+                let other = mk()
+                var saved = &other
+                {selection}
+"
+        );
+        for (tail, expected) in [
+            ("show(saved)", &NONE[..]),
+            ("user = wrap()\nshow(saved)", &["E0709"][..]),
+            ("show(saved)\nuser = wrap()", &NONE[..]),
+        ] {
+            assert_eq!(
+                codes(&format!("{setup}{tail}\n}}")),
+                expected,
+                "{selection}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_still_rejects_owned_referents() {
+    for init in [
+        "{ let local = wrap()\n (&local.u) }",
+        "{ let local = (mk(), &other)\n (&local.0) }",
+        "match Some(wrap()) { Some(i) => &i.u, None => &other }",
+        "if let Some(i) = Some(wrap()) { (&i.u) } else { (&other) }",
+    ] {
+        let input = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f() {{
+                let other = mk()
+                let r = {init}
+                show(r)
+            }}"
+        );
+        assert_eq!(codes(&input), ["E0707"], "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_checks_the_referent_on_return() {
+    for (setup, source, expected) in [
+        ("", "external", &NONE[..]),
+        ("let local = mk()", "&local", &["E0707"][..]),
+    ] {
+        let input = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f(external: &User) &User {{
+                {setup}
+                let r = match someRef({source}) {{ Some(i) => idr(i), None => external }}
+                r
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
     }
 }
 

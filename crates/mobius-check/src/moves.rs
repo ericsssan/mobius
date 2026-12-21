@@ -307,7 +307,7 @@ impl State {
         self.holds.retain(|&id, _| !is_local(id));
         self.borrow_values.retain(|&id, _| !is_local(id));
         for &loan in self.holds.values().flatten() {
-            if loans[loan].owner.is_some_and(&is_local) {
+            if loans[loan].lifetime_owner().is_some_and(&is_local) {
                 self.expired_loans.entry(loan).or_insert(end);
             }
         }
@@ -2473,8 +2473,11 @@ impl Mover<'_> {
                         self.declare_option_binders(&pat, scrutinee.as_ref(), &srcs, live_holder);
                         let payloads = first_payload..self.vars.len();
                         self.block(&c);
-                        self.scopes.pop();
                         let end = span(&c).end;
+                        for id in payloads.clone() {
+                            self.vars[id].scope_end = Some(end);
+                        }
+                        self.scopes.pop();
                         let is_payload = |id| payloads.contains(&id);
                         self.state.end_local_scope(is_payload, end, &self.bw.loans);
                         // Break and continue save their states before the scope closes.

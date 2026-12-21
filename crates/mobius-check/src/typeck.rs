@@ -1110,6 +1110,7 @@ struct Checker<'a> {
     ret: Ty,
     return_reference: Option<ReferenceExpectation>,
     reference_values: HashSet<Span>,
+    inferred_reference_bindings: HashSet<Span>,
     option_payload_values: HashMap<Span, SyntaxNode>,
     param_values: HashMap<Span, (Ty, Option<BorrowAccess>)>,
     unions: Vec<UnionDef>,
@@ -1227,6 +1228,8 @@ pub struct Facts {
     pub(crate) reference_option_holders: HashSet<Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
+    /// Binding tokens for locals inferred to hold a reference.
+    pub(crate) inferred_reference_bindings: HashSet<Span>,
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Bare names resolved to prelude Option cases, which introduce no binding.
     pub option_case_patterns: std::collections::HashSet<Span>,
@@ -1329,6 +1332,7 @@ pub(crate) fn check_module(
         ret: Ty::Unknown,
         return_reference: None,
         reference_values: HashSet::new(),
+        inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
         param_values: HashMap::new(),
         unions: Vec::new(),
@@ -1391,6 +1395,7 @@ pub(crate) fn check_module(
         reference_option_holders: c.reference_option_holders,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
+        inferred_reference_bindings: c.inferred_reference_bindings,
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
@@ -4357,6 +4362,16 @@ impl Checker<'_> {
             .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        if single
+            && written.is_none()
+            && init
+                .as_ref()
+                .is_some_and(|e| self.reference_values.contains(&span(e)))
+        {
+            if let Some(name) = first_token(&pats[0], K::IDENT) {
+                self.inferred_reference_bindings.insert(tspan(&name));
+            }
+        }
         let method_receiver = if single
             && declared.is_none()
             && !self.diags[start_diags..]
