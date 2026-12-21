@@ -5708,3 +5708,43 @@ fn checked_iterator_extraction_uses_the_resolved_item_declaration() {
         }
     }
 }
+
+#[test]
+fn checked_for_elements_use_resolved_declarations() {
+    let defs = "pub struct Public<T> { pub n: T }
+                pub struct Private<T> { n: T }
+                pub struct Decoy { n: i64 }";
+    for (setup, item, iterable, expected) in [
+        ("", "Public", "xs", NONE.as_slice()),
+        ("", "Public", "&xs", NONE.as_slice()),
+        ("", "Public", "cursor.rev()", NONE.as_slice()),
+        ("", "Private", "cursor.rev()", &["E1505"][..]),
+        (
+            "struct List<T> { value: i64 }",
+            "Public",
+            "xs",
+            &["E1505"][..],
+        ),
+        ("", "Public", "xs.iter(0)", &["E1505"][..]),
+    ] {
+        let cursor = if iterable == "cursor.rev()" {
+            "let cursor = xs.iter()"
+        } else {
+            ""
+        };
+        let main = format!(
+            "import app.m
+             {setup}
+             fn f(xs: List<m.{item}<i64>>) {{
+                 {cursor}
+                 for value in {iterable} {{ let alias = value
+                     let n: i64 = alias.n }}
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
