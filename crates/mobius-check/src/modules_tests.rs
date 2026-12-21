@@ -31,6 +31,30 @@ fn all(files: &[(&str, &str, &str)]) -> Vec<&'static str> {
 const NONE: [&str; 0] = [];
 
 #[test]
+fn checked_tuple_lookup_patterns_respect_member_visibility() {
+    let library = "pub struct User { pub id: i64, privateId: i64 }";
+    for (input, setup, scrutinee) in [
+        ("List<(m.User, i64)>", "let r = &xs[0]", "r"),
+        ("Map<i64, (m.User, i64)>", "", "xs.get(0)!"),
+    ] {
+        for (field, expected) in [("id", &NONE[..]), ("privateId", &["E1505"][..])] {
+            let main = format!(
+                "import app.m
+                 fn f(xs: {input}) {{
+                     {setup}
+                     match {scrutinee} {{ (u, _) => {{ let id: i64 = u.{field} }} }}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "m", library), ("app", "main", &main)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
 fn generic_method_arguments_respect_receiver_visibility() {
     let library = "
         pub struct User { age: i64 }

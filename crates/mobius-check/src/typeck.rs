@@ -1104,6 +1104,7 @@ struct Checker<'a> {
     in_test: bool,
     /// `Map<K, V>` key and value types.
     maps: Vec<(Ty, Ty)>,
+    map_tuple_values: HashMap<u32, IteratorItem>,
     /// Pointee types recorded when a shared borrow is checked.
     shared_pointees: HashMap<Span, Ty>,
     /// Generic structs (declaration, type parameters), by name, and their
@@ -1367,6 +1368,7 @@ pub(crate) fn check_module(
         in_test: false,
         tparams: Vec::new(),
         maps: Vec::new(),
+        map_tuple_values: HashMap::new(),
         shared_pointees: HashMap::new(),
         generic_structs: HashMap::new(),
         struct_instances: HashMap::new(),
@@ -1582,15 +1584,33 @@ impl Checker<'_> {
         let [k, v] = args.as_slice() else {
             return None;
         };
-        let (k, v) = (self.lower(k), self.lower(v));
-        let i = match self.maps.iter().position(|&m| m == (k, v)) {
-            Some(i) => i,
-            None => {
-                self.maps.push((k, v));
-                self.maps.len() - 1
+        let key = self.lower(k);
+        let tuple = self.written_tuple_value(v);
+        let value = self.lower(v);
+        Some(self.map_of(key, value, tuple))
+    }
+
+    fn map_of(&mut self, key: Ty, value: Ty, tuple: Option<IteratorItem>) -> Ty {
+        for (i, &types) in self.maps.iter().enumerate() {
+            if types != (key, value) {
+                continue;
             }
-        };
-        Some(Ty::Map(i as u32))
+            let id = i as u32;
+            let matches = match (tuple, self.map_tuple_values.get(&id)) {
+                (None, None) => true,
+                (Some(item), Some(&other)) => self.same_iterator_item(item, other),
+                _ => false,
+            };
+            if matches {
+                return Ty::Map(id);
+            }
+        }
+        let id = self.maps.len() as u32;
+        self.maps.push((key, value));
+        if let Some(item) = tuple {
+            self.map_tuple_values.insert(id, item);
+        }
+        Ty::Map(id)
     }
 
     /// The instance of generic struct `name` with type arguments `args`:
@@ -1718,7 +1738,12 @@ impl Checker<'_> {
             ),
             Ty::Map(m) => {
                 let (k, v) = self.maps[m as usize];
-                self.mentions_params(k, ps) || self.mentions_params(v, ps)
+                self.mentions_params(k, ps)
+                    || self.mentions_params(v, ps)
+                    || self
+                        .map_tuple_values
+                        .get(&m)
+                        .is_some_and(|&item| self.iterator_item_mentions_params(item, ps))
             }
             Ty::Struct(i) => self.struct_instances.iter().any(|((_, args), &id)| {
                 id == i && args.iter().any(|&a| self.mentions_params(a, ps))
@@ -1799,14 +1824,12 @@ impl Checker<'_> {
             Ty::Map(m) => {
                 let (k, v) = self.maps[m as usize];
                 let (k, v) = (self.subst(k, ps, map), self.subst(v, ps, map));
-                let i = match self.maps.iter().position(|&x| x == (k, v)) {
-                    Some(i) => i,
-                    None => {
-                        self.maps.push((k, v));
-                        self.maps.len() - 1
-                    }
-                };
-                Ty::Map(i as u32)
+                let tuple = self
+                    .map_tuple_values
+                    .get(&m)
+                    .copied()
+                    .and_then(|item| self.subst_iterator_item(item, ps, map));
+                self.map_of(k, v, tuple)
             }
             Ty::Struct(i) => {
                 let Some(((name, args), _)) = self
@@ -5861,19 +5884,14 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     index = self.expr(&i);
                 }
                 if index.is_int() {
-                    if let Some(IteratorItem::Value(Ty::List(list), Some(access))) =
+                    if let Some(IteratorItem::Value(Ty::List(list), access)) =
                         self.expression_item(&b, base)
                     {
-                        if let Some(IteratorItem::Tuple(id, inner)) =
+                        if let Some(IteratorItem::Tuple(id, None)) =
                             self.list_tuple_items.get(&list)
                         {
-                            let access = if *inner == Some(BorrowAccess::Shared) {
-                                BorrowAccess::Shared
-                            } else {
-                                access
-                            };
                             self.indexed_tuple_items
-                                .insert(span(e), IteratorItem::Tuple(*id, Some(access)));
+                                .insert(span(e), IteratorItem::Tuple(*id, access));
                         }
                     }
                 }
@@ -7088,6 +7106,32 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .is_some_and(|r| self.expr_owner.get(&span(r)) == Some(&Owner::StdIter))
             {
                 return Ty::Unknown;
+            }
+            let (rt, through_shared) =
+                if rt == Ty::Unknown && matches!(tok.text(), "get" | "getMut") {
+                    match recv.as_ref().and_then(|r| self.expression_item(r, rt)) {
+                        Some(IteratorItem::Value(ty @ Ty::Map(id), Some(access)))
+                            if self.map_tuple_values.contains_key(&id) =>
+                        {
+                            (ty, access == BorrowAccess::Shared)
+                        }
+                        _ => (rt, through_shared),
+                    }
+                } else {
+                    (rt, through_shared)
+                };
+            if let Ty::Map(id) = rt {
+                if self.map_tuple_values.contains_key(&id)
+                    && through_shared
+                    && tok.text() == "getMut"
+                {
+                    self.diags.push(Diagnostic::error(
+                        "E0301",
+                        "cannot call getMut through a shared reference",
+                        tspan(&tok),
+                    ));
+                    return Ty::Unknown;
+                }
             }
             let map_or_option = matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt);
             if map_or_option {
@@ -8763,12 +8807,23 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 "containsKey" if has_matching_positional_arg(call, args, key) => Some(Ty::Bool),
                 "get" | "getMut" if key != Ty::Unknown && has_single_positional_arg(call) => {
                     let [arg] = args else { return None };
-                    if value == Ty::Unknown
-                        || !self.result_operand_fits(key, *arg, first_call_argument(call))
-                    {
+                    if !self.result_operand_fits(key, *arg, first_call_argument(call)) {
                         return None;
                     }
                     let option = self.prelude_option_id()?;
+                    if let Some(&IteratorItem::Tuple(id, None)) = self.map_tuple_values.get(&i) {
+                        let access = if method == "getMut" {
+                            BorrowAccess::Exclusive
+                        } else {
+                            BorrowAccess::Shared
+                        };
+                        self.iterator_values.insert(
+                            span(call),
+                            IteratorValue::Payload(IteratorItem::Tuple(id, Some(access))),
+                        );
+                    } else if value == Ty::Unknown {
+                        return None;
+                    }
                     self.instantiate(option, vec![value]).map(Ty::Enum)
                 }
                 _ => None,
@@ -9731,9 +9786,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return Ty::Unknown;
         };
         let t = self.expr(&inner);
-        if let (Some(access), Some(IteratorValue::Item(IteratorItem::Tuple(id, previous)))) =
-            (ref_access(e), self.iterator_value(&inner))
-        {
+        let tuple = match self.iterator_value(&inner) {
+            Some(IteratorValue::Item(item @ IteratorItem::Tuple(..))) => Some(item),
+            _ => self
+                .indexed_tuple_items
+                .get(&span(&Self::ungroup_expr(&inner)))
+                .copied(),
+        };
+        if let (Some(access), Some(IteratorItem::Tuple(id, previous))) = (ref_access(e), tuple) {
             let access = if previous == Some(BorrowAccess::Shared) {
                 BorrowAccess::Shared
             } else {
@@ -10136,6 +10196,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     return;
                 }
             }
+            // An extraction can establish the borrow without resolving the
+            // element. Leave the bindings and their possible loans to fallback.
+            if let IteratorItem::Value(Ty::Unknown | Ty::Param(_), Some(access)) = item {
+                if pattern.kind() == K::TUPLE_PAT {
+                    self.borrowed_match_tuples.insert(span(&pattern), access);
+                    return;
+                }
+            }
             if matches!(iterator, Some(IteratorValue::Payload(_))) {
                 self.project_iterator_item(&pattern, item, false, None);
             }
@@ -10364,6 +10432,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             self.indexed_tuple_items
                 .get(&span(&Self::ungroup_expr(&scrutinee)))
                 .copied()
+                .filter(|item| matches!(item, IteratorItem::Tuple(_, Some(_))))
                 .map(IteratorValue::Item)
         });
         (ty, hint, iterator)
