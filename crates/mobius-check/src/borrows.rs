@@ -103,7 +103,7 @@ pub(super) const STD_MUTATING: &[&str] = &[
     "extend", "truncate", "set", "swap", "retain",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum LoanKind {
     Shared,
     Mut,
@@ -119,6 +119,20 @@ pub(super) struct Loan {
     holder_only: bool,
     path: Vec<String>,
     kind: LoanKind,
+    iterator_only: bool,
+    at: Span,
+}
+
+#[derive(Default)]
+pub(super) struct LoopLoanOrigins(HashSet<LoopLoanOrigin>);
+
+#[derive(PartialEq, Eq, Hash)]
+struct LoopLoanOrigin {
+    holder: usize,
+    owner: Option<Span>,
+    path: Vec<String>,
+    kind: LoanKind,
+    holder_only: bool,
     iterator_only: bool,
     at: Span,
 }
@@ -1133,6 +1147,42 @@ impl Mover<'_> {
             at: at.clone(),
         });
         self.hold(h, &[Src::Loan(id)], at, false);
+    }
+
+    /// Replaying a loop creates fresh loan IDs. Only a previously unseen
+    /// source place and borrow site can schedule another pass.
+    pub(super) fn loop_loans_grew(
+        &self,
+        origins: &mut LoopLoanOrigins,
+        outer_bindings: usize,
+    ) -> bool {
+        if !self
+            .state
+            .storage
+            .iter()
+            .any(|(&binding, storage)| binding < outer_bindings && storage.contains_iterator())
+        {
+            return false;
+        }
+        let before = origins.0.len();
+        for (&holder, held) in &self.state.holds {
+            if holder >= outer_bindings {
+                continue;
+            }
+            for &id in held {
+                let loan = &self.bw.loans[id];
+                origins.0.insert(LoopLoanOrigin {
+                    holder,
+                    owner: loan.owner.map(|owner| self.vars[owner].decl.clone()),
+                    path: loan.path.clone(),
+                    kind: loan.kind,
+                    holder_only: loan.holder_only,
+                    iterator_only: loan.iterator_only,
+                    at: loan.at.clone(),
+                });
+            }
+        }
+        origins.0.len() != before
     }
 
     /// Give holder `h` the loans `srcs` describe.

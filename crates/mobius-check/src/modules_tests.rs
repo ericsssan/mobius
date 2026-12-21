@@ -4678,3 +4678,29 @@ fn borrowed_option_payload_checks_projected_enum_method_visibility() {
         );
     }
 }
+
+#[test]
+fn iterator_item_receivers_respect_visibility() {
+    for (field_vis, method_vis, expected) in [
+        ("pub ", "pub ", NONE.as_slice()),
+        ("", "pub ", &["E1505"][..]),
+        ("pub ", "", &["E1505"][..]),
+    ] {
+        let model = format!(
+            "pub struct Item {{ {field_vis}name: String }}
+             impl Item {{ {method_vis}fn rename(self: &mut Self, name: String) {{}} }}"
+        );
+        let main = "import app.model
+            fn f(it: Iter<&mut model.Item>) {
+                for item in it {
+                    item.name.len()
+                    item.rename(\"a\".toString())
+                }
+            }";
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "model", &model)]),
+            expected,
+            "{model}"
+        );
+    }
+}

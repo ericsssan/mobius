@@ -20,7 +20,7 @@ use crate::typeck::{
 #[path = "borrows.rs"]
 mod borrows;
 pub(crate) use borrows::check_signature;
-use borrows::{Acc, Borrows, FnSig, MethodInfo};
+use borrows::{Acc, Borrows, FnSig, LoopLoanOrigins, MethodInfo};
 pub(super) use borrows::{carrying, tails};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -451,7 +451,7 @@ impl Storage {
                                 _ if std_named(&payload, &["str"], shadowed).is_some() => {
                                     Self::IteratorReference(BorrowAccess::Shared)
                                 }
-                                K::PATH_TYPE if PRIMS.contains(&path_head(&payload).as_str()) => {
+                                K::PATH_TYPE if std_named(&payload, PRIMS, shadowed).is_some() => {
                                     Self::OwnedCopy
                                 }
                                 _ => Self::written(&payload, shadowed),
@@ -484,6 +484,14 @@ impl Storage {
 
     pub(super) fn is_reference(&self) -> bool {
         matches!(self, Self::Reference | Self::IteratorReference(_))
+    }
+
+    fn contains_iterator(&self) -> bool {
+        match self {
+            Self::Iter(_) => true,
+            Self::Tuple(items) => items.iter().any(Self::contains_iterator),
+            _ => false,
+        }
     }
 
     fn common(&self, other: &Self) -> Self {
@@ -811,7 +819,7 @@ impl Mover<'_> {
                 K::FN_DECL | K::IMPL_DECL | K::CONST_DECL | K::TEST_DECL | K::IMPORT
             ) {
                 if let Some(n) = first_token(&item, K::IDENT) {
-                    if STD_TYPES.contains(&n.text()) {
+                    if STD_TYPES.contains(&n.text()) || PRIMS.contains(&n.text()) {
                         self.shadowed
                             .entry(self.prefix.clone())
                             .or_default()
@@ -2854,6 +2862,7 @@ impl Mover<'_> {
                         let resolved = self.facts.method_ref_results.get(&span(e));
                         let consuming = !advances_iterator
                             && !self.facts.option_predicate_calls.contains(&span(e))
+                            && !self.facts.option_clone_calls.contains(&span(e))
                             && resolved.is_none()
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         let mutates = resolved.map_or_else(
@@ -2970,17 +2979,22 @@ impl Mover<'_> {
                         s.params.get(i)?.1
                     }
                 });
-                let requires_mut = r == Some(true)
-                    || self.facts.mutable_method_args.contains(&span(&x))
-                    || fn_param.as_ref().is_some_and(|t| {
-                        t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Exclusive)
-                    });
+                let access = self
+                    .facts
+                    .reference_method_args
+                    .get(&span(&x))
+                    .copied()
+                    .or_else(|| fn_param.as_ref().and_then(ref_access));
+                let requires_mut = r == Some(true) || access == Some(BorrowAccess::Exclusive);
                 if let Some(m) = r {
                     self.check_arg(&x, m);
                 } else if requires_mut {
                     self.check_checked_mut_arg(&x);
                 }
-                self.expr(&x, Mode::Move);
+                let reborrow = (r.is_some() || access.is_some())
+                    && matches!(self.expression_storage(&x), Storage::IteratorReference(_));
+                self.expr(&x, if reborrow { Mode::Read } else { Mode::Move });
+                self.bw.next_acc = None;
                 if requires_mut && self.place(&x).is_none() {
                     self.check_shared_mut_arg(&x);
                 }
@@ -3595,8 +3609,8 @@ impl Mover<'_> {
         false
     }
 
-    /// Loops run their body twice: the second pass sees what the first
-    /// moved, which is what the next iteration would see.
+    /// Revisit moves on the second iteration, and propagate iterator loans
+    /// across further backedges when outer bindings acquire new sources.
     fn loop_expr(&mut self, e: &SyntaxNode) {
         if let Some(cond) = child(e, K::LET_COND) {
             if let Some(pattern) = cond
@@ -3654,7 +3668,10 @@ impl Mover<'_> {
             tracks_condition: false,
         });
         let mut exit = if is_loop { None } else { Some(entry.clone()) };
-        for _ in 0..2 {
+        let outer_bindings = self.vars.len();
+        let mut replay = false;
+        let mut origins = LoopLoanOrigins::default();
+        loop {
             if e.kind() == K::WHILE_EXPR {
                 for h in &head {
                     self.expr(h, Mode::Move);
@@ -3696,6 +3713,11 @@ impl Mover<'_> {
                 });
             }
             self.state = join(entry.clone(), end);
+            let grew = self.loop_loans_grew(&mut origins, outer_bindings);
+            if replay && !grew {
+                break;
+            }
+            replay = true;
         }
         let l = self.cx.loops.pop().expect("loop");
         let mut out = exit;
@@ -3730,9 +3752,11 @@ impl Mover<'_> {
             frames: self.cx.frames.len(),
             tracks_condition: true,
         });
-        // After the second body, still evaluate the failing condition on
-        // its backedge so loans retained by outer bindings reach the exit.
-        for iteration in 0..=2 {
+        let outer_bindings = self.vars.len();
+        let mut replay = false;
+        let mut final_condition = false;
+        let mut origins = LoopLoanOrigins::default();
+        loop {
             let first_local = self.vars.len();
             let patterns = std::slice::from_ref(pattern);
             let (sources, live_holder) = if owned {
@@ -3745,7 +3769,7 @@ impl Mover<'_> {
             let mut failed = self.state.clone();
             failed.end_iteration(first_local, end, &self.bw.loans);
             exit = join(exit, failed);
-            if iteration == 2 {
+            if final_condition {
                 break;
             }
 
@@ -3779,6 +3803,11 @@ impl Mover<'_> {
             self.bw
                 .record_condition_backedge(&back.condition_accesses, first_access, cond);
             self.state = join(entry.clone(), back);
+            // Run the usual second body for moves. Replay new loans that
+            // can reach a later condition or an exit through an outer binding.
+            let grew = self.loop_loans_grew(&mut origins, outer_bindings);
+            final_condition = replay && !grew;
+            replay = true;
         }
         self.cx.loops.pop();
         if !self.cx.loops.iter().any(|l| l.tracks_condition) {

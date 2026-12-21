@@ -817,7 +817,15 @@ struct GenericEnum {
     module: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum IteratorReference {
+    Cursor(Ty, BorrowAccess),
+    Payload(Ty, BorrowAccess),
+    Item(Ty, BorrowAccess),
+}
+
 struct Local {
+    iterator_reference: Option<IteratorReference>,
     /// Receiver evidence for argument checks through simple reference aliases.
     method_receiver: Option<(Ty, BorrowAccess)>,
     projected_param: Option<(Ty, Option<BorrowAccess>)>,
@@ -1025,7 +1033,9 @@ const ELEM_LAMBDA: &[&str] = &[
 struct Checker<'a> {
     option_predicate_calls: HashSet<Span>,
     iterator_producers: HashMap<Span, Option<BorrowAccess>>,
-    option_field_receivers: HashMap<Span, (Ty, BorrowAccess)>,
+    iterator_references: HashMap<Span, IteratorReference>,
+    option_clone_calls: HashSet<Span>,
+    borrowed_field_receivers: HashMap<Span, (Ty, BorrowAccess)>,
     checked_option_reads: &'a std::collections::HashSet<Span>,
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
@@ -1152,7 +1162,7 @@ struct Checker<'a> {
     call_ref_access: HashMap<Span, CallRefResult>,
     option_call_results: HashMap<Span, OptionRefResult>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
-    mutable_method_args: HashSet<Span>,
+    reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
     method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
@@ -1249,7 +1259,8 @@ pub struct Facts {
     pub(crate) list_method_callees: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
-    pub(crate) mutable_method_args: HashSet<Span>,
+    pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
+    pub(crate) option_clone_calls: HashSet<Span>,
     pub(crate) owned_call_results: HashSet<Span>,
     /// Written modes of resolved reference-returning calls with checked arguments.
     pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
@@ -1287,7 +1298,9 @@ pub(crate) fn check_module(
     let mut c = Checker {
         option_predicate_calls: HashSet::new(),
         iterator_producers: HashMap::new(),
-        option_field_receivers: HashMap::new(),
+        iterator_references: HashMap::new(),
+        option_clone_calls: HashSet::new(),
+        borrowed_field_receivers: HashMap::new(),
         checked_option_reads,
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
@@ -1368,7 +1381,7 @@ pub(crate) fn check_module(
         call_ref_access: HashMap::new(),
         option_call_results: HashMap::new(),
         option_unwrap_access: HashMap::new(),
-        mutable_method_args: HashSet::new(),
+        reference_method_args: HashMap::new(),
         owned_call_results: HashSet::new(),
         method_ref_results: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
@@ -1423,7 +1436,8 @@ pub(crate) fn check_module(
             .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
             .collect(),
         option_unwrap_access: c.option_unwrap_access,
-        mutable_method_args: c.mutable_method_args,
+        reference_method_args: c.reference_method_args,
+        option_clone_calls: c.option_clone_calls,
         owned_call_results: c.owned_call_results,
         method_ref_results: c.method_ref_results,
         named_call_arg_slots: c.named_call_arg_slots,
@@ -3733,6 +3747,7 @@ impl Checker<'_> {
                     None
                 };
                 let tuple_references: Box<[bool]> = written
+                    .as_ref()
                     .filter(|t| {
                         !mutable
                             && child(&p, K::IDENT_PAT).is_some()
@@ -3746,6 +3761,10 @@ impl Checker<'_> {
                             .collect()
                     })
                     .unwrap_or_default();
+                let iterator_reference = written
+                    .as_ref()
+                    .filter(|_| child(&p, K::IDENT_PAT).is_some())
+                    .and_then(|t| self.written_iterator_reference(t));
                 for t in idents_of_pat(&p) {
                     if option_payload_reference.is_some() {
                         self.reference_option_holders.insert(tspan(&t));
@@ -3753,6 +3772,7 @@ impl Checker<'_> {
                     scope.insert(
                         t.text().to_string(),
                         Local {
+                            iterator_reference,
                             method_receiver: None,
                             projected_param: None,
                             generic_self: None,
@@ -3951,6 +3971,7 @@ impl Checker<'_> {
                 self.declare(
                     b.text(),
                     Local {
+                        iterator_reference: None,
                         method_receiver: None,
                         projected_param: None,
                         generic_self: None,
@@ -4133,6 +4154,7 @@ impl Checker<'_> {
                     self.declare(
                         t.text(),
                         Local {
+                            iterator_reference: None,
                             method_receiver: None,
                             projected_param: None,
                             generic_self: None,
@@ -4410,6 +4432,21 @@ impl Checker<'_> {
                 self.inferred_reference_bindings.insert(tspan(&name));
             }
         }
+        let iterator_reference = if single {
+            written
+                .as_ref()
+                .and_then(|t| self.written_iterator_reference(t))
+                .or_else(|| {
+                    (written.is_none()
+                        && (!mutable
+                            || first_token(&pats[0], K::IDENT)
+                                .is_some_and(|name| Self::binding_is_unrebound(s, name.text()))))
+                    .then(|| init.as_ref().and_then(|e| self.iterator_reference(e)))
+                    .flatten()
+                })
+        } else {
+            None
+        };
         let method_receiver = if single
             && declared.is_none()
             && !self.diags[start_diags..]
@@ -4630,6 +4667,7 @@ impl Checker<'_> {
                 self.declare(
                     t.text(),
                     Local {
+                        iterator_reference,
                         method_receiver,
                         projected_param,
                         generic_self,
@@ -5368,6 +5406,10 @@ impl Checker<'_> {
             }
         }
         let reference = ty == Ty::Str
+            || matches!(
+                self.iterator_reference(e),
+                Some(IteratorReference::Item(..))
+            )
             || self.option_unwrap_access.contains_key(&at)
             || self
                 .param_values
@@ -5598,6 +5640,12 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     return Ty::Unknown;
                 };
                 let t = self.expr(&value);
+                if let Some(IteratorReference::Payload(ty, access)) =
+                    self.iterator_reference(&value)
+                {
+                    self.iterator_references
+                        .insert(span(e), IteratorReference::Item(ty, access));
+                }
                 if let Ty::Union(u) = t {
                     return self.unions[u as usize].ok;
                 }
@@ -5742,6 +5790,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .find(|c| !is_expr(c.kind()) && !is_type(c.kind()));
         let scrutinee = cond.children().find(|c| is_expr(c.kind()));
         let (ty, hint) = self.pattern_scrutinee(cond);
+        let iterator_payload = self.iterator_pattern_payload(cond);
         let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
             self.simple_some_binding(p).is_some() && self.owned_option_condition(s, ty)
         });
@@ -5750,7 +5799,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .or_else(|| self.borrowed_match_payload(cond));
         self.scopes.push(HashMap::new());
         if let Some(pat) = pat {
-            self.declare_option_pattern(&pat, ty, hint, payload);
+            self.declare_option_pattern(&pat, ty, hint, payload, iterator_payload);
             if owned {
                 self.owned_while_conditions.insert(span(cond));
             }
@@ -5837,7 +5886,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             matches!(recv, Ty::List(_))
                                 && matches!(method.as_str(), "iter" | "iterMut")
                         }));
-            (el, hint, string_item, reference_item)
+            (
+                el,
+                hint,
+                string_item,
+                reference_item,
+                self.iterator_reference(c),
+            )
         });
         self.scopes.push(HashMap::new());
         for d in e.descendants() {
@@ -5846,6 +5901,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     self.declare(
                         t.text(),
                         Local {
+                            iterator_reference: None,
                             method_receiver: None,
                             projected_param: None,
                             generic_self: None,
@@ -5877,6 +5933,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         self.declare(
                             t.text(),
                             Local {
+                                iterator_reference: None,
                                 method_receiver: None,
                                 projected_param: None,
                                 generic_self: None,
@@ -5914,7 +5971,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                 }
             } else if is_expr(c.kind()) {
-                if let Some((el, hint, string_item, reference_item)) =
+                if let Some((el, hint, string_item, reference_item, iterator_reference)) =
                     iterable_types.filter(|_| iterable.as_ref() == Some(&c))
                 {
                     // `for (i, v) in xs.enumerate()`: an index and an element.
@@ -5936,6 +5993,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         if let Some(l) = scope.get_mut(n.text()) {
                             l.hint = hint;
                             l.ty = el;
+                            if let Some(IteratorReference::Cursor(ty, access)) = iterator_reference
+                            {
+                                l.iterator_reference = Some(IteratorReference::Item(ty, access));
+                                self.inferred_reference_bindings.insert(tspan(&n));
+                            }
                             if reference_item {
                                 l.reference_expectation = Some(ReferenceExpectation::Direct {
                                     written: "a reference".into(),
@@ -6620,9 +6682,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return Ty::Unknown;
         };
         let projected = recv.as_ref().and_then(|r| {
-            self.option_field_receivers
+            self.borrowed_field_receivers
                 .get(&span(&Self::ungroup_expr(r)))
                 .copied()
+                .or_else(|| match self.iterator_reference(r) {
+                    Some(IteratorReference::Item(ty, access)) => Some((ty, access)),
+                    _ => None,
+                })
         });
         let receiver_projection = !callee && Self::is_method_receiver(e);
         if let Some((ty, access)) = projected {
@@ -6633,7 +6699,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 self.hidden_exprs.insert(span(recv));
                 self.hidden_exprs.insert(span(e));
                 if receiver_projection {
-                    self.option_field_receivers.insert(span(e), (ty, access));
+                    self.borrowed_field_receivers.insert(span(e), (ty, access));
                 }
                 return Ty::Unknown;
             }
@@ -6667,7 +6733,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     Ty::Unknown
                 };
                 self.expr_copy.insert(span(e), self.copy_of(field_ty));
-                self.option_field_receivers
+                self.borrowed_field_receivers
                     .insert(span(e), (field_ty, access));
                 return Ty::Unknown;
             }
@@ -6860,6 +6926,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
             if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Never) {
                 if zero_arg_clone {
+                    if projected.is_some() && self.is_prelude_option(rt) {
+                        self.option_clone_calls.insert(span(&call));
+                    }
                     self.cap_rets.insert(span(e), rt);
                 } else {
                     self.diags.push(Diagnostic::error(
@@ -7775,6 +7844,36 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let c = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
         let rt = *self.method_recv.get(&span(c))?;
         Some((rt, first_token(c, K::IDENT)?.text().to_string()))
+    }
+
+    fn written_iterator_reference(&mut self, written: &SyntaxNode) -> Option<IteratorReference> {
+        if !self.is_written_std_iter(written) {
+            return None;
+        }
+        let item = child(written, K::GENERIC_ARGS)?
+            .children()
+            .find(|t| is_type(t.kind()))?;
+        let access = ref_access(&item)?;
+        Some(IteratorReference::Cursor(
+            self.ref_pointee(&item, None),
+            access,
+        ))
+    }
+
+    fn iterator_reference(&self, expr: &SyntaxNode) -> Option<IteratorReference> {
+        let expr = Self::ungroup_expr(expr);
+        if let Some(name) = single_ident(&expr) {
+            return self.lookup(name.text())?.iterator_reference;
+        }
+        self.iterator_references.get(&span(&expr)).copied()
+    }
+
+    fn iterator_pattern_payload(&self, condition: &SyntaxNode) -> Option<IteratorReference> {
+        let expr = condition.children().find(|c| is_expr(c.kind()))?;
+        let IteratorReference::Payload(ty, access) = self.iterator_reference(&expr)? else {
+            return None;
+        };
+        Some(IteratorReference::Item(ty, access))
     }
 
     /// The item type can be known even though the iterator itself is not typed.
@@ -8926,6 +9025,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             scope.insert(
                 t.text().to_string(),
                 Local {
+                    iterator_reference: None,
                     method_receiver: None,
                     projected_param: None,
                     generic_self: None,
@@ -9316,6 +9416,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn if_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
         self.loose += 1;
         let (ty, hint) = self.pattern_scrutinee(cond);
+        let iterator_payload = self.iterator_pattern_payload(cond);
         let payload = self
             .value_option_match_payload(cond)
             .or_else(|| self.borrowed_match_payload(cond));
@@ -9326,7 +9427,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .children()
                 .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
             {
-                self.declare_option_pattern(&pat, ty, hint, payload);
+                self.declare_option_pattern(&pat, ty, hint, payload, iterator_payload);
             }
             self.expr(&success);
             self.scopes.pop();
@@ -9343,6 +9444,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// the missing arms) and flag arms that can never be reached (W0502).
     fn match_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let (scrut_ty, scrut_hint) = self.pattern_scrutinee(e);
+        let iterator_payload = self.iterator_pattern_payload(e);
         let borrowed_payload = self
             .value_option_match_payload(e)
             .or_else(|| self.borrowed_match_payload(e));
@@ -9374,7 +9476,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
-                    self.declare_option_pattern(&pat, scrut_ty, scrut_hint, borrowed_payload);
+                    self.declare_option_pattern(
+                        &pat,
+                        scrut_ty,
+                        scrut_hint,
+                        borrowed_payload,
+                        iterator_payload,
+                    );
                 }
                 for c in arm.children() {
                     if c.kind() == K::MATCH_GUARD {
@@ -9453,9 +9561,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         ty: Ty,
         hint: Hint,
         payload: Option<(u32, BorrowAccess, OptionBindingSource)>,
+        iterator_payload: Option<IteratorReference>,
     ) {
         let name = payload.and_then(|_| self.simple_some_binding(pat));
         self.declare_pattern(pat, ty);
+        if let (Some(item), Some(name)) = (iterator_payload, self.simple_some_binding(pat)) {
+            if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
+                local.iterator_reference = Some(item);
+                self.inferred_reference_bindings.insert(tspan(&name));
+            }
+        }
         if let (Some(name), Some((id, access, source))) = (name, payload) {
             if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
                 let binding = tspan(&name);
@@ -9812,6 +9927,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.declare(
             name,
             Local {
+                iterator_reference: None,
                 method_receiver: None,
                 projected_param: None,
                 generic_self: None,
@@ -10804,6 +10920,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
+        if has_positional_args(e, 0) && c.kind() == K::FIELD_EXPR {
+            if let Some(reference) = self.iterator_call_reference(&c) {
+                self.iterator_references.insert(span(e), reference);
+                if matches!(reference, IteratorReference::Cursor(..)) {
+                    self.expr_owner.insert(span(e), Owner::StdIter);
+                }
+            }
+        }
         let item_access = match self.string_iterator_item(e) {
             Some(Ty::Str) => Some(Some(BorrowAccess::Shared)),
             Some(_) => Some(None),
@@ -10865,6 +10989,29 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         self.map_result(e, Some(&c));
         fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t)
+    }
+
+    fn iterator_call_reference(&self, callee: &SyntaxNode) -> Option<IteratorReference> {
+        let receiver = callee.children().find(|c| is_expr(c.kind()))?;
+        let method = first_token(callee, K::IDENT)?;
+        match (self.iterator_reference(&receiver), method.text()) {
+            (Some(IteratorReference::Cursor(ty, access)), "next") => {
+                return Some(IteratorReference::Payload(ty, access));
+            }
+            (Some(IteratorReference::Payload(ty, access)), "unwrap") => {
+                return Some(IteratorReference::Item(ty, access));
+            }
+            _ => {}
+        }
+        let (Ty::List(list), method) = self.std_callee(Some(callee))? else {
+            return None;
+        };
+        let access = match method.as_str() {
+            "iter" => BorrowAccess::Shared,
+            "iterMut" => BorrowAccess::Exclusive,
+            _ => return None,
+        };
+        Some(IteratorReference::Cursor(self.lists[list as usize], access))
     }
 
     /// A supported adapter keeps its receiver's iterator identity for
@@ -11325,15 +11472,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             for (&slot, value) in slots.iter().zip(&arg_tys) {
                 if let Some((found, value)) = value {
                     let reference = references[slot + 1].as_ref();
-                    if matches!(
-                        reference,
-                        Some(ReferenceExpectation::Direct {
-                            target: Some((BorrowAccess::Exclusive, _)),
-                            ..
-                        })
-                    ) {
-                        self.mutable_method_args
-                            .insert(span(&Self::ungroup_expr(value)));
+                    if let Some(ReferenceExpectation::Direct {
+                        target: Some((access, _)),
+                        ..
+                    }) = reference
+                    {
+                        self.reference_method_args
+                            .insert(span(&Self::ungroup_expr(value)), *access);
                     }
                     self.check_reference(reference, *found, value);
                 }
