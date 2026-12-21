@@ -1175,6 +1175,20 @@ impl Mover<'_> {
                 };
                 let at = tspan(&t);
                 self.set_storage(id, storage.remove(&at).unwrap_or_default());
+                if let Some(storage) = self.facts.borrowed_tuple_pattern_slots.get(&at) {
+                    self.vars[id].copy = self.binder_copy(&t);
+                    self.set_storage(id, storage.clone());
+                    self.establish_iterator_item_access(id);
+                } else if let Some(&(access, copy)) = self.facts.lambda_bindings.get(&at) {
+                    let storage = match access {
+                        Some(access) => Storage::IteratorReference(access),
+                        None if copy => Storage::OwnedCopy,
+                        None => Storage::Owned,
+                    };
+                    self.vars[id].copy = Some(copy);
+                    self.set_storage(id, storage);
+                    self.establish_iterator_item_access(id);
+                }
                 self.vars[id].decl = at;
             }
         }
@@ -3405,15 +3419,43 @@ impl Mover<'_> {
             let t = param_type(p);
             let first = self.vars.len();
             self.declare_pattern_vars(p, t.as_ref());
-            if let Some((storage, sources, _)) = &map_input {
-                if self.vars.len() == first + 1 && child(p, K::IDENT_PAT).is_some() {
-                    if t.is_none() {
-                        self.set_storage(first, storage.clone());
-                        if storage.is_reference() {
-                            self.vars[first].copy = Some(true);
-                        }
+            let Some(pat) = p.children().find(|c| !is_type(c.kind())) else {
+                continue;
+            };
+            let borrowed = self.facts.borrowed_lambda_patterns.contains(&span(&pat));
+            let checked_tuple = self
+                .facts
+                .borrowed_tuple_pattern_slots
+                .contains_key(&span(&pat));
+            if checked_tuple {
+                self.check_borrowed_tuple_struct_patterns(&pat);
+            } else {
+                let storage = map_input
+                    .as_ref()
+                    .map_or(&Storage::Unknown, |(storage, _, _)| storage);
+                self.check_reference_destructure(&pat, storage, borrowed);
+            }
+            let Some((storage, sources, _)) = &map_input else {
+                continue;
+            };
+            let mut slots = HashMap::new();
+            storage.project(&pat, &mut slots);
+            for id in first..self.vars.len() {
+                let at = self.vars[id].decl.clone();
+                let slot = slots.remove(&at).unwrap_or_default();
+                if t.is_none()
+                    && !self.facts.lambda_bindings.contains_key(&at)
+                    && !self.facts.borrowed_tuple_pattern_slots.contains_key(&at)
+                {
+                    if slot.is_reference() {
+                        self.vars[id].copy =
+                            Some(slot != Storage::IteratorReference(BorrowAccess::Exclusive));
                     }
-                    self.hold(first, sources, span(p), true);
+                    self.set_storage(id, slot);
+                }
+                let storage = &self.vars[id].storage;
+                if !self.owned_pattern_slot(&at, storage) {
+                    self.hold(id, sources, at, true);
                 }
             }
         }
@@ -3602,9 +3644,7 @@ impl Mover<'_> {
         self.state = out;
     }
 
-    /// Declare a pattern's bindings; they hold what the matched value
-    /// borrows (a temporary lives through the whole `if`, `match` or `for`).
-    fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src], storage: Storage) {
+    fn check_borrowed_tuple_struct_patterns(&mut self, p: &SyntaxNode) {
         for sub in p.descendants().filter(|sub| sub.kind() == K::STRUCT_PAT) {
             if let Some(storage) = self
                 .facts
@@ -3615,6 +3655,12 @@ impl Mover<'_> {
                 self.check_reference_destructure(&sub, &storage, false);
             }
         }
+    }
+
+    /// Declare a pattern's bindings; they hold what the matched value
+    /// borrows (a temporary lives through the whole `if`, `match` or `for`).
+    fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src], storage: Storage) {
+        self.check_borrowed_tuple_struct_patterns(p);
         let mut bindings = HashMap::new();
         storage.project(p, &mut bindings);
         for t in self.pattern_binders(p) {
@@ -4163,7 +4209,7 @@ fn strip_parens(e: &SyntaxNode) -> SyntaxNode {
 }
 
 /// Every name a pattern binds: `x`, and shorthand fields `{ name }`.
-fn binders(p: &SyntaxNode) -> Vec<SyntaxToken> {
+pub(super) fn binders(p: &SyntaxNode) -> Vec<SyntaxToken> {
     let mut out = Vec::new();
     for d in std::iter::once(p.clone()).chain(p.descendants().skip(1)) {
         match d.kind() {

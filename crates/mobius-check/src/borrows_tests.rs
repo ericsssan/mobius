@@ -548,6 +548,8 @@ fn grouped_callback_preserves_the_shared_iterator_loan() {
 #[test]
 fn borrowed_fold_results_keep_input_and_capture_loans() {
     for fold in [
+        "let xs = [s.trim()]\n let result: Option<&str> = xs.fold(callback: (a, x) => Some(x), init: None)",
+        "let xs = [s.trim()]\n let result: Option<&str> = xs.fold(None, callback: (a, x) => Some(x), ...[])",
         "let xs = [s.trim()]\n let result: Option<&str> = xs.fold(None, (a, x) => Some(x))",
         "let xs = [s.trim()]\n let seed: Option<&str> = None\n let result = xs.fold(seed, (a, x) => Some(x))",
         "let view = s.trim()\n let result: Option<&str> = [1].fold(None, ((a, x) => Some(view)))",
@@ -569,13 +571,24 @@ fn borrowed_fold_results_keep_input_and_capture_loans() {
 
 #[test]
 fn owned_fold_results_do_not_keep_input_or_capture_loans() {
-    let setup = "fn f(input: String, pattern: String) {\n var s = input\n var p = pattern\n let xs = [s.trim()]\n let view = p.trim()\n let result: Option<i64> = xs.fold(None, (a, x) => Some(x.len() + view.len()))\n";
-    assert_eq!(
-        codes(&format!(
-            "{setup} s.push(\"x\")\n p.push(\"x\")\n use(result!)\n}}\n"
-        )),
-        NONE
-    );
+    for args in [
+        "None, (a, x) => Some(x.len() + view.len())",
+        "callback: (a, x) => Some(x.len() + view.len()), init: None, ...[]",
+    ] {
+        let source = format!(
+            r#"fn f(input: String, pattern: String) {{
+                var s = input
+                var p = pattern
+                let xs = [s.trim()]
+                let view = p.trim()
+                let result: Option<i64> = xs.fold({args})
+                s.push("x")
+                p.push("x")
+                use(result!)
+            }}"#
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
 }
 
 #[test]
@@ -7040,12 +7053,139 @@ fn checked_borrowed_nested_copy_tuple_match_releases_loan() {
 }
 
 #[test]
-#[ignore = "requires the checked lambda receiver implementation from the separate lambda branch"]
 fn checked_tuple_view_reborrows_for_contextually_typed_lambda() {
-    let source = "fn f(input: List<(User, i64)>) {
-        let callback: fn(&User) void = (x) => show(x)
-        let alias = callback
-        match input.iter().next()! { (u, _) => { alias(u) } }
-    }";
-    assert_eq!(codes(source), NONE);
+    for (signature, body, use_result, expected) in [
+        ("fn(&User) void", "show(x)", "alias(u)", &NONE[..]),
+        ("fn(User) void", "take(x)", "alias(u)", &["E0702"][..]),
+        (
+            "fn(&User) User",
+            "mk()",
+            "let result = alias(u)\nxs.clear()\ntake(result)",
+            &NONE[..],
+        ),
+        (
+            "fn(&User) &User",
+            "x",
+            "let result = alias(u)\nshow(result)\nxs.clear()",
+            &NONE[..],
+        ),
+        (
+            "fn(&User) &User",
+            "x",
+            "let result = alias(u)\nxs.clear()\nshow(result)",
+            &["E0709"][..],
+        ),
+    ] {
+        for source_view in [
+            format!("match xs.iter().next()! {{ (u, _) => {{ {use_result} }} }}"),
+            format!("let pair = xs.iter().next()!\nlet u = pair.0\n{use_result}"),
+        ] {
+            let source = format!(
+                "fn f(input: List<(User, i64)>) {{
+                    var xs = input
+                    let callback: {signature} = (x) => {body}
+                    let alias = callback
+                    {source_view}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_tuple_callback_parameter_preserves_borrowed_projection() {
+    for (access, expected) in [("&", &["E0301"][..]), ("&mut ", &NONE[..])] {
+        let source = format!(
+            "fn f(it: Iter<{access}(User, i64)>) {{
+                let callback: fn({access}(User, i64)) void = pair => {{
+                    let u = pair.0
+                    show(u)
+                    bump(u)
+                }}
+                let alias = callback
+                alias(it.next()!)
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_tuple_lambda_patterns_preserve_slot_access_and_loans() {
+    for (adapter, tail, expected) in [
+        (
+            "iter().filter(pred: (((u,n)) => u.name.len() > 0 && n == 0))",
+            "",
+            &NONE[..],
+        ),
+        (
+            "iter().filter(pred: ((u,_)) => { take(u)\ntrue })",
+            "",
+            &["E0702"][..],
+        ),
+        (
+            "iter().filter(((u,n)) => u.name.len() > 0 && n == 0)",
+            "print(it.count())",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((u,n)) => n)",
+            "let result = it.next()!\nxs.clear()\nuse(result)",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((_,n)) => n)",
+            "let result = it.next()!\nxs.clear()\nuse(result)",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((u,n)) => u.nameRef())",
+            "let result = it.next()!\nprint(result)\nxs.clear()",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((u,n)) => u.nameRef())",
+            "let result = it.next()!\nxs.clear()\nprint(result)",
+            &["E0709"][..],
+        ),
+        ("iter().inspect(((u,_)) => bump(u))", "", &["E0301"][..]),
+        ("iterMut().inspect(((u,_)) => bump(u))", "", &NONE[..]),
+        ("iter().inspect(((u,_)) => take(u))", "", &["E0702"][..]),
+        ("intoIter().inspect(((u,_)) => take(u))", "", &NONE[..]),
+        ("iter().inspect((({name, ..},_)) => ())", "", &["E0702"][..]),
+        ("intoIter().inspect((({name, ..},_)) => ())", "", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(input: List<(User, i64)>) {{
+                var xs = input
+                let it = xs.{adapter}
+                {tail}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn unresolved_fold_slots_keep_result_type_without_retaining_input_loans() {
+    for (args, expected) in [
+        ("init: seed, callback: (a,x) => a", &["E0709"][..]),
+        ("wrong: seed, callback: (a,x) => a", NONE.as_slice()),
+        (
+            "init: seed, callback: (a,x) => a, ...opaque",
+            NONE.as_slice(),
+        ),
+    ] {
+        let source = format!(
+            r#"fn f(input: String, opaque: List<i64>) {{
+                var s = input
+                let seed = s.trim()
+                let result: &str = [1].fold({args})
+                s.push("x")
+                print(result)
+            }}"#
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
 }

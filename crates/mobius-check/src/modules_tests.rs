@@ -1658,9 +1658,9 @@ fn option_pattern_keeps_the_hint_for_an_untyped_collection_result() {
 
 #[test]
 fn map_result_carries_the_lambda_body() {
-    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let q = o.qty\n    }\n}\n";
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.intoIter().map(w => w.o) {\n        let q = o.qty\n    }\n}\n";
     assert_eq!(with_o(main), ["E1505"]);
-    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let i = o.id\n    }\n}\n";
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.intoIter().map(w => w.o) {\n        let i = o.id\n    }\n}\n";
     assert_eq!(with_o(main), NONE);
 }
 
@@ -1926,8 +1926,8 @@ fn fold_checks_the_callback_against_the_seed_and_element() {
         ("wrong_result", &["E0401"][..]),
         ("true", &["E0401"][..]),
         ("xs.handle()", NONE.as_slice()),
-        ("callback: true", NONE.as_slice()),
-        ("true, ...[]", NONE.as_slice()),
+        ("callback: true", &["E0401"][..]),
+        ("true, ...[]", &["E0401"][..]),
     ] {
         let main =
             format!("{prefix}fn f(xs: List<i64>) String = xs.fold(\"\".toString(), {callback})\n");
@@ -1975,11 +1975,11 @@ fn fold_uses_expected_prelude_option_for_a_deferred_seed() {
         ),
         (
             "fn f(xs: List<i64>) Option<i64> = xs.fold(init: None, callback: (a, x) => a)\n",
-            &["E0401"][..],
+            NONE.as_slice(),
         ),
         (
             "fn f(xs: List<i64>) Option<i64> = xs.fold(None, (a, x) => a, ...[])\n",
-            &["E0401"][..],
+            NONE.as_slice(),
         ),
         (
             "fn f(xs: List<i64>) Option<i64> = xs.fold(None, a => a)\n",
@@ -2207,7 +2207,7 @@ fn grouped_callbacks_keep_contextual_result_inference_and_fallback() {
 }
 
 #[test]
-fn grouped_callbacks_keep_resolved_and_hinted_visibility() {
+fn grouped_callbacks_use_resolved_visibility_and_strict_fallback() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for collection in ["List", "Set"] {
         for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
@@ -4834,5 +4834,451 @@ fn checked_local_patterns_nested_borrowed_fields_use_declared_visibility() {
                 "{main}"
             );
         }
+    }
+}
+
+#[test]
+fn checked_lambda_receivers_use_the_parameter_declaration() {
+    let defs = "pub struct Public { pub value: i64 }
+                pub struct Hidden { value: i64 }
+                pub type Alias = Public";
+    for (ty, expected) in [("Alias", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+        for (params, body) in [
+            (
+                String::new(),
+                format!(
+                    "let f = (item: &m.{ty}) => {{ let alias = item
+                    let nested = () => alias.value }}"
+                ),
+            ),
+            (
+                String::new(),
+                format!(
+                    "let f: fn(&m.{ty}) i64 = item => {{ let alias = item
+                    alias.value }}"
+                ),
+            ),
+            (
+                format!("run: fn(fn(&m.{ty}) i64)"),
+                "let call = run
+                 call(item => item.value)"
+                    .into(),
+            ),
+            (
+                format!("items: List<(m.{ty}, bool)>"),
+                "let f = items.inspect(((item, _)) => { let alias = item
+                    alias.value })"
+                    .into(),
+            ),
+            (
+                format!("it: Iter<&m.{ty}>"),
+                "let f = it.enumerate().filter(((_, item)) => {
+                    let alias = item
+                    alias.value == 0
+                })"
+                .into(),
+            ),
+            (
+                format!("it: Iter<m.{ty}>"),
+                "let f = it.map(item => { let alias = item
+                    alias }).filter(item => item.value == 0)"
+                    .into(),
+            ),
+        ] {
+            let main = format!(
+                "import app.model as m
+                fn f({params}) {{ {body} }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "model", defs)]),
+                expected,
+                "{main}",
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_lambda_receivers_keep_strict_fallback_for_shadowed_adapters() {
+    let defs = "pub struct Hidden { value: i64 }
+                pub struct Public { pub value: i64 }";
+    for (setup, ty, expected) in [
+        ("", "Iter<m.Public>", NONE.as_slice()),
+        ("struct Iter<T> { n: T }", "Iter<m.Public>", &["E1505"][..]),
+        ("struct List<T> { n: T }", "List<m.Public>", &["E1505"][..]),
+    ] {
+        let main = format!(
+            "import app.model as m
+            {setup}
+            fn f(values: {ty}) {{ values.filter(item => item.value == 0) }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", defs)]),
+            expected,
+            "{main}",
+        );
+    }
+}
+
+#[test]
+fn checked_lambda_receivers_keep_item_access_and_loans() {
+    let defs = "pub struct Item { pub name: String }
+                impl Item { pub fn change(self: &mut Self) {} }
+                pub fn make() Item = Item { name: \"x\".toString() }";
+    for (ty, action, expected) in [
+        ("&", "alias.change()", &["E0301"][..]),
+        ("&mut ", "alias.change()", NONE.as_slice()),
+        ("&", "let name = alias.name", &["E0702"][..]),
+        ("", "let name = alias.name", NONE.as_slice()),
+        ("&", "consume(alias)\n consume(alias)", NONE.as_slice()),
+        ("&mut ", "consume(alias)\n consume(alias)", &["E0701"][..]),
+    ] {
+        let main = format!(
+            "import app.model as m
+            fn consume<T>(x: T) {{}}
+            fn f(it: Iter<{ty}m.Item>) {{
+                let result = it.inspect(item => {{ let alias = item
+                    {action}
+                }})
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", defs)]),
+            expected,
+            "{main}",
+        );
+    }
+    for (field, expected) in [("name", &["E0702"][..]), ("count", NONE.as_slice())] {
+        let main = format!(
+            "struct Item {{ name: String, count: i64 }}
+            fn f(it: Iter<&Item>) {{ it.inspect(({{ {field}, .. }}) => ()) }}"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let wrong_access = "struct Item { name: String }
+        fn f(it: Iter<&Item>) { it.inspect((item: &mut Item) => ()) }";
+    assert_eq!(all(&[("app", "main", wrong_access)]), ["E0401"]);
+    for (later, expected) in [
+        ("", NONE.as_slice()),
+        ("print(result.count())", &["E0709"][..]),
+    ] {
+        let main = format!(
+            "import app.model as m
+            fn f() {{
+                var xs = [m.make()]
+                let result = xs.iter().filter(item => item.name.len() != 0)
+                xs = [m.make()]
+                {later}
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", defs)]),
+            expected,
+            "{main}",
+        );
+    }
+}
+
+#[test]
+fn set_callbacks_use_resolved_element_declarations() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (setup, element, expected) in [
+        ("", "Public", NONE.as_slice()),
+        ("", "Private", &["E1505"][..]),
+        ("struct Set<T> { value: T }", "Public", &["E1505"][..]),
+    ] {
+        for call in [
+            "alias.iter().filter((p => p.n == 0))",
+            "alias.filter((p => p.n == 0))",
+        ] {
+            let main = format!(
+                "import app.m
+                 {setup}
+                 fn f(xs: Set<m.{element}>) {{
+                    let alias = xs
+                    let result = {call}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+    let main = "import app.m
+        fn f(xs: Set<Set<m.Public>>) { let result = xs.iter().filter(p => p.n == 0) }";
+    assert_eq!(all(&[("app", "main", main), ("app", "m", defs)]), ["E1505"]);
+}
+
+#[test]
+fn named_and_empty_spread_collection_callbacks_match_main() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (receiver, call) in [
+        (
+            "Set",
+            "xs.reduce(callback: (a,b) => if a.n == 0 { a } else { b })",
+        ),
+        (
+            "Set",
+            "xs.reduce((a,b) => if a.n == 0 { a } else { b }, ...[])",
+        ),
+        ("List", "xs.iter().filter(pred: x => x.n > 0)"),
+    ] {
+        let main = format!(
+            "import app.m
+            fn f(xs: {receiver}<m.Public>) {{ let result = {call} }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            NONE,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn standard_callback_slots_require_checked_receivers_and_unambiguous_arguments() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (setup, params, call, expected) in [
+        (
+            "",
+            "xs: Set<m.Public>",
+            "alias.reduce(...([]), callback: ((a,b) => if a.n == 0 { a } else { b }))",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "(alias.iter()).filter(pred: (x => x.n > 0), ...[])",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Public>, seed: m.Public",
+            "alias.fold(callback: ((a,x) => if a.n == x.n { a } else { x }), init: seed)",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Public>, seed: m.Public",
+            "alias.fold(seed, callback: ((a,x) => if a.n == x.n { a } else { x }))",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "xs: List<m.Private>",
+            "alias.iter().filter(pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: Set<m.Private>",
+            "alias.reduce(callback: (a,b) => if a.n == 0 { a } else { b })",
+            &["E1505"][..],
+        ),
+        (
+            "struct Set<T> { value: T }",
+            "xs: Set<m.Public>",
+            "alias.reduce(callback: (a,b) => if a.n == 0 { a } else { b })",
+            &["E1505"][..],
+        ),
+        (
+            "struct List<T> { value: T }",
+            "xs: List<m.Public>",
+            "alias.iter().filter(pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "struct Iter<T> { value: T }",
+            "xs: Iter<m.Public>",
+            "alias.filter(pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "alias.iter().filter(wrong: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: Set<m.Public>",
+            "alias.reduce(wrong: (a,b) => if a.n == 0 { a } else { b })",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: Set<m.Public>, opaque: List<i64>",
+            "alias.reduce(callback: (a,b) => if a.n == 0 { a } else { b }, ...opaque)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "alias.iter().filter(...[1], pred: x => x.n > 0)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>, seed: m.Public",
+            "alias.fold(callback: (a,x) => if x.n == 0 { a } else { x }, seed)",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "xs: List<m.Public>",
+            "alias.iter().filter(pred: x => x.n > 0, pred: x => true)",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+            {setup}
+            fn f({params}) {{
+                let alias = xs
+                let result = {call}
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn resolved_fold_uses_the_seed_slot_for_context_and_result() {
+    let defs = "pub struct Item { pub n: i64 }";
+    let cases = [
+        ("0, (a,x) => a + x", "i64", "result + 1", NONE.as_slice()),
+        (
+            "callback: ((a,x) => a + x), init: 0",
+            "i64",
+            "result + 1",
+            NONE.as_slice(),
+        ),
+        (
+            "...[], callback: ((a,x) => a + x), init: 0, ...([])",
+            "i64",
+            "result + 1",
+            NONE.as_slice(),
+        ),
+        (
+            "seed, callback: (a,x) => m.Item { n: a.n + x }",
+            "m.Item",
+            "result.n",
+            NONE.as_slice(),
+        ),
+        (
+            "callback: (a,x) => m.Item { n: a.n + x }, init: seed",
+            "m.Item",
+            "result.n",
+            NONE.as_slice(),
+        ),
+        (
+            "init: seed, callback: (a,x) => true",
+            "m.Item",
+            "result.n",
+            &["E0401"][..],
+        ),
+        (
+            "callback: (a,x) => true, init: seed, ...[]",
+            "m.Item",
+            "result.n",
+            &["E0401"][..],
+        ),
+        (
+            "callback: (a,x) => a + x, init: 0",
+            "bool",
+            "0",
+            &["E0401"][..],
+        ),
+    ];
+    let failures: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(args, ty, tail, expected)| {
+            let main = format!(
+                "import app.m
+                 fn f(xs: List<i64>, seed: m.Item, opaque: List<i64>) i64 {{
+                    let alias = xs
+                    let result: {ty} = alias.fold({args})
+                    {tail}
+                 }}"
+            );
+            let found = all(&[("app", "main", &main), ("app", "m", defs)]);
+            (found != expected).then(|| format!("{main}\nexpected {expected:?}, found {found:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn unresolved_fold_slots_keep_main_result_diagnostics() {
+    let mut failures = Vec::new();
+    for (args, known_result, checks_callback_return) in [
+        ("wrong: 0, callback: (a,x) => true", true, true),
+        ("init: 0, callback: (a,x) => true, ...o", true, true),
+        ("init: 0, init: 0, callback: (a,x) => true", true, false),
+        ("...o, init: 0, callback: (a,x) => true", true, true),
+        ("init: 0, callback: (a,x) => true, ...[1]", true, true),
+        ("callback: (a,x) => true, init: 0, ...o", false, false),
+        ("...o", false, false),
+    ] {
+        for (setup, std_list) in [("", true), ("struct List<T> { value: T }", false)] {
+            for ty in ["bool", "i64"] {
+                let main = format!(
+                    "{setup}
+                     fn f(xs: List<i64>, o: List<i64>) {{
+                         let alias = xs
+                         let result: {ty} = alias.fold({args})
+                     }}"
+                );
+                let count = usize::from(std_list && checks_callback_return)
+                    + usize::from(std_list && known_result && ty == "bool");
+                let expected = vec!["E0401"; count];
+                let found = all(&[("app", "main", &main)]);
+                if found != expected {
+                    failures.push(format!("{main}\nexpected {expected:?}, found {found:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn unresolved_fold_slots_do_not_supply_callback_parameter_evidence() {
+    let defs = "pub struct Item { pub n: i64 }
+                pub struct Decoy { n: i64 }";
+    for (args, expected) in [
+        (
+            "init: 0, callback: (a,x) => if x.n == 0 { a } else { 0 }",
+            NONE.as_slice(),
+        ),
+        (
+            "wrong: 0, callback: (a,x) => if x.n == 0 { a } else { 0 }",
+            &["E1505"][..],
+        ),
+        (
+            "init: 0, callback: (a,x) => if x.n == 0 { a } else { 0 }, ...opaque",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+            fn f(xs: List<m.Item>, opaque: List<i64>) i64 {{
+                xs.fold({args})
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
     }
 }
