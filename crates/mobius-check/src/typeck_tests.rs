@@ -262,6 +262,252 @@ fn e0401_returns_and_calls() {
 }
 
 #[test]
+fn generic_bodies_check_reference_returns() {
+    for (declaration, reference, source) in [
+        (
+            "fn pick<T>(u: &mut User, x: T, flag: bool)",
+            "&mut User",
+            "u",
+        ),
+        ("fn pick<T>(u: &User, x: T, flag: bool)", "&User", "u"),
+        ("fn pick<T>(u: &str, x: T, flag: bool)", "&str", "u"),
+        (
+            "impl User { fn pick<T>(self: &mut Self, x: T, flag: bool)",
+            "&mut Self",
+            "self",
+        ),
+    ] {
+        let end = if source == "self" { " }" } else { "" };
+        for body in [
+            "= VALUE",
+            "{ let result = VALUE\n result }",
+            "{ return (VALUE) }",
+            "{ if flag { return VALUE }\n SOURCE }",
+            "= match flag { true => VALUE, false => SOURCE }",
+        ] {
+            for (value, expected) in [(source, &[][..]), ("x", &["E0401"][..])] {
+                let body = body.replace("VALUE", value).replace("SOURCE", source);
+                let src =
+                    format!("struct User {{ age: i64 }}\n{declaration} {reference} {body}{end}");
+                assert_eq!(codes(&src), expected, "{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_values_cannot_satisfy_reference_expectations() {
+    for (result, body) in [
+        ("&mut User", "{ let result: &mut User = VALUE\n result }"),
+        ("&mut User", "{ var result = u\n result = VALUE\n result }"),
+        (
+            "&mut User",
+            "{ var result = (u)\n if flag { result = VALUE }\n result }",
+        ),
+        (
+            "&mut User",
+            "{ let alias = u\n var result = alias\n result = VALUE\n result }",
+        ),
+        ("&mut User", "= relay(VALUE)"),
+        ("Option<&mut User>", "= Some(VALUE)"),
+        (
+            "Option<&mut User>",
+            "{ let copy = Some(VALUE)\n return copy }",
+        ),
+        (
+            "Option<&mut User>",
+            "= match flag { true => Some(VALUE), false => Some(u) }",
+        ),
+        (
+            "Option<&mut User>",
+            "= if flag { Some(VALUE) } else { None }",
+        ),
+        ("Option<&str>", "= Some(VALUE)"),
+    ] {
+        let source = if result == "Option<&str>" {
+            "&str"
+        } else {
+            "&mut User"
+        };
+        for (value, count) in [("u", 0), ("x", 1)] {
+            let src = format!(
+                "struct User {{ age: i64 }}\nfn relay(u: &mut User) &mut User = u\n\
+                 fn pick<T>(u: {source}, x: T, flag: bool) {result} {}",
+                body.replace("VALUE", value),
+            );
+            let report = check_source(&src);
+            assert_eq!(
+                report
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "E0401")
+                    .count(),
+                count,
+                "{src}\n{:?}",
+                report.diagnostics,
+            );
+            if count == 0 {
+                assert!(
+                    report.diagnostics.is_empty(),
+                    "{src}\n{:?}",
+                    report.diagnostics
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_impl_reference_expectations_use_the_instantiated_field_type() {
+    for (receiver, result, body, expected) in [
+        ("&mut Self", "&mut T", "= &mut self.v", &[][..]),
+        ("Self", "&User", "= self.v", &["E0706", "E0401"][..]),
+        ("&Self", "&User", "= self.v", &["E0401"][..]),
+        ("&mut Self", "&mut User", "= self.v", &["E0401"][..]),
+        (
+            "&mut Self",
+            "&mut User",
+            "{ let alias = self\n alias.v }",
+            &["E0401"][..],
+        ),
+        ("&Self", "&mut T", "= self.v", &["E0401"][..]),
+    ] {
+        let src = format!(
+            "struct User {{ age: i64 }}\nstruct Box<V> {{ v: V }}\n\
+             impl<T> Box<T> {{ fn pick(self: {receiver}) {result} {body} }}"
+        );
+        assert_eq!(codes(&src), expected, "{src}");
+    }
+}
+
+#[test]
+fn generic_self_field_returns_follow_receiver_access() {
+    for (receiver, result) in [("Self", "T"), ("&Self", "&T"), ("&mut Self", "&mut T")] {
+        for body in ["= self.v", "{ let alias = (self)\n alias.v }"] {
+            let src = format!(
+                "struct Box<V> {{ v: V }}\nfn free<T>(v: {result}) {result} = v\n\
+                 impl<T> Box<T> {{ fn pick(self: {receiver}) {result} {body} }}"
+            );
+            assert!(codes(&src).is_empty(), "{src}");
+        }
+    }
+}
+
+#[test]
+fn generic_values_cannot_satisfy_resolved_method_reference_parameters() {
+    for call in [
+        "direct(VALUE, true)",
+        "direct(flag: true, u: VALUE)",
+        "h.take(VALUE, true)",
+        "h.take(flag: true, u: VALUE)",
+    ] {
+        for (value, expected) in [("u", &[][..]), ("x", &["E0401"][..])] {
+            let src = format!(
+                "struct User {{ age: i64 }}\nstruct Host {{ id: i64 }}\n\
+                 fn direct(u: &mut User, flag: bool) {{}}\n\
+                 impl Host {{ fn take(self: &Self, u: &mut User, flag: bool) {{}} }}\n\
+                 fn call<T>(h: Host, u: &mut User, x: T) {{ {} }}",
+                call.replace("VALUE", value),
+            );
+            let expected = if value == "x" && call.starts_with("direct") {
+                &["E0401", "E0712"][..]
+            } else {
+                expected
+            };
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn generic_method_arguments_resolve_on_borrowed_receivers() {
+    let declarations = "
+        struct User { age: i64 }
+        struct Host { id: i64 }
+        struct Other { id: i64 }
+        type HostAlias = Host
+        fn me(h: &mut Host) &mut Host = h
+        impl Host {
+            fn take(self: &mut Self, u: &mut User) {}
+            fn set(self: &mut Self, u: &mut User) {}
+            fn with_default(self: &Self, u: &mut User, flag: bool = true) {}
+            fn optional(self: &Self, u: Option<&mut User>) {}
+            fn generic<V>(self: &mut Self, value: V, u: &mut User) {}
+            fn generic_ref<V>(self: &mut Self, u: &mut V) {}
+            fn again(self: &mut Self) &mut Self = self
+        }
+        impl Other { fn take<V>(self: &mut Self, u: V) {} }
+        trait Take { fn trait_take(self: &mut Self, u: &mut User) }
+        impl Take for Host { fn trait_take(self: &mut Self, u: &mut User) {} }
+    ";
+    for (receiver, body) in [
+        ("&mut Host", "h.take(VALUE)"),
+        ("&mut Host", "h.take(u: VALUE)"),
+        ("&Host", "h.with_default(VALUE)"),
+        ("&Host", "h.with_default(flag: false, u: VALUE)"),
+        ("&Host", "h.optional(Some(VALUE))"),
+        ("&mut Host", "h.generic(true, VALUE)"),
+        ("&mut Host", "h.generic(u: VALUE, value: true)"),
+        ("&mut Host", "h.generic_ref(VALUE)"),
+        ("&mut Host", "h.trait_take(u: VALUE)"),
+        ("&mut HostAlias", "h.take(VALUE)"),
+        ("&mut Host", "let alias = (h)\n alias.take(VALUE)"),
+        ("&Host", "let alias = h\n alias.with_default(VALUE)"),
+        ("&mut Host", "(me(h)).set(VALUE)"),
+        ("&mut Host", "let alias = me(h)\n alias.set(VALUE)"),
+        ("&mut Host", "h.again().set(VALUE)"),
+    ] {
+        for (value, expected) in [("u", &[][..]), ("x", &["E0401"][..])] {
+            let body = body.replace("VALUE", value);
+            let src = format!(
+                "{declarations}\nfn call<T>(h: {receiver}, u: &mut User, x: T) {{ {body} }}"
+            );
+            assert_eq!(codes(&src), expected, "{receiver} / {body}");
+        }
+    }
+    for (receiver, body) in [
+        ("&mut Other", "h.take(x)"),
+        ("T", "h.take(x)"),
+        ("&Host", "h.optional(None)"),
+    ] {
+        let src = format!("{declarations}\nfn call<T>(h: {receiver}, x: T) {{ {body} }}");
+        assert!(codes(&src).is_empty(), "{receiver} / {body}");
+    }
+}
+
+#[test]
+fn generic_method_arguments_do_not_select_ambiguous_trait_methods() {
+    for (first, second) in [("&mut User", "i64"), ("i64", "&mut User")] {
+        let src = format!(
+            "struct User {{ age: i64 }}
+             struct Host {{ id: i64 }}
+             trait First {{ fn take(self: &mut Self, u: {first}) }}
+             trait Second {{ fn take(self: &mut Self, u: {second}) }}
+             impl First for Host {{ fn take(self: &mut Self, u: {first}) {{}} }}
+             impl Second for Host {{ fn take(self: &mut Self, u: {second}) {{}} }}
+             fn call<T>(h: &mut Host, x: T) {{ h.take(x) }}"
+        );
+        assert!(codes(&src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn generic_bodies_can_return_generic_references() {
+    assert!(
+        codes(
+            "struct User { age: i64 }
+         fn pick<T>(value: &T) &T = value
+         fn pick_mut<T>(value: &mut T) &mut T { return value }
+         impl User { fn pick<T>(self: &mut Self, value: T) &mut Self {
+             let identity = () => { return value }
+             self
+         } }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn e0101_literal_out_of_range() {
     assert_eq!(codes("fn f() {\n    let a: u8 = 256\n}\n"), ["E0101"]);
     assert_eq!(codes("fn f() {\n    let a: i8 = -129\n}\n"), ["E0101"]);

@@ -265,7 +265,7 @@ pub(super) fn fn_sig(f: &SyntaxNode) -> FnSig {
 }
 
 /// The expressions whose value a block or branch yields.
-pub(super) fn tails(e: &SyntaxNode, out: &mut Vec<SyntaxNode>) {
+pub(crate) fn tails(e: &SyntaxNode, out: &mut Vec<SyntaxNode>) {
     let e = strip_parens(e);
     match e.kind() {
         K::BLOCK => {
