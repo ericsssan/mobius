@@ -1281,7 +1281,8 @@ pub struct Facts {
     pub string_view_filters: std::collections::HashSet<Span>,
     /// For-loop iterables whose items exclude separator-only loans.
     pub string_view_iterables: std::collections::HashSet<Span>,
-    /// Binding tokens for owned iterator slots that do not carry source loans.
+    /// Scalar bindings whose iterator slot type has no reference access.
+    /// Loan checking still requires ownership evidence from the slot storage.
     pub owned_pattern_bindings: std::collections::HashSet<Span>,
     /// While-let conditions that produce an owned prelude Option.
     pub owned_while_conditions: std::collections::HashSet<Span>,
@@ -6030,7 +6031,6 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             let at = tspan(&name);
             if slot == index {
                 self.bind_copy.insert(at.clone(), Some(true));
-                self.owned_pattern_bindings.insert(at.clone());
             }
             self.record_type(at, ty);
         }
@@ -7907,7 +7907,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 let Some(name) = single_ident(pat) else {
                     return;
                 };
-                let owned_scalar = self.owned_iterator_scalar(ty);
                 let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
                 else {
                     return;
@@ -7915,31 +7914,29 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 let at = tspan(&name);
                 let copy = if let Some(access) = access {
                     local.iterator_value = Some(IteratorValue::Item(item));
-                    if ty == Ty::Str || (for_loop && owned_scalar) {
+                    if ty == Ty::Str || for_loop {
                         local.ty = ty;
                     }
                     self.inferred_reference_bindings.insert(at.clone());
                     Some(access == BorrowAccess::Shared)
                 } else {
                     local.ty = ty;
-                    let copy = self.copy_of(ty);
-                    if copy == Some(true) && owned_scalar {
+                    if matches!(
+                        ty,
+                        Ty::Int(_) | Ty::Distinct(..) | Ty::Bool | Ty::Char | Ty::F64
+                    ) {
                         self.owned_pattern_bindings.insert(at.clone());
                     }
-                    copy
+                    self.copy_of(ty)
                 };
                 self.bind_copy.insert(at.clone(), copy);
                 self.record_type(at, ty);
             }
+            (K::STRUCT_PAT, IteratorItem::Value(ty, _)) if for_loop => {
+                self.declare_pattern(pat, ty);
+            }
             _ => {}
         }
-    }
-
-    fn owned_iterator_scalar(&self, ty: Ty) -> bool {
-        matches!(
-            ty,
-            Ty::Int(_) | Ty::Distinct(..) | Ty::Bool | Ty::Char | Ty::F64
-        )
     }
 
     fn iterator_value(&self, expr: &SyntaxNode) -> Option<IteratorValue> {
@@ -11110,15 +11107,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 "chain" | "zip" if one => {
                     let arg = first_call_argument(call)?;
                     let other = self.iterable_item(&arg).or_else(|| {
+                        // Some iterator adapters still lower to List in
+                        // ordinary type inference. That cannot prove that
+                        // their items are owned.
+                        if self.expr_owner.get(&span(&Self::ungroup_expr(&arg)))
+                            == Some(&Owner::StdIter)
+                        {
+                            return None;
+                        }
                         let [Ty::List(id)] = self.call_args.get(&span(call))?.as_slice() else {
                             return None;
                         };
                         Some(IteratorItem::Value(self.lists[*id as usize], None))
-                    })?;
+                    });
                     if method == "zip" {
+                        let other = other.unwrap_or(IteratorItem::Value(Ty::Unknown, None));
                         Some(Cursor(self.iterator_tuple(vec![item, other])))
                     } else {
-                        self.same_iterator_item(item, other).then_some(Cursor(item))
+                        self.same_iterator_item(item, other?)
+                            .then_some(Cursor(item))
                     }
                 }
                 "copied" | "cloned" if zero => match item {

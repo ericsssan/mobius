@@ -5804,3 +5804,131 @@ let b = x",
         assert_eq!(body(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn zip_item_loans_survive_incomplete_item_types() {
+    for (rhs, prefix, adapter, conflict, code) in [
+        ("ys.iter().map(n => n)", "", "", "ys.push(2)", "E0709"),
+        (
+            "ys.iter().map(n => n)",
+            "",
+            ".take(1)",
+            "ys.push(2)",
+            "E0709",
+        ),
+        (
+            "rhs",
+            "var rhs = ints().intoIter()\nrhs = ys.iter().map(n => n)",
+            "",
+            "ys.push(2)",
+            "E0709",
+        ),
+        (
+            "rhs",
+            "var rhs = ys.iter().copied()\nif flag { rhs = ys.iter().map(n => n) }",
+            ".take(1)",
+            "ys.push(2)",
+            "E0709",
+        ),
+        ("ys.iterMut().map(n => n)", "", "", "use(ys.len())", "E0708"),
+        ("ys.iter().copied()", "", "", "ys.push(2)", ""),
+        ("ys.iter().copied()", "", "", "xs.push(mk())", ""),
+        ("ys.iter().map(n => 1)", "", "", "xs.push(mk())", ""),
+    ] {
+        for conflict_first in [true, false] {
+            let last_use = "let sum = n + 1";
+            let tail = if conflict_first {
+                format!("{conflict}\n{last_use}")
+            } else {
+                format!("{last_use}\n{conflict}")
+            };
+            let source = format!(
+                "fn f(flag: bool) {{
+                     var xs = users()
+                     var ys = ints()
+                     {prefix}
+                     let (u, n) = xs.iter().zip({rhs}){adapter}.next()!
+                     {tail}
+                 }}"
+            );
+            let expected = if conflict_first && !code.is_empty() {
+                vec![code]
+            } else {
+                vec![]
+            };
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn for_reference_items_keep_their_element_types() {
+    let simple = [
+        ("var xs = users()", "User"),
+        ("var xs = [\"abc\".toString()]", "String"),
+    ]
+    .into_iter()
+    .flat_map(|(setup, ty)| {
+        [
+            ("xs.iter()", "x"),
+            ("xs.iter().enumerate()", "(_, x)"),
+            ("xs.iter().filter(u => true)", "x"),
+            ("xs.iterMut()", "x"),
+            ("&xs", "x"),
+        ]
+        .map(|(iterable, pattern)| (setup, iterable, pattern, ty))
+    });
+    let structs = [
+        ("let xs = users()", "xs.iter()", "{name: x, ..}", "String"),
+        (
+            "let xs = users()",
+            "xs.iter().enumerate()",
+            "(_, {name: x, ..})",
+            "String",
+        ),
+        ("let xs = users()", "&xs", "{name: x, ..}", "String"),
+    ];
+    for (setup, iterable, pattern, ty) in simple.chain(structs) {
+        for (expected_ty, expected) in [("i64", &["E0401"][..]), (ty, &NONE[..])] {
+            for (action, tail) in [
+                ("accept(x)".to_owned(), ""),
+                (format!("let item: {expected_ty} = x"), ""),
+                ("return x".into(), "\npanic(\"empty\")"),
+            ] {
+                let ret = if tail.is_empty() { "" } else { expected_ty };
+                let source = format!(
+                    "fn accept(x: {expected_ty}) {{}}
+                     fn f() {ret} {{
+                         {setup}
+                         for {pattern} in {iterable} {{ {action} }}{tail}
+                     }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn iterator_tuple_copy_fields_can_be_read_twice() {
+    assert_eq!(
+        codes(
+            "fn f(it: Iter<(&User, i64)>) {
+                let p = it.next()!
+                use(p.1)
+                use(p.1)
+            }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(it: Iter<(&User, User)>) {
+                let p = it.next()!
+                take(p.1)
+                take(p.1)
+            }"
+        ),
+        ["E0701"]
+    );
+}

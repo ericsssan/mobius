@@ -1379,6 +1379,16 @@ impl Mover<'_> {
                 .cloned()
                 .unwrap_or_default(),
             K::STRUCT_LIT | K::LAMBDA => Storage::Owned,
+            K::LITERAL
+                if e.children_with_tokens().any(|c| {
+                    matches!(
+                        c.kind(),
+                        K::INT | K::FLOAT | K::CHAR | K::TRUE_KW | K::FALSE_KW
+                    )
+                }) =>
+            {
+                Storage::OwnedCopy
+            }
             K::PREFIX_EXPR if ref_access(&e).is_some() => Storage::Reference,
             K::LIST_EXPR => {
                 let mut items = exprs(&e).map(|item| self.expression_storage(&item));
@@ -1516,6 +1526,16 @@ impl Mover<'_> {
                 "first" | "last" => return Some(Storage::Option(Box::new(Storage::Reference))),
                 "find" if receiver_storage == Storage::Reference => {
                     return Some(Storage::Option(Box::new(Storage::Reference)));
+                }
+                "enumerate" => {
+                    let item = match receiver_storage {
+                        Storage::List(item) => *item,
+                        _ => Storage::Unknown,
+                    };
+                    return Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
+                        Storage::OwnedCopy,
+                        item,
+                    ])))));
                 }
                 _ => {}
             }
@@ -1731,16 +1751,14 @@ impl Mover<'_> {
                     self.declare(t.text(), false, c, None)
                 };
                 let at = tspan(&t);
-                self.set_storage(id, bindings.remove(&at).unwrap_or_default());
+                let storage = bindings.remove(&at).unwrap_or_default();
+                let owned_slot = !single && self.owned_pattern_slot(&at, &storage);
+                self.set_storage(id, storage);
                 self.establish_iterator_item_access(id);
                 self.vars[id].decl = at;
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
-                if !self
-                    .facts
-                    .owned_pattern_bindings
-                    .contains(&self.vars[id].decl)
-                {
+                if !owned_slot {
                     self.hold(id, &srcs, span(s), true);
                 }
             }
@@ -2399,6 +2417,8 @@ impl Mover<'_> {
                 Storage::OwnedCopy => return Some(true),
                 _ => {}
             }
+        } else if self.expression_storage(e) == Storage::OwnedCopy {
+            return Some(true);
         }
         if let Some(c) = self.facts.expr_copy.get(&span(e)).copied().flatten() {
             return Some(c);
@@ -3349,13 +3369,22 @@ impl Mover<'_> {
             let c = self.binder_copy(&t);
             let id = self.declare(t.text(), false, c, None);
             let at = tspan(&t);
-            self.set_storage(id, bindings.remove(&at).unwrap_or_default());
+            let storage = bindings.remove(&at).unwrap_or_default();
+            let owned = self.owned_pattern_slot(&at, &storage);
+            self.set_storage(id, storage);
             self.establish_iterator_item_access(id);
             self.vars[id].decl = at.clone();
-            if !self.facts.owned_pattern_bindings.contains(&at) {
+            if !owned {
                 self.hold(id, srcs, at, false);
             }
         }
+    }
+
+    fn owned_pattern_slot(&self, at: &Span, storage: &Storage) -> bool {
+        // The inferred element type can be a scalar even when the slot is
+        // a reference to that scalar or its storage is unknown.
+        *storage == Storage::OwnedCopy
+            || (*storage == Storage::Owned && self.facts.owned_pattern_bindings.contains(at))
     }
 
     fn pattern_binders(&self, p: &SyntaxNode) -> Vec<SyntaxToken> {
