@@ -2974,6 +2974,153 @@ fn reference_holder_scope_preserves_loans_through_if_let_and_loop_exits() {
 }
 
 #[test]
+fn reference_holder_scope_tracks_whole_owned_containers() {
+    for (container, use_ref) in [
+        ("Some(external)", "saved.isSome()"),
+        ("[external]", "show(&saved[0])"),
+        ("someRef(external)", "saved.isSome()"),
+    ] {
+        for (body, expected) in [
+            (
+                format!("{{ let local = {container}\n saved = &local\n {use_ref} }}"),
+                &NONE[..],
+            ),
+            (
+                format!("{{ let local = {container}\n saved = &local }}\n{use_ref}"),
+                &["E0707"][..],
+            ),
+        ] {
+            let input = format!(
+                "{MATCH_REBORROW_PRELUDE}fn f(external: &User) {{
+                    let initial = {container}
+                    var saved = &initial
+                    {body}
+                }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_keeps_owned_container_borrows_until_last_use() {
+    for (initial, access, last, conflict) in [
+        ("[&user]", "local = [&user]", "show(&saved[0])", "E0709"),
+        (
+            "Some(&user)",
+            "local = Some(&user)",
+            "saved.isSome()",
+            "E0709",
+        ),
+        ("[&user]", "local.len()", "show(&saved[0])", "E0708"),
+        ("Some(&user)", "local.isSome()", "saved.isSome()", "E0708"),
+    ] {
+        let borrow = if conflict == "E0708" { "&mut " } else { "&" };
+        let setup = format!("let user = mk()\nvar local = {initial}\nlet saved = {borrow}local");
+        assert_eq!(
+            body(&format!("{setup}\n{access}\n{last}")),
+            [conflict],
+            "{setup}"
+        );
+        assert_eq!(body(&format!("{setup}\n{last}\n{access}")), NONE, "{setup}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_accepts_iterator_item_aliases() {
+    for (method, identity, last) in [("iter", "idr", "show"), ("iterMut", "idm", "bump")] {
+        let input = format!(
+            "{MATCH_REBORROW_PRELUDE}fn idm(s: &mut User) &mut User = s
+            fn f() {{
+                var a = users()
+                for x in a.{method}() {{
+                    let r = {{ let t = x
+                        {identity}(t) }}
+                    {last}(r)
+                }}
+                a = users()
+            }}"
+        );
+        assert_eq!(codes(&input), NONE, "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_accepts_unwrap_aliases() {
+    for (setup, init) in [
+        ("", "someRef(&user)!"),
+        ("", "someRef(&user).unwrap()"),
+        ("let opt = someRef(&user)", "(opt!)"),
+        ("let opt = Some(&user)", "opt!"),
+    ] {
+        let start = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f() {{
+                var user = mk()
+                {setup}
+                let r = {{ let t = {init}
+                    idr(t) }}
+"
+        );
+        for (tail, expected) in [
+            ("show(r)", &NONE[..]),
+            ("user = mk()\nshow(r)", &["E0709"][..]),
+            ("show(r)\nuser = mk()", &NONE[..]),
+        ] {
+            assert_eq!(codes(&format!("{start}{tail}\n}}")), expected, "{init}");
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_checks_iterator_and_unwrap_referents() {
+    let input = format!(
+        "{MATCH_REBORROW_PRELUDE}fn f(external: &User) {{
+            var saved = external
+            {{
+                let a = users()
+                for x in a.iter() {{
+                    saved = {{ let t = x
+                        idr(t) }}
+                    show(saved)
+                }}
+            }}
+            show(saved)
+        }}"
+    );
+    assert_eq!(codes(&input), ["E0707"], "{input}");
+
+    let input = format!(
+        "{MATCH_REBORROW_PRELUDE}fn f() {{
+            let r = {{
+                let user = mk()
+                let t = someRef(&user)!
+                idr(t)
+            }}
+            show(r)
+        }}"
+    );
+    assert_eq!(codes(&input), ["E0707"], "{input}");
+}
+
+#[test]
+fn reference_holder_scope_rejects_owned_loop_item_aliases() {
+    for iterable in ["[Some(&user)]", "user.iter()"] {
+        let input = format!(
+            "impl User {{ fn iter(self: &User) List<Option<User>> = todo() }}
+            fn f() {{
+                let user = mk()
+                for item in {iterable} {{
+                    let r = {{ let t = item
+                        (&t) }}
+                    r.isSome()
+                }}
+            }}"
+        );
+        assert_eq!(codes(&input), ["E0707"], "{input}");
+    }
+}
+
+#[test]
 fn reference_holder_scope_still_rejects_owned_referents() {
     for init in [
         "{ let local = wrap()\n (&local.u) }",

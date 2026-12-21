@@ -533,13 +533,12 @@ impl Mover<'_> {
         if let Some((v, f)) = self.borrow_place(&e) {
             let held = self.holds_of(v);
             if !held.is_empty() {
-                // A reborrow: it keeps the holder's loans and borrows the
-                // holder itself while it is live.
+                // Keep the contained loans and record access to the holder.
                 let mut out: Vec<Src> = held.into_iter().map(Src::Loan).collect();
                 out.push(self.holder_source(v, f, mutable));
                 return out;
             }
-            if (self.vars[v].borrow || self.vars[v].carry) && !self.reference_option_holder(v) {
+            if self.reference_holder(v) {
                 return vec![Src::Ext];
             }
             return vec![Src::Place(v, f, mutable)];

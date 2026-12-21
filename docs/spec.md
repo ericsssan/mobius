@@ -587,7 +587,7 @@ let r = if useA { (&a) } else { (&b) }    // r borrows a or b
 fn bad() &User { let u = User.new(n); (&u) }   // ✗ E0707
 ```
 
-A borrow taken through a reference binding (a reborrow) also restricts access to that binding while it is live: after `let r = &mut v` and `let r2 = &mut r.x`, using `r` while `r2` is live is E0708 (E0709 for writing through `r` while `let r2 = &r.x` is live). The same holds when `r` is passed to a function whose result is tied to it. A reborrow can outlive the intermediate reference binding if the referent still lives. Borrowing an owned value that carries loans still depends on the lifetime of that owned value.
+A borrow taken through a reference binding (a reborrow) also restricts access to that binding while it is live: after `let r = &mut v` and `let r2 = &mut r.x`, using `r` while `r2` is live is E0708 (E0709 for writing through `r` while `let r2 = &r.x` is live). The same holds when `r` is passed to a function whose result is tied to it. A reborrow can outlive an intermediate reference binding while the referent lives. This includes aliases of items from a direct, resolved standard list `iter()` or `iterMut()` loop and aliases of checked Option reference payloads extracted by `!` or `.unwrap()`. The original referent stays borrowed through the result’s last use. Borrowing an entire owned value, such as a list literal or Option that contains references, also borrows that value’s storage. Using the borrow after the container goes out of scope is E0707 even if the referents of its elements are still live.
 
 **Where borrows may live.** A borrow type (`&T`, `&mut T`, `[]T`, `&str`, `dyn` borrows, or any type containing one—"borrow-carrying" types such as iterators) may appear only as:
 1. a function parameter type;

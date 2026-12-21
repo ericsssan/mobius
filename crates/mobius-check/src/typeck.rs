@@ -5285,6 +5285,7 @@ impl Checker<'_> {
             }
         }
         let reference = ty == Ty::Str
+            || self.option_unwrap_access.contains_key(&at)
             || self
                 .param_values
                 .get(&at)
@@ -5744,7 +5745,15 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             } else {
                 Hint::None
             };
-            (el, hint, string_item)
+            let call = Self::ungroup_expr(c);
+            let reference_item = call.kind() == K::CALL_EXPR
+                && has_positional_args(&call, 0)
+                && self
+                    .std_callee(call.children().find(|n| is_expr(n.kind())).as_ref())
+                    .is_some_and(|(recv, method)| {
+                        matches!(recv, Ty::List(_)) && matches!(method.as_str(), "iter" | "iterMut")
+                    });
+            (el, hint, string_item, reference_item)
         });
         self.scopes.push(HashMap::new());
         for d in e.descendants() {
@@ -5819,7 +5828,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                 }
             } else if is_expr(c.kind()) {
-                if let Some((el, hint, string_item)) =
+                if let Some((el, hint, string_item, reference_item)) =
                     iterable_types.filter(|_| iterable.as_ref() == Some(&c))
                 {
                     // `for (i, v) in xs.enumerate()`: an index and an element.
@@ -5841,6 +5850,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         if let Some(l) = scope.get_mut(n.text()) {
                             l.hint = hint;
                             l.ty = el;
+                            if reference_item {
+                                l.reference_expectation = Some(ReferenceExpectation::Direct {
+                                    written: "a reference".into(),
+                                    target: None,
+                                });
+                                self.inferred_reference_bindings.insert(tspan(&n));
+                            }
                         }
                     }
                 } else {
