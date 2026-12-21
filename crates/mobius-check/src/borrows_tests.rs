@@ -3027,6 +3027,77 @@ fn reference_holder_scope_keeps_owned_container_borrows_until_last_use() {
 }
 
 #[test]
+fn reference_holder_scope_distinguishes_destructured_tuple_elements() {
+    for (setup, binding, expected) in [
+        ("", "a", &NONE[..]),
+        ("let p = (first, second)", "a", &NONE[..]),
+        ("let p = (first, mk())", "a", &NONE[..]),
+        ("let p = (first, mk())", "b", &["E0707"][..]),
+        (
+            "let local = mk()\n let p = (&local, second)",
+            "a",
+            &["E0707"][..],
+        ),
+    ] {
+        let input = format!(
+            "fn showS(s: &String) {{}}
+            fn f(p: (&User, &User), first: &User, second: &User) {{
+                let r = {{ {setup}
+                    let (a, b) = p
+                    (&{binding}.name) }}
+                showS(r)
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_distinguishes_borrowed_and_owned_list_items() {
+    for (list, setup, item, expected) in [
+        ("&List<User>", "", "x", &NONE[..]),
+        ("&List<User>", "let t = x", "t", &NONE[..]),
+        ("List<User>", "let t = x", "t", &["E0707"][..]),
+    ] {
+        let input = format!(
+            "fn showS(s: &String) {{}}
+            fn f(xs: {list}) {{
+                for x in xs {{
+                    let r = {{ {setup}
+                        (&{item}.name) }}
+                    showS(r)
+                }}
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_retains_shared_list_owner_through_item_alias() {
+    for (init, expected) in [
+        ("let xs = users()\n let items = &xs", &["E0707"][..]),
+        ("let items = external", &NONE[..]),
+    ] {
+        let input = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f(external: &List<User>, user: &User) {{
+                var saved = user
+                {{
+                    {init}
+                    for x in items {{
+                        saved = {{ let t = x
+                            idr(t) }}
+                        show(saved)
+                    }}
+                }}
+                show(saved)
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
 fn reference_holder_scope_accepts_iterator_item_aliases() {
     for (method, identity, last) in [("iter", "idr", "show"), ("iterMut", "idm", "bump")] {
         let input = format!(
