@@ -12320,10 +12320,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             self.pass_through_calls.remove(&span(e));
         }
         let fold_element = fold_callee.and_then(|c| self.collection_callback_item(c));
+        let list_fold_element = match self.std_callee(fold_callee) {
+            Some((Ty::List(list), _)) => Some(self.lists[list as usize]),
+            _ => None,
+        };
         let fold_slots = fold_callee
-            .filter(|c| {
-                fold_element.is_some() || matches!(self.std_callee(Some(c)), Some((Ty::List(_), _)))
-            })
+            .filter(|_| fold_element.is_some() || list_fold_element.is_some())
             .and_then(|_| {
                 let [seed, callback] = standard_callback_args(e, ["init", "callback"])?;
                 Some([
@@ -12396,6 +12398,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                             want = callback;
                         }
                     }
+                } else if index == 1
+                    && list_fold_element.is_some_and(|ty| ty != Ty::Unknown)
+                    && v.clone()
+                        .and_then(ungrouped_lambda)
+                        .is_some_and(|l| lambda_arity(&l) == 2)
+                {
+                    // The legacy List check compares the second explicit
+                    // lambda's result with the first explicit argument.
+                    // Neither callback parameter has a resolved slot here.
+                    if let Some((seed, _)) = &arg_tys[0] {
+                        if *seed != Ty::Unknown {
+                            want = self.fn_ty(vec![Ty::Unknown; 2], seed.defaulted(), false);
+                        }
+                    }
                 } else if let Some(w) = self.lambda_want(e, callee.as_ref(), v.as_ref()) {
                     want = w;
                 }
@@ -12463,6 +12479,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.pass_through_calls.insert(span(e));
             }
             return acc;
+        }
+        if list_fold_element.is_some() {
+            // Keep the legacy result check without treating the first
+            // explicit argument as a proven accumulator or loan source.
+            return arg_tys
+                .first()
+                .and_then(Option::as_ref)
+                .map_or(Ty::Unknown, |(ty, _)| ty.defaulted());
         }
         if let Some(n) = name.as_deref() {
             if BUILTIN_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {

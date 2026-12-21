@@ -5198,24 +5198,6 @@ fn resolved_fold_uses_the_seed_slot_for_context_and_result() {
             "0",
             &["E0401"][..],
         ),
-        (
-            "wrong: 0, callback: (a,x) => true",
-            "bool",
-            "0",
-            NONE.as_slice(),
-        ),
-        (
-            "init: 0, init: 0, callback: (a,x) => true",
-            "bool",
-            "0",
-            NONE.as_slice(),
-        ),
-        (
-            "init: 0, callback: (a,x) => true, ...opaque",
-            "bool",
-            "0",
-            NONE.as_slice(),
-        ),
     ];
     let failures: Vec<_> = cases
         .into_iter()
@@ -5233,4 +5215,70 @@ fn resolved_fold_uses_the_seed_slot_for_context_and_result() {
         })
         .collect();
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn unresolved_fold_slots_keep_main_result_diagnostics() {
+    let mut failures = Vec::new();
+    for (args, known_result, checks_callback_return) in [
+        ("wrong: 0, callback: (a,x) => true", true, true),
+        ("init: 0, callback: (a,x) => true, ...o", true, true),
+        ("init: 0, init: 0, callback: (a,x) => true", true, false),
+        ("...o, init: 0, callback: (a,x) => true", true, true),
+        ("init: 0, callback: (a,x) => true, ...[1]", true, true),
+        ("callback: (a,x) => true, init: 0, ...o", false, false),
+        ("...o", false, false),
+    ] {
+        for (setup, std_list) in [("", true), ("struct List<T> { value: T }", false)] {
+            for ty in ["bool", "i64"] {
+                let main = format!(
+                    "{setup}
+                     fn f(xs: List<i64>, o: List<i64>) {{
+                         let alias = xs
+                         let result: {ty} = alias.fold({args})
+                     }}"
+                );
+                let count = usize::from(std_list && checks_callback_return)
+                    + usize::from(std_list && known_result && ty == "bool");
+                let expected = vec!["E0401"; count];
+                let found = all(&[("app", "main", &main)]);
+                if found != expected {
+                    failures.push(format!("{main}\nexpected {expected:?}, found {found:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn unresolved_fold_slots_do_not_supply_callback_parameter_evidence() {
+    let defs = "pub struct Item { pub n: i64 }
+                pub struct Decoy { n: i64 }";
+    for (args, expected) in [
+        (
+            "init: 0, callback: (a,x) => if x.n == 0 { a } else { 0 }",
+            NONE.as_slice(),
+        ),
+        (
+            "wrong: 0, callback: (a,x) => if x.n == 0 { a } else { 0 }",
+            &["E1505"][..],
+        ),
+        (
+            "init: 0, callback: (a,x) => if x.n == 0 { a } else { 0 }, ...opaque",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+            fn f(xs: List<m.Item>, opaque: List<i64>) i64 {{
+                xs.fold({args})
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
 }

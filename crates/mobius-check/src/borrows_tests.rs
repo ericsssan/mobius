@@ -7166,3 +7166,26 @@ fn borrowed_tuple_lambda_patterns_preserve_slot_access_and_loans() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn unresolved_fold_slots_keep_result_type_without_retaining_input_loans() {
+    for (args, expected) in [
+        ("init: seed, callback: (a,x) => a", &["E0709"][..]),
+        ("wrong: seed, callback: (a,x) => a", NONE.as_slice()),
+        (
+            "init: seed, callback: (a,x) => a, ...opaque",
+            NONE.as_slice(),
+        ),
+    ] {
+        let source = format!(
+            r#"fn f(input: String, opaque: List<i64>) {{
+                var s = input
+                let seed = s.trim()
+                let result: &str = [1].fold({args})
+                s.push("x")
+                print(result)
+            }}"#
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
