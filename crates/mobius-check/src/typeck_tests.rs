@@ -541,6 +541,31 @@ fn generic_method_arguments_use_checked_receiver_evidence() {
 }
 
 #[test]
+fn generic_method_arguments_keep_trait_signature_diagnostics() {
+    let caller = "
+        fn call<H: Taker, T>(h: &H, x: T, y: T) {
+            h.take(u: x, extra: Some(1))
+            h.take(u: y, extra: Some(2))
+        }
+    ";
+    for caller_first in [true, false] {
+        for (option, expected) in [
+            ("Option<i64,i64>", &["E0309"][..]),
+            ("Option<i64>", &["E0401", "E0401"][..]),
+        ] {
+            let declaration =
+                format!("trait Taker {{ fn take(self: &Self, u: &i64, extra: {option}) }}");
+            let src = if caller_first {
+                format!("{caller}\n{declaration}")
+            } else {
+                format!("{declaration}\n{caller}")
+            };
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
 fn generic_method_arguments_do_not_select_ambiguous_trait_methods() {
     for (first, second) in [("&mut User", "i64"), ("i64", "&mut User")] {
         let src = format!(

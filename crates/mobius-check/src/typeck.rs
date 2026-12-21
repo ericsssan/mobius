@@ -1350,14 +1350,26 @@ pub(crate) fn check_module(
 }
 
 impl Checker<'_> {
+    /// Lower with a fresh diagnostic deduplication set, then discard the
+    /// diagnostics and restore the set for the enclosing check.
+    fn with_discarded_diagnostics<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        let reported = std::mem::take(&mut self.reported);
+        let start = self.diags.len();
+        let value = f(self);
+        let had_errors = self.diags[start..]
+            .iter()
+            .any(|d| d.severity == Severity::Error);
+        self.diags.truncate(start);
+        self.reported = reported;
+        (value, had_errors)
+    }
+
     /// Run `f` over module `m`'s tree with names resolving in its scope and
     /// its diagnostics dropped (they are reported when `m` is checked).
     fn foreign(&mut self, m: usize, f: impl FnOnce(&mut Self, &SyntaxNode)) {
         let saved = self.cur.replace(m);
-        let n = self.diags.len();
         let root = self.pkg.mods[m].root.clone();
-        f(self, &root);
-        self.diags.truncate(n);
+        self.with_discarded_diagnostics(|c| f(c, &root));
         self.cur = saved;
     }
 
@@ -1471,9 +1483,7 @@ impl Checker<'_> {
         // types belong to the declaration, just like those of a plain struct.
         let saved_cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
         // Declaration errors are reported once, not per instance.
-        let n = self.diags.len();
-        self.struct_fields(&decl, id);
-        self.diags.truncate(n);
+        self.with_discarded_diagnostics(|c| c.struct_fields(&decl, id));
         self.cur = saved_cur;
         self.env = saved;
         Some(id)
@@ -2195,9 +2205,7 @@ impl Checker<'_> {
         let cases = match module {
             Some(m) => {
                 let saved_cur = self.cur.replace(m);
-                let n = self.diags.len();
-                let cases = self.enum_cases(&decl, false);
-                self.diags.truncate(n);
+                let (cases, _) = self.with_discarded_diagnostics(|c| c.enum_cases(&decl, false));
                 self.cur = saved_cur;
                 cases
             }
@@ -6372,16 +6380,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             .iter()
                             .any(|d| d.severity == Severity::Error)
                     {
-                        let saved = self.cur;
-                        self.cur = (module != self.me).then_some(module);
-                        let before_signature = self.diags.len();
-                        let args = self.signature(&trait_method);
+                        let saved =
+                            std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
+                        let (args, had_errors) =
+                            self.with_discarded_diagnostics(|c| c.signature(&trait_method));
                         self.cur = saved;
-                        let valid = !self.diags[before_signature..]
-                            .iter()
-                            .any(|d| d.severity == Severity::Error);
-                        self.diags.truncate(before_signature);
-                        if valid && args.param_references.iter().any(Option::is_some) {
+                        if !had_errors && args.param_references.iter().any(Option::is_some) {
                             let index = self.method_signatures.len();
                             self.method_signatures.push(MethodSignature {
                                 mode,
@@ -6962,7 +6966,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 let local = self.lookup(single_ident(&e)?.text())?;
                 local
                     .method_receiver
-                    .or_else(|| match &local.reference_expectation {
+                    .or(match &local.reference_expectation {
                         Some(ReferenceExpectation::Direct {
                             target: Some((access, ty @ Ty::Param(_))),
                             ..
