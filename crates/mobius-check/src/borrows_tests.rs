@@ -6389,3 +6389,141 @@ fn checked_local_patterns_copy_iterator_tuple_slots_without_extending_loans() {
         assert_eq!(codes(&source), NONE, "{source}");
     }
 }
+
+#[test]
+fn checked_generic_list_tuple_results_substitute_inferred_arguments() {
+    for iter in ["iter", "iterMut"] {
+        for (value, action, expected) in [
+            ("mk()", "show(u)\nuse(n)", &NONE[..]),
+            ("mk()", "take(u)", &["E0702"][..]),
+            ("1", "use(u)\nuse(n)", &NONE[..]),
+            ("1", "let wrong: bool = u", &["E0401"][..]),
+        ] {
+            for body in [
+                format!("for (u, n) in xs.{iter}() {{ {action} }}"),
+                format!("let p = xs.{iter}().next().unwrap()\nlet u = p.0\nlet n = p.1\n{action}"),
+            ] {
+                let source = format!(
+                    "fn pairOf<T>(value: T) List<(T, i64)> = [(value, 0)]
+                     fn f() {{ var xs = pairOf({value})\n{body} }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+        let source = format!(
+            "fn pairOf<T>(value: T) List<(T, i64)> = [(value, 0)]
+             fn f() {{
+                 var xs = pairOf(mk())
+                 let (u, n) = xs.{iter}().next().unwrap()
+                 use(n)
+             }}"
+        );
+        assert_eq!(codes(&source), ["E0702"], "{source}");
+        let source = format!(
+            "fn unknownPair<T>() List<(T, i64)> = todo()
+             fn f() {{
+                 var xs = unknownPair()
+                 for (_, n) in xs.{iter}() {{ let fallback: bool = n }}
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn checked_borrowed_tuple_views_follow_owned_use_contexts() {
+    for iter in ["iter", "iterMut"] {
+        for (operation, control) in [
+            ("out.push(u)", "out.push(mk())"),
+            ("let w = Wrap { u: u }", "let w = Wrap { u: mk() }"),
+            ("let w = Wrap { u }", "let u = mk()\nlet w = Wrap { u }"),
+            ("let pair = (u, n)", "let pair = (mk(), n)"),
+            ("let list = [u]", "let list = [mk()]"),
+            ("let opt = Some(u)", "let opt = Some(mk())"),
+            ("let value = Value.One(u)", "let value = Value.One(mk())"),
+            ("owned = u", "owned = mk()"),
+            ("identity(u)", "identity(mk())"),
+            ("take((if true { u } else { mk() }))", "take(mk())"),
+            (
+                "let callback = take\ncallback(u)",
+                "let callback = take\ncallback(mk())",
+            ),
+            (
+                "let callback = take\ncallback(u)",
+                "let callback = show\nlet callback = callback\ncallback(u)",
+            ),
+            (
+                "match u { { name, .. } => {} }",
+                "match u { { age, .. } => { use(age) } }",
+            ),
+            (
+                "let alias = u\nout.push(alias)",
+                "let alias = u\nshow(alias)",
+            ),
+        ] {
+            for (operation, expected) in [(operation, &["E0702"][..]), (control, &NONE[..])] {
+                let source = format!(
+                    "struct Wrap {{ u: User }}
+                     enum Value {{ One(u: User) }}
+                     fn identity<T>(value: T) T = value
+                     fn f(input: List<(User, i64)>) {{
+                         var xs = input
+                         var out = users()
+                         var owned = mk()
+                         for (u, n) in xs.{iter}() {{ {operation} }}
+                     }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_borrowed_nested_tuple_views_follow_owned_use_contexts() {
+    for iter in ["iter", "iterMut"] {
+        for view in ["slot", "p.0"] {
+            let pattern = if view == "slot" { "(slot, _)" } else { "p" };
+            for (operation, expected) in [
+                (format!("takePair({view})"), &["E0702"][..]),
+                (format!("match {view} {{ (u, _) => {{}} }}"), &["E0702"][..]),
+                (format!("showPair({view})"), &NONE[..]),
+                (format!("let alias = {view}\nshowPair(alias)"), &NONE[..]),
+                (format!("showPair(&{view})"), &NONE[..]),
+            ] {
+                let source = format!(
+                    "fn takePair(p: (User, i64)) {{}}
+                     fn showPair(p: &(User, i64)) {{}}
+                     fn f(input: List<((User, i64), i64)>) {{
+                         var xs = input
+                         for {pattern} in xs.{iter}() {{ {operation} }}
+                     }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_tuple_view_projections_keep_iterator_access_and_last_use() {
+    for (iter, conflict, mutation) in [
+        ("iter", "E0709", &["E0301"][..]),
+        ("iterMut", "E0708", &NONE[..]),
+    ] {
+        for (action, expected) in [
+            ("bump(p.0)", mutation),
+            ("let alias = p.0\nshow(alias)\nxs.clear()", &NONE[..]),
+            ("let alias = p.0\nxs.clear()\nshow(alias)", &[conflict][..]),
+        ] {
+            let source = format!(
+                "fn f(input: List<(User, i64)>) {{
+                     var xs = input
+                     let p = xs.{iter}().next().unwrap()
+                     {action}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
