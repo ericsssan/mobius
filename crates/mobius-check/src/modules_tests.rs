@@ -422,13 +422,18 @@ fn option_reference_payload_resolves_visibility_and_copy_on_its_owner() {
         } else {
             "match opt { Some(opt) => { let alias = opt\n let n: i64 = alias.age }, None => {} }"
         };
-        for annotation in ["", ": Option<&payloads.Payload>"] {
+        for (params, setup) in [
+            ("", "let opt = Some(&user)"),
+            ("", "let opt: Option<&payloads.Payload> = Some(&user)"),
+            ("opt: Option<&payloads.Payload>", ""),
+            ("opt: Option<&mut payloads.Payload>", ""),
+        ] {
             let main = format!(
                 "import app.payloads
              struct Other {{ pub age: String }}
-             fn f() {{
+             fn f({params}) {{
                  let user: payloads.Payload = todo()
-                 let opt{annotation} = Some(&user)
+                 {setup}
                  {branch}
              }}"
             );

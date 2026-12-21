@@ -13,7 +13,9 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::Pkg;
-use crate::typeck::{BorrowAccess, Facts, OptionBindingSource, Owner, ref_access};
+use crate::typeck::{
+    BorrowAccess, BorrowedOptionBinding, Facts, OptionBindingSource, Owner, ref_access,
+};
 
 #[path = "borrows.rs"]
 mod borrows;
@@ -2139,7 +2141,7 @@ impl Mover<'_> {
                         );
                         if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
-                                let owned = !self.borrowish(v) || self.reference_option_local(v);
+                                let owned = !self.borrowish(v) || self.reference_option_holder(v);
                                 if self.checked_access(v).is_some() || owned {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
                                 }
@@ -2229,6 +2231,13 @@ impl Mover<'_> {
     /// Unknown receivers move; a named type uses its own implementation,
     /// with only implicit clone borrowing when no implementation is declared.
     fn consumes(&self, recv: &SyntaxNode, m: &str) -> bool {
+        if matches!(m, "isSome" | "isNone")
+            && self
+                .place(recv)
+                .is_some_and(|(v, path)| path.is_empty() && self.reference_option_holder(v))
+        {
+            return false;
+        }
         let std_m = STD_BORROWING.contains(&m) || borrows::STD_MUTATING.contains(&m);
         if self.std_collection(recv) {
             return std_consuming(m) || !(std_m || STD_COLLECTION_READING.contains(&m));
@@ -2450,14 +2459,14 @@ impl Mover<'_> {
         let mut unsure = false;
         for p in pats {
             for t in self.pattern_binders(p) {
-                let inferred_copy = live_sources.and_then(|sources| {
+                let payload_copy = live_sources.and_then(|sources| {
                     let binding = self.facts.borrowed_option_bindings.get(&tspan(&t))?;
                     let exclusive = binding.access == BorrowAccess::Exclusive;
-                    (binding.source == OptionBindingSource::InferredPayload
-                        && self.proves_option_payload_source(sources, exclusive))
+                    (binding.source.is_value_payload()
+                        && self.proves_value_option_source(s, binding, sources))
                     .then_some(!exclusive)
                 });
-                match inferred_copy.or_else(|| self.binder_copy(&t)) {
+                match payload_copy.or_else(|| self.binder_copy(&t)) {
                     Some(true) => {}
                     Some(false) => moves = true,
                     None => {
@@ -2553,10 +2562,10 @@ impl Mover<'_> {
         self.state = out.unwrap_or(start);
     }
 
-    pub(super) fn reference_option_local(&self, v: usize) -> bool {
-        self.facts
-            .reference_option_locals
-            .contains(&self.vars[v].decl)
+    pub(super) fn reference_option_holder(&self, v: usize) -> bool {
+        let at = &self.vars[v].decl;
+        self.facts.reference_option_locals.contains(at)
+            || self.facts.reference_option_params.contains_key(at)
     }
 
     fn pattern_sources(
@@ -2588,6 +2597,24 @@ impl Mover<'_> {
         (srcs, live_holder)
     }
 
+    fn proves_value_option_source(
+        &self,
+        scrutinee: &SyntaxNode,
+        binding: &BorrowedOptionBinding,
+        sources: &[borrows::Src],
+    ) -> bool {
+        if binding.source == OptionBindingSource::ParameterPayload {
+            return matches!(sources, [borrows::Src::Ext])
+                && self.place(scrutinee).is_some_and(|(v, path)| {
+                    path.is_empty()
+                        && self.vars[v].param
+                        && self.facts.reference_option_params.get(&self.vars[v].decl)
+                            == Some(&binding.access)
+                });
+        }
+        self.proves_option_payload_source(sources, binding.access == BorrowAccess::Exclusive)
+    }
+
     fn declare_option_binders(
         &mut self,
         pat: &SyntaxNode,
@@ -2611,15 +2638,14 @@ impl Mover<'_> {
             } else {
                 srcs
             };
-            let proven = match binding.source {
-                OptionBindingSource::WrittenPayload | OptionBindingSource::InferredPayload => {
-                    live_holder && self.proves_option_payload_source(sources, mutable)
-                }
-                source => self.proves_option_match_source(
+            let proven = if binding.source.is_value_payload() {
+                live_holder && self.proves_value_option_source(scrutinee, binding, sources)
+            } else {
+                self.proves_option_match_source(
                     sources,
                     mutable,
-                    source == OptionBindingSource::Reborrow,
-                ),
+                    binding.source == OptionBindingSource::Reborrow,
+                )
             };
             let at = tspan(&token);
             if !self.state.dead {
@@ -2638,7 +2664,11 @@ impl Mover<'_> {
                         checked: true,
                     },
                 );
-                self.hold(id, sources, at, false);
+                if binding.source == OptionBindingSource::ParameterPayload {
+                    self.hold_external_option_payload(id, mutable, at);
+                } else {
+                    self.hold(id, sources, at, false);
+                }
                 return true;
             }
         }

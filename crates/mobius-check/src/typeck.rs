@@ -804,7 +804,7 @@ struct Local {
     reference_expectation: Option<ReferenceExpectation>,
     // Field-read evidence for a simple Some binding, separate from its value type.
     borrowed_option_payload: Option<(u32, Span, OptionBindingSource)>,
-    option_payload_reference: Option<(u32, BorrowAccess)>,
+    option_payload_reference: Option<(u32, BorrowAccess, OptionBindingSource)>,
     option_reference: Option<(Ty, BorrowAccess)>,
     mutable: bool,
     ty: Ty,
@@ -1005,6 +1005,7 @@ struct Checker<'a> {
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     reference_option_locals: HashSet<Span>,
+    reference_option_params: HashMap<Span, BorrowAccess>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1172,11 +1173,15 @@ pub(crate) enum OptionBindingSource {
     Reborrow,
     WrittenPayload,
     InferredPayload,
+    ParameterPayload,
 }
 
 impl OptionBindingSource {
-    fn is_value_payload(self) -> bool {
-        matches!(self, Self::WrittenPayload | Self::InferredPayload)
+    pub(crate) fn is_value_payload(self) -> bool {
+        matches!(
+            self,
+            Self::WrittenPayload | Self::InferredPayload | Self::ParameterPayload
+        )
     }
 }
 
@@ -1192,6 +1197,7 @@ pub struct Facts {
     pub borrowed_option_reads: HashMap<Span, Span>,
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     pub(crate) reference_option_locals: HashSet<Span>,
+    pub(crate) reference_option_params: HashMap<Span, BorrowAccess>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Bare names resolved to prelude Option cases, which introduce no binding.
@@ -1239,6 +1245,7 @@ pub(crate) fn check_module(
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
         reference_option_locals: HashSet::new(),
+        reference_option_params: HashMap::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1347,6 +1354,7 @@ pub(crate) fn check_module(
         borrowed_option_reads: c.borrowed_option_reads,
         borrowed_option_bindings: c.borrowed_option_bindings,
         reference_option_locals: c.reference_option_locals,
+        reference_option_params: c.reference_option_params,
         expr_copy: c.expr_copy,
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
@@ -3634,18 +3642,27 @@ impl Checker<'_> {
                     }
                     _ => Hint::None,
                 };
+                let reference_expectation =
+                    written.as_ref().and_then(|t| self.reference_expectation(t));
+                let option_payload_reference = if !mutable && child(&p, K::IDENT_PAT).is_some() {
+                    self.written_option_payload(*ty, reference_expectation.as_ref())
+                        .map(|(id, access)| (id, access, OptionBindingSource::ParameterPayload))
+                } else {
+                    None
+                };
                 for t in idents_of_pat(&p) {
+                    if let Some((_, access, _)) = option_payload_reference {
+                        self.reference_option_params.insert(tspan(&t), access);
+                    }
                     scope.insert(
                         t.text().to_string(),
                         Local {
                             method_receiver: None,
                             projected_param: None,
                             generic_self: None,
-                            reference_expectation: written
-                                .as_ref()
-                                .and_then(|t| self.reference_expectation(t)),
+                            reference_expectation: reference_expectation.clone(),
                             borrowed_option_payload: None,
-                            option_payload_reference: None,
+                            option_payload_reference,
                             option_reference: None,
                             mutable,
                             ty: *ty,
@@ -4380,9 +4397,13 @@ impl Checker<'_> {
         {
             init.as_ref().and_then(|init| {
                 if written.is_some() {
-                    self.written_option_payload(ty, reference_expectation.as_ref(), init)
+                    let (id, access) =
+                        self.written_option_payload(ty, reference_expectation.as_ref())?;
+                    let (owner, _) = self.option_constructor_borrow(init, Some(access))?;
+                    (owner == id).then_some((id, access, OptionBindingSource::WrittenPayload))
                 } else {
                     self.option_constructor_borrow(init, None)
+                        .map(|(id, access)| (id, access, OptionBindingSource::InferredPayload))
                 }
             })
         } else {
@@ -7796,10 +7817,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             };
         }
 
+        if self.is_prelude_option(rt)
+            && matches!(method, "isSome" | "isNone")
+            && has_positional_args(call, 0)
+        {
+            return Some(Ty::Bool);
+        }
         let payload = self.prelude_option_payload(rt)?;
         if has_positional_args(call, 0) {
             return match method {
-                "isSome" | "isNone" => Some(Ty::Bool),
                 "unwrap" => Some(payload),
                 _ => None,
             };
@@ -9118,7 +9144,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         owner: self.structs[id as usize].name.clone(),
                     },
                 );
-                if source == OptionBindingSource::InferredPayload {
+                if matches!(
+                    source,
+                    OptionBindingSource::InferredPayload | OptionBindingSource::ParameterPayload
+                ) {
                     return;
                 }
             }
@@ -9130,7 +9159,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         &self,
         ty: Ty,
         reference: Option<&ReferenceExpectation>,
-        init: &SyntaxNode,
     ) -> Option<(u32, BorrowAccess)> {
         if !self.is_prelude_option(ty) {
             return None;
@@ -9145,8 +9173,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         else {
             return None;
         };
-        self.option_constructor_borrow(init, Some(*access))
-            .filter(|(owner, _)| owner == id)
+        Some((*id, *access))
     }
 
     /// A resolved Some constructor carrying an explicit borrow of a whole,
@@ -9180,13 +9207,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     ) -> Option<(u32, BorrowAccess, OptionBindingSource)> {
         let scrutinee = Self::ungroup_expr(&holder.children().find(|c| is_expr(c.kind()))?);
         let local = self.lookup(single_ident(&scrutinee)?.text())?;
-        let (id, access) = local.option_payload_reference?;
-        let source = if local.reference_expectation.is_some() {
-            OptionBindingSource::WrittenPayload
-        } else {
-            OptionBindingSource::InferredPayload
-        };
-        Some((id, access, source))
+        local.option_payload_reference
     }
 
     fn option_payload_view(&self, e: &SyntaxNode) -> Option<(u32, Span, OptionBindingSource)> {
