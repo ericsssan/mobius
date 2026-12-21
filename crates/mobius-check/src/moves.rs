@@ -255,7 +255,7 @@ struct State {
 #[derive(Clone, Copy, Default)]
 struct BorrowValue {
     access: Option<BorrowAccess>,
-    /// The value or binding participates in checked pattern borrowing.
+    /// The value or binding participates in checked Option payload borrowing.
     checked: bool,
     /// A field or index read can supply a value or serve as a returned borrow.
     shared_projection: bool,
@@ -1240,6 +1240,7 @@ impl Mover<'_> {
         if let Some(&access) = self.facts.option_unwrap_access.get(&span(&expr)) {
             let mut value = BorrowValue {
                 access: Some(access),
+                checked: true,
                 ..BorrowValue::default()
             };
             let inner = exprs(&expr).next()?;
@@ -2173,12 +2174,14 @@ impl Mover<'_> {
     fn call(&mut self, e: &SyntaxNode) {
         let callee = exprs(e).next();
         let mut fn_name = None;
+        let mut fn_type = None;
         if let Some(c) = &callee {
             let c = strip_parens(c);
             match c.kind() {
                 K::PATH_EXPR => {
                     if let Some((v, f)) = self.place(&c) {
                         self.check_use(v, &f, &c);
+                        fn_type = self.vars[v].ty.clone().filter(|t| t.kind() == K::FN_TYPE);
                     } else {
                         fn_name = Some(c.text().to_string().trim().to_string());
                     }
@@ -2224,7 +2227,11 @@ impl Mover<'_> {
         let Some(args) = child(e, K::ARG_LIST) else {
             return;
         };
+        let mut fn_params = fn_type
+            .iter()
+            .flat_map(|t| t.children().filter(|c| is_type(c.kind())));
         for (i, a) in args.children().filter(|c| c.kind() == K::ARG).enumerate() {
+            let fn_param = fn_params.next();
             let Some(x) = exprs(&a).next() else {
                 continue;
             };
@@ -2264,10 +2271,20 @@ impl Mover<'_> {
                         s.params.get(i)?.1
                     }
                 });
+                let requires_mut = r == Some(true)
+                    || self.facts.mutable_method_args.contains(&span(&x))
+                    || fn_param.as_ref().is_some_and(|t| {
+                        t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Exclusive)
+                    });
                 if let Some(m) = r {
                     self.check_arg(&x, m);
+                } else if requires_mut {
+                    self.check_checked_mut_arg(&x);
                 }
                 self.expr(&x, Mode::Move);
+                if requires_mut && self.place(&x).is_none() {
+                    self.check_shared_mut_arg(&x);
+                }
             }
         }
     }
@@ -2625,9 +2642,9 @@ impl Mover<'_> {
     }
 
     pub(super) fn reference_option_holder(&self, v: usize) -> bool {
-        let at = &self.vars[v].decl;
-        self.facts.reference_option_locals.contains(at)
-            || self.facts.reference_option_params.contains_key(at)
+        self.facts
+            .reference_option_holders
+            .contains(&self.vars[v].decl)
     }
 
     fn pattern_sources(
@@ -2667,12 +2684,9 @@ impl Mover<'_> {
     ) -> bool {
         if binding.source == OptionBindingSource::ParameterPayload {
             return matches!(sources, [borrows::Src::Ext])
-                && self.place(scrutinee).is_some_and(|(v, path)| {
-                    path.is_empty()
-                        && self.vars[v].param
-                        && self.facts.reference_option_params.get(&self.vars[v].decl)
-                            == Some(&binding.access)
-                });
+                && self
+                    .place(scrutinee)
+                    .is_some_and(|(v, path)| path.is_empty() && self.reference_option_holder(v));
         }
         self.proves_option_payload_source(sources, binding.access == BorrowAccess::Exclusive)
     }

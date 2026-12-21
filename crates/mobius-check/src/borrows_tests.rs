@@ -2359,7 +2359,7 @@ fn option_reference_parameters_keep_unproven_patterns_on_fallback() {
     for (params, setup, scrutinee, pattern) in [
         (
             "opt: Option<&User>",
-            "let alias = opt",
+            "var alias = opt",
             "alias",
             "Some(item)",
         ),
@@ -2432,7 +2432,7 @@ fn option_reference_payload_unproven_sources_keep_fallback() {
             (format!("{setup}\nlet Some = 1"), "Some(item)", "opt"),
             (format!("{setup}\nlet opt = todo()"), "Some(item)", "opt"),
             (setup.clone(), "Some(item)", "&opt"),
-            (format!("{setup}\nlet alias = opt"), "Some(item)", "alias"),
+            (format!("{setup}\nvar alias = opt"), "Some(item)", "alias"),
             (
                 format!("let Some = |value: &User| todo()\n{setup}"),
                 "Some(item)",
@@ -2604,6 +2604,150 @@ fn return_index_projection_join_keeps_shared_arm() {
             }}"
         );
         assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn option_unwrap_access_at_reference_arguments() {
+    for unwrap in ["opt.unwrap()", "opt!"] {
+        let setup = format!("var user = mk()\nlet opt = Some(&mut user)\nlet item = {unwrap}");
+        assert_eq!(
+            body(&format!(
+                "{setup}\nlet age = &item.age\nbump(item)\nuseRef(age)"
+            )),
+            ["E0709"]
+        );
+        assert_eq!(
+            codes(&format!(
+                "fn f(other: &User) &User {{ {setup}\nlet alias = item\nreturn alias }}"
+            )),
+            ["E0707"]
+        );
+        for (reference, expected) in [("&", &["E0301"][..]), ("&mut ", &NONE[..])] {
+            for call in [
+                "bump(ARG)",
+                "bump(u: ARG)",
+                "sink.accept(item: ARG)",
+                "callback(ARG)",
+            ] {
+                for (parameter, holder) in
+                    [("opt", ""), ("input", "let first = input\nlet opt = first")]
+                {
+                    for (setup, value) in [
+                        (String::new(), format!("({unwrap})")),
+                        (format!("let a = ({unwrap})\nlet b = a"), "b".into()),
+                    ] {
+                        let argument = call.replace("ARG", &value);
+                        let input = format!(
+                            "struct Sink {{ n: i64 }}
+                             impl Sink {{ fn accept(self: &Sink, item: &mut User) {{}} }}
+                             fn f({parameter}: Option<{reference}User>, sink: &Sink,
+                                  callback: fn(&mut User)) {{ {holder}\n{setup}\n{argument} }}"
+                        );
+                        assert_eq!(codes(&input), expected, "{input}");
+                    }
+                }
+            }
+            let input = format!("fn f(opt: Option<{reference}User>) {{ show({unwrap}) }}");
+            assert_eq!(codes(&input), NONE, "{input}");
+            for (annotation, source, conflict) in [
+                (
+                    "",
+                    reference,
+                    if reference == "&" { "E0709" } else { "E0708" },
+                ),
+                (": Option<&User>", "&mut ", "E0708"),
+            ] {
+                let setup = format!(
+                    "var user = mk()\nlet input{annotation} = Some({source}user)
+                     let opt = input\nlet first = ({unwrap})\nlet alias = first"
+                );
+                assert_eq!(
+                    body(&format!("{setup}\nuser = mk()\nshow(alias)")),
+                    [conflict],
+                    "{setup}"
+                );
+                assert_eq!(
+                    body(&format!("{setup}\nshow(alias)\nuser = mk()")),
+                    NONE,
+                    "{setup}"
+                );
+                if !annotation.is_empty() {
+                    let input = format!("{setup}\nbump(alias)");
+                    assert_eq!(body(&input), ["E0301"], "{input}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn option_holder_alias_preserves_pattern_access_and_loans() {
+    for if_let in [false, true] {
+        let branch = |arm: &str| {
+            if if_let {
+                format!("if let Some(item) = (opt) {{ {arm} }}")
+            } else {
+                format!("match (opt) {{ Some(item) => {{ {arm} }}, None => {{}} }}")
+            }
+        };
+        let aliases = "let first = (input)\nlet opt = first";
+        let arm = branch("item.age = 1");
+        for (source, alias, expected) in [
+            ("&mut ", "&", &["E0301"][..]),
+            ("&", "&mut ", &["E0401"][..]),
+            ("&mut ", "&mut ", &NONE[..]),
+        ] {
+            let input = format!(
+                "fn f(input: Option<{source}User>) {{
+                    let first: Option<{alias}User> = input
+                    let opt = first
+                    {arm}
+                }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+        for (reference, expected) in [("&", &["E0301"][..]), ("&mut ", &NONE[..])] {
+            for operation in ["item.age = 1", "let alias = item\nbump(alias)"] {
+                let arm = branch(operation);
+                let input = format!("fn f(input: Option<{reference}User>) {{ {aliases}\n{arm} }}");
+                assert_eq!(codes(&input), expected, "{input}");
+            }
+            let arm = branch("let n: i64 = item.age\nshow(item)");
+            let input =
+                format!("fn f(input: Option<{reference}User>) {{ {aliases}\n{arm}\n{arm} }}");
+            assert_eq!(
+                codes(&input),
+                if reference == "&" {
+                    &NONE[..]
+                } else {
+                    &["E0701"][..]
+                },
+                "{input}"
+            );
+        }
+        let setup = format!("let item = true\nvar user = mk()\nlet input = Some(&user)\n{aliases}");
+        for (arm, expected) in [
+            ("item.age = 1", &["E0301"][..]),
+            ("let alias = item\nuser = mk()\nshow(alias)", &["E0709"][..]),
+            ("let n: i64 = item.age\nshow(item)\nuser = mk()", &NONE[..]),
+        ] {
+            let arm = branch(arm);
+            assert_eq!(
+                body(&format!(
+                    "{setup}\n{arm}\nlet flag: bool = item\nuser = mk()"
+                )),
+                expected,
+                "{arm}"
+            );
+        }
+        let arm = branch("return item");
+        assert_eq!(
+            codes(&format!(
+                "fn f(other: &User) &User {{ {setup}\n{arm}\nother }}"
+            )),
+            ["E0707"]
+        );
     }
 }
 
