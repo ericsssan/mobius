@@ -956,8 +956,6 @@ enum Hint {
     Coll(u32),
     /// `String` or `&str`.
     Str,
-    /// `Option` of `hint_elems[i]`.
-    Opt(u32),
     /// A written standard map whose type has not been resolved.
     Map,
 }
@@ -965,10 +963,7 @@ enum Hint {
 impl Hint {
     /// A known std value: no struct of the package applies.
     fn is_std(self) -> bool {
-        matches!(
-            self,
-            Hint::Std | Hint::Coll(_) | Hint::Str | Hint::Opt(_) | Hint::Map
-        )
+        matches!(self, Hint::Std | Hint::Coll(_) | Hint::Str | Hint::Map)
     }
 }
 
@@ -990,8 +985,6 @@ const SAME_ELEMS: &[&str] = &[
     "collect",
     "clone",
 ];
-/// Std methods that return one element of a collection, as an `Option`.
-const ELEM_RESULT: &[&str] = &["get", "getMut", "first", "last", "find", "min", "max"];
 /// Std string methods that return a string.
 const STR_RESULT: &[&str] = &[
     "toString", "trim", "toUpper", "toLower", "replace", "repeat",
@@ -1160,6 +1153,7 @@ struct Checker<'a> {
     checked_list_lookups: HashMap<Span, Storage>,
     checked_list_aliases: HashSet<Span>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
+    option_unwrap_views: HashMap<Span, BorrowAccess>,
     tuple_field_storage: HashMap<Span, Storage>,
     reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
@@ -1271,6 +1265,8 @@ pub struct Facts {
     pub(super) checked_list_aliases: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
+    /// Unwraps of reference payloads with a checked declaration and source.
+    pub(super) option_unwrap_views: HashMap<Span, BorrowAccess>,
     pub(super) tuple_field_storage: HashMap<Span, Storage>,
     pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
     pub(crate) option_clone_calls: HashSet<Span>,
@@ -1413,6 +1409,7 @@ pub(crate) fn check_module(
         checked_list_lookups: HashMap::new(),
         checked_list_aliases: HashSet::new(),
         option_unwrap_access: HashMap::new(),
+        option_unwrap_views: HashMap::new(),
         tuple_field_storage: HashMap::new(),
         reference_method_args: HashMap::new(),
         owned_call_results: HashSet::new(),
@@ -1479,6 +1476,7 @@ pub(crate) fn check_module(
         checked_list_lookups: c.checked_list_lookups,
         checked_list_aliases: c.checked_list_aliases,
         option_unwrap_access: c.option_unwrap_access,
+        option_unwrap_views: c.option_unwrap_views,
         tuple_field_storage: c.tuple_field_storage,
         reference_method_args: c.reference_method_args,
         option_clone_calls: c.option_clone_calls,
@@ -5988,30 +5986,25 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
+                self.iterator_values.remove(&span(e));
+                self.option_unwrap_access.remove(&span(e));
+                self.option_unwrap_views.remove(&span(e));
                 let Some(value) = e.children().find(|c| is_expr(c.kind())) else {
                     return Ty::Unknown;
                 };
                 let t = self.expr(&value);
-                if let Some(IteratorValue::Payload(item)) = self.iterator_value(&value) {
-                    self.iterator_values
-                        .insert(span(e), IteratorValue::Item(item));
-                    if let IteratorItem::Value(ty, None) = item {
-                        return ty;
-                    }
-                }
                 if let Ty::Union(u) = t {
                     return self.unions[u as usize].ok;
                 }
                 // `o!` unwraps an `Option` too (§9).
-                if let Some(p) = self.option_payload(t) {
-                    self.record_option_unwrap(e, &value, t);
+                if let Some(p) = self.checked_option_unwrap(e, &value, t) {
                     return p;
                 }
                 if !matches!(t, Ty::Unknown | Ty::Never) {
                     self.diags.push(Diagnostic::error(
                         "E0401",
                         format!(
-                            "mismatched types: `!` unwraps an error union, found {}",
+                            "mismatched types: `!` unwraps an error union or prelude Option, found {}",
                             self.tn(t)
                         ),
                         span(e),
@@ -7090,10 +7083,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     );
                 } else if let Ty::Struct(field) = ty {
                     self.borrowed_struct_places.insert(at, (field, access));
-                } else if recv.as_ref().is_some_and(|r| {
-                    self.borrowed_struct_places
-                        .contains_key(&span(&Self::ungroup_expr(r)))
-                }) {
+                } else if projected.is_some()
+                    || recv.as_ref().is_some_and(|r| {
+                        self.borrowed_struct_places
+                            .contains_key(&span(&Self::ungroup_expr(r)))
+                    })
+                {
                     let copy = self.copy_of(ty);
                     self.expr_copy.insert(at, copy);
                     if !Self::is_method_receiver(e) {
@@ -8776,7 +8771,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if t == Ty::Unknown {
             return None;
         }
-        let g = *self.generic_ids.get("Option")?;
+        let g = self.prelude_option_id()?;
         self.instantiate(g, vec![t]).map(Ty::Enum)
     }
 
@@ -9224,12 +9219,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return Some(Ty::Bool);
         }
         let payload = self.prelude_option_payload(rt)?;
-        if has_positional_args(call, 0) {
-            return match method {
-                "unwrap" => Some(payload),
-                _ => None,
-            };
-        }
         if !has_single_positional_arg(call) {
             return None;
         }
@@ -9851,17 +9840,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if e.kind() == K::LITERAL && first_token(&e, K::STRING).is_some() {
             return Hint::Str;
         }
-        // `x!` on an `Option` of known payload.
-        if e.kind() == K::UNWRAP_EXPR {
-            if let Some(Hint::Opt(i)) = e
-                .children()
-                .find(|c| is_expr(c.kind()))
-                .map(|i| self.expr_hint(&i))
-            {
-                return self.hint_elems[i as usize];
-            }
-            return Hint::None;
-        }
         // `w.names`: the field's written type on a known struct.
         if e.kind() == K::FIELD_EXPR {
             if let (Some(r), Some(tok)) = (
@@ -9917,7 +9895,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let m = first_token(&callee, K::IDENT)?;
         let m = m.text();
         let rh = self.expr_hint(&recv);
-        if m == "clone" && !matches!(rh, Hint::Map | Hint::Opt(_)) {
+        if m == "clone" && rh != Hint::Map {
             if let Hint::Struct(id) = rh {
                 if self.user_method(id, m).is_some() {
                     return None;
@@ -9933,12 +9911,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Hint::Struct(_) => None,
             Hint::None => (!declared && matches!(m, "toString" | "len" | "count" | "isEmpty"))
                 .then_some(Hint::Std),
-            Hint::Map | Hint::Opt(_) => None,
-            Hint::Coll(i) => {
+            Hint::Map => None,
+            Hint::Coll(_) => {
                 if SAME_ELEMS.contains(&m) {
                     Some(rh)
-                } else if ELEM_RESULT.contains(&m) {
-                    Some(Hint::Opt(i))
                 } else {
                     STD_RESULT.contains(&m).then_some(Hint::Std)
                 }
@@ -10497,11 +10473,30 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         Some((*id, *access))
     }
 
-    fn record_option_unwrap(&mut self, unwrap: &SyntaxNode, receiver: &SyntaxNode, ty: Ty) {
-        if !self.is_prelude_option(ty) {
-            return;
+    /// Extract a prelude Option payload from a resolved type or a checked iterator producer.
+    fn checked_option_unwrap(
+        &mut self,
+        unwrap: &SyntaxNode,
+        receiver: &SyntaxNode,
+        ty: Ty,
+    ) -> Option<Ty> {
+        let prelude = self.is_prelude_option(ty);
+        let iterator_payload = match self.iterator_value(receiver) {
+            Some(IteratorValue::Payload(item))
+                if prelude || (ty == Ty::Unknown && self.prelude_option_id().is_some()) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        };
+        if !prelude && iterator_payload.is_none() {
+            return None;
         }
         let receiver = Self::ungroup_expr(receiver);
+        let reference_payload = self
+            .checked_option_value(&receiver)
+            .map(|(id, access, _)| (id, access))
+            .or_else(|| self.option_constructor_borrow(&receiver, None));
         let access = single_ident(&receiver)
             .and_then(|name| self.lookup(name.text()))
             .and_then(|local| match local.reference_expectation.as_ref() {
@@ -10515,10 +10510,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.option_call_results
                     .get(&span(&receiver))
                     .map(OptionRefResult::access)
-            });
+            })
+            .or(reference_payload.map(|(_, access)| access));
         if let Some(access) = access {
             self.option_unwrap_access.insert(span(unwrap), access);
         }
+        let item = iterator_payload.or_else(|| {
+            let (id, _) = reference_payload?;
+            let access = access?;
+            self.option_unwrap_views.insert(span(unwrap), access);
+            Some(IteratorItem::Value(Ty::Struct(id), Some(access)))
+        });
+        if let Some(item) = item {
+            self.iterator_values
+                .insert(span(unwrap), IteratorValue::Item(item));
+            if let IteratorItem::Value(ty, None) = item {
+                return Some(ty);
+            }
+        }
+        Some(self.prelude_option_payload(ty).unwrap_or(Ty::Unknown))
     }
 
     /// A resolved Some constructor carrying an explicit borrow of a whole,
@@ -11931,6 +11941,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn call(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let start_diags = self.diags.len();
         self.iterator_values.remove(&span(e));
+        self.option_unwrap_access.remove(&span(e));
+        self.option_unwrap_views.remove(&span(e));
         self.checked_list_lookups.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         let t = self.call_inner(e, expected);
@@ -11942,6 +11954,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .iter()
                 .any(|d| d.severity == Severity::Error)
         {
+            if first_token(&c, K::IDENT).is_some_and(|m| m.text() == "unwrap")
+                && has_positional_args(e, 0)
+                && self.module_callee(&c).is_none()
+            {
+                if let Some(receiver) = c.children().find(|n| is_expr(n.kind())) {
+                    let receiver_ty = self.std_callee(Some(&c)).map_or(Ty::Unknown, |(ty, _)| ty);
+                    if let Some(ret) = self.checked_option_unwrap(e, &receiver, receiver_ty) {
+                        self.checked_method_results.insert(span(e), ret);
+                        return ret;
+                    }
+                }
+            }
             if let Some(reference) = self.iterator_call_reference(e, &c) {
                 self.iterator_values.insert(span(e), reference);
                 if matches!(reference, IteratorValue::Cursor(_)) {
@@ -12006,11 +12030,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             if matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt) {
                 let ret = if checked_args {
-                    if method == "unwrap" && has_positional_args(e, 0) {
-                        if let Some(receiver) = c.children().find(|n| is_expr(n.kind())) {
-                            self.record_option_unwrap(e, &receiver, rt);
-                        }
-                    }
                     fixed
                         .or_else(|| self.map_option_result(e, rt, &method))
                         .unwrap_or(Ty::Unknown)
@@ -12029,15 +12048,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         call: &SyntaxNode,
         callee: &SyntaxNode,
     ) -> Option<IteratorValue> {
-        use IteratorValue::{Cursor, Item, Payload};
+        use IteratorValue::{Cursor, Payload};
         let receiver = callee.children().find(|c| is_expr(c.kind()))?;
         let method = first_token(callee, K::IDENT)?;
         let method = method.text();
         let zero = has_positional_args(call, 0);
         let one = has_single_positional_arg(call);
-        if let Some(Payload(item)) = self.iterator_value(&receiver) {
-            return (method == "unwrap" && zero).then_some(Item(item));
-        }
         if let Some(item) = self.iterable_item(&receiver) {
             return match method {
                 "next" | "last" | "min" | "max" if zero => Some(Payload(item)),

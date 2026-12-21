@@ -1406,6 +1406,9 @@ impl Mover<'_> {
         if self.facts.scalar_reference_reads.contains(&span(&e)) {
             return Storage::OwnedCopy;
         }
+        if let Some(&access) = self.facts.option_unwrap_views.get(&span(&e)) {
+            return Storage::IteratorView(access);
+        }
         match e.kind() {
             K::PATH_EXPR | K::FIELD_EXPR => {
                 if let Some(storage) = self.facts.tuple_field_storage.get(&span(&e)) {
@@ -3142,6 +3145,11 @@ impl Mover<'_> {
             self.facts.tuple_field_storage.get(&span(&expr))
         {
             return Some(*access);
+        }
+        if matches!(expr.kind(), K::CALL_EXPR | K::UNWRAP_EXPR) {
+            if let Storage::IteratorView(access) = self.expression_storage(&expr) {
+                return Some(access);
+            }
         }
         let (v, fields) = self.place(&expr)?;
         match (fields.as_slice(), &self.vars[v].storage) {

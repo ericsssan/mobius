@@ -1687,6 +1687,82 @@ fn element_results_are_options_of_the_element() {
 }
 
 #[test]
+fn checked_option_unwraps_follow_the_payload_declaration() {
+    let model = "pub struct P { pub leaf: Leaf }\npub struct Leaf { pub id: i64, secret: i64 }\nimpl Leaf { pub fn measure(self: &Self) i64 = self.id }";
+    for (param, lookup) in [
+        ("xs: &mut List<model.P>", "xs.get(0)"),
+        ("xs: Map<i64, model.P>", "xs.get(0)"),
+        ("xs: List<model.P>", "xs.iter().next()"),
+        ("value: model.P", "wrap(value)"),
+        ("value: &model.P", "reference(value)"),
+    ] {
+        for (member, ret, expected) in [
+            ("leaf.measure()", "i64", NONE.as_slice()),
+            ("leaf.measure()", "bool", &["E0401"]),
+            ("leaf.id", "i64", NONE.as_slice()),
+            ("leaf.secret", "i64", &["E1505"]),
+        ] {
+            let default = if ret == "bool" { "false" } else { "0" };
+            for expr in [
+                format!("({lookup}!).{member}"),
+                format!("alias.unwrap().{member}"),
+                format!("{{ let item = alias!\n let again = item\n again.{member} }}"),
+                format!(
+                    "match alias {{ Some(item) => {{ let value: {ret} = item.{member}\n value }}, _ => {default} }}"
+                ),
+            ] {
+                let main = format!(
+                    "import app.model\nfn wrap<T>(x: T) Option<T> = Some(x)\nfn reference(x: &model.P) Option<&model.P> = Some(x)\nfn f({param}) {ret} {{\n let alias = {lookup}\n {expr}\n}}"
+                );
+                let source = if expr.starts_with('(') {
+                    main.replace(&format!(" let alias = {lookup}\n"), "")
+                } else {
+                    main
+                };
+                assert_eq!(
+                    all(&[("app", "main", &source), ("app", "model", model)]),
+                    expected,
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unresolved_postfix_payloads_use_strict_visibility() {
+    for (decl, parameter, result) in [
+        ("", "xs: &mut Set<om.O>", "xs.first()"),
+        ("", "xs: &mut List<om.O>", "xs.get(true)"),
+        ("", "xs: Map<i64, om.O>", "xs.get(false)"),
+        ("struct Iter<T> { value: T }", "xs: Iter<om.O>", "xs.next()"),
+        ("fn Some(value: om.O) { }", "xs: om.O", "Some(xs)"),
+    ] {
+        for expr in [format!("({result}!).id"), format!("{result}.unwrap().id")] {
+            let main = format!("import app.om\n{decl}\nfn f({parameter}) {{ let n = {expr} }}");
+            let expected = if decl.starts_with("fn Some") && expr.contains('!') {
+                &["E0401", "E1505"][..]
+            } else {
+                &["E1505"][..]
+            };
+            assert_eq!(
+                all(&[
+                    ("app", "main", &main),
+                    ("app", "om", OM),
+                    ("app", "other", "pub struct Other { id: i64 }")
+                ]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+    assert_eq!(
+        with_o("enum Option<T> { Case(value: T) }\nfn f(value: Option<i64>) i64 = value!"),
+        ["E0401"],
+    );
+}
+
+#[test]
 fn option_patterns_use_the_resolved_case_payload() {
     for branch in [
         "if let Some(value) = value { let local = value\n need(local) }",

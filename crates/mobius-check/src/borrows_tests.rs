@@ -1288,6 +1288,62 @@ fn option_pattern_list_lookup_keeps_a_shared_loan_through_last_use() {
 }
 
 #[test]
+fn checked_option_unwraps_preserve_reference_payload_loans() {
+    for (reference, usage, conflict) in [("&", "show", "E0709"), ("&mut ", "bump", "E0708")] {
+        for (expr, setup) in [
+            (format!("borrow({reference}u)!"), String::new()),
+            (
+                "alias.unwrap()".into(),
+                format!("let o = borrow({reference}u)\n let alias = o\n"),
+            ),
+            (
+                "alias!".into(),
+                format!("let o = borrow({reference}u)\n let alias = o\n"),
+            ),
+            (
+                "alias!".into(),
+                format!("let o = Some({reference}u)\n let alias = o\n"),
+            ),
+        ] {
+            let prefix = format!(
+                "fn borrow(value: {reference}User) Option<{reference}User> = Some(value)\nfn f() {{\n var u = mk()\n {setup}"
+            );
+            for (body, expected) in [
+                (
+                    format!("let item = {expr}\n {usage}(item)\n u.age = 3"),
+                    NONE.as_slice(),
+                ),
+                (
+                    format!("let item = {expr}\n u.age = 3\n {usage}(item)"),
+                    &[conflict],
+                ),
+                (format!("take({expr})"), &["E0702"]),
+            ] {
+                let source = format!("{prefix}{body}\n}}");
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+    let setup = "fn f(o: Option<&mut User>) { let item = o!\n let child: &mut User = item\n";
+    assert_eq!(
+        codes(&format!("{setup} show(item)\n bump(child)\n}}")),
+        ["E0708"]
+    );
+    assert_eq!(
+        codes(&format!("{setup} bump(child)\n show(item)\n}}")),
+        NONE
+    );
+    for extract in ["wrap(mk())!", "wrap(mk()).unwrap()"] {
+        assert_eq!(
+            codes(&format!(
+                "fn wrap<T>(x: T) Option<T> = Some(x)\nfn f() {{ take({extract}) }}"
+            )),
+            NONE
+        );
+    }
+}
+
+#[test]
 fn checked_list_copy_payloads_end_the_lookup_loan() {
     for lookup in ["first()", "last()", "get(0)"] {
         for body in [
