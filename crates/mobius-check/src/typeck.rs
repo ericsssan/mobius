@@ -8927,13 +8927,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     {
                         self.option_of(el)
                     }
-                    "fold" => {
-                        let acc = args.first().copied()?.defaulted();
-                        if self.carries_string_view(acc) && has_positional_args(e, 2) {
-                            self.pass_through_calls.insert(span(e));
-                        }
-                        (acc != Ty::Unknown).then_some(acc)
-                    }
                     "enumerate" if has_positional_args(e, 0) => {
                         self.enumerated.insert(span(e), el);
                         None
@@ -12080,83 +12073,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 })
     }
 
-    /// Check the positional callback as a function of the seed and item.
-    fn fold_callback_want(
-        &mut self,
-        call: &SyntaxNode,
-        callee: Option<&SyntaxNode>,
-        prev: &[Ty],
-    ) -> Option<Ty> {
-        let &[seed] = prev else { return None };
-        if seed == Ty::Unknown || !has_positional_args(call, 2) {
-            return None;
-        }
-        let callee = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
-        if first_token(callee, K::IDENT)?.text() != "fold" {
-            return None;
-        }
-        let (item, storage) = self.collection_callback_item(callee)?;
-        let acc = seed.defaulted();
-        let items = vec![None, storage];
-        Some(self.intern_fn(FnTy {
-            params: vec![acc, item],
-            items,
-            ret: acc,
-            escaping: false,
-        }))
-    }
-
-    fn nonpositional_fold_args(
-        &self,
-        call: &SyntaxNode,
-        callee: Option<&SyntaxNode>,
-        args: &[SyntaxNode],
-    ) -> Option<[usize; 2]> {
-        let callee = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
-        if has_positional_args(call, 2) || first_token(callee, K::IDENT)?.text() != "fold" {
-            return None;
-        }
-        self.collection_callback_item(callee)?;
-        let [seed, callback] = standard_callback_args(call, ["init", "callback"])?;
-        let lambda = ungrouped_lambda(callback.children().find(|c| is_expr(c.kind()))?)?;
-        if lambda_arity(&lambda) != 2 {
-            return None;
-        }
-        Some([
-            args.iter().position(|a| *a == seed)?,
-            args.iter().position(|a| *a == callback)?,
-        ])
-    }
-
     /// A contextual prelude option can fix a deferred fold initializer
     /// before the initializer type fixes the inline callback signature.
     fn fold_seed_want(
-        &mut self,
-        call: &SyntaxNode,
+        &self,
         callee: Option<&SyntaxNode>,
-        args: &[SyntaxNode],
+        seed: &SyntaxNode,
+        callback: &SyntaxNode,
         expected: Ty,
     ) -> Option<Ty> {
         self.prelude_option_payload(expected)?;
-        let (Ty::List(_), method) = self.std_callee(callee)? else {
+        let (Ty::List(_), _) = self.std_callee(callee)? else {
             return None;
         };
-        let [seed, callback] = args else {
-            return None;
-        };
-        if method != "fold" || !has_positional_args(call, 2) {
-            return None;
-        }
         let seed = seed.children().find(|c| is_expr(c.kind()))?;
         if !self.defers(&seed) {
             return None;
         }
         let callback = ungrouped_lambda(callback.children().find(|c| is_expr(c.kind()))?)?;
-        if lambda_arity(&callback) != 2 {
-            return None;
-        }
-        self.fold_callback_want(call, callee, &[expected])?;
-        Some(expected)
+        (lambda_arity(&callback) == 2).then_some(expected)
     }
 
     fn method_argument_slots(sig: &FnSig, args: &[SyntaxNode]) -> Option<Vec<usize>> {
@@ -12373,14 +12308,35 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             all.push(*ret);
             self.foreign_params(&all)
         });
-        let mut arg_tys = vec![None; args.len()];
+        let mut arg_tys: Vec<Option<(Ty, SyntaxNode)>> = vec![None; args.len()];
         let mut slots = Vec::new();
         let mut nth = 0;
-        let seed_want = self.fold_seed_want(e, callee.as_ref(), &args, expected);
-        let fold_slots = sig
-            .is_none()
-            .then(|| self.nonpositional_fold_args(e, callee.as_ref(), &args))
-            .flatten();
+        let fold_callee = callee.as_ref().filter(|c| {
+            sig.is_none()
+                && c.kind() == K::FIELD_EXPR
+                && first_token(c, K::IDENT).is_some_and(|name| name.text() == "fold")
+        });
+        if fold_callee.is_some() {
+            self.pass_through_calls.remove(&span(e));
+        }
+        let fold_element = fold_callee.and_then(|c| self.collection_callback_item(c));
+        let fold_slots = fold_callee
+            .filter(|c| {
+                fold_element.is_some() || matches!(self.std_callee(Some(c)), Some((Ty::List(_), _)))
+            })
+            .and_then(|_| {
+                let [seed, callback] = standard_callback_args(e, ["init", "callback"])?;
+                Some([
+                    args.iter().position(|a| *a == seed)?,
+                    args.iter().position(|a| *a == callback)?,
+                ])
+            });
+        let seed_want =
+            fold_slots
+                .filter(|_| fold_element.is_some())
+                .and_then(|[seed, callback]| {
+                    self.fold_seed_want(callee.as_ref(), &args[seed], &args[callback], expected)
+                });
         // Check a named seed before its callback, retaining source order
         // in the recorded arguments. A matched fold has two explicit slots.
         let reordered = fold_slots.filter(|[seed, callback]| seed > callback);
@@ -12419,34 +12375,29 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         want = sig.params[slot];
                     }
                 }
-                if let Some(seed) = seed_want.filter(|_| index == 0) {
-                    want = seed;
-                }
-                let prev: Vec<Ty> = arg_tys[..index]
-                    .iter()
-                    .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
-                    .collect();
-                fold_callback = self.fold_callback_want(e, callee.as_ref(), &prev);
-                if let Some(w) =
-                    fold_callback.or_else(|| self.lambda_want(e, callee.as_ref(), v.as_ref()))
-                {
-                    want = w;
-                }
-                if let Some([seed, _]) = fold_slots.filter(|slots| slots[1] == index) {
-                    if let Some((item, storage)) = callee
-                        .as_ref()
-                        .and_then(|c| self.collection_callback_item(c))
-                    {
-                        let acc = arg_tys[seed]
-                            .as_ref()
-                            .map_or(Ty::Unknown, |(ty, _)| ty.defaulted());
-                        want = self.intern_fn(FnTy {
-                            params: vec![acc, item],
-                            items: vec![None, storage],
-                            ret: Ty::Unknown,
-                            escaping: false,
+                if let Some([seed, callback]) = fold_slots {
+                    if index == seed {
+                        if let Some(seed) = seed_want {
+                            want = seed;
+                        }
+                    } else if index == callback {
+                        fold_callback = fold_element.and_then(|(element, storage)| {
+                            let acc = arg_tys[seed].as_ref()?.0.defaulted();
+                            (acc != Ty::Unknown).then(|| {
+                                self.intern_fn(FnTy {
+                                    params: vec![acc, element],
+                                    items: vec![None, storage],
+                                    ret: acc,
+                                    escaping: false,
+                                })
+                            })
                         });
+                        if let Some(callback) = fold_callback {
+                            want = callback;
+                        }
                     }
+                } else if let Some(w) = self.lambda_want(e, callee.as_ref(), v.as_ref()) {
+                    want = w;
                 }
             }
             let t = v.as_ref().map(|v| (self.expr_as(v, want), v.clone()));
@@ -12503,6 +12454,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.walk(&s);
                 }
             }
+        }
+        if let Some([seed, _]) = fold_slots {
+            let acc = arg_tys[seed]
+                .as_ref()
+                .map_or(Ty::Unknown, |(ty, _)| ty.defaulted());
+            if self.carries_string_view(acc) {
+                self.pass_through_calls.insert(span(e));
+            }
+            return acc;
         }
         if let Some(n) = name.as_deref() {
             if BUILTIN_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {

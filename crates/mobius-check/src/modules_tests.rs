@@ -1926,8 +1926,8 @@ fn fold_checks_the_callback_against_the_seed_and_element() {
         ("wrong_result", &["E0401"][..]),
         ("true", &["E0401"][..]),
         ("xs.handle()", NONE.as_slice()),
-        ("callback: true", NONE.as_slice()),
-        ("true, ...[]", NONE.as_slice()),
+        ("callback: true", &["E0401"][..]),
+        ("true, ...[]", &["E0401"][..]),
     ] {
         let main =
             format!("{prefix}fn f(xs: List<i64>) String = xs.fold(\"\".toString(), {callback})\n");
@@ -1975,11 +1975,11 @@ fn fold_uses_expected_prelude_option_for_a_deferred_seed() {
         ),
         (
             "fn f(xs: List<i64>) Option<i64> = xs.fold(init: None, callback: (a, x) => a)\n",
-            &["E0401"][..],
+            NONE.as_slice(),
         ),
         (
             "fn f(xs: List<i64>) Option<i64> = xs.fold(None, (a, x) => a, ...[])\n",
-            &["E0401"][..],
+            NONE.as_slice(),
         ),
         (
             "fn f(xs: List<i64>) Option<i64> = xs.fold(None, a => a)\n",
@@ -5149,4 +5149,88 @@ fn standard_callback_slots_require_checked_receivers_and_unambiguous_arguments()
             "{main}"
         );
     }
+}
+
+#[test]
+fn resolved_fold_uses_the_seed_slot_for_context_and_result() {
+    let defs = "pub struct Item { pub n: i64 }";
+    let cases = [
+        ("0, (a,x) => a + x", "i64", "result + 1", NONE.as_slice()),
+        (
+            "callback: ((a,x) => a + x), init: 0",
+            "i64",
+            "result + 1",
+            NONE.as_slice(),
+        ),
+        (
+            "...[], callback: ((a,x) => a + x), init: 0, ...([])",
+            "i64",
+            "result + 1",
+            NONE.as_slice(),
+        ),
+        (
+            "seed, callback: (a,x) => m.Item { n: a.n + x }",
+            "m.Item",
+            "result.n",
+            NONE.as_slice(),
+        ),
+        (
+            "callback: (a,x) => m.Item { n: a.n + x }, init: seed",
+            "m.Item",
+            "result.n",
+            NONE.as_slice(),
+        ),
+        (
+            "init: seed, callback: (a,x) => true",
+            "m.Item",
+            "result.n",
+            &["E0401"][..],
+        ),
+        (
+            "callback: (a,x) => true, init: seed, ...[]",
+            "m.Item",
+            "result.n",
+            &["E0401"][..],
+        ),
+        (
+            "callback: (a,x) => a + x, init: 0",
+            "bool",
+            "0",
+            &["E0401"][..],
+        ),
+        (
+            "wrong: 0, callback: (a,x) => true",
+            "bool",
+            "0",
+            NONE.as_slice(),
+        ),
+        (
+            "init: 0, init: 0, callback: (a,x) => true",
+            "bool",
+            "0",
+            NONE.as_slice(),
+        ),
+        (
+            "init: 0, callback: (a,x) => true, ...opaque",
+            "bool",
+            "0",
+            NONE.as_slice(),
+        ),
+    ];
+    let failures: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(args, ty, tail, expected)| {
+            let main = format!(
+                "import app.m
+                 fn f(xs: List<i64>, seed: m.Item, opaque: List<i64>) i64 {{
+                    let alias = xs
+                    let result: {ty} = alias.fold({args})
+                    {tail}
+                 }}"
+            );
+            let found = all(&[("app", "main", &main), ("app", "m", defs)]);
+            (found != expected).then(|| format!("{main}\nexpected {expected:?}, found {found:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

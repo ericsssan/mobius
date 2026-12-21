@@ -548,6 +548,8 @@ fn grouped_callback_preserves_the_shared_iterator_loan() {
 #[test]
 fn borrowed_fold_results_keep_input_and_capture_loans() {
     for fold in [
+        "let xs = [s.trim()]\n let result: Option<&str> = xs.fold(callback: (a, x) => Some(x), init: None)",
+        "let xs = [s.trim()]\n let result: Option<&str> = xs.fold(None, callback: (a, x) => Some(x), ...[])",
         "let xs = [s.trim()]\n let result: Option<&str> = xs.fold(None, (a, x) => Some(x))",
         "let xs = [s.trim()]\n let seed: Option<&str> = None\n let result = xs.fold(seed, (a, x) => Some(x))",
         "let view = s.trim()\n let result: Option<&str> = [1].fold(None, ((a, x) => Some(view)))",
@@ -569,13 +571,24 @@ fn borrowed_fold_results_keep_input_and_capture_loans() {
 
 #[test]
 fn owned_fold_results_do_not_keep_input_or_capture_loans() {
-    let setup = "fn f(input: String, pattern: String) {\n var s = input\n var p = pattern\n let xs = [s.trim()]\n let view = p.trim()\n let result: Option<i64> = xs.fold(None, (a, x) => Some(x.len() + view.len()))\n";
-    assert_eq!(
-        codes(&format!(
-            "{setup} s.push(\"x\")\n p.push(\"x\")\n use(result!)\n}}\n"
-        )),
-        NONE
-    );
+    for args in [
+        "None, (a, x) => Some(x.len() + view.len())",
+        "callback: (a, x) => Some(x.len() + view.len()), init: None, ...[]",
+    ] {
+        let source = format!(
+            r#"fn f(input: String, pattern: String) {{
+                var s = input
+                var p = pattern
+                let xs = [s.trim()]
+                let view = p.trim()
+                let result: Option<i64> = xs.fold({args})
+                s.push("x")
+                p.push("x")
+                use(result!)
+            }}"#
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
 }
 
 #[test]
