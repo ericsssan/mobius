@@ -7180,6 +7180,87 @@ fn checked_index_borrow_tuple_patterns() {
 }
 
 #[test]
+fn checked_map_value_lookup_loans_follow_aliases_through_extraction() {
+    for (method, observe, conflict) in [("get", "show", "E0709"), ("getMut", "bump", "E0708")] {
+        for extraction in [
+            format!("let item = alias.{method}(key)!\n ACTION"),
+            format!("let option = alias.{method}(key)\n let item = option.unwrap()\n ACTION"),
+            format!("if let Some(item) = alias.{method}(key) {{ ACTION }}"),
+        ] {
+            for (body, expected) in [
+                (format!("{observe}(item)\n map.clear()"), NONE.as_slice()),
+                (format!("map.clear()\n {observe}(item)"), &[conflict]),
+                (format!("alias.clear()\n {observe}(item)"), &[conflict]),
+                ("take(item)".to_string(), &["E0702"]),
+            ] {
+                for alias in [
+                    "let alias = map",
+                    "var alias = map",
+                    "let intermediate: &mut Map<String, User> = map\n let alias = intermediate",
+                ] {
+                    let source = format!(
+                        "fn f(map: &mut Map<String, User>, key: String) {{\n {alias}\n {}\n}}",
+                        extraction.replace("ACTION", &body)
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+        }
+    }
+    for (receiver, extraction, expected) in [
+        (
+            "&mut",
+            "if let Some(item) = map.get(0) { bump(item) }",
+            &["E0301"][..],
+        ),
+        ("&", "let item = map.getMut(0)!", &["E0301"]),
+        (
+            "&mut",
+            "if let Some(item) = map.getMut(0) { item.age = 2\n show(item) }",
+            NONE.as_slice(),
+        ),
+    ] {
+        let source = format!("fn f(map: {receiver} Map<i64, User>) {{ {extraction} }}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    assert_eq!(
+        codes(
+            "fn f(map: &mut Map<i64, User>) {\n let shared: &Map<i64, User> = map\n let alias = shared\n let item = alias.getMut(0)!\n}"
+        ),
+        ["E0301"]
+    );
+}
+
+#[test]
+fn checked_map_value_lookup_scalar_copies_release_only_shared_loans() {
+    for (extraction, expected) in [
+        (
+            "let item = map.get(0)!\n map.clear()\n use(item)",
+            NONE.as_slice(),
+        ),
+        (
+            "let item = map.get(0).unwrap()\n map.clear()\n use(item)",
+            NONE.as_slice(),
+        ),
+        (
+            "if let Some(item) = map.get(0) { map.clear()\n use(item) }",
+            NONE.as_slice(),
+        ),
+        (
+            "let item = map.getMut(0).unwrap()\n map.clear()\n use(item)",
+            &["E0708"],
+        ),
+        (
+            "let item = map.getMut(0)!\n let copy: i64 = item\n map.clear()\n use(copy)",
+            NONE.as_slice(),
+        ),
+    ] {
+        let source = format!("fn f(map: &mut Map<i64, i64>) {{ {extraction} }}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
 fn checked_map_lookup_tuple_patterns() {
     for (method, mutation, conflict) in [
         ("get", &["E0301"][..], "E0709"),
