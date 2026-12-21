@@ -115,6 +115,8 @@ pub(super) enum LoanKind {
 pub(super) struct Loan {
     /// The borrowed binding, absent for temporaries and external referents.
     pub(super) owner: Option<usize>,
+    /// Restricts use of a reference holder while its reborrow is live.
+    holder_only: bool,
     path: Vec<String>,
     kind: LoanKind,
     iterator_only: bool,
@@ -122,6 +124,10 @@ pub(super) struct Loan {
 }
 
 impl Loan {
+    pub(super) fn lifetime_owner(&self) -> Option<usize> {
+        self.owner.filter(|_| !self.holder_only)
+    }
+
     pub(super) fn is_shared(&self) -> bool {
         self.kind == LoanKind::Shared
     }
@@ -152,6 +158,8 @@ pub(super) struct Access {
 pub(super) enum Src {
     /// A new loan of a local place.
     Place(usize, Vec<String>, bool),
+    /// Access through a reference holder, backed by a separate referent loan.
+    Reborrow(usize, Vec<String>, bool),
     /// A loan held already.
     Loan(usize),
     /// A temporary borrowed by `&` or as a method receiver.
@@ -362,7 +370,7 @@ impl Src {
     pub(super) fn is_shared(&self, loans: &[Loan]) -> bool {
         match self.split_role().0 {
             Src::Loan(id) => loans[*id].is_shared(),
-            Src::Place(_, _, mutable) => !mutable,
+            Src::Place(_, _, mutable) | Src::Reborrow(_, _, mutable) => !mutable,
             _ => false,
         }
     }
@@ -392,6 +400,23 @@ impl Src {
 }
 
 impl Mover<'_> {
+    /// A loan of this reference binding only restricts access through it.
+    fn reference_holder(&self, v: usize) -> bool {
+        self.vars[v].borrow
+            || self
+                .facts
+                .inferred_reference_bindings
+                .contains(&self.vars[v].decl)
+    }
+
+    fn holder_source(&self, v: usize, path: Vec<String>, mutable: bool) -> Src {
+        if self.reference_holder(v) {
+            Src::Reborrow(v, path, mutable)
+        } else {
+            Src::Place(v, path, mutable)
+        }
+    }
+
     /// The loans `v` holds, from the current state or, inside a lambda,
     /// the state around it.
     pub(super) fn holds_of(&self, v: usize) -> Vec<usize> {
@@ -511,7 +536,7 @@ impl Mover<'_> {
                 // A reborrow: it keeps the holder's loans and borrows the
                 // holder itself while it is live.
                 let mut out: Vec<Src> = held.into_iter().map(Src::Loan).collect();
-                out.push(Src::Place(v, f, mutable));
+                out.push(self.holder_source(v, f, mutable));
                 return out;
             }
             if (self.vars[v].borrow || self.vars[v].carry) && !self.reference_option_holder(v) {
@@ -546,7 +571,7 @@ impl Mover<'_> {
             [Src::Place(v, path, m)] if !reborrow => {
                 path.is_empty() && *m == mutable && live(*v) && (!mutable || self.vars[*v].mutable)
             }
-            [Src::Loan(id), Src::Place(holder, path, m)] if reborrow => {
+            [Src::Loan(id), Src::Reborrow(holder, path, m)] if reborrow => {
                 let loan = &self.bw.loans[*id];
                 path.is_empty()
                     && *m == mutable
@@ -601,7 +626,7 @@ impl Mover<'_> {
                         && !self.state.expired_loans.contains_key(id)
                         && loan.owner.is_none_or(live)
                 }
-                Src::Place(v, _, _) => live(*v),
+                Src::Place(v, _, _) | Src::Reborrow(v, _, _) => live(*v),
                 Src::Ext => true,
                 _ => false,
             })
@@ -670,11 +695,11 @@ impl Mover<'_> {
                 out
             }
             K::LAMBDA => self.lambda_srcs(&e),
-            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK => {
-                let mut ts = Vec::new();
-                tails(&e, &mut ts);
-                ts.iter().flat_map(|t| self.srcs(t)).collect()
-            }
+            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK => self
+                .branch_sources
+                .get(&span(&e))
+                .cloned()
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -830,7 +855,7 @@ impl Mover<'_> {
         // Reborrow the holder itself as long as the result is live.
         if let Some((v, path)) = self.place(arg) {
             if path.is_empty() && !self.holds_of(v).is_empty() {
-                srcs.insert(0, Src::Place(v, Vec::new(), mutable));
+                srcs.insert(0, self.holder_source(v, Vec::new(), mutable));
             }
         }
         srcs
@@ -876,6 +901,11 @@ impl Mover<'_> {
         self.lambda_captures(e)
             .into_iter()
             .flat_map(|(place, mutable)| self.borrow_of(&place, mutable))
+            .map(|source| match source {
+                // A capture keeps the binding itself available to the closure.
+                Src::Reborrow(v, path, mutable) => Src::Place(v, path, mutable),
+                source => source,
+            })
             .collect()
     }
 
@@ -987,6 +1017,7 @@ impl Mover<'_> {
         let id = self.bw.loans.len();
         self.bw.loans.push(Loan {
             owner: None,
+            holder_only: false,
             path: Vec::new(),
             kind: if mutable {
                 LoanKind::Mut
@@ -1006,10 +1037,11 @@ impl Mover<'_> {
             let (s, split_role) = s.split_role();
             let iterator_only = split_role.unwrap_or(false);
             match s {
-                Src::Place(v, f, m) => {
+                Src::Place(v, f, m) | Src::Reborrow(v, f, m) => {
                     ids.push(self.bw.loans.len());
                     self.bw.loans.push(Loan {
                         owner: Some(*v),
+                        holder_only: matches!(s, Src::Reborrow(..)),
                         path: f.clone(),
                         kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
                         iterator_only,
@@ -1032,6 +1064,7 @@ impl Mover<'_> {
                     ids.push(self.bw.loans.len());
                     self.bw.loans.push(Loan {
                         owner: None,
+                        holder_only: false,
                         path: Vec::new(),
                         kind: LoanKind::Temp,
                         iterator_only,
@@ -1047,6 +1080,14 @@ impl Mover<'_> {
             self.vars[h].carry = true;
         }
         ids.dedup();
+        for &id in &ids {
+            if let Some(end) = self.bw.loans[id]
+                .lifetime_owner()
+                .and_then(|v| self.vars[v].scope_end)
+            {
+                self.state.expired_loans.entry(id).or_insert(end);
+            }
+        }
         if ids.is_empty() {
             self.state.holds.remove(&h);
         } else {
@@ -1059,6 +1100,7 @@ impl Mover<'_> {
     pub(super) fn scope_end(&mut self, inner: &[usize], end: usize) {
         for id in inner {
             self.state.borrow_values.remove(id);
+            self.vars[*id].scope_end = Some(end);
         }
         if self.state.dead {
             return;
@@ -1069,7 +1111,10 @@ impl Mover<'_> {
                 continue;
             }
             for l in ls {
-                if self.bw.loans[*l].owner.is_some_and(|o| inner.contains(&o)) {
+                if self.bw.loans[*l]
+                    .lifetime_owner()
+                    .is_some_and(|o| inner.contains(&o))
+                {
                     found.push((*h, *l, end));
                 }
             }
@@ -1084,7 +1129,7 @@ impl Mover<'_> {
         end: usize,
         later: Span,
     ) -> Option<Diagnostic> {
-        let owner = loan.owner?;
+        let owner = loan.lifetime_owner()?;
         Some(Diagnostic::error(
             "E0707",
             format!(
@@ -1107,9 +1152,10 @@ impl Mover<'_> {
             let (s, _) = s.split_role();
             let (owner, at) = match s {
                 Src::Place(v, _, _) => (Some(*v), span(e)),
+                Src::Reborrow(..) => continue,
                 Src::Loan(l) => {
                     let loan = &self.bw.loans[*l];
-                    if loan.owner.is_none() && loan.kind != LoanKind::Temp {
+                    if loan.lifetime_owner().is_none() && loan.kind != LoanKind::Temp {
                         continue;
                     }
                     (loan.owner, loan.at.clone())
@@ -1522,6 +1568,7 @@ mod iteration_tests {
             })
         };
         let loan = |owner| Loan {
+            holder_only: false,
             owner: Some(owner),
             path: Vec::new(),
             kind: LoanKind::Shared,

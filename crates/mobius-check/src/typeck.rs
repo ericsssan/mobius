@@ -1110,6 +1110,7 @@ struct Checker<'a> {
     ret: Ty,
     return_reference: Option<ReferenceExpectation>,
     reference_values: HashSet<Span>,
+    inferred_reference_bindings: HashSet<Span>,
     option_payload_values: HashMap<Span, SyntaxNode>,
     param_values: HashMap<Span, (Ty, Option<BorrowAccess>)>,
     unions: Vec<UnionDef>,
@@ -1138,6 +1139,7 @@ struct Checker<'a> {
     /// Per expression span: whether its type is copy (§4.9); `None` when the
     /// type is not known. Read by the move checker.
     expr_copy: HashMap<Span, Option<bool>>,
+    never_exprs: HashSet<Span>,
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     option_case_patterns: std::collections::HashSet<Span>,
@@ -1225,6 +1227,9 @@ pub struct Facts {
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     pub(crate) reference_option_holders: HashSet<Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
+    pub(crate) never_exprs: HashSet<Span>,
+    /// Binding tokens for locals inferred to hold a reference.
+    pub(crate) inferred_reference_bindings: HashSet<Span>,
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Bare names resolved to prelude Option cases, which introduce no binding.
     pub option_case_patterns: std::collections::HashSet<Span>,
@@ -1327,6 +1332,7 @@ pub(crate) fn check_module(
         ret: Ty::Unknown,
         return_reference: None,
         reference_values: HashSet::new(),
+        inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
         param_values: HashMap::new(),
         unions: Vec::new(),
@@ -1342,6 +1348,7 @@ pub(crate) fn check_module(
         infer_ret: false,
         lambda_returns_fit: true,
         expr_copy: HashMap::new(),
+        never_exprs: HashSet::new(),
         bind_copy: HashMap::new(),
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
@@ -1387,6 +1394,8 @@ pub(crate) fn check_module(
         borrowed_option_bindings: c.borrowed_option_bindings,
         reference_option_holders: c.reference_option_holders,
         expr_copy: c.expr_copy,
+        never_exprs: c.never_exprs,
+        inferred_reference_bindings: c.inferred_reference_bindings,
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
@@ -4353,6 +4362,16 @@ impl Checker<'_> {
             .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        if single
+            && written.is_none()
+            && init
+                .as_ref()
+                .is_some_and(|e| self.reference_values.contains(&span(e)))
+        {
+            if let Some(name) = first_token(&pats[0], K::IDENT) {
+                self.inferred_reference_bindings.insert(tspan(&name));
+            }
+        }
         let method_receiver = if single
             && declared.is_none()
             && !self.diags[start_diags..]
@@ -5242,6 +5261,9 @@ impl Checker<'_> {
 
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
+        if t == Ty::Never {
+            self.never_exprs.insert(span(e));
+        }
         self.record_reference_value(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
