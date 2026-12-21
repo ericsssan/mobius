@@ -1480,6 +1480,107 @@ fn map_result_carries_the_lambda_body() {
 }
 
 #[test]
+fn checked_list_map_infers_callback_and_result_types() {
+    let prefix = "fn positive(n: i64) bool = n > 0\n";
+    for (receiver, callback) in [
+        ("xs", "n => n > 0"),
+        ("xs.iter()", "(n => n > 0)"),
+        ("xs", "positive"),
+    ] {
+        for (result, expected) in [("bool", NONE.as_slice()), ("i64", &["E0401"][..])] {
+            let main = format!(
+                "{prefix}fn f(xs: List<i64>) {result} {{\n let mapped = {receiver}.map({callback})\n mapped.first()!\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn checked_list_map_requires_a_matching_positional_callback() {
+    let prefix = "fn positive(n: i64) bool = n > 0\n";
+    for (element, args, expected) in [
+        ("bool", "positive", NONE.as_slice()),
+        ("i64", "", NONE.as_slice()),
+        ("i64", "callback: n => n == true", NONE.as_slice()),
+        ("i64", "n => n == true, ...[]", NONE.as_slice()),
+        ("i64", "n => n == true, 0", NONE.as_slice()),
+        ("i64", "(a, b) => true", NONE.as_slice()),
+        ("i64", "n => { return true }", NONE.as_slice()),
+        ("i64", "(n: bool) => n", &["E0401"][..]),
+    ] {
+        let main = format!("{prefix}fn f(xs: List<{element}>) i64 = xs.map({args}).first()!\n");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+}
+
+#[test]
+fn checked_list_map_requires_return_evidence_for_stored_callbacks() {
+    for (initializer, expected) in [
+        ("(n: i64) => n > 0", &["E0401"][..]),
+        ("positive", &["E0401"][..]),
+        (
+            "(n: i64) => {\n if n > 0 { return n }\n false\n }",
+            NONE.as_slice(),
+        ),
+    ] {
+        for (alias, callback) in [("", "cb"), (" let alias = (cb)\n", "alias")] {
+            let main = format!(
+                "fn positive(n: i64) bool = n > 0\nfn f(xs: List<i64>) i64 {{\n let cb = {initializer}\n{alias} xs.map({callback}).first()!\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn checked_list_map_requires_contextual_explicit_returns_to_fit() {
+    for (returned, expected) in [
+        ("(127)", &["E0401"][..]),
+        ("(128)", NONE.as_slice()),
+        ("(-(128))", &["E0401"][..]),
+        ("(-(129))", NONE.as_slice()),
+    ] {
+        for (alias, callback) in [("", "cb"), (" let alias = (cb)\n", "alias")] {
+            let main = format!(
+                "fn f(xs: List<i64>) bool {{\n let cb: fn(i64) i8 = n => {{\n if n > 0 {{ return {returned} }}\n 0\n }}\n{alias} xs.map({callback}).first()!\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn checked_list_map_requires_literals_to_fit_the_default_integer() {
+    for (literal, expected) in [
+        ("9223372036854775807", &["E0401"][..]),
+        ("9223372036854775808", NONE.as_slice()),
+        ("-(9223372036854775808)", &["E0401"][..]),
+        ("-(9223372036854775809)", NONE.as_slice()),
+    ] {
+        for (binding, callback) in [
+            (String::new(), format!("n => ({literal})")),
+            (
+                format!(" let cb = (n: i64) => {{ ({literal}) }}\n let alias = cb\n"),
+                "alias".into(),
+            ),
+        ] {
+            let main =
+                format!("fn f(xs: List<i64>) bool {{\n{binding} xs.map({callback}).first()!\n}}\n");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
+fn checked_list_map_unknown_result_does_not_inherit_a_body_hint() {
+    let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
+    let main =
+        "import app.m\nfn f(xs: List<m.P>) {\n for item in xs.map(p => &p) { let n = item.n }\n}\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "m", defs)]), ["E1505"]);
+}
+
+#[test]
 fn flat_map_result_carries_the_callback_element_type() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, result, tail, expected) in [
