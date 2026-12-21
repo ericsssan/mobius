@@ -1125,9 +1125,14 @@ fn enumerate_element_keeps_its_borrowed_source() {
 
 #[test]
 fn inherent_method_result_preserves_shared_receiver_loans() {
-    let setup = "struct P { n: i64 }\nstruct Q { n: i64 }\nimpl P { fn read(self: &Self) &str = \"view\" }\nimpl Q { fn read(self: &Self) bool = true }\nfn see(s: &str) {}\nfn f(var p: P) {\n";
-    for receiver in ["p", "((&p))"] {
-        let setup = format!("{setup} let view = {receiver}.read()\n");
+    let setup = "struct P { n: i64 }\nstruct Q { n: i64 }\nimpl P {\n fn read(self: &Self) &str = \"view\"\n fn view(self: &Self) &Self = self\n}\nimpl Q { fn read(self: &Self) bool = true }\nfn see(s: &str) {}\nfn f(var p: P) {\n";
+    for (binding, receiver) in [
+        ("", "p"),
+        ("", "((&p))"),
+        ("let shared = &p\n let alias = (shared)\n", "alias"),
+        ("let shared = p.view()\n let alias = (shared)\n", "alias"),
+    ] {
+        let setup = format!("{setup} {binding} let view = {receiver}.read()\n");
         assert_eq!(
             codes(&format!("{setup} p.n = 2\n see(view)\n}}\n")),
             ["E0709"],
@@ -1266,6 +1271,396 @@ fn if_let_binding_borrows() {
         ),
         NONE
     );
+}
+
+#[test]
+fn option_pattern_list_lookup_keeps_a_shared_loan_through_last_use() {
+    let setup =
+        "fn f(xs: &mut List<User>) {\n let first = xs.first()\n if let Some(item) = first {\n";
+    for (body, expected) in [
+        ("show(item)\n xs.push(mk())", NONE.as_slice()),
+        ("xs.push(mk())\n show(item)", &["E0709"]),
+        ("bump(item)", &["E0301"]),
+        ("take(item)", &["E0702"]),
+    ] {
+        assert_eq!(codes(&format!("{setup}{body}\n}}\n}}")), expected, "{body}");
+    }
+}
+
+#[test]
+fn checked_list_copy_payloads_end_the_lookup_loan() {
+    for lookup in ["first()", "last()", "get(0)"] {
+        for body in [
+            format!("let n = xs.{lookup}!\n xs.push(1)\n use(n)"),
+            format!("let n = xs.{lookup}.unwrap()\n xs.push(1)\n use(n)"),
+            format!("match xs.{lookup} {{ Some(n) => {{ xs.push(1)\n use(n) }}, _ => {{}} }}"),
+            format!("if let Some(n) = xs.{lookup} {{ xs.push(1)\n use(n) }}"),
+        ] {
+            assert_eq!(
+                codes(&format!("fn f(xs: &mut List<i64>) {{\n{body}\n}}")),
+                NONE,
+                "{body}"
+            );
+        }
+    }
+    for (body, expected) in [
+        ("xs.push(1)\n useRef(n)", &["E0708"][..]),
+        ("useRef(n)\n xs.push(1)", NONE.as_slice()),
+    ] {
+        for binding in [
+            format!("if let Some(n) = xs.getMut(0) {{ {body} }}"),
+            format!("let n = xs.getMut(0)!\n {body}"),
+            format!("let n = xs.getMut(0).unwrap()\n {body}"),
+        ] {
+            assert_eq!(
+                codes(&format!("fn f(xs: &mut List<i64>) {{\n {binding}\n}}")),
+                expected,
+                "{binding}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_list_exclusive_scalar_payloads_can_be_read_by_value() {
+    for (ty, value, consume, wrong) in [
+        ("i64", "1", "use", "bool"),
+        ("bool", "true", "truth", "i64"),
+    ] {
+        for (setup, receiver) in [("", "xs"), ("let alias = (xs)\n", "alias")] {
+            for extract in [
+                format!("{receiver}.getMut(0)!"),
+                format!("{receiver}.getMut(0).unwrap()"),
+            ] {
+                for (result, body, expected) in [
+                    ("", format!("{consume}({extract})"), NONE.as_slice()),
+                    (ty, extract.clone(), NONE.as_slice()),
+                    (wrong, extract.clone(), &["E0401"]),
+                    (
+                        "",
+                        format!(
+                            "let n = ({extract})\n let copied: {ty} = n\n xs.push({value})\n {consume}(copied)"
+                        ),
+                        NONE.as_slice(),
+                    ),
+                    (
+                        "",
+                        format!("let n = {extract}\n xs.push({value})\n {consume}(n)"),
+                        &["E0708"],
+                    ),
+                ] {
+                    let source = format!(
+                        "fn truth(n: bool) {{}}\nfn f(xs: &mut List<{ty}>) {result} {{\n {setup}{body}\n}}"
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+            for (result, body, expected) in [
+                (
+                    "",
+                    format!("if let Some(n) = {receiver}.getMut(0) {{ {consume}(n) }}"),
+                    NONE.as_slice(),
+                ),
+                (
+                    "",
+                    format!(
+                        "if let Some(n) = {receiver}.getMut(0) {{ xs.push({value})\n {consume}(n) }}"
+                    ),
+                    &["E0708"],
+                ),
+                (
+                    ty,
+                    format!("match {receiver}.getMut(0) {{ Some(n) => n, None => {value} }}"),
+                    NONE.as_slice(),
+                ),
+                (
+                    wrong,
+                    format!("match {receiver}.getMut(0) {{ Some(n) => n, None => {value} }}"),
+                    &["E0401"],
+                ),
+            ] {
+                let source = format!(
+                    "fn truth(n: bool) {{}}\nfn f(xs: &mut List<{ty}>) {result} {{\n {setup}{body}\n}}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_scalar_payloads_copy_in_print_and_generic_calls() {
+    for (ty, value) in [("i64", "1"), ("bool", "true")] {
+        for test_body in [
+            "if let Some(k) = xs.getMut(0) { print(k) }".to_string(),
+            "if let Some(k) = xs.getMut(0) { let n = id(k)\n xs.push(VALUE)\n print(n) }"
+                .replace("VALUE", value),
+            format!(
+                "if let Some(k) = xs.getMut(0) {{ let child: &mut {ty} = k\n let n: {ty} = id(child)\n xs.push({value})\n print(n) }}"
+            ),
+            "match xs.getMut(0) { Some(k) => print(k), _ => {} }".to_string(),
+            "print(xs.getMut(0)!)".to_string(),
+            "print(xs.getMut(0).unwrap())".to_string(),
+            "let k = xs.getMut(0).unwrap()\n take(k)".to_string(),
+            format!("let k: &mut {ty} = xs.getMut(0)!\n take(k)"),
+        ] {
+            let expected = if test_body.contains("take(k)") {
+                &["E0401"][..]
+            } else {
+                NONE.as_slice()
+            };
+            let source =
+                format!("fn id<T>(x: T) T = x\nfn f(xs: &mut List<{ty}>) {{\n{test_body}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        codes("fn f(xs: &mut List<User>) { if let Some(k) = xs.getMut(0) { take(k) } }"),
+        ["E0702"]
+    );
+}
+
+#[test]
+fn checked_noncopy_payload_reborrows_keep_parent_loans_through_last_use() {
+    for (setup, close) in [
+        ("fn f(xs: &mut List<User>) { let u = xs.getMut(0)!\n", "}"),
+        (
+            "fn f(xs: &mut List<User>) { let u = xs.getMut(0).unwrap()\n",
+            "}",
+        ),
+        (
+            "fn f(xs: &mut List<User>) { if let Some(u) = xs.getMut(0) {\n",
+            "}}",
+        ),
+        (
+            "fn f(input: List<(User, i64)>) { var xs = input\n if let (u, _) = xs.getMut(0)! {\n",
+            "}}",
+        ),
+        (
+            "fn f(input: Map<i64, (User, i64)>) { var xs = input\n if let (u, _) = xs.getMut(0)! {\n",
+            "}}",
+        ),
+        (
+            "fn f(xs: &mut Map<i64, (User, i64)>) { if let (u, _) = xs.getMut(0)! {\n",
+            "}}",
+        ),
+    ] {
+        for (body, expected) in [
+            (
+                "let a: &mut User = u\n let b: &mut User = u\n bump(a)\n bump(b)",
+                &["E0708"][..],
+            ),
+            ("let a = u\n let b = u\n bump(a)\n bump(b)", &["E0708"]),
+            ("let a: &mut User = u\n show(u)\n bump(a)", &["E0708"]),
+            ("let a = u\n u.age = 1\n bump(a)", &["E0708"]),
+            (
+                "let a: &mut User = u\n let b = a\n show(u)\n bump(b)",
+                &["E0708"],
+            ),
+            (
+                "let a: &mut User = u\n let b = &mut a\n bump(a)\n bump(b)",
+                &["E0708"],
+            ),
+            (
+                "let a: &mut User = u\n bump(a)\n let b = u\n bump(b)\n show(u)",
+                NONE.as_slice(),
+            ),
+            (
+                "let a: &mut User = u\n let b = &mut a\n bump(b)\n bump(a)\n show(u)",
+                NONE.as_slice(),
+            ),
+            ("bump(u)\n bump(u)\n show(u)", NONE.as_slice()),
+            ("take(u)", &["E0702"]),
+        ] {
+            let source = format!("{setup}{body}\n{close}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+
+    for (body, expected) in [
+        ("xs.clear()\n bump(a)", &["E0708"][..]),
+        ("bump(a)\n xs.clear()", NONE.as_slice()),
+    ] {
+        let source = format!(
+            "fn f(xs: &mut List<User>) {{
+                let alias = xs
+                let u = alias.getMut(0)!
+                let a: &mut User = u
+                {body}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    for (body, expected) in [
+        ("show(pair.0)\n bump(a)", &["E0708"][..]),
+        ("show(pair.1)\n bump(a)\n show(pair.0)", NONE.as_slice()),
+    ] {
+        let source = format!(
+            "fn f(xs: &mut List<(User, User)>) {{
+                let pair = xs.getMut(0)!
+                let a: &mut User = pair.0
+                {body}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_scalar_payload_reborrows_restrict_the_parent_until_last_use() {
+    for initializer in ["xs.getMut(0)!", "xs.getMut(0).unwrap()"] {
+        for (scope, expected) in [
+            (
+                "let a: &mut i64 = k\n let b: &mut i64 = k\n touch(a)\n touch(b)",
+                &["E0708"][..],
+            ),
+            ("let a: &mut i64 = k\n print(k)\n touch(a)", &["E0708"]),
+            ("let a = k\n let b = k\n touch(a)\n touch(b)", &["E0708"]),
+            (
+                "let a: &mut i64 = k\n let b = a\n print(k)\n touch(b)",
+                &["E0708"],
+            ),
+            (
+                "let a: &mut i64 = k\n let b = &mut a\n print(a)\n touch(b)",
+                &["E0708"],
+            ),
+            ("let a: &mut i64 = k\n xs.push(1)\n touch(a)", &["E0708"]),
+            ("let a: &mut bool = k", &["E0401"]),
+            ("let a: &mut i64 = &k", &["E0401"]),
+            ("let a: &mut i64 = k\n touch(a)\n print(k)", NONE.as_slice()),
+            (
+                "let a: &mut i64 = k\n touch(a)\n let b: &mut i64 = k\n touch(b)",
+                NONE.as_slice(),
+            ),
+            (
+                "let a: &mut i64 = k\n let b = &mut a\n touch(b)\n touch(a)\n print(k)",
+                NONE.as_slice(),
+            ),
+            (
+                "touch(k)\n touch(k)\n let n: i64 = k\n xs.push(1)\n print(n)",
+                NONE.as_slice(),
+            ),
+        ] {
+            let setup = "fn touch(n: &mut i64) {}\nfn f(xs: &mut List<i64>)";
+            let source = format!("{setup} {{\n let k = {initializer}\n {scope}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+            let source =
+                format!("{setup} {{\n if let Some(k) = xs.getMut(0) {{\n {scope}\n }}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_scalar_reads_preserve_exclusive_reference_controls() {
+    for (src, expected) in [
+        (
+            "var n = 1\n let r = &mut n\n use(r)\n n = 2",
+            NONE.as_slice(),
+        ),
+        ("var n = 1\n let r = &mut n\n n = 2\n use(r)", &["E0708"]),
+        (
+            "var n = 1\n let r = &mut n\n let copied: bool = r",
+            &["E0401"],
+        ),
+        (
+            "var n = 1\n let r = &mut n\n let alias = r\n n = 2\n useRef(alias)",
+            &["E0708"],
+        ),
+        (
+            "var xs = [1]\n for n in xs.iterMut() { use(n)\n use(n) }",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs = [1]\n let it = xs.iterMut()\n if let Some(n) = it.next() { let alias = n\n useRef(alias)\n useRef(n) }",
+            &["E0701"],
+        ),
+    ] {
+        assert_eq!(body(src), expected, "{src}");
+    }
+    assert_eq!(
+        codes(
+            "fn touch(n: &mut i64) {}
+             fn f(xs: &mut List<i64>) i64 {
+                 let n = xs.getMut(0)!
+                 touch(n)
+                 let copied: i64 = n
+                 xs.push(3)
+                 copied
+             }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: &mut List<User>) { if let Some(item) = xs.getMut(0) { item.age = 2\n show(item) } }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn checked_list_payloads_keep_loans_through_receiver_aliases() {
+    for (lookup, conflict) in [
+        ("first()", "E0709"),
+        ("last()", "E0709"),
+        ("get(0)", "E0709"),
+        ("getMut(0)", "E0708"),
+    ] {
+        for receiver in ["xs", "alias", "sibling"] {
+            for (before, after, expected) in [
+                (
+                    format!("{receiver}.push(mk())"),
+                    String::new(),
+                    vec![conflict],
+                ),
+                (String::new(), format!("{receiver}.push(mk())"), vec![]),
+            ] {
+                let source = format!(
+                    "fn f(xs: &mut List<User>) {{\n let alias = xs\n let sibling = xs\n if let Some(item) = alias.{lookup} {{\n {before}\n show(item)\n {after}\n }}\n}}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_list_payloads_preserve_lookup_access() {
+    for (lookup, expected) in [("get(0)", &["E0301"][..]), ("getMut(0)", NONE.as_slice())] {
+        for body in [
+            format!("if let Some(item) = xs.{lookup} {{ bump(item) }}"),
+            format!("let item = xs.{lookup}!\n bump(item)"),
+            format!("let item = xs.{lookup}.unwrap()\n bump(item)"),
+        ] {
+            assert_eq!(
+                codes(&format!("fn f(xs: &mut List<User>) {{ {body} }}")),
+                expected,
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(
+        codes("fn f(xs: &List<User>) { if let Some(item) = xs.getMut(0) {} }"),
+        ["E0301"]
+    );
+}
+
+#[test]
+fn option_pattern_exclusive_iterator_payload_keeps_its_loan() {
+    let setup =
+        "var xs = users()\n let cursor = xs.iterMut()\n if let Some(item) = cursor.next() {\n";
+    for (body_src, expected) in [
+        ("bump(item)\n xs.push(mk())", NONE.as_slice()),
+        ("xs.push(mk())\n bump(item)", &["E0708"]),
+    ] {
+        assert_eq!(
+            body(&format!("{setup}{body_src}\n}}")),
+            expected,
+            "{body_src}"
+        );
+    }
 }
 
 #[test]

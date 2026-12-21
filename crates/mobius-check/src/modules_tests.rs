@@ -1042,9 +1042,78 @@ fn shared_struct_alias_copy_fields_use_the_resolved_type() {
 }
 
 #[test]
-fn shared_struct_alias_method_results_stay_unresolved() {
-    let main = "struct P { n: i64 }\nimpl P { fn clone(self: &P) bool = true }\nfn f(p: &P) i64 {\n let alias = p\n alias.clone()\n}\n";
-    assert_eq!(all(&[("app", "main", main)]), NONE);
+fn shared_struct_alias_method_results_use_the_declared_type() {
+    let model = "pub struct P { n: i64 }\npub struct String { pub value: bool, hidden: bool }\nimpl P {\n pub fn clone(self: &Self) String = String { value: true, hidden: false }\n pub fn view(self: &Self) &Self = self\n fn secret(self: &Self) bool = true\n}\n";
+    for (receiver, binding) in [
+        ("p: &model.P", "let r = p"),
+        ("p: model.P", "let r = &p"),
+        ("p: model.P", "let r = p.view()"),
+    ] {
+        for (ret, expr, expected) in [
+            ("bool", "result.value", NONE.as_slice()),
+            ("i64", "result.value", &["E0401"]),
+            ("bool", "result.hidden", &["E1505"]),
+            ("bool", "alias.secret()", &["E1505"]),
+        ] {
+            let main = format!(
+                "import app.model\nfn f({receiver}) {ret} {{\n {binding}\n let alias = ((r))\n let result = (alias).clone()\n {expr}\n}}\n"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "model", model)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn method_result_member_chains_preserve_visibility_and_copy_types() {
+    let model = "pub struct P { pub child: Child, hidden: Child }\npub struct Child { n: i64 }\nimpl P { pub fn view(self: &Self) &Self = self }\nimpl Child { pub fn len(self: &Self) bool = true }\n";
+    for (body, ret, expected) in [
+        (
+            "let n = p.view().child.len()\n let copy = n\n n",
+            "bool",
+            NONE.as_slice(),
+        ),
+        ("p.view().child.len()", "i64", &["E0401"]),
+        ("p.view().hidden.len()", "bool", &["E1505"]),
+    ] {
+        let main = format!("import app.model\nfn f(p: &model.P) {ret} {{\n {body}\n}}\n");
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", model)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn method_result_fallback_distinguishes_generic_and_unresolved_receivers() {
+    let generic = "fn f<T>(x: T) {\n let n = x.count()\n n.qty\n}\n";
+    assert_eq!(with_priv(generic), ["E1505"]);
+    let unresolved = "fn f() {\n let n = todo().count()\n n.qty\n}\n";
+    assert_eq!(with_priv(unresolved), NONE);
+}
+
+#[test]
+fn method_result_enum_receivers_use_their_own_method_visibility() {
+    let model = "pub struct P { n: i64 }\npub enum Status { Ready }\nimpl P { pub fn status(self: &Self) Status = Ready }\nimpl Status {\n pub fn show(self: &Self) bool = true\n fn secret(self: &Self) bool = false\n}\n";
+    let other = "pub struct Other { n: i64 }\nimpl Other { fn show(self: &Self) bool = true }\n";
+    for (method, expected) in [("show", NONE.as_slice()), ("secret", &["E1505"])] {
+        let main = format!(
+            "import app.model\nfn f(p: &model.P) bool {{\n let value = p.status()\n let alias = value\n alias.{method}()\n}}\n"
+        );
+        assert_eq!(
+            all(&[
+                ("app", "main", &main),
+                ("app", "model", model),
+                ("app", "other", other),
+            ]),
+            expected,
+            "{main}"
+        );
+    }
 }
 
 #[test]
@@ -1636,13 +1705,20 @@ fn option_patterns_use_the_resolved_case_payload() {
 }
 
 #[test]
-fn option_pattern_keeps_the_hint_for_an_untyped_collection_result() {
-    for (field, expected) in [("id", NONE.as_slice()), ("qty", &["E1505"])] {
+fn option_pattern_checks_the_result_of_a_borrowed_list_lookup() {
+    for (field, ty, expected) in [
+        ("id", "i64", NONE.as_slice()),
+        ("id", "bool", &["E0401"]),
+        ("qty", "i64", &["E1505"]),
+    ] {
         for branch in [
-            format!("if let Some(xs) = xs.first() {{ print(xs.{field}) }}"),
-            format!("match xs.first() {{ Some(xs) => print(xs.{field}), _ => {{}} }}"),
+            format!("if let Some(xs) = found {{ let n: {ty} = xs.{field} }}"),
+            format!("match found {{ Some(xs) => {{ let n: {ty} = xs.{field} }}, _ => {{}} }}"),
+            format!("while let Some(xs) = found {{ let n: {ty} = xs.{field}\n break }}"),
         ] {
-            let main = format!("import app.om\nfn f(xs: &mut List<om.O>) {{\n {branch}\n}}\n");
+            let main = format!(
+                "import app.om\nfn f(xs: &mut List<om.O>) {{\n let alias = xs\n let found = (alias).first()\n {branch}\n}}\n"
+            );
             assert_eq!(
                 all(&[
                     ("app", "main", &main),
@@ -1654,6 +1730,91 @@ fn option_pattern_keeps_the_hint_for_an_untyped_collection_result() {
             );
         }
     }
+}
+
+#[test]
+fn checked_list_indexed_payloads_use_the_selected_declaration() {
+    for parameter in ["xs: &mut List<om.O>", "var xs: &mut List<om.O>"] {
+        for (lookup, field, use_item, expected) in [
+            ("get", "id", "", NONE.as_slice()),
+            ("get", "qty", "", &["E1505"]),
+            ("getMut", "id", "x.id = 2\n", NONE.as_slice()),
+            ("getMut", "qty", "", &["E1505"]),
+        ] {
+            let main = format!(
+                "import app.om\nfn f({parameter}, i: usize) {{\n let alias = xs\n if let Some(x) = alias.{lookup}(i) {{ {use_item} let n: i64 = x.{field} }}\n}}"
+            );
+            assert_eq!(
+                all(&[
+                    ("app", "main", &main),
+                    ("app", "om", OM),
+                    ("app", "other", "pub struct Other { id: i64, pub qty: i64 }"),
+                ]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn option_pattern_keeps_strict_visibility_for_unresolved_some_payloads() {
+    for (decl, param, lookup) in [
+        ("", "xs: &mut List<om.O>", "xs.first(0)"),
+        ("", "xs: &mut [2]om.O", "xs.first()"),
+        ("", "xs: &mut Set<om.O>", "xs.first()"),
+        ("", "xs: &mut List<om.O>", "todo()"),
+        ("", "xs: &mut List<om.O>", "xs.get(true)"),
+        ("", "xs: &mut List<om.O>", "xs.getMut()"),
+        ("", "xs: &mut List<om.O>", "xs.get(0, 1)"),
+        (
+            "struct List<T> { n: i64 }",
+            "xs: &mut List<om.O>",
+            "xs.get(0)",
+        ),
+        (
+            "fn Some(x: bool) bool = x",
+            "xs: &mut List<om.O>",
+            "xs.get(0)",
+        ),
+        (
+            "enum Option<T> { None, Some(value: bool) }",
+            "xs: &mut List<om.O>",
+            "xs.getMut(0)",
+        ),
+        (
+            "enum Option<T> { None, Some(value: bool) }",
+            "xs: &mut List<om.O>",
+            "xs.first()",
+        ),
+        (
+            "fn Some(x: bool) bool = x",
+            "xs: List<om.O>",
+            "xs.iter().next()",
+        ),
+    ] {
+        let main = format!(
+            "import app.om\n{decl}\nfn f({param}) {{\n if let Some(x) = {lookup} {{ print(x.id) }}\n}}\n"
+        );
+        assert_eq!(
+            all(&[
+                ("app", "main", &main),
+                ("app", "om", OM),
+                ("app", "other", "pub struct Other { id: i64 }"),
+            ]),
+            ["E1505"],
+            "{main}"
+        );
+    }
+    let rebound = "import app.om\nfn f(var xs: &mut List<om.O>, other: &mut List<om.O>) {\n xs = other\n let alias = xs\n if let Some(x) = alias.get(0) { print(x.id) }\n}";
+    assert_eq!(
+        all(&[
+            ("app", "main", rebound),
+            ("app", "om", OM),
+            ("app", "other", "pub struct Other { id: i64 }"),
+        ]),
+        ["E1505"]
+    );
 }
 
 #[test]

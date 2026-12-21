@@ -533,7 +533,7 @@ impl Mover<'_> {
             self.state.condition_accesses.insert(self.bw.accesses.len());
         }
         self.bw.accesses.push(Access {
-            v,
+            v: self.list_alias_source(v),
             path,
             kind,
             node: node.clone(),
@@ -602,6 +602,11 @@ impl Mover<'_> {
                 return out;
             }
             if self.reference_holder(v) {
+                if self.iterator_view_access(&e) == Some(BorrowAccess::Exclusive) {
+                    // The external referent has no local source loan, but a
+                    // child view still restricts its checked parent holder.
+                    return vec![Src::Ext, self.holder_source(v, f, mutable)];
+                }
                 return vec![Src::Ext];
             }
             return vec![self.holder_source(v, f, mutable)];
@@ -697,6 +702,9 @@ impl Mover<'_> {
     /// What the value of `e` borrows.
     pub(super) fn srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         let e = strip_parens(e);
+        if self.facts.scalar_reference_reads.contains(&span(&e)) {
+            return Vec::new();
+        }
         if matches!(
             self.facts.tuple_field_storage.get(&span(&e)),
             Some(Storage::IteratorView(_))
@@ -879,6 +887,23 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
+                if let Some(payload) = self.facts.checked_list_lookups.get(&span(e)) {
+                    let Storage::IteratorView(access) = payload else {
+                        return Vec::new();
+                    };
+                    let mutable = *access == BorrowAccess::Exclusive;
+                    let mut sources = self.borrow_of(&recv, mutable);
+                    if matches!(sources.as_slice(), [Src::Ext]) {
+                        if let Some((holder, path)) = self.borrow_place(&recv) {
+                            sources.push(self.holder_source(
+                                self.list_alias_source(holder),
+                                path,
+                                mutable,
+                            ));
+                        }
+                    }
+                    return sources;
+                }
                 if self.facts.iterator_producers.contains_key(&span(e)) {
                     return self.borrow_of(&recv, false);
                 }
@@ -973,6 +998,13 @@ impl Mover<'_> {
     }
 
     fn fn_call_arg_srcs(&self, arg: &SyntaxNode, mutable: bool) -> Vec<Src> {
+        if self
+            .facts
+            .scalar_reference_reads
+            .contains(&span(&strip_parens(arg)))
+        {
+            return Vec::new();
+        }
         let mut srcs = self.srcs(arg);
         // Reborrow the holder itself as long as the result is live.
         if let Some((v, path)) = self.place(arg) {
