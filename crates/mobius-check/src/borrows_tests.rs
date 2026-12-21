@@ -1746,6 +1746,76 @@ fn borrowed_option_match_unresolved_reassignment_checks_shared_sources() {
 }
 
 #[test]
+fn borrowed_option_match_generic_concrete_reference_results_use_exclusive_source() {
+    for (call, before, after, expected) in [
+        ("u.gen(&k)", "", "", &NONE[..]),
+        ("u.gen(() => k + 1)", "", "", &NONE[..]),
+        ("u.gen(() => k)", "", "", &NONE[..]),
+        ("u.gen(get)", "", "", &NONE[..]),
+        ("u.gen(&u)", "", "", &NONE[..]),
+        ("u.gen(&k).me()", "", "", &NONE[..]),
+        ("gpick(&mut other, &k)", "", "", &NONE[..]),
+        ("gpick(x: &k, u: &mut other)", "", "", &NONE[..]),
+        ("gpick(&mut other, &k)", "k = 2", "", &["E0709"][..]),
+        ("u.gen(&k)", "", "k = 2", &NONE[..]),
+        ("u.gen(&k)", "u.age = 3", "", &["E0708"][..]),
+        ("u.dependent(&k)", "", "", &["E0301"][..]),
+        ("dependent(&mut u, &k)", "", "", &["E0301"][..]),
+        ("gpick(&u, &k)", "", "", &["E0301"][..]),
+        ("u.gen(&k)", "if flag { alias = &item }", "", &["E0301"][..]),
+        (
+            "u.gen(&k)",
+            "if flag { let local = 2\nalias = other.gen(&local) }",
+            "",
+            &["E0707"][..],
+        ),
+        ("unknown(get)", "", "", &["E0301"][..]),
+    ] {
+        for action in ["alias.age = 2", "bump(alias)"] {
+            let src = format!(
+                "fn gpick<T>(u: &mut User, x: T) &mut User = u
+                fn dependent<T>(u: &mut User, x: T) &mut T = todo()
+                impl User {{
+                    fn gen<T>(self: &mut User, x: T) &mut User = self
+                    fn me(self: &mut User) &mut User = self
+                    fn dependent<T>(self: &mut User, x: T) &mut T = todo()
+                }}
+                fn exercise(flag: bool, unknown: fn(fn() i64) &mut User) {{
+                    var value: Option<User> = Some(mk())
+                    var u = mk()
+                    var other = mk()
+                    var k = 1
+                    let get = () => k
+                    match &mut value {{
+                        Some(item) => {{
+                            var alias = item
+                            alias = {call}
+                            {before}
+                            {action}
+                            {after}
+                        }},
+                        None => {{}}
+                    }}
+                }}"
+            );
+            assert_eq!(
+                codes(&src),
+                expected,
+                "{call} / {before} / {action} / {after}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_reference_parameters_still_have_no_single_return_source() {
+    assert_eq!(
+        codes("fn pick(u: &mut User, k: &i64) &mut User = u"),
+        ["E0706"]
+    );
+}
+
+#[test]
 fn borrowed_option_match_indirect_results_keep_loans() {
     for (change, before, after, expected) in [
         ("alias = f(&mut other)", "other.age = 3", "", &["E0708"][..]),

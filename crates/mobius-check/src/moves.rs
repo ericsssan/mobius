@@ -17,6 +17,7 @@ use crate::typeck::{BorrowAccess, Facts, Owner, ref_access};
 
 #[path = "borrows.rs"]
 mod borrows;
+pub(crate) use borrows::check_signature;
 use borrows::{Acc, Borrows, FnSig, MethodInfo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -533,7 +534,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         m.item(&item);
     }
     for f in root.descendants().filter(|d| d.kind() == K::FN_DECL) {
-        if let Some(d) = borrows::check_signature(&f) {
+        if let Some(d) = check_signature(&f) {
             m.diags.push(d);
         }
     }
@@ -1309,6 +1310,8 @@ impl Mover<'_> {
             checked: false,
         };
         let method = self.facts.method_ref_results.get(&span(expr));
+        let direct_result = self.facts.call_ref_access.get(&span(expr));
+        let mut exclusive_source = false;
         let mut compatible = true;
         let mut direct = None;
         if let Some(callee) = exprs(expr).next().map(|c| strip_parens(&c)) {
@@ -1356,6 +1359,10 @@ impl Mover<'_> {
                     continue;
                 };
                 let source = self.borrow_value(&arg);
+                if direct_result.and_then(|r| r.exclusive_source.as_ref()) == Some(&span(&node)) {
+                    exclusive_source =
+                        source.is_some_and(|v| v.access == Some(BorrowAccess::Exclusive));
+                }
                 let slot = self
                     .facts
                     .named_call_arg_slots
@@ -1379,9 +1386,11 @@ impl Mover<'_> {
         // Source restrictions apply when the signature cannot establish a mode.
         if let Some(method) = method.filter(|_| compatible) {
             value.access = Some(method.access);
-        } else if let Some(&access) = self.facts.call_ref_access.get(&span(expr)) {
-            if access == BorrowAccess::Shared || (compatible && value.access.is_none()) {
-                value.access = Some(access);
+        } else if let Some(result) = direct_result {
+            if result.access == BorrowAccess::Shared
+                || (compatible && (exclusive_source || value.access.is_none()))
+            {
+                value.access = Some(result.access);
             }
         }
         value

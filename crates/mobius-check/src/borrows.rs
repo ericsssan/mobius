@@ -1267,7 +1267,7 @@ impl Mover<'_> {
 /// E0706: a function returning a borrow-carrying type needs exactly one
 /// borrow-carrying parameter (§7.3); with none, it may return `&str`
 /// string literals only.
-pub(super) fn check_signature(f: &SyntaxNode) -> Option<Diagnostic> {
+pub(crate) fn check_signature(f: &SyntaxNode) -> Option<Diagnostic> {
     let ret = ret_type(f)?;
     if !carrying(&ret) {
         return None;
