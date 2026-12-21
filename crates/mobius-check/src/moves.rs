@@ -3051,6 +3051,14 @@ impl Mover<'_> {
 
     fn function_value_access(&self, expr: &SyntaxNode) -> Vec<Option<BorrowAccess>> {
         let expr = strip_parens(expr);
+        if expr.kind() == K::LAMBDA {
+            let params = child(&expr, K::PARAM_LIST).unwrap_or(expr);
+            return params
+                .children()
+                .filter(|p| p.kind() == K::LAMBDA_PARAM)
+                .map(|p| param_type(&p).as_ref().and_then(ref_access))
+                .collect();
+        }
         if let Some((v, fields)) = self.place(&expr) {
             if fields.is_empty() {
                 return self.vars[v].fn_arg_access.clone();
@@ -3596,6 +3604,16 @@ impl Mover<'_> {
     /// Declare a pattern's bindings; they hold what the matched value
     /// borrows (a temporary lives through the whole `if`, `match` or `for`).
     fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src], storage: Storage) {
+        for sub in p.descendants().filter(|sub| sub.kind() == K::STRUCT_PAT) {
+            if let Some(storage) = self
+                .facts
+                .borrowed_tuple_pattern_slots
+                .get(&span(&sub))
+                .cloned()
+            {
+                self.check_reference_destructure(&sub, &storage, false);
+            }
+        }
         let mut bindings = HashMap::new();
         storage.project(p, &mut bindings);
         for t in self.pattern_binders(p) {
@@ -3604,7 +3622,7 @@ impl Mover<'_> {
             let at = tspan(&t);
             let storage = self
                 .facts
-                .for_tuple_slots
+                .borrowed_tuple_pattern_slots
                 .get(&at)
                 .cloned()
                 .or_else(|| bindings.remove(&at))
@@ -3639,12 +3657,17 @@ impl Mover<'_> {
         live_sources: Option<&[borrows::Src]>,
     ) {
         let storage = self.expression_storage(s);
-        if storage.is_reference() && pats.iter().any(|p| p.kind() == K::TUPLE_PAT)
+        let checked_tuple =
+            |pat: &SyntaxNode| self.facts.borrowed_match_tuples.contains_key(&span(pat));
+        if pats.iter().any(checked_tuple)
+            || storage.is_reference() && pats.iter().any(|p| p.kind() == K::TUPLE_PAT)
             || matches!(storage, Storage::IteratorView(_))
         {
             self.expr(s, Mode::Read);
             for pat in pats {
-                self.check_reference_destructure(pat, &storage, false);
+                if !self.facts.borrowed_match_tuples.contains_key(&span(pat)) {
+                    self.check_reference_destructure(pat, &storage, false);
+                }
             }
             return;
         }
@@ -3806,7 +3829,16 @@ impl Mover<'_> {
             let live_sources = live_holder.then(|| self.srcs(s));
             self.scrutinee(s, pats, live_sources.as_deref());
         }
-        (self.srcs(s), live_holder)
+        let mut sources = self.srcs(s);
+        if sources.is_empty() {
+            if let Some(access) = pats
+                .iter()
+                .find_map(|pat| self.facts.borrowed_match_tuples.get(&span(pat)))
+            {
+                sources = self.borrow_of(s, *access == BorrowAccess::Exclusive);
+            }
+        }
+        (sources, live_holder)
     }
 
     fn proves_value_option_source(
@@ -3901,7 +3933,8 @@ impl Mover<'_> {
         }
         let storage = scrutinee.map_or(Storage::Unknown, |e| self.expression_storage(e));
         self.declare_binders(pat, srcs, storage);
-        false
+        pat.descendants()
+            .any(|p| self.facts.borrowed_match_tuples.contains_key(&span(&p)))
     }
 
     /// Revisit moves on the second iteration, and propagate iterator loans
@@ -3953,13 +3986,6 @@ impl Mover<'_> {
             Storage::List(item) | Storage::Iter(item) => *item,
             _ => Storage::Unknown,
         };
-        if let Some(p) = &pat {
-            for sub in p.descendants().filter(|sub| sub.kind() == K::STRUCT_PAT) {
-                if let Some(storage) = self.facts.for_tuple_slots.get(&span(&sub)).cloned() {
-                    self.check_reference_destructure(&sub, &storage, false);
-                }
-            }
-        }
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),

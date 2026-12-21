@@ -1184,7 +1184,10 @@ struct Checker<'a> {
     string_view_filters: std::collections::HashSet<Span>,
     string_view_iterables: std::collections::HashSet<Span>,
     string_view_receivers: std::collections::HashSet<Span>,
-    for_tuple_slots: HashMap<Span, Storage>,
+    borrowed_tuple_pattern_slots: HashMap<Span, Storage>,
+    borrowed_match_tuples: HashMap<Span, BorrowAccess>,
+    // Indexing provides a tuple view to a pattern, while value reads still move.
+    indexed_tuple_items: HashMap<Span, IteratorItem>,
     owned_value_uses: HashSet<Span>,
     owned_pattern_bindings: std::collections::HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
@@ -1290,8 +1293,10 @@ pub struct Facts {
     pub string_view_filters: std::collections::HashSet<Span>,
     /// For-loop iterables whose items exclude separator-only loans.
     pub string_view_iterables: std::collections::HashSet<Span>,
-    /// Storage of bindings projected from a borrowed tuple in a for loop.
-    pub(super) for_tuple_slots: HashMap<Span, Storage>,
+    /// Storage of bindings projected from borrowed tuple patterns.
+    pub(super) borrowed_tuple_pattern_slots: HashMap<Span, Storage>,
+    /// Borrowed tuple patterns in matches and let conditions.
+    pub(super) borrowed_match_tuples: HashMap<Span, BorrowAccess>,
     /// Return expressions checked against an owned non-copy type.
     pub(super) owned_value_uses: HashSet<Span>,
     /// Scalar bindings whose iterator slot type has no reference access.
@@ -1415,7 +1420,9 @@ pub(crate) fn check_module(
         string_view_filters: std::collections::HashSet::new(),
         string_view_iterables: std::collections::HashSet::new(),
         string_view_receivers: std::collections::HashSet::new(),
-        for_tuple_slots: HashMap::new(),
+        borrowed_tuple_pattern_slots: HashMap::new(),
+        borrowed_match_tuples: HashMap::new(),
+        indexed_tuple_items: HashMap::new(),
         owned_value_uses: HashSet::new(),
         owned_pattern_bindings: std::collections::HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
@@ -1473,7 +1480,8 @@ pub(crate) fn check_module(
         split_calls: c.split_calls,
         string_view_filters: c.string_view_filters,
         string_view_iterables: c.string_view_iterables,
-        for_tuple_slots: c.for_tuple_slots,
+        borrowed_tuple_pattern_slots: c.borrowed_tuple_pattern_slots,
+        borrowed_match_tuples: c.borrowed_match_tuples,
         owned_value_uses: c.owned_value_uses,
         owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
@@ -4561,6 +4569,19 @@ impl Checker<'_> {
         }
         // Keep the pointee separate from the borrow's value type.
         let inferred_immutable = single && !mutable && declared.is_none();
+        if inferred_immutable {
+            if let Some(IteratorItem::Value(ty @ Ty::List(list), Some(access))) = init
+                .as_ref()
+                .and_then(|expr| self.expression_item(expr, ty))
+            {
+                if self.list_tuple_items.contains_key(&list) {
+                    reference_expectation = Some(ReferenceExpectation::Direct {
+                        written: "a reference".into(),
+                        target: Some((access, ty)),
+                    });
+                }
+            }
+        }
         let pointee = if inferred_immutable {
             match init
                 .as_ref()
@@ -5839,6 +5860,23 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 for i in it {
                     index = self.expr(&i);
                 }
+                if index.is_int() {
+                    if let Some(IteratorItem::Value(Ty::List(list), Some(access))) =
+                        self.expression_item(&b, base)
+                    {
+                        if let Some(IteratorItem::Tuple(id, inner)) =
+                            self.list_tuple_items.get(&list)
+                        {
+                            let access = if *inner == Some(BorrowAccess::Shared) {
+                                BorrowAccess::Shared
+                            } else {
+                                access
+                            };
+                            self.indexed_tuple_items
+                                .insert(span(e), IteratorItem::Tuple(*id, Some(access)));
+                        }
+                    }
+                }
                 let base = if base == Ty::Unknown && index.is_int() {
                     self.shared_collection(&b)
                 } else {
@@ -5902,8 +5940,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .children()
             .find(|c| !is_expr(c.kind()) && !is_type(c.kind()));
         let scrutinee = cond.children().find(|c| is_expr(c.kind()));
-        let (ty, hint) = self.pattern_scrutinee(cond);
-        let iterator_payload = self.iterator_pattern_payload(cond);
+        let (ty, hint, iterator) = self.pattern_scrutinee(cond);
         let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
             self.simple_some_binding(p).is_some() && self.owned_option_condition(s, ty)
         });
@@ -5912,7 +5949,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .or_else(|| self.borrowed_match_payload(cond));
         self.scopes.push(HashMap::new());
         if let Some(pat) = pat {
-            self.declare_option_pattern(&pat, ty, hint, payload, iterator_payload);
+            self.declare_option_pattern(&pat, ty, hint, payload, iterator);
             if owned {
                 self.owned_while_conditions.insert(span(cond));
             }
@@ -8103,7 +8140,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         &mut self,
         pat: &SyntaxNode,
         item: IteratorItem,
-        for_loop: bool,
+        project_views: bool,
         tuple_access: Option<BorrowAccess>,
     ) {
         let original = item;
@@ -8120,8 +8157,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     self.project_iterator_item(
                         &pat,
                         self.iterator_tuples[id][index],
-                        for_loop,
-                        if for_loop {
+                        project_views,
+                        if project_views {
                             access.or(tuple_access)
                         } else {
                             None
@@ -8146,23 +8183,22 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                                     Storage::IteratorView(access)
                                 })
                             }
-                            IteratorItem::Value(ty, None) if self.copy_of(ty) == Some(true) => {
-                                Some(Storage::OwnedCopy)
-                            }
+                            _ if self.iterator_item_is_owned_copy(item) => Some(Storage::OwnedCopy),
                             _ => None,
                         };
                         if let Some(storage) = storage {
-                            self.for_tuple_slots.insert(tspan(&name), storage);
+                            self.borrowed_tuple_pattern_slots
+                                .insert(tspan(&name), storage);
                         }
                     }
-                    self.type_pattern_binding(&name, item, false, None, for_loop);
+                    self.type_pattern_binding(&name, item, false, None, project_views);
                 }
             }
             (K::STRUCT_PAT, _) => {
                 if let (Some(_), IteratorItem::Value(Ty::Struct(_), Some(access))) =
                     (tuple_access, item)
                 {
-                    self.for_tuple_slots
+                    self.borrowed_tuple_pattern_slots
                         .insert(span(pat), Storage::IteratorReference(access));
                 }
                 self.declare_local_pattern(pat, item, false, None);
@@ -8196,7 +8232,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         item: IteratorItem,
         mutable: bool,
         let_kw: Option<&Span>,
-        for_loop: bool,
+        project_views: bool,
     ) {
         let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) else {
             return;
@@ -8215,7 +8251,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let copy = if let Some(access) = access {
             if !mutable {
                 local.iterator_value = Some(IteratorValue::Item(item));
-                if ty == Ty::Str || for_loop {
+                if ty == Ty::Str || project_views {
                     local.ty = ty;
                 }
             }
@@ -8306,6 +8342,16 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         ))
     }
 
+    fn iterator_item_is_owned_copy(&self, item: IteratorItem) -> bool {
+        match item {
+            IteratorItem::Value(ty, None) => self.copy_of(ty) == Some(true),
+            IteratorItem::Tuple(id, None) => self.iterator_tuples[id]
+                .iter()
+                .all(|&slot| self.iterator_item_is_owned_copy(slot)),
+            _ => false,
+        }
+    }
+
     fn iterator_item_copies(&self, item: IteratorItem) -> bool {
         match item {
             IteratorItem::Value(ty, None) => self.copy_of(ty) == Some(true),
@@ -8370,14 +8416,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return self.lookup(name.text())?.iterator_value;
         }
         self.iterator_values.get(&span(&expr)).copied()
-    }
-
-    fn iterator_pattern_payload(&self, condition: &SyntaxNode) -> Option<IteratorItem> {
-        let expr = condition.children().find(|c| is_expr(c.kind()))?;
-        let IteratorValue::Payload(item) = self.iterator_value(&expr)? else {
-            return None;
-        };
-        Some(item)
     }
 
     /// The item type can be known even though the iterator itself is not typed.
@@ -9932,8 +9970,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
 
     fn if_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
         self.loose += 1;
-        let (ty, hint) = self.pattern_scrutinee(cond);
-        let iterator_payload = self.iterator_pattern_payload(cond);
+        let (ty, hint, iterator) = self.pattern_scrutinee(cond);
         let payload = self
             .value_option_match_payload(cond)
             .or_else(|| self.borrowed_match_payload(cond));
@@ -9944,7 +9981,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .children()
                 .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
             {
-                self.declare_option_pattern(&pat, ty, hint, payload, iterator_payload);
+                self.declare_option_pattern(&pat, ty, hint, payload, iterator);
             }
             self.expr(&success);
             self.scopes.pop();
@@ -9960,8 +9997,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// enum's cases (E0501), check exhaustiveness (E0501 with a fix inserting
     /// the missing arms) and flag arms that can never be reached (W0502).
     fn match_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
-        let (scrut_ty, scrut_hint) = self.pattern_scrutinee(e);
-        let iterator_payload = self.iterator_pattern_payload(e);
+        let (scrut_ty, scrut_hint, iterator) = self.pattern_scrutinee(e);
         let borrowed_payload = self
             .value_option_match_payload(e)
             .or_else(|| self.borrowed_match_payload(e));
@@ -9998,7 +10034,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         scrut_ty,
                         scrut_hint,
                         borrowed_payload,
-                        iterator_payload,
+                        iterator,
                     );
                 }
                 for c in arm.children() {
@@ -10078,12 +10114,31 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         ty: Ty,
         hint: Hint,
         payload: Option<(u32, BorrowAccess, OptionBindingSource)>,
-        iterator_payload: Option<IteratorItem>,
+        iterator: Option<IteratorValue>,
     ) {
         let name = payload.and_then(|_| self.simple_some_binding(pat));
         self.declare_pattern(pat, ty);
-        if let (Some(item), Some(binding)) = (iterator_payload, self.some_payload_pattern(pat)) {
-            self.project_iterator_item(&binding, item, false, None);
+        let projection = match iterator {
+            Some(IteratorValue::Item(item)) => Some((pat.clone(), item)),
+            Some(IteratorValue::Payload(item)) => self
+                .some_payload_pattern(pat)
+                .map(|binding| (binding, item)),
+            _ => None,
+        };
+        if let Some((pattern, item)) = projection {
+            if let IteratorItem::Tuple(id, Some(access)) = item {
+                if pattern.kind() == K::WILDCARD_PAT
+                    || (pattern.kind() == K::TUPLE_PAT
+                        && pattern.children().count() == self.iterator_tuples[id].len())
+                {
+                    self.borrowed_match_tuples.insert(span(&pattern), access);
+                    self.project_iterator_item(&pattern, item, true, None);
+                    return;
+                }
+            }
+            if matches!(iterator, Some(IteratorValue::Payload(_))) {
+                self.project_iterator_item(&pattern, item, false, None);
+            }
         }
         if let (Some(name), Some((id, access, source))) = (name, payload) {
             if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
@@ -10295,9 +10350,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     /// Capture the scrutinee's type and any fallback before names can shadow it.
-    fn pattern_scrutinee(&mut self, holder: &SyntaxNode) -> (Ty, Hint) {
+    fn pattern_scrutinee(&mut self, holder: &SyntaxNode) -> (Ty, Hint, Option<IteratorValue>) {
         let Some(scrutinee) = holder.children().find(|c| is_expr(c.kind())) else {
-            return (Ty::Unknown, Hint::None);
+            return (Ty::Unknown, Hint::None, None);
         };
         let ty = self.expr(&scrutinee);
         let hint = if self.prelude_option_payload(ty).is_some() {
@@ -10305,7 +10360,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         } else {
             self.expr_hint(&scrutinee)
         };
-        (ty, hint)
+        let iterator = self.iterator_value(&scrutinee).or_else(|| {
+            self.indexed_tuple_items
+                .get(&span(&Self::ungroup_expr(&scrutinee)))
+                .copied()
+                .map(IteratorValue::Item)
+        });
+        (ty, hint, iterator)
     }
 
     fn declare_local_pattern(
