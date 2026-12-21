@@ -6145,3 +6145,95 @@ fn checked_local_patterns_borrowed_iterator_tuple_reference_fields() {
         }
     }
 }
+
+#[test]
+fn checked_local_patterns_list_iterator_tuple_slots() {
+    for (slot, read, expected) in [
+        ("i64", "use(p.0)", &NONE[..]),
+        ("User", "take(p.0)", &["E0702"][..]),
+    ] {
+        for iter in ["iter", "iterMut"] {
+            for body in [
+                format!("let (_, n) = xs.{iter}().next()!\nuse(n)"),
+                format!("let cursor = xs.{iter}()\nlet (_, n) = cursor.next()!\nuse(n)"),
+                format!("let p = xs.{iter}().next().unwrap()\nlet p = p\nuse(p.1)"),
+                format!("for p in xs.{iter}() {{ use(p.1) }}"),
+                format!("let (a, n) = xs.{iter}().next()!\nuse(n)"),
+                format!("let p = xs.{iter}().next()!\n{read}\nuse(p.1)"),
+                format!("for p in xs.{iter}() {{ {read}\nuse(p.1) }}"),
+                format!("for (a, n) in xs.{iter}() {{ use(n) }}"),
+            ] {
+                let expected = if body.contains("(a, n)") || body.contains(read) {
+                    expected
+                } else {
+                    &NONE
+                };
+                let source =
+                    format!("fn f(input: List<({slot}, i64)>) {{ var xs = input\n{body} }}");
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+    assert_eq!(
+        body("let xs = [(1, 2), (3, 4)]\nlet (a, n) = xs.iter().next()!\nuse(a)\nuse(n)"),
+        NONE,
+    );
+    let source = "fn f(xs: List<(i64, i64)>) {
+        let (_, n) = xs.iter().next()!
+        let wrong: bool = n
+        for p in xs.iter() { let wrong: bool = p.1 }
+    }";
+    assert_eq!(codes(source), ["E0401", "E0401"]);
+}
+
+#[test]
+fn checked_local_patterns_nested_borrowed_fields() {
+    for borrow in ["&", "&mut "] {
+        for (operation, expected) in [
+            ("let (_, n) = BASE.v.t\nuse(n)", &NONE[..]),
+            ("let (a, n) = BASE.v.t\nuse(n)", &["E0702"][..]),
+            ("use(BASE.v.t.1)", &NONE[..]),
+            ("take(BASE.v.t.0)", &["E0702"][..]),
+            ("let { age, .. } = BASE.u\nuse(age)", &NONE[..]),
+            ("let { age, .. } = BASE.v.u\nuse(age)", &NONE[..]),
+            ("let { name, age } = BASE.v.u\nuse(age)", &["E0702"][..]),
+            ("let u = BASE.v.u", &["E0702"][..]),
+            (
+                "let { age, .. } = BASE.v.u\nlet wrong: bool = age",
+                &["E0401"][..],
+            ),
+            ("let wrong: bool = BASE.v.t.1", &["E0401"][..]),
+        ] {
+            for (head, base) in [
+                (format!("fn f(w: {borrow}W) {{"), "w"),
+                (format!("fn f(w: {borrow}W) {{ let alias = w\n"), "alias"),
+                (format!("impl W {{ fn f(self: {borrow}Self) {{"), "self"),
+            ] {
+                let source = format!(
+                    "struct V {{ t: (User, i64), u: User }}
+                     struct W {{ v: V, u: User }}
+                     {head}{} }} {}",
+                    operation.replace("BASE", base),
+                    if base == "self" { "}" } else { "" },
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_copy_iterator_tuple_slots_without_extending_loans() {
+    for iter in ["iter", "iterMut"] {
+        let source = format!(
+            "fn f(input: List<(i64, i64)>) {{
+                var xs = input
+                let (a, n) = xs.{iter}().next()!
+                xs.push((1, 2))
+                use(a)
+                use(n)
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}

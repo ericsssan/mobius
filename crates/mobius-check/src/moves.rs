@@ -1737,6 +1737,11 @@ impl Mover<'_> {
                     }
                 },
             );
+            let borrowed_aggregate = !single
+                && (storage.is_reference()
+                    || init
+                        .as_ref()
+                        .is_some_and(|e| self.place(e).is_some_and(|(v, _)| self.vars[v].borrow)));
             let mut bindings = HashMap::new();
             storage.project(p, &mut bindings);
             for t in binders(p) {
@@ -1781,7 +1786,9 @@ impl Mover<'_> {
                         storage = Storage::IteratorReference(access);
                     }
                 }
-                let owned_slot = !single && self.owned_pattern_slot(&at, &storage);
+                let owned_slot = !single
+                    && (self.owned_pattern_slot(&at, &storage)
+                        || (borrowed_aggregate && self.facts.owned_pattern_bindings.contains(&at)));
                 self.set_storage(id, storage);
                 self.establish_iterator_item_access(id);
                 self.vars[id].decl = at;
@@ -3807,6 +3814,9 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
+                if p.kind() == K::TUPLE_PAT && item_storage.is_reference() {
+                    self.check_reference_destructure(p, &item_storage, false);
+                }
                 self.declare_binders(p, &item_srcs, item_storage.clone());
             }
             if let Some(b) = &body {

@@ -4789,3 +4789,24 @@ fn checked_local_patterns_missing_field_diagnostic_hides_private_names() {
         }
     }
 }
+
+#[test]
+fn checked_local_patterns_nested_borrowed_fields_use_declared_visibility() {
+    let defs = "pub struct User { pub age: i64, name: String }
+                pub struct Inner { pub u: User, t: (i64, i64) }
+                pub struct Outer { pub v: Inner }";
+    for (operation, expected) in [
+        ("let { age, .. } = w.v.u", &NONE[..]),
+        ("let { name, .. } = w.v.u", &["E1505"][..]),
+        ("let (_, n) = w.v.t", &["E1505"][..]),
+    ] {
+        for access in ["&", "&mut "] {
+            let main = format!("import app.lib as m\nfn f(w: {access}m.Outer) {{ {operation} }}");
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "lib", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
