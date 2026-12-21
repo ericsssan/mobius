@@ -828,6 +828,8 @@ enum IteratorItem {
 
 #[derive(Clone, Copy)]
 enum IteratorValue {
+    /// A resolved standard Set supplies element evidence for callbacks and iter().
+    Set(Ty),
     Cursor(IteratorItem),
     Payload(IteratorItem),
     Item(IteratorItem),
@@ -4272,20 +4274,25 @@ impl Checker<'_> {
             }
             if let Some(pat) = lp.children().find(|c| !is_type(c.kind())) {
                 let mutable = first_token(&pat, K::VAR_KW).is_some();
-                if matches!(pat.kind(), K::STRUCT_PAT | K::TUPLE_PAT)
-                    && matches!(
-                        item,
-                        Some(IteratorItem::Value(_, Some(_)) | IteratorItem::Tuple(_, Some(_)))
-                    )
-                {
-                    self.borrowed_lambda_patterns.insert(span(&pat));
+                let item = item.unwrap_or(IteratorItem::Value(Ty::Unknown, None));
+                if let (K::TUPLE_PAT, IteratorItem::Tuple(id, Some(access))) = (pat.kind(), item) {
+                    if pat.children().count() == self.iterator_tuples[id].len() {
+                        self.borrowed_tuple_pattern_slots
+                            .insert(span(&pat), Storage::IteratorReference(access));
+                        self.declare_pattern(&pat, Ty::Unknown);
+                        self.project_iterator_item(&pat, item, true, None);
+                    } else {
+                        self.borrowed_lambda_patterns.insert(span(&pat));
+                        self.declare_local_pattern(&pat, item, mutable, None);
+                    }
+                } else {
+                    if pat.kind() == K::STRUCT_PAT
+                        && matches!(item, IteratorItem::Value(_, Some(_)))
+                    {
+                        self.borrowed_lambda_patterns.insert(span(&pat));
+                    }
+                    self.declare_local_pattern(&pat, item, mutable, None);
                 }
-                self.declare_local_pattern(
-                    &pat,
-                    item.unwrap_or(IteratorItem::Value(Ty::Unknown, None)),
-                    mutable,
-                    None,
-                );
                 if pat.kind() == K::IDENT_PAT {
                     let written_ref = self.written_reference(written.as_ref());
                     let sequence = self.written_sequence(written.as_ref(), ty, written_ref);
@@ -8175,6 +8182,24 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     }
 
     fn written_receiver_value(&mut self, written: &SyntaxNode) -> Option<IteratorValue> {
+        let collection = if written.kind() == K::REF_TYPE {
+            written.children().find(|c| is_type(c.kind()))?
+        } else {
+            written.clone()
+        };
+        if collection.kind() == K::PATH_TYPE
+            && child(&collection, K::PATH).is_some_and(|p| p.text() == "Set")
+            && self.prelude_name_unshadowed("Set")
+            && !generic_in_scope(&collection, "Set")
+        {
+            let args = child(&collection, K::GENERIC_ARGS)?;
+            let mut items = args.children().filter(|c| is_type(c.kind()));
+            let item = items.next()?;
+            if items.next().is_none() {
+                let ty = self.lower(&item);
+                return (ty != Ty::Unknown).then_some(IteratorValue::Set(ty));
+            }
+        }
         if !self.is_written_std_iter(written) {
             return self.written_tuple_value(written).map(IteratorValue::Item);
         }
@@ -8732,8 +8757,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
         let method = first_token(callee, K::IDENT)?;
         let m = method.text();
-        let (params, items, ret) = if let Some((ty, item)) = self.collection_callback_item(callee) {
+        let receiver = callee.children().find(|c| is_expr(c.kind()))?;
+        let set_element = match self.iterator_value(&receiver) {
+            Some(IteratorValue::Set(ty)) => Some(ty),
+            _ => None,
+        };
+        let element = self
+            .collection_callback_item(callee)
+            .or_else(|| set_element.map(|ty| (ty, None)));
+        let (params, items, ret) = if let Some((ty, item)) = element {
             let (arity, ret) = match m {
+                "reduce" if set_element.is_some() => (2, Ty::Unknown),
                 "reduce" => (2, ty),
                 "any" | "all" | "position" if self.std_callee(Some(callee)).is_some() => {
                     (1, Ty::Bool)
@@ -8750,7 +8784,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if !self.is_prelude_option(rt) {
                 return None;
             }
-            let receiver = callee.children().find(|c| is_expr(c.kind()))?;
             let reference = self
                 .checked_option_value(&receiver)
                 .map(|(id, access, _)| IteratorItem::Value(Ty::Struct(id), Some(access)))
@@ -11877,6 +11910,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     IteratorItem::Value(ty, Some(_)) => Some(Cursor(IteratorItem::Value(ty, None))),
                     _ => None,
                 },
+                _ => None,
+            };
+        }
+        if let Some(IteratorValue::Set(ty)) = self.iterator_value(&receiver) {
+            return match method {
+                "iter" if zero => {
+                    let access = Some(BorrowAccess::Shared);
+                    self.iterator_producers.insert(span(call), access);
+                    Some(Cursor(IteratorItem::Value(ty, access)))
+                }
                 _ => None,
             };
         }

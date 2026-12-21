@@ -7097,3 +7097,49 @@ fn checked_tuple_callback_parameter_preserves_borrowed_projection() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn borrowed_tuple_lambda_patterns_preserve_slot_access_and_loans() {
+    for (adapter, tail, expected) in [
+        (
+            "iter().filter(((u,n)) => u.name.len() > 0 && n == 0)",
+            "print(it.count())",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((u,n)) => n)",
+            "let result = it.next()!\nxs.clear()\nuse(result)",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((_,n)) => n)",
+            "let result = it.next()!\nxs.clear()\nuse(result)",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((u,n)) => u.nameRef())",
+            "let result = it.next()!\nprint(result)\nxs.clear()",
+            &NONE[..],
+        ),
+        (
+            "iter().map(((u,n)) => u.nameRef())",
+            "let result = it.next()!\nxs.clear()\nprint(result)",
+            &["E0709"][..],
+        ),
+        ("iter().inspect(((u,_)) => bump(u))", "", &["E0301"][..]),
+        ("iterMut().inspect(((u,_)) => bump(u))", "", &NONE[..]),
+        ("iter().inspect(((u,_)) => take(u))", "", &["E0702"][..]),
+        ("intoIter().inspect(((u,_)) => take(u))", "", &NONE[..]),
+        ("iter().inspect((({name, ..},_)) => ())", "", &["E0702"][..]),
+        ("intoIter().inspect((({name, ..},_)) => ())", "", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(input: List<(User, i64)>) {{
+                var xs = input
+                let it = xs.{adapter}
+                {tail}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}

@@ -1175,7 +1175,11 @@ impl Mover<'_> {
                 };
                 let at = tspan(&t);
                 self.set_storage(id, storage.remove(&at).unwrap_or_default());
-                if let Some(&(access, copy)) = self.facts.lambda_bindings.get(&at) {
+                if let Some(storage) = self.facts.borrowed_tuple_pattern_slots.get(&at) {
+                    self.vars[id].copy = self.binder_copy(&t);
+                    self.set_storage(id, storage.clone());
+                    self.establish_iterator_item_access(id);
+                } else if let Some(&(access, copy)) = self.facts.lambda_bindings.get(&at) {
                     let storage = match access {
                         Some(access) => Storage::IteratorReference(access),
                         None if copy => Storage::OwnedCopy,
@@ -3419,17 +3423,30 @@ impl Mover<'_> {
                 continue;
             };
             let borrowed = self.facts.borrowed_lambda_patterns.contains(&span(&pat));
+            let checked_tuple = self
+                .facts
+                .borrowed_tuple_pattern_slots
+                .contains_key(&span(&pat));
+            if checked_tuple {
+                self.check_borrowed_tuple_struct_patterns(&pat);
+            } else {
+                let storage = map_input
+                    .as_ref()
+                    .map_or(&Storage::Unknown, |(storage, _, _)| storage);
+                self.check_reference_destructure(&pat, storage, borrowed);
+            }
             let Some((storage, sources, _)) = &map_input else {
-                self.check_reference_destructure(&pat, &Storage::Unknown, borrowed);
                 continue;
             };
-            self.check_reference_destructure(&pat, storage, borrowed);
             let mut slots = HashMap::new();
             storage.project(&pat, &mut slots);
             for id in first..self.vars.len() {
                 let at = self.vars[id].decl.clone();
                 let slot = slots.remove(&at).unwrap_or_default();
-                if t.is_none() && !self.facts.lambda_bindings.contains_key(&at) {
+                if t.is_none()
+                    && !self.facts.lambda_bindings.contains_key(&at)
+                    && !self.facts.borrowed_tuple_pattern_slots.contains_key(&at)
+                {
                     if slot.is_reference() {
                         self.vars[id].copy =
                             Some(slot != Storage::IteratorReference(BorrowAccess::Exclusive));
@@ -3627,9 +3644,7 @@ impl Mover<'_> {
         self.state = out;
     }
 
-    /// Declare a pattern's bindings; they hold what the matched value
-    /// borrows (a temporary lives through the whole `if`, `match` or `for`).
-    fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src], storage: Storage) {
+    fn check_borrowed_tuple_struct_patterns(&mut self, p: &SyntaxNode) {
         for sub in p.descendants().filter(|sub| sub.kind() == K::STRUCT_PAT) {
             if let Some(storage) = self
                 .facts
@@ -3640,6 +3655,12 @@ impl Mover<'_> {
                 self.check_reference_destructure(&sub, &storage, false);
             }
         }
+    }
+
+    /// Declare a pattern's bindings; they hold what the matched value
+    /// borrows (a temporary lives through the whole `if`, `match` or `for`).
+    fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src], storage: Storage) {
+        self.check_borrowed_tuple_struct_patterns(p);
         let mut bindings = HashMap::new();
         storage.project(p, &mut bindings);
         for t in self.pattern_binders(p) {

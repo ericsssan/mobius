@@ -2121,11 +2121,7 @@ fn reduce_callback_uses_receiver_visibility_and_retains_fallback() {
             );
             assert_eq!(
                 all(&[("app", "main", &main), ("app", "m", defs)]),
-                if collection == "Set" {
-                    &["E1505"][..]
-                } else {
-                    expected
-                },
+                expected,
                 "{main}"
             );
         }
@@ -2220,11 +2216,7 @@ fn grouped_callbacks_use_resolved_visibility_and_strict_fallback() {
             );
             assert_eq!(
                 all(&[("app", "main", &main), ("app", "m", defs)]),
-                if collection == "Set" {
-                    &["E1505"][..]
-                } else {
-                    expected
-                },
+                expected,
                 "{main}"
             );
         }
@@ -4983,6 +4975,57 @@ fn checked_lambda_receivers_keep_item_access_and_loans() {
             all(&[("app", "main", &main), ("app", "model", defs)]),
             expected,
             "{main}",
+        );
+    }
+}
+
+#[test]
+fn set_callbacks_use_resolved_element_declarations() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (setup, element, expected) in [
+        ("", "Public", NONE.as_slice()),
+        ("", "Private", &["E1505"][..]),
+        ("struct Set<T> { value: T }", "Public", &["E1505"][..]),
+    ] {
+        for call in [
+            "alias.iter().filter((p => p.n == 0))",
+            "alias.filter((p => p.n == 0))",
+        ] {
+            let main = format!(
+                "import app.m
+                 {setup}
+                 fn f(xs: Set<m.{element}>) {{
+                    let alias = xs
+                    let result = {call}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+    for (parameter, call) in [
+        (
+            "Set<m.Public>",
+            "xs.reduce(callback: (a,b) => if a.n == 0 { a } else { b })",
+        ),
+        (
+            "Set<m.Public>",
+            "xs.reduce((a,b) => if a.n == 0 { a } else { b }, ...[])",
+        ),
+        ("Set<Set<m.Public>>", "xs.iter().filter(p => p.n == 0)"),
+    ] {
+        let main = format!(
+            "import app.m
+            fn f(xs: {parameter}) {{ let result = {call} }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            ["E1505"],
+            "{main}"
         );
     }
 }
