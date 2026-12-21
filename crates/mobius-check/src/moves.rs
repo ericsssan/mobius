@@ -20,8 +20,8 @@ use crate::typeck::{
 #[path = "borrows.rs"]
 mod borrows;
 pub(crate) use borrows::check_signature;
-pub(super) use borrows::tails;
 use borrows::{Acc, Borrows, FnSig, MethodInfo};
+pub(super) use borrows::{carrying, tails};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SelfMode {
@@ -1245,7 +1245,8 @@ impl Mover<'_> {
             };
             let inner = exprs(&expr).next()?;
             let source = if expr.kind() == K::CALL_EXPR {
-                Some(self.call_borrow_value(&expr))
+                self.option_unwrap_receiver(&expr)
+                    .and_then(|recv| self.borrow_value(&recv))
             } else {
                 self.borrow_value(&inner)
             };
@@ -1373,8 +1374,23 @@ impl Mover<'_> {
             })
     }
 
+    pub(super) fn option_unwrap_receiver(&self, call: &SyntaxNode) -> Option<SyntaxNode> {
+        if self.facts.option_unwrap_access.contains_key(&span(call)) {
+            return exprs(&exprs(call).next()?).next();
+        }
+        None
+    }
+
     fn call_borrow_value(&self, expr: &SyntaxNode) -> BorrowValue {
         let mut value = BorrowValue::default();
+        if let Some(result) = self.facts.option_call_results.get(&span(expr)) {
+            value.access = Some(result.access());
+            let source = result
+                .source_arg(expr)
+                .and_then(|arg| self.borrow_value(&arg));
+            value.restrict(source);
+            return value;
+        }
         let method = self.facts.method_ref_results.get(&span(expr));
         let direct_result = self.facts.call_ref_access.get(&span(expr));
         let mut exclusive_source = false;
@@ -2682,6 +2698,14 @@ impl Mover<'_> {
         binding: &BorrowedOptionBinding,
         sources: &[borrows::Src],
     ) -> bool {
+        if binding.source == OptionBindingSource::CallPayload {
+            let mutable = binding.access == BorrowAccess::Exclusive;
+            return (!mutable
+                || self
+                    .borrow_value(scrutinee)
+                    .is_some_and(|value| value.access == Some(BorrowAccess::Exclusive)))
+                && self.proves_option_call_sources(sources);
+        }
         if binding.source == OptionBindingSource::ParameterPayload {
             return matches!(sources, [borrows::Src::Ext])
                 && self
@@ -2741,7 +2765,10 @@ impl Mover<'_> {
                         ..BorrowValue::default()
                     },
                 );
-                if binding.source == OptionBindingSource::ParameterPayload {
+                if binding.source == OptionBindingSource::ParameterPayload
+                    || (binding.source == OptionBindingSource::CallPayload
+                        && matches!(sources, [borrows::Src::Ext]))
+                {
                     self.hold_external_option_payload(id, mutable, at);
                 } else {
                     self.hold(id, sources, at, false);

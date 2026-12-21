@@ -666,6 +666,7 @@ struct FnSig {
     ret: Ty,
     ret_access: Option<BorrowAccess>,
     ret_pointee: Ty,
+    option_ref_result: Option<((u32, BorrowAccess), usize, bool)>,
     /// The sole borrow parameter of a generic function with a concrete mutable result.
     exclusive_source: Option<usize>,
     returns_std_iter: bool,
@@ -700,6 +701,26 @@ pub(crate) struct CallRefResult {
     pointee: Ty,
     /// Argument whose access establishes the mutable result's access.
     pub(crate) exclusive_source: Option<Span>,
+}
+
+pub(crate) struct OptionRefResult {
+    payload: (u32, BorrowAccess),
+    source: Span,
+    pub(crate) source_mutable: bool,
+}
+
+impl OptionRefResult {
+    pub(crate) fn access(&self) -> BorrowAccess {
+        self.payload.1
+    }
+
+    pub(crate) fn source_arg(&self, call: &SyntaxNode) -> Option<SyntaxNode> {
+        child(call, K::ARG_LIST)?
+            .children()
+            .find(|arg| span(arg) == self.source)?
+            .children()
+            .find(|expr| is_expr(expr.kind()))
+    }
 }
 
 pub(crate) struct MethodRefResult {
@@ -1122,6 +1143,7 @@ struct Checker<'a> {
     option_case_patterns: std::collections::HashSet<Span>,
     expr_owner: HashMap<Span, Owner>,
     call_ref_access: HashMap<Span, CallRefResult>,
+    option_call_results: HashMap<Span, OptionRefResult>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
     mutable_method_args: HashSet<Span>,
     owned_call_results: HashSet<Span>,
@@ -1175,13 +1197,17 @@ pub(crate) enum OptionBindingSource {
     WrittenPayload,
     InferredPayload,
     ParameterPayload,
+    CallPayload,
 }
 
 impl OptionBindingSource {
     pub(crate) fn is_value_payload(self) -> bool {
         matches!(
             self,
-            Self::WrittenPayload | Self::InferredPayload | Self::ParameterPayload
+            Self::WrittenPayload
+                | Self::InferredPayload
+                | Self::ParameterPayload
+                | Self::CallPayload
         )
     }
 }
@@ -1206,6 +1232,7 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Reference modes from resolved direct calls' written return types.
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
+    pub(crate) option_call_results: HashMap<Span, OptionRefResult>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
     pub(crate) mutable_method_args: HashSet<Span>,
@@ -1319,6 +1346,7 @@ pub(crate) fn check_module(
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
         call_ref_access: HashMap::new(),
+        option_call_results: HashMap::new(),
         option_unwrap_access: HashMap::new(),
         mutable_method_args: HashSet::new(),
         owned_call_results: HashSet::new(),
@@ -1363,6 +1391,7 @@ pub(crate) fn check_module(
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
         call_ref_access: c.call_ref_access,
+        option_call_results: c.option_call_results,
         option_unwrap_access: c.option_unwrap_access,
         mutable_method_args: c.mutable_method_args,
         owned_call_results: c.owned_call_results,
@@ -3145,6 +3174,7 @@ impl Checker<'_> {
         let mut defaults = Vec::new();
         let mut required = 0;
         let mut exclusive_source = None;
+        let mut borrow_source = None;
         if let Some(list) = child(f, K::PARAM_LIST) {
             for p in list.children() {
                 let has_default = first_token(&p, K::EQ).is_some();
@@ -3176,6 +3206,12 @@ impl Checker<'_> {
                 {
                     exclusive_source = Some(params.len());
                 }
+                if written.as_ref().is_some_and(crate::moves::carrying) {
+                    borrow_source = Some((
+                        params.len(),
+                        written.as_ref().and_then(ref_access) == Some(BorrowAccess::Exclusive),
+                    ));
+                }
                 params.push(ty);
                 param_references.push(written.as_ref().and_then(|t| self.reference_expectation(t)));
                 let pointee = if monomorphic && ty == Ty::Unknown {
@@ -3204,6 +3240,16 @@ impl Checker<'_> {
             None if child(f, K::BLOCK).is_some() => Ty::Void,
             None => Ty::Unknown,
         };
+        let option_ref_result =
+            borrow_source
+                .filter(|_| monomorphic)
+                .and_then(|(source, mutable)| {
+                    let reference = self.reference_expectation(written_ret.as_ref()?)?;
+                    let payload = self.written_option_payload(ret, Some(&reference))?;
+                    check_signature(f)
+                        .is_none()
+                        .then_some((payload, source, mutable))
+                });
         FnSig {
             params,
             param_references,
@@ -3221,6 +3267,7 @@ impl Checker<'_> {
                 .filter(|t| t.kind() == K::REF_TYPE)
                 .map_or(Ty::Unknown, |t| self.concrete_ref_pointee(t, None)),
             exclusive_source,
+            option_ref_result,
             returns_std_iter: written_ret
                 .as_ref()
                 .is_some_and(|t| self.is_written_std_iter(t)),
@@ -4401,13 +4448,11 @@ impl Checker<'_> {
                 .any(|d| d.severity == Severity::Error)
         {
             init.as_ref().and_then(|init| {
-                let alias = single_ident(&Self::ungroup_expr(init))
-                    .and_then(|name| self.lookup(name.text()))
-                    .and_then(|local| local.option_payload_reference);
+                let payload = self.checked_option_value(init);
                 if written.is_some() {
                     let (id, access) =
                         self.written_option_payload(ty, reference_expectation.as_ref())?;
-                    if let Some((owner, _, source)) = alias {
+                    if let Some((owner, _, source)) = payload {
                         return (owner == id).then_some((id, access, source));
                     }
                     let (owner, _) = self.option_constructor_borrow(init, Some(access))?;
@@ -4415,7 +4460,7 @@ impl Checker<'_> {
                 } else {
                     self.option_constructor_borrow(init, None)
                         .map(|(id, access)| (id, access, OptionBindingSource::InferredPayload))
-                        .or(alias)
+                        .or(payload)
                 }
             })
         } else {
@@ -5027,9 +5072,7 @@ impl Checker<'_> {
                         .iter()
                         .find_map(|tail| self.reference_mismatch(item, payload, tail));
                 }
-                let local_payload = single_ident(result)
-                    .and_then(|name| self.lookup(name.text()))
-                    .and_then(|local| local.option_payload_reference);
+                let local_payload = self.checked_option_value(result);
                 if let (Some((id, access, _)), ReferenceExpectation::Direct { written, target }) =
                     (local_payload, item.as_ref())
                 {
@@ -9188,7 +9231,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 );
                 if matches!(
                     source,
-                    OptionBindingSource::InferredPayload | OptionBindingSource::ParameterPayload
+                    OptionBindingSource::InferredPayload
+                        | OptionBindingSource::ParameterPayload
+                        | OptionBindingSource::CallPayload
                 ) {
                     return;
                 }
@@ -9222,18 +9267,21 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if !self.is_prelude_option(ty) {
             return;
         }
-        let Some(local) =
-            single_ident(&Self::ungroup_expr(receiver)).and_then(|name| self.lookup(name.text()))
-        else {
-            return;
-        };
-        let access = match local.reference_expectation.as_ref() {
-            Some(ReferenceExpectation::Option(payload)) => match payload.as_ref() {
-                ReferenceExpectation::Direct { target, .. } => target.map(|(access, _)| access),
-                _ => None,
-            },
-            _ => local.option_payload_reference.map(|(_, access, _)| access),
-        };
+        let receiver = Self::ungroup_expr(receiver);
+        let access = single_ident(&receiver)
+            .and_then(|name| self.lookup(name.text()))
+            .and_then(|local| match local.reference_expectation.as_ref() {
+                Some(ReferenceExpectation::Option(payload)) => match payload.as_ref() {
+                    ReferenceExpectation::Direct { target, .. } => target.map(|(access, _)| access),
+                    _ => None,
+                },
+                _ => local.option_payload_reference.map(|(_, access, _)| access),
+            })
+            .or_else(|| {
+                self.option_call_results
+                    .get(&span(&receiver))
+                    .map(OptionRefResult::access)
+            });
         if let Some(access) = access {
             self.option_unwrap_access.insert(span(unwrap), access);
         }
@@ -9262,6 +9310,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             && (access == BorrowAccess::Shared
                 || (actual == BorrowAccess::Exclusive && owner.mutable)))
             .then_some((id, access))
+    }
+
+    fn checked_option_value(
+        &self,
+        value: &SyntaxNode,
+    ) -> Option<(u32, BorrowAccess, OptionBindingSource)> {
+        let value = Self::ungroup_expr(value);
+        if let Some(result) = self.option_call_results.get(&span(&value)) {
+            let (id, access) = result.payload;
+            return Some((id, access, OptionBindingSource::CallPayload));
+        }
+        self.lookup(single_ident(&value)?.text())?
+            .option_payload_reference
     }
 
     fn value_option_match_payload(
@@ -10794,12 +10855,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let method = self.method_callees.remove(&span(e));
         self.method_ref_results.remove(&span(e));
         self.call_ref_access.remove(&span(e));
+        self.option_call_results.remove(&span(e));
         let local_shadows = name.as_deref().is_some_and(|n| self.lookup(n).is_some());
         let named_sig = name
             .as_deref()
             .filter(|_| !local_shadows)
             .and_then(|n| self.fns.get(n));
         let direct_call = named_sig.is_some();
+        let option_ref_result = named_sig.and_then(|s| s.option_ref_result);
         let ret_access = named_sig.and_then(|s| s.ret_access);
         let ret_pointee = named_sig.map_or(Ty::Unknown, |s| s.ret_pointee);
         let param_references = named_sig.map(|s| s.param_references.clone());
@@ -11174,7 +11237,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         if direct_call
             && complete_args
-            && (ret_access.is_some() || first_named.is_some())
+            && (ret_access.is_some() || option_ref_result.is_some() || first_named.is_some())
             && !self.diags[start_diags..]
                 .iter()
                 .any(|d| d.severity == Severity::Error)
@@ -11189,6 +11252,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         exclusive_source,
                     },
                 );
+            }
+            if let Some((payload, slot, source_mutable)) = option_ref_result.filter(|_| !spread) {
+                if let Some(source) = filled[slot].clone() {
+                    self.option_call_results.insert(
+                        span(e),
+                        OptionRefResult {
+                            payload,
+                            source,
+                            source_mutable,
+                        },
+                    );
+                }
             }
             if first_named.is_some() {
                 if named_iter && filled.iter().all(Option::is_some) {
