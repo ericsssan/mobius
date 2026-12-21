@@ -4283,7 +4283,7 @@ impl Checker<'_> {
                 let item = item.unwrap_or(IteratorItem::Value(Ty::Unknown, None));
                 if let (K::TUPLE_PAT, IteratorItem::Tuple(id, Some(access))) = (pat.kind(), item) {
                     if pat.children().count() == self.iterator_tuples[id].len() {
-                        self.borrowed_tuple_pattern_slots
+                        self.borrowed_pattern_slots
                             .insert(span(&pat), Storage::IteratorReference(access));
                         self.declare_pattern(&pat, Ty::Unknown);
                         self.project_iterator_item(&pat, item, true, None);

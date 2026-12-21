@@ -1175,7 +1175,7 @@ impl Mover<'_> {
                 };
                 let at = tspan(&t);
                 self.set_storage(id, storage.remove(&at).unwrap_or_default());
-                if let Some(storage) = self.facts.borrowed_tuple_pattern_slots.get(&at) {
+                if let Some(storage) = self.facts.borrowed_pattern_slots.get(&at) {
                     self.vars[id].copy = self.binder_copy(&t);
                     self.set_storage(id, storage.clone());
                     self.establish_iterator_item_access(id);
@@ -3428,10 +3428,7 @@ impl Mover<'_> {
                 continue;
             };
             let borrowed = self.facts.borrowed_lambda_patterns.contains(&span(&pat));
-            let checked_tuple = self
-                .facts
-                .borrowed_tuple_pattern_slots
-                .contains_key(&span(&pat));
+            let checked_tuple = self.facts.borrowed_pattern_slots.contains_key(&span(&pat));
             if checked_tuple {
                 self.check_borrowed_tuple_struct_patterns(&pat);
             } else {
@@ -3450,7 +3447,7 @@ impl Mover<'_> {
                 let slot = slots.remove(&at).unwrap_or_default();
                 if t.is_none()
                     && !self.facts.lambda_bindings.contains_key(&at)
-                    && !self.facts.borrowed_tuple_pattern_slots.contains_key(&at)
+                    && !self.facts.borrowed_pattern_slots.contains_key(&at)
                 {
                     if slot.is_reference() {
                         self.vars[id].copy =
