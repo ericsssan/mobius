@@ -449,7 +449,7 @@ impl Mover<'_> {
     /// A loan of this reference binding only restricts access through it.
     fn reference_holder(&self, v: usize) -> bool {
         self.vars[v].borrow
-            || self.vars[v].storage == Storage::Reference
+            || self.vars[v].storage.is_reference()
             || self
                 .facts
                 .inferred_reference_bindings
@@ -685,8 +685,9 @@ impl Mover<'_> {
         let e = strip_parens(e);
         if let Some((v, f)) = self.place(&e) {
             // A field read through a borrow is owned (fields hold no
-            // borrows, §7.2); the binding itself carries its loans.
-            if !f.is_empty() {
+            // borrows, §7.2). An iterator in a tuple can still carry the
+            // tuple binding's retained source loans.
+            if !f.is_empty() && !self.iterator_storage(&e) {
                 return Vec::new();
             }
             let held = self.holds_of(v);
@@ -856,6 +857,9 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
+                if self.facts.iterator_producers.contains_key(&span(e)) {
+                    return self.borrow_of(&recv, false);
+                }
                 if let Some(storage) = self.extraction_storage(e, &callee, &recv, &m) {
                     let iterator = self.iterator_storage(&recv);
                     if !iterator {
@@ -867,7 +871,7 @@ impl Mover<'_> {
                         }
                     }
                     if iterator && matches!(storage, Storage::Option(_)) {
-                        if matches!(storage, Storage::Option(payload) if *payload == Storage::Owned)
+                        if matches!(storage, Storage::Option(payload) if matches!(*payload, Storage::Owned | Storage::OwnedCopy))
                         {
                             return Vec::new();
                         }

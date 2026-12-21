@@ -4656,3 +4656,25 @@ fn written_shared_list_parameter_receiver_requires_a_body_wide_proof() {
     let shadow = "struct List<T> { value: T }\nimpl<T> List<T> { fn filter(self: &List<T>) bool = true }\nfn f(var xs: &List<i64>) i64 = xs.filter()\n";
     assert_eq!(all(&[("app", "main", shadow)]), NONE);
 }
+
+#[test]
+fn borrowed_option_payload_checks_projected_enum_method_visibility() {
+    for (visibility, expected) in [("", &["E1505"][..]), ("pub ", NONE.as_slice())] {
+        let model = format!(
+            "pub enum Color {{ Red, Blue(value: String) }}
+            impl Color {{ {visibility}fn isRed(self: &Self) bool = true }}
+            pub struct Item {{ pub color: Color }}"
+        );
+        let main = "import app.model
+            struct Other { name: String }
+            impl Other { fn isRed(self) bool = false }
+            fn f(opt: Option<&model.Item>) {
+                while let Some(item) = opt { item.color.isRed() }
+            }";
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "model", &model)]),
+            expected,
+            "{model}",
+        );
+    }
+}

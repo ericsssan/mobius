@@ -5235,3 +5235,183 @@ fn iterator_map_item_loans_follow_the_callback_result() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn shared_iterator_items_copy_across_pattern_forms() {
+    let reads = "show(x)
+                 show(x)
+                 var alias = x
+                 alias.greet()
+                 alias.greet()
+                 for n in [1, 2] { show(alias) }
+                 show(x)";
+    for branch in [
+        format!("while let Some(x) = it.next() {{ {reads} }}"),
+        format!("if let Some(x) = it.next() {{ {reads} }}"),
+        format!("match it.next() {{ Some(x) => {{ {reads} }}, None => {{}} }}"),
+        format!("for x in it {{ {reads} }}"),
+    ] {
+        assert_eq!(
+            body(&format!(
+                "let xs = users()
+let it = xs.iter()
+{branch}"
+            )),
+            NONE,
+            "{branch}"
+        );
+    }
+    for iter in ["xs.intoIter()", "xs.iterMut()"] {
+        let source = format!(
+            "var xs = users()
+            let it = {iter}
+            while let Some(x) = it.next() {{
+                let alias = x
+                x.greet()
+                alias.greet()
+            }}"
+        );
+        assert_eq!(body(&source), ["E0701"], "{source}");
+    }
+    assert_eq!(
+        body(
+            "var xs = users()
+        let it = xs.iterMut()
+        while let Some(x) = it.next() { bump(x) }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        body(
+            "let xs = users()
+        let it = xs.iter()
+        while let Some(x) = it.next() { bump(x) }"
+        ),
+        ["E0301"]
+    );
+}
+
+#[test]
+fn resolved_iterator_cursors_advance_through_locals_and_tuples() {
+    for (params, init) in [
+        ("s: String", "s.lines()"),
+        ("s: String", "s.splitWhitespace()"),
+        ("s: String", "s.bytes()"),
+        ("xs: List<i64>", "xs.windows(2)"),
+        ("xs: List<i64>", "xs.chunks(2)"),
+        ("xs: &List<i64>", "xs.windows(2).peekable()"),
+    ] {
+        let source = format!(
+            "fn f({params}) {{
+            let it = {init}
+            while let Some(x) = it.next() {{}}
+            while let Some(x) = it.next() {{}}
+        }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+    assert_eq!(
+        codes(
+            "fn byte(x: u8) {}
+        fn f(var s: String) {
+            let it = s.bytes()
+            if let Some(x) = it.next() {
+                s = \"new\".toString()
+                byte(x)
+                byte(x)
+            }
+        }"
+        ),
+        NONE
+    );
+    for (tail, expected) in [
+        (
+            "show(saved)
+xs.push(mk())",
+            &NONE[..],
+        ),
+        (
+            "xs.push(mk())
+show(saved)",
+            &["E0709"][..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+            let t = (xs.iter(), 0)
+            let other = mk()
+            var saved = &other
+            while let Some(x) = t.0.next() {{ show(x)
+saved = x }}
+            {tail}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn while_let_backedge_preserves_reassigned_iterator_item_loans() {
+    for (tail, expected) in [
+        (
+            "ys.push(mk())
+show(saved)",
+            &["E0709"][..],
+        ),
+        (
+            "show(saved)
+ys.push(mk())",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "fn f(rebind: bool) {{
+            let xs = users()
+            var ys = users()
+            let other = mk()
+            var saved = &other
+            var it = xs.iter()
+            while let Some(x) = it.next() {{
+                saved = x
+                if rebind {{ it = ys.iter() }}
+            }}
+            {tail}
+        }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_option_payload_resolves_projected_enum_methods() {
+    for (action, expected) in [
+        (
+            "let present: bool = item.o.isSome()
+item.c.isRed()",
+            &NONE[..],
+        ),
+        ("let name = item.o.unwrap()", &["E0702"][..]),
+        ("item.c.consume()", &["E0702"][..]),
+        ("item.c.reset()", &["E0301"][..]),
+    ] {
+        for branch in [
+            format!(
+                "while let Some(item) = opt {{ {action}
+break }}"
+            ),
+            format!("if let Some(item) = opt {{ {action} }}"),
+            format!("match opt {{ Some(item) => {{ {action} }}, None => {{}} }}"),
+        ] {
+            let source = format!(
+                "enum Color {{ Red, Blue(value: String) }}
+                impl Color {{
+                    fn isRed(self: &Self) bool = true
+                    fn consume(self) {{}}
+                    fn reset(self: &mut Self) {{}}
+                }}
+                struct Item {{ o: Option<String>, c: Color }}
+                fn f(opt: Option<&Item>) {{ {branch} }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}

@@ -417,7 +417,9 @@ pub(super) enum Storage {
     #[default]
     Unknown,
     Reference,
+    IteratorReference(BorrowAccess),
     Owned,
+    OwnedCopy,
     Tuple(Box<[Self]>),
     Option(Box<Self>),
     List(Box<Self>),
@@ -440,7 +442,23 @@ impl Storage {
                     if let Some(payload) = child(ty, K::GENERIC_ARGS)
                         .and_then(|args| args.children().find(|c| is_type(c.kind())))
                     {
-                        let payload = Box::new(Self::written(&payload, shadowed));
+                        let payload = Box::new(if head == "Iter" {
+                            match payload.kind() {
+                                K::REF_TYPE => Self::IteratorReference(
+                                    ref_access(&payload).unwrap_or(BorrowAccess::Shared),
+                                ),
+                                K::SLICE_TYPE => Self::IteratorReference(BorrowAccess::Shared),
+                                _ if std_named(&payload, &["str"], shadowed).is_some() => {
+                                    Self::IteratorReference(BorrowAccess::Shared)
+                                }
+                                K::PATH_TYPE if PRIMS.contains(&path_head(&payload).as_str()) => {
+                                    Self::OwnedCopy
+                                }
+                                _ => Self::written(&payload, shadowed),
+                            }
+                        } else {
+                            Self::written(&payload, shadowed)
+                        });
                         return match head.as_str() {
                             "Option" => Self::Option(payload),
                             "Iter" => Self::Iter(payload),
@@ -464,6 +482,10 @@ impl Storage {
         }
     }
 
+    pub(super) fn is_reference(&self) -> bool {
+        matches!(self, Self::Reference | Self::IteratorReference(_))
+    }
+
     fn common(&self, other: &Self) -> Self {
         match (self, other) {
             (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
@@ -473,6 +495,8 @@ impl Storage {
             (Self::List(a), Self::List(b)) => Self::List(Box::new(a.common(b))),
             (Self::Iter(a), Self::Iter(b)) => Self::Iter(Box::new(a.common(b))),
             _ if self == other => self.clone(),
+            (Self::Owned | Self::OwnedCopy, Self::Owned | Self::OwnedCopy) => Self::Owned,
+            _ if self.is_reference() && other.is_reference() => Self::Reference,
             _ => Self::Unknown,
         }
     }
@@ -497,8 +521,8 @@ impl Storage {
             (Self::Option(a), Self::Option(b))
             | (Self::List(a), Self::List(b))
             | (Self::Iter(a), Self::Iter(b)) => a.conflicts(b),
-            (Self::Reference, Self::Reference) => false,
-            (Self::Reference, _) | (_, Self::Reference) => true,
+            (a, b) if a.is_reference() && b.is_reference() => false,
+            (a, b) if a.is_reference() || b.is_reference() => true,
             _ => false,
         }
     }
@@ -1296,7 +1320,21 @@ impl Mover<'_> {
         self.vars[id].storage = storage;
     }
 
-    fn expression_storage(&self, e: &SyntaxNode) -> Storage {
+    fn establish_iterator_item_access(&mut self, id: usize) {
+        if let Storage::IteratorReference(access) = self.vars[id].storage {
+            self.vars[id].borrow = true;
+            self.set_borrow_value(
+                id,
+                BorrowValue {
+                    access: Some(access),
+                    checked: true,
+                    ..BorrowValue::default()
+                },
+            );
+        }
+    }
+
+    pub(super) fn expression_storage(&self, e: &SyntaxNode) -> Storage {
         let e = strip_parens(e);
         match e.kind() {
             K::PATH_EXPR | K::FIELD_EXPR => {
@@ -1379,14 +1417,13 @@ impl Mover<'_> {
                         }
                     }
                 }
+                if let Some(access) = self.facts.iterator_producers.get(&span(&e)) {
+                    return Storage::Iter(Box::new(
+                        access.map_or(Storage::OwnedCopy, Storage::IteratorReference),
+                    ));
+                }
                 if matches!(self.facts.expr_owner.get(&span(&e)), Some(Owner::StdIter)) {
-                    if last_ident(&callee).as_deref() == Some("chars") {
-                        return Storage::Iter(Box::new(Storage::Owned));
-                    }
-                    if self.facts.split_calls.contains(&span(&e)) {
-                        return Storage::Iter(Box::new(Storage::Reference));
-                    }
-                    return Storage::Owned;
+                    return Storage::Iter(Box::new(Storage::Unknown));
                 }
                 Storage::Unknown
             }
@@ -1449,7 +1486,14 @@ impl Mover<'_> {
             });
         if list && !matches!(receiver_storage, Storage::Iter(_)) {
             match method {
-                "iter" | "iterMut" => return Some(Storage::Iter(Box::new(Storage::Reference))),
+                "iter" | "iterMut" => {
+                    let access = if method == "iter" {
+                        BorrowAccess::Shared
+                    } else {
+                        BorrowAccess::Exclusive
+                    };
+                    return Some(Storage::Iter(Box::new(Storage::IteratorReference(access))));
+                }
                 "first" | "last" => return Some(Storage::Option(Box::new(Storage::Reference))),
                 "find" if receiver_storage == Storage::Reference => {
                     return Some(Storage::Option(Box::new(Storage::Reference)));
@@ -1669,6 +1713,7 @@ impl Mover<'_> {
                 };
                 let at = tspan(&t);
                 self.set_storage(id, bindings.remove(&at).unwrap_or_default());
+                self.establish_iterator_item_access(id);
                 self.vars[id].decl = at;
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
@@ -2323,6 +2368,13 @@ impl Mover<'_> {
 
     /// Whether the value at `e` (a place) copies.
     fn place_copy(&self, e: &SyntaxNode, v: usize, fields: &[String]) -> Option<bool> {
+        if fields.is_empty() {
+            match self.vars[v].storage {
+                Storage::IteratorReference(access) => return Some(access == BorrowAccess::Shared),
+                Storage::OwnedCopy => return Some(true),
+                _ => {}
+            }
+        }
         if let Some(c) = self.facts.expr_copy.get(&span(e)).copied().flatten() {
             return Some(c);
         }
@@ -2801,6 +2853,7 @@ impl Mover<'_> {
                             && self.extraction_storage(e, &c, &recv, "next").is_some();
                         let resolved = self.facts.method_ref_results.get(&span(e));
                         let consuming = !advances_iterator
+                            && !self.facts.option_predicate_calls.contains(&span(e))
                             && resolved.is_none()
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         let mutates = resolved.map_or_else(
@@ -3063,7 +3116,7 @@ impl Mover<'_> {
                 if self.vars.len() == first + 1 && child(p, K::IDENT_PAT).is_some() {
                     if t.is_none() {
                         self.set_storage(first, storage.clone());
-                        if *storage == Storage::Reference {
+                        if storage.is_reference() {
                             self.vars[first].copy = Some(true);
                         }
                     }
@@ -3266,6 +3319,7 @@ impl Mover<'_> {
             let id = self.declare(t.text(), false, c, None);
             let at = tspan(&t);
             self.set_storage(id, bindings.remove(&at).unwrap_or_default());
+            self.establish_iterator_item_access(id);
             self.vars[id].decl = at.clone();
             if !self.facts.owned_loop_bindings.contains(&at) {
                 self.hold(id, srcs, at, false);
@@ -3571,17 +3625,27 @@ impl Mover<'_> {
                 srcs.extend(self.srcs(h));
             }
         }
-        let item_srcs = head
-            .first()
-            .filter(|h| self.facts.string_view_iterables.contains(&span(h)))
-            .map(|_| self.iterator_item_srcs(&srcs));
-        let item_storage = head
+        let iterable_storage = head
             .first()
             .filter(|_| pat.is_some())
-            .map_or(Storage::Unknown, |e| match self.expression_storage(e) {
-                Storage::List(item) => *item,
-                _ => Storage::Unknown,
-            });
+            .map_or(Storage::Unknown, |e| self.expression_storage(e));
+        let item_srcs = match &iterable_storage {
+            Storage::Iter(item) if matches!(**item, Storage::Owned | Storage::OwnedCopy) => {
+                Vec::new()
+            }
+            Storage::Iter(_) => self.iterator_item_srcs(&srcs),
+            _ if head
+                .first()
+                .is_some_and(|h| self.facts.string_view_iterables.contains(&span(h))) =>
+            {
+                self.iterator_item_srcs(&srcs)
+            }
+            _ => srcs.clone(),
+        };
+        let item_storage = match iterable_storage {
+            Storage::List(item) | Storage::Iter(item) => *item,
+            _ => Storage::Unknown,
+        };
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
@@ -3614,11 +3678,7 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
-                self.declare_binders(
-                    p,
-                    item_srcs.as_deref().unwrap_or(&srcs),
-                    item_storage.clone(),
-                );
+                self.declare_binders(p, &item_srcs, item_storage.clone());
             }
             if let Some(b) = &body {
                 self.block(b);
@@ -3670,7 +3730,9 @@ impl Mover<'_> {
             frames: self.cx.frames.len(),
             tracks_condition: true,
         });
-        for _ in 0..2 {
+        // After the second body, still evaluate the failing condition on
+        // its backedge so loans retained by outer bindings reach the exit.
+        for iteration in 0..=2 {
             let first_local = self.vars.len();
             let patterns = std::slice::from_ref(pattern);
             let (sources, live_holder) = if owned {
@@ -3683,6 +3745,9 @@ impl Mover<'_> {
             let mut failed = self.state.clone();
             failed.end_iteration(first_local, end, &self.bw.loans);
             exit = join(exit, failed);
+            if iteration == 2 {
+                break;
+            }
 
             let first_payload = self.vars.len();
             self.scopes.push(Vec::new());

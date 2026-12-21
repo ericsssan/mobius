@@ -1023,6 +1023,8 @@ const ELEM_LAMBDA: &[&str] = &[
 ];
 
 struct Checker<'a> {
+    option_predicate_calls: HashSet<Span>,
+    iterator_producers: HashMap<Span, Option<BorrowAccess>>,
     option_field_receivers: HashMap<Span, (Ty, BorrowAccess)>,
     checked_option_reads: &'a std::collections::HashSet<Span>,
     borrowed_option_reads: HashMap<Span, Span>,
@@ -1179,7 +1181,7 @@ pub enum Owner {
     Cap,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BorrowAccess {
     Shared,
     Exclusive,
@@ -1242,6 +1244,8 @@ pub struct Facts {
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
     pub(crate) option_call_results: HashMap<Span, OptionRefResult>,
     pub(crate) prelude_some_calls: HashSet<Span>,
+    pub(crate) option_predicate_calls: HashSet<Span>,
+    pub(crate) iterator_producers: HashMap<Span, Option<BorrowAccess>>,
     pub(crate) list_method_callees: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
@@ -1281,6 +1285,8 @@ pub(crate) fn check_module(
 ) -> (Vec<Diagnostic>, Facts) {
     let root = &pkg.mods[me].root;
     let mut c = Checker {
+        option_predicate_calls: HashSet::new(),
+        iterator_producers: HashMap::new(),
         option_field_receivers: HashMap::new(),
         checked_option_reads,
         borrowed_option_reads: HashMap::new(),
@@ -1409,6 +1415,8 @@ pub(crate) fn check_module(
         call_ref_access: c.call_ref_access,
         option_call_results: c.option_call_results,
         prelude_some_calls: c.prelude_some_calls,
+        option_predicate_calls: c.option_predicate_calls,
+        iterator_producers: c.iterator_producers,
         list_method_callees: c
             .method_recv
             .into_iter()
@@ -6678,6 +6686,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             let receiver = recv.as_ref().expect("projected receiver");
             let owner = match ty {
                 Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
+                Ty::Enum(id) if !self.is_prelude_option(ty) => {
+                    let def = &self.enums[id as usize];
+                    let name = def
+                        .generic
+                        .as_ref()
+                        .map_or(&def.name, |(g, _)| &self.generics[*g as usize].name);
+                    Some(Owner::Named(name.clone()))
+                }
                 Ty::String | Ty::Str | Ty::List(_) | Ty::Map(_) => Some(Owner::Std),
                 _ => None,
             };
@@ -6813,6 +6829,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     return Ty::Unknown;
                 }
             }
+            if projected.is_some() && matches!(rt, Ty::Enum(_)) && !self.is_prelude_option(rt) {
+                if let Some(receiver) = &recv {
+                    if let Some(Owner::Named(name)) = self.expr_owner.get(&span(receiver)).cloned()
+                    {
+                        if !self.method_visible(&name, &tok) {
+                            self.hidden_exprs.insert(span(receiver));
+                            self.hidden_exprs.insert(span(e));
+                        }
+                    }
+                }
+                return Ty::Unknown;
+            }
             if recv
                 .as_ref()
                 .is_some_and(|r| self.expr_owner.get(&span(r)) == Some(&Owner::StdIter))
@@ -6822,6 +6850,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             let map_or_option = matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt);
             if map_or_option {
                 self.method_recv.insert(span(e), rt);
+                if projected.is_some()
+                    && self.is_prelude_option(rt)
+                    && zero_args
+                    && matches!(tok.text(), "isSome" | "isNone")
+                {
+                    self.option_predicate_calls.insert(span(&call));
+                }
             }
             if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Never) {
                 if zero_arg_clone {
@@ -8510,28 +8545,32 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
     }
 
-    /// E1505 for a field or method of struct `id` hidden from here.
-    fn member_visible(&mut self, id: u32, tok: &SyntaxToken, callee: bool) -> bool {
-        let def = &self.structs[id as usize];
-        if let Some(&MethodDecl { module: m, vis, .. }) = self
+    fn method_visible(&mut self, owner: &str, tok: &SyntaxToken) -> bool {
+        if let Some(&MethodDecl { module, vis, .. }) = self
             .method_vis
-            .get(&(def.name.clone(), tok.text().to_string()))
+            .get(&(owner.to_string(), tok.text().to_string()))
         {
-            if callee && !self.pkg.visible(self.me, m, vis) {
-                let d = Diagnostic::error(
-                    "E1505",
-                    format!(
-                        "method `{}` of `{}` is not visible here",
-                        tok.text(),
-                        def.name
-                    ),
-                    tspan(tok),
-                )
-                .with_note(self.pkg.hidden_note(m, vis));
-                self.diags.push(d);
+            if !self.pkg.visible(self.me, module, vis) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E1505",
+                        format!("method `{}` of `{owner}` is not visible here", tok.text()),
+                        tspan(tok),
+                    )
+                    .with_note(self.pkg.hidden_note(module, vis)),
+                );
                 return false;
             }
         }
+        true
+    }
+
+    /// E1505 for a field or method of struct `id` hidden from here.
+    fn member_visible(&mut self, id: u32, tok: &SyntaxToken, callee: bool) -> bool {
+        if callee && !self.method_visible(&self.structs[id as usize].name.clone(), tok) {
+            return false;
+        }
+        let def = &self.structs[id as usize];
         if let Some(f) = def.fields.iter().find(|f| f.name == tok.text()) {
             if !self.pkg.visible(self.me, def.module, f.vis) {
                 let d = Diagnostic::error(
@@ -10765,7 +10804,22 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
-        if self.string_iterator_item(e) == Some(Ty::Char) {
+        let item_access = match self.string_iterator_item(e) {
+            Some(Ty::Str) => Some(Some(BorrowAccess::Shared)),
+            Some(_) => Some(None),
+            None if self.split_calls.contains(&span(e)) => Some(Some(BorrowAccess::Shared)),
+            None => match self.std_callee(Some(&c)) {
+                Some((Ty::List(_), method))
+                    if matches!(method.as_str(), "windows" | "chunks")
+                        && has_single_positional_arg(e) =>
+                {
+                    Some(Some(BorrowAccess::Shared))
+                }
+                _ => None,
+            },
+        };
+        if let Some(access) = item_access {
+            self.iterator_producers.insert(span(e), access);
             self.expr_owner.insert(span(e), Owner::StdIter);
         }
         if self.std_iter_adapter(e, &c) {
