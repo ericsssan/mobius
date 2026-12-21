@@ -1050,6 +1050,8 @@ struct Checker<'a> {
     /// The lambda being checked has no expected type, so its return type
     /// is inferred from the body and `try` cannot know its error set.
     infer_ret: bool,
+    /// Every explicit return in the current lambda fits its contextual type.
+    lambda_returns_fit: bool,
     /// Per expression span: whether its type is copy (§4.9); `None` when the
     /// type is not known. Read by the move checker.
     expr_copy: HashMap<Span, Option<bool>>,
@@ -1185,6 +1187,7 @@ pub(crate) fn check_module(
         clashes: std::collections::HashSet::new(),
         lambdas: 0,
         infer_ret: false,
+        lambda_returns_fit: true,
         expr_copy: HashMap::new(),
         bind_copy: HashMap::new(),
         option_case_patterns: std::collections::HashSet::new(),
@@ -3761,6 +3764,7 @@ impl Checker<'_> {
         let ret_want = expected.as_ref().map_or(Ty::Unknown, |x| x.ret);
         let saved = std::mem::replace(&mut self.ret, ret_want);
         let saved_infer = std::mem::replace(&mut self.infer_ret, expected.is_none() && !method_arg);
+        let saved_returns_fit = std::mem::replace(&mut self.lambda_returns_fit, true);
         self.lambdas += 1;
         let body = e.children().filter(|c| is_expr(c.kind())).last();
         let (found, operand) = match &body {
@@ -3779,6 +3783,7 @@ impl Checker<'_> {
         self.lambdas -= 1;
         self.ret = saved;
         self.infer_ret = saved_infer;
+        let returns_fit = std::mem::replace(&mut self.lambda_returns_fit, saved_returns_fit);
         self.scopes.pop();
         if ret_want != Ty::Unknown
             || untyped_method
@@ -3798,11 +3803,11 @@ impl Checker<'_> {
         if reported {
             return want;
         }
-        // A defaulted type alone does not check a literal's width or the
-        // values of explicit returns in a lambda without a return context.
+        // Check the implicit result and each explicit return before
+        // publishing evidence for the callback's result type.
         if self.diags.len() == start_diags
+            && returns_fit
             && self.result_operand_fits(ret, found, operand)
-            && (ret_want != Ty::Unknown || !lambda_has_explicit_return(e))
         {
             self.checked_return_lambdas.insert(span(e));
         }
@@ -4779,23 +4784,18 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 Ty::Unknown
             }
             K::RETURN_EXPR => {
-                match e.children().find(|c| is_expr(c.kind())) {
-                    Some(v) => {
-                        let t = self.expr_as(&v, self.ret);
-                        self.expect(self.ret, t, &v);
-                    }
-                    None => {
-                        if !self.fits(self.ret, Ty::Void) {
-                            self.diags.push(Diagnostic::error(
-                                "E0401",
-                                format!(
-                                    "mismatched types: expected {}, found void",
-                                    self.tn(self.ret)
-                                ),
-                                span(e),
-                            ));
-                        }
-                    }
+                let operand = e.children().find(|c| is_expr(c.kind()));
+                let found = if let Some(v) = &operand {
+                    let t = self.expr_as(v, self.ret);
+                    self.expect(self.ret, t, v);
+                    t
+                } else {
+                    self.expect(self.ret, Ty::Void, e);
+                    Ty::Void
+                };
+                if self.lambdas > 0 {
+                    self.lambda_returns_fit &= self.ret != Ty::Unknown
+                        && self.result_operand_fits(self.ret, found, operand);
                 }
                 Ty::Never
             }

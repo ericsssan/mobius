@@ -1534,6 +1534,23 @@ fn checked_list_map_requires_return_evidence_for_stored_callbacks() {
 }
 
 #[test]
+fn checked_list_map_requires_contextual_explicit_returns_to_fit() {
+    for (returned, expected) in [
+        ("(127)", &["E0401"][..]),
+        ("(128)", NONE.as_slice()),
+        ("(-(128))", &["E0401"][..]),
+        ("(-(129))", NONE.as_slice()),
+    ] {
+        for (alias, callback) in [("", "cb"), (" let alias = (cb)\n", "alias")] {
+            let main = format!(
+                "fn f(xs: List<i64>) bool {{\n let cb: fn(i64) i8 = n => {{\n if n > 0 {{ return {returned} }}\n 0\n }}\n{alias} xs.map({callback}).first()!\n}}\n"
+            );
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+        }
+    }
+}
+
+#[test]
 fn checked_list_map_requires_literals_to_fit_the_default_integer() {
     for (literal, expected) in [
         ("9223372036854775807", &["E0401"][..]),
