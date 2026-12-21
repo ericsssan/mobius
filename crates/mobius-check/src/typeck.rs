@@ -653,6 +653,7 @@ struct FnSig {
     /// Parameters without a default value.
     required: usize,
     ret: Ty,
+    ret_access: Option<BorrowAccess>,
     returns_std_iter: bool,
     named_iter_list_unshadowed: bool,
 }
@@ -1061,6 +1062,7 @@ struct Checker<'a> {
     bind_copy: HashMap<Span, Option<bool>>,
     option_case_patterns: std::collections::HashSet<Span>,
     expr_owner: HashMap<Span, Owner>,
+    call_ref_access: HashMap<Span, BorrowAccess>,
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
     split_calls: std::collections::HashSet<Span>,
@@ -1120,6 +1122,8 @@ pub struct Facts {
     pub option_case_patterns: std::collections::HashSet<Span>,
     /// Per expression span of a known type: whose methods it has.
     pub expr_owner: HashMap<Span, Owner>,
+    /// Reference modes from resolved direct calls' written return types.
+    pub(crate) call_ref_access: HashMap<Span, BorrowAccess>,
     /// Actual parameter slots for arguments in checked direct calls with names.
     pub named_call_arg_slots: HashMap<Span, usize>,
     /// Resolved std calls whose result carries receiver and argument loans.
@@ -1218,6 +1222,7 @@ pub(crate) fn check_module(
         bind_copy: HashMap::new(),
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
+        call_ref_access: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
         split_calls: std::collections::HashSet::new(),
@@ -1256,6 +1261,7 @@ pub(crate) fn check_module(
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
+        call_ref_access: c.call_ref_access,
         named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
         split_calls: c.split_calls,
@@ -3044,11 +3050,10 @@ impl Checker<'_> {
                 ));
             }
         }
-        let ret = match child(f, K::RET_TYPE) {
-            Some(r) => r
-                .children()
-                .find(|c| is_type(c.kind()))
-                .map_or(Ty::Unknown, |t| self.lower(&t)),
+        let written_ret =
+            child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())));
+        let ret = match &written_ret {
+            Some(t) => self.lower(t),
             // A block body without a return type returns void (§3); an
             // `= expr` body may omit it and infer it (§4.8).
             None if child(f, K::BLOCK).is_some() => Ty::Void,
@@ -3061,9 +3066,13 @@ impl Checker<'_> {
             defaults,
             required,
             ret,
-            returns_std_iter: child(f, K::RET_TYPE)
-                .and_then(|r| r.children().find(|c| is_type(c.kind())))
-                .is_some_and(|t| self.is_written_std_iter(&t)),
+            ret_access: written_ret
+                .as_ref()
+                .filter(|t| t.kind() == K::REF_TYPE)
+                .and_then(ref_access),
+            returns_std_iter: written_ret
+                .as_ref()
+                .is_some_and(|t| self.is_written_std_iter(t)),
             named_iter_list_unshadowed: self.prelude_name_unshadowed("List"),
         }
     }
@@ -9576,6 +9585,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .filter(|_| !local_shadows)
             .and_then(|n| self.fns.get(n));
         let direct_call = named_sig.is_some();
+        let ret_access = named_sig.and_then(|s| s.ret_access);
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
             .map(|s| s.shared_params.clone());
@@ -9897,20 +9907,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         if direct_call
             && complete_args
-            && first_named.is_some()
+            && (ret_access.is_some() || first_named.is_some())
             && !self.diags[start_diags..]
                 .iter()
                 .any(|d| d.severity == Severity::Error)
         {
-            if named_iter && filled.iter().all(Option::is_some) {
-                self.expr_owner.insert(span(e), Owner::StdIter);
+            if let Some(access) = ret_access {
+                self.call_ref_access.insert(span(e), access);
             }
-            self.named_call_arg_slots.extend(
-                filled
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(slot, arg)| arg.map(|at| (at, slot))),
-            );
+            if first_named.is_some() {
+                if named_iter && filled.iter().all(Option::is_some) {
+                    self.expr_owner.insert(span(e), Owner::StdIter);
+                }
+                self.named_call_arg_slots.extend(
+                    filled
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(slot, arg)| arg.map(|at| (at, slot))),
+                );
+            }
         }
         ret
     }

@@ -1180,6 +1180,12 @@ impl Mover<'_> {
 
     fn borrow_value(&self, expr: &SyntaxNode) -> Option<BorrowValue> {
         let expr = strip_parens(expr);
+        if expr.kind() == K::CALL_EXPR {
+            return Some(BorrowValue {
+                access: *self.facts.call_ref_access.get(&span(&expr))?,
+                checked: false,
+            });
+        }
         if expr.kind() == K::PREFIX_EXPR {
             let mut access = ref_access(&expr)?;
             let source = self

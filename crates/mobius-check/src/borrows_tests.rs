@@ -1522,6 +1522,30 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
         ("item", "if flag { alias = &item }", &["E0301"][..]),
         ("item", "if flag {} else { alias = &item }", &["E0301"][..]),
         ("item", "if flag { alias = &mut other }", &NONE[..]),
+        ("item", "alias = pick(&mut other)", &NONE[..]),
+        ("item", "alias = (pick(u: &mut other))", &NONE[..]),
+        ("item", "if flag { alias = pick(&mut other) }", &NONE[..]),
+        ("item", "alias = inspect(&mut other)", &["E0301"][..]),
+        (
+            "item",
+            "if flag { alias = inspect(&mut other) }",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "alias = pick(&mut other)\nalias = &alias",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "var alias: &User = item\nalias = pick(&mut other)",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "let pick = inspect\nalias = pick(&mut other)",
+            &["E0301"][..],
+        ),
         (
             "&item",
             "if flag { alias = item } else { alias = &mut other }",
@@ -1535,7 +1559,9 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
     ] {
         for use_alias in ["alias.age = 2", "bump(alias)"] {
             let program = format!(
-                "fn exercise(flag: bool) {{
+                "fn pick(u: &mut User) &mut User = u
+                fn inspect(u: &mut User) &User = &u
+                fn exercise(flag: bool) {{
                     var value: Option<User> = Some(mk())
                     var other = mk()
                     match &mut value {{
@@ -1555,6 +1581,33 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
             );
         }
     }
+}
+
+#[test]
+fn borrowed_option_match_call_reassignment_keeps_source_loans() {
+    let program = |write: &str, change: &str| {
+        format!(
+            "fn pick(u: &mut User) &mut User = u
+            fn exercise(flag: bool) {{
+                var value: Option<User> = Some(mk())
+                var other = mk()
+                match &mut value {{
+                    Some(item) => {{
+                        var alias = item
+                        {change}
+                        {write}
+                        bump(alias)
+                    }},
+                    None => {{}}
+                }}
+            }}"
+        )
+    };
+    let conditional = "if flag { alias = pick(&mut other) }";
+    for change in ["alias = pick(&mut other)", conditional] {
+        assert_eq!(codes(&program("other.age = 3", change)), ["E0708"]);
+    }
+    assert_eq!(codes(&program("value = None", conditional)), ["E0708"]);
 }
 
 #[test]
