@@ -1467,8 +1467,9 @@ impl Mover<'_> {
                         if let Some(info) = self.method_info(&receiver, &method) {
                             return info.result_storage;
                         }
-                        if self.std_collection(&receiver)
-                            && matches!(method.as_str(), "get" | "getMut" | "first" | "last")
+                        if matches!(method.as_str(), "get" | "getMut" | "first" | "last")
+                            && (self.std_collection(&receiver)
+                                || self.facts.list_method_callees.contains(&span(&callee)))
                         {
                             return Storage::Option(Box::new(Storage::Reference));
                         }

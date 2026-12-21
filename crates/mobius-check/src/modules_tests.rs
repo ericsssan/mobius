@@ -35,6 +35,8 @@ fn checked_tuple_lookup_patterns_respect_member_visibility() {
     let library = "pub struct User { pub id: i64, privateId: i64 }";
     for (input, setup, scrutinee) in [
         ("List<(m.User, i64)>", "let r = &xs[0]", "r"),
+        ("List<(m.User, i64)>", "", "xs.first()!"),
+        ("List<(m.User, i64)>", "", "xs.get(0).unwrap()"),
         ("Map<i64, (m.User, i64)>", "", "xs.get(0)!"),
     ] {
         for (field, expected) in [("id", &NONE[..]), ("privateId", &["E1505"][..])] {

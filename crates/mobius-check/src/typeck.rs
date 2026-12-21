@@ -7108,10 +7108,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 return Ty::Unknown;
             }
             let (rt, through_shared) =
-                if rt == Ty::Unknown && matches!(tok.text(), "get" | "getMut") {
+                if rt == Ty::Unknown && matches!(tok.text(), "first" | "last" | "get" | "getMut") {
                     match recv.as_ref().and_then(|r| self.expression_item(r, rt)) {
-                        Some(IteratorItem::Value(ty @ Ty::Map(id), Some(access)))
-                            if self.map_tuple_values.contains_key(&id) =>
+                        Some(IteratorItem::Value(ty, Some(access)))
+                            if self.tuple_lookup_slot(ty, tok.text()).is_some() =>
                         {
                             (ty, access == BorrowAccess::Shared)
                         }
@@ -7120,18 +7120,16 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 } else {
                     (rt, through_shared)
                 };
-            if let Ty::Map(id) = rt {
-                if self.map_tuple_values.contains_key(&id)
-                    && through_shared
-                    && tok.text() == "getMut"
-                {
-                    self.diags.push(Diagnostic::error(
-                        "E0301",
-                        "cannot call getMut through a shared reference",
-                        tspan(&tok),
-                    ));
-                    return Ty::Unknown;
-                }
+            if through_shared
+                && tok.text() == "getMut"
+                && self.tuple_lookup_slot(rt, tok.text()).is_some()
+            {
+                self.diags.push(Diagnostic::error(
+                    "E0301",
+                    "cannot call getMut through a shared reference",
+                    tspan(&tok),
+                ));
+                return Ty::Unknown;
             }
             let map_or_option = matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt);
             if map_or_option {
@@ -8791,6 +8789,53 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
+    fn tuple_lookup_slot(&self, receiver: Ty, method: &str) -> Option<usize> {
+        let slot = match (receiver, method) {
+            (Ty::List(id), "first" | "last" | "get" | "getMut") => self.list_tuple_items.get(&id),
+            (Ty::Map(id), "get" | "getMut") => self.map_tuple_values.get(&id),
+            _ => None,
+        };
+        match slot {
+            Some(&IteratorItem::Tuple(id, None)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn tuple_lookup_result(&mut self, call: &SyntaxNode, id: usize, method: &str) -> Option<Ty> {
+        let option = self.prelude_option_id()?;
+        let ty = self.instantiate(option, vec![Ty::Unknown])?;
+        let access = if method == "getMut" {
+            BorrowAccess::Exclusive
+        } else {
+            BorrowAccess::Shared
+        };
+        self.iterator_values.insert(
+            span(call),
+            IteratorValue::Payload(IteratorItem::Tuple(id, Some(access))),
+        );
+        Some(Ty::Enum(ty))
+    }
+
+    fn checked_list_tuple_lookup(
+        &mut self,
+        call: &SyntaxNode,
+        receiver: Ty,
+        method: &str,
+    ) -> Option<Ty> {
+        let id = self.tuple_lookup_slot(receiver, method)?;
+        let valid = if matches!(method, "first" | "last") {
+            has_positional_args(call, 0)
+        } else {
+            has_single_positional_arg(call)
+                && matches!(self.call_args.get(&span(call))?.as_slice(), [index] if index.is_int())
+        };
+        if valid {
+            self.tuple_lookup_result(call, id, method)
+        } else {
+            None
+        }
+    }
+
     /// A Map or prelude Option result needs evidence from the checked arguments.
     fn map_option_result(&mut self, call: &SyntaxNode, rt: Ty, method: &str) -> Option<Ty> {
         let args = self.call_args.get(&span(call))?.as_slice();
@@ -8810,20 +8855,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     if !self.result_operand_fits(key, *arg, first_call_argument(call)) {
                         return None;
                     }
-                    let option = self.prelude_option_id()?;
-                    if let Some(&IteratorItem::Tuple(id, None)) = self.map_tuple_values.get(&i) {
-                        let access = if method == "getMut" {
-                            BorrowAccess::Exclusive
-                        } else {
-                            BorrowAccess::Shared
-                        };
-                        self.iterator_values.insert(
-                            span(call),
-                            IteratorValue::Payload(IteratorItem::Tuple(id, Some(access))),
-                        );
-                    } else if value == Ty::Unknown {
+                    if let Some(id) = self.tuple_lookup_slot(rt, method) {
+                        return self.tuple_lookup_result(call, id, method);
+                    }
+                    if value == Ty::Unknown {
                         return None;
                     }
+                    let option = self.prelude_option_id()?;
                     self.instantiate(option, vec![value]).map(Ty::Enum)
                 }
                 _ => None,
@@ -11746,6 +11784,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return ret;
         }
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
+            if checked_args && matches!(rt, Ty::List(_)) {
+                if let Some(result) = self.checked_list_tuple_lookup(e, rt, &method) {
+                    return result;
+                }
+            }
             if matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt) {
                 let ret = if checked_args {
                     if method == "unwrap" && has_positional_args(e, 0) {

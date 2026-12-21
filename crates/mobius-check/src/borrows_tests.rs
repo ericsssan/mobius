@@ -6791,14 +6791,98 @@ fn checked_tuple_patterns_keep_unresolved_iterator_fallback() {
 }
 
 #[test]
+fn checked_local_patterns_copy_list_lookup_tuple_slots() {
+    for lookup in ["first()", "get(0)", "last()", "getMut(0)"] {
+        for unwrap in ["!", ".unwrap()"] {
+            let access = if lookup == "getMut(0)" { "&mut " } else { "&" };
+            for (first, pat, tail, expected) in [
+                ("1", "(a, _)", "xs.clear()\nlet n: i64 = a", &NONE[..]),
+                ("1", "(a, _)", "let wrong: bool = a", &["E0401"][..]),
+                ("mk()", "(_, n)", "xs.clear()\nuse(n)", &NONE[..]),
+                ("mk()", "(u, _)", "take(u)", &["E0702"][..]),
+            ] {
+                for (setup, item) in [
+                    (String::new(), format!("xs.{lookup}{unwrap}")),
+                    (
+                        format!("let r = {access}xs\nlet alias = r"),
+                        format!("alias.{lookup}{unwrap}"),
+                    ),
+                    (
+                        format!("let result = xs.{lookup}\nlet alias = result"),
+                        format!("alias{unwrap}"),
+                    ),
+                    (
+                        format!("let item = xs.{lookup}{unwrap}"),
+                        "item".to_string(),
+                    ),
+                ] {
+                    let source = format!(
+                        "fn pairs<T>(value: T) List<(T, i64)> = [(value, 0)]
+                         fn f() {{
+                             var xs = pairs({first})
+                             {setup}
+                             let {pat} = {item}
+                             {tail}
+                         }}"
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_list_tuple_lookup_patterns_keep_access_and_loans() {
+    for (access, lookup, mutation, conflict) in [
+        ("&", "first()", &["E0301"][..], "E0709"),
+        ("&", "get(0)", &["E0301"][..], "E0709"),
+        ("&", "last()", &["E0301"][..], "E0709"),
+        ("&mut ", "getMut(0)", &NONE[..], "E0708"),
+    ] {
+        for (action, expected) in [
+            ("show(u)\nuse(n)", &NONE[..]),
+            ("bump(u)", mutation),
+            ("take(u)", &["E0702"][..]),
+            ("xs.clear()\nshow(u)", &[conflict][..]),
+        ] {
+            for statement in [
+                format!("match alias.{lookup}! {{ (u, n) => {{ {action} }} }}"),
+                format!("if let (u, n) = alias.{lookup}.unwrap() {{ {action} }}"),
+                format!("while let Some((u, n)) = alias.{lookup} {{ {action}\nbreak }}"),
+            ] {
+                let source = format!(
+                    "fn f(input: List<(User, i64)>) {{
+                        var xs = input
+                        let r = {access}xs
+                        let alias = r
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unchecked_local_tuple_lookup_patterns_still_require_copy_evidence() {
+    for source in [
+        "fn f(xs: List<(i64, i64)>) { let (a, _) = xs.get(true)! }",
+        "fn singleton<T>(x: T) List<T> = [x]
+         fn f() { let (a, _) = singleton((1, 2)).first()! }",
+        "struct List<T> { value: i64 }
+         impl<T> List<T> { fn first(self: &List<T>) &i64 = &self.value }
+         fn f(xs: List<(i64, i64)>) { let (a, _) = xs.first() }",
+    ] {
+        assert_eq!(codes(source), ["E0702"], "{source}");
+    }
+}
+
+#[test]
 fn unchecked_borrowed_tuple_patterns_keep_source_loans() {
     for (init, scrutinee) in [
-        ("var xs = input", "xs.first()!"),
-        ("var xs = input", "xs.get(0)!"),
-        ("var xs = input", "xs.last()!"),
-        ("var xs = input", "xs.first().unwrap()"),
-        ("var xs = input", "xs.get(0).unwrap()"),
-        ("var xs = input", "xs.last().unwrap()"),
+        ("var xs = input", "xs.get(true)!"),
         ("var xs = []\nxs.push((1, 2))\nlet r = &xs[0]", "r"),
     ] {
         for (action, expected) in [
