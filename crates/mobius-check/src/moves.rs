@@ -257,7 +257,7 @@ struct BorrowValue {
     access: Option<BorrowAccess>,
     /// The value or binding participates in checked pattern borrowing.
     checked: bool,
-    /// A field read can supply a value or serve as a returned borrow.
+    /// A field or index read can supply a value or serve as a returned borrow.
     shared_projection: bool,
 }
 
@@ -1278,7 +1278,7 @@ impl Mover<'_> {
                 });
             }
         }
-        if expr.kind() == K::FIELD_EXPR {
+        if matches!(expr.kind(), K::FIELD_EXPR | K::INDEX_EXPR) {
             let base = self.borrow_value(&exprs(&expr).next()?)?;
             return (base.access == Some(BorrowAccess::Shared) || base.shared_projection)
                 .then_some(BorrowValue {

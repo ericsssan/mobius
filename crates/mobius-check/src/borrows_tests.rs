@@ -2541,6 +2541,73 @@ fn return_field_projection_preserves_source_access() {
 }
 
 #[test]
+fn return_index_projection_preserves_source_access() {
+    for (declaration, value, alias) in [
+        (
+            "fn f(xs: SOURCEList<i64>, flag: bool) RESULTi64 BODY",
+            "xs[0]",
+            "alias[0]",
+        ),
+        (
+            "struct Outer { inner: User }\nfn f(xs: SOURCEList<Outer>, flag: bool) RESULTUser BODY",
+            "xs[0].inner",
+            "alias[0].inner",
+        ),
+        (
+            "fn f(xs: SOURCEMap<i64, User>, flag: bool) RESULTUser BODY",
+            "xs[0]",
+            "alias[0]",
+        ),
+        (
+            "struct Outer { items: List<Map<i64, User>> }\nfn f(xs: SOURCEOuter, flag: bool) RESULTUser BODY",
+            "xs.items[0][1]",
+            "alias.items[0][1]",
+        ),
+    ] {
+        check_projected_return_access(
+            declaration,
+            value,
+            [
+                &format!("{{ let alias = (xs)\n {alias} }}"),
+                &format!("{{ let alias = if flag {{ xs }} else {{ xs }}\n return {alias} }}"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn index_projection_preserves_value_reads_and_escape_checks() {
+    assert_eq!(
+        codes("fn read(xs: &List<i64>) i64 { let n: i64 = xs[0]\n n }"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn read(xs: &Map<i64, i64>) i64 { let n: i64 = xs[0]\n n }"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn read(xs: &List<i64>, ys: &List<i64>) &i64 = xs[0]"),
+        ["E0706"]
+    );
+    assert_eq!(
+        codes("fn read(xs: &List<i64>) &i64 { let local = [1]\n return &local[0] }"),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn return_index_projection_join_keeps_shared_arm() {
+    for (shared_arm, expected) in [("(&xs)[0]", &["E0401"][..]), ("xs[0]", &NONE[..])] {
+        let input = format!(
+            "fn f(xs: &mut List<i64>, flag: bool) &mut i64 {{
+                return if flag {{ xs[0] }} else {{ {shared_arm} }}
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
 fn return_option_unwrap_preserves_payload_access() {
     for value in ["o.unwrap()", "o!"] {
         check_projected_return_access(
