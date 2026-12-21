@@ -1526,6 +1526,30 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
         ("item", "alias = (pick(u: &mut other))", &NONE[..]),
         ("item", "if flag { alias = pick(&mut other) }", &NONE[..]),
         ("item", "alias = other.me()", &NONE[..]),
+        ("item", "alias = other.with(1)", &NONE[..]),
+        ("item", "alias = other.with(n: 1)", &NONE[..]),
+        ("item", "alias = other.me().me()", &NONE[..]),
+        ("item", "alias = (other.me()).with(1)", &NONE[..]),
+        ("item", "alias = other.tp()", &NONE[..]),
+        ("item", "alias = other.with(false)", &["E0301"][..]),
+        ("item", "alias = other.with()", &["E0301"][..]),
+        ("item", "alias = other.with(1, 2)", &["E0301"][..]),
+        ("item", "alias = other.with(wrong: 1)", &["E0301"][..]),
+        ("item", "alias = other.with(opaque.me())", &["E0301"][..]),
+        (
+            "item",
+            "let fixed = mk()
+alias = fixed.me().me()",
+            &["E0301", "E0301"][..],
+        ),
+        ("item", "alias = other.me().view()", &["E0301"][..]),
+        ("item", "alias = other.view().me()", &["E0301"][..]),
+        ("item", "alias = other.ambiguous()", &["E0301"][..]),
+        (
+            "item",
+            "if flag { alias = other.tp() } else { alias = other.me().view() }",
+            &["E0301"][..],
+        ),
         ("item", "if flag { alias = (other.me()) }", &NONE[..]),
         ("item", "alias = other.view()", &["E0301"][..]),
         ("item", "alias = other.readOnly()", &["E0301"][..]),
@@ -1584,9 +1608,16 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
                 fn inspect(u: &mut User) &User = &u
                 impl User {{
                     fn me(self: &mut User) &mut User = self
+                    fn with(self: &mut Self, n: i64) &mut Self = self
                     fn view(self: &mut User) &User = &self
                     fn readOnly(self: &User) &User = self
                 }}
+                trait Pick {{ fn tp(self: &mut Self) &mut Self }}
+                impl Pick for User {{ fn tp(self: &mut Self) &mut Self = self }}
+                trait First {{ fn ambiguous(self: &mut Self) &mut Self }}
+                trait Second {{ fn ambiguous(self: &mut Self) &mut Self }}
+                impl First for User {{ fn ambiguous(self: &mut Self) &mut Self = self }}
+                impl Second for User {{ fn ambiguous(self: &mut Self) &mut Self = self }}
                 struct ViewUser {{ age: i64 }}
                 impl ViewUser {{ fn me(self: &Self) &Self = self }}
                 fn exercise<T>(flag: bool, var opaque: T) {{
@@ -1616,7 +1647,12 @@ fn borrowed_option_match_call_reassignment_keeps_source_loans() {
     let program = |write: &str, change: &str| {
         format!(
             "fn pick(u: &mut User) &mut User = u
-            impl User {{ fn me(self: &mut Self) &mut Self = self }}
+            impl User {{
+                fn me(self: &mut Self) &mut Self = self
+                fn with(self: &mut Self, n: i64) &mut Self = self
+            }}
+            trait Pick {{ fn tp(self: &mut Self) &mut Self }}
+            impl Pick for User {{ fn tp(self: &mut Self) &mut Self = self }}
             fn exercise(flag: bool) {{
                 var value: Option<User> = Some(mk())
                 var other = mk()
@@ -1638,11 +1674,45 @@ fn borrowed_option_match_call_reassignment_keeps_source_loans() {
     }
     assert_eq!(codes(&program("value = None", conditional)), ["E0708"]);
     let conditional = "if flag { alias = other.me() }";
-    for change in ["alias = other.me()", conditional] {
+    for change in [
+        "alias = other.me()",
+        "alias = other.with(1)",
+        "alias = other.me().me()",
+        "alias = other.tp()",
+        conditional,
+    ] {
         assert_eq!(codes(&program("", change)), NONE);
         assert_eq!(codes(&program("other.age = 3", change)), ["E0708"]);
     }
     assert_eq!(codes(&program("value = None", conditional)), ["E0708"]);
+    assert_eq!(
+        codes(&program(
+            "",
+            "if flag {\nvar local = mk()\nalias = local.me().me()\n}"
+        )),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes(&program("", "alias = other.me().me()").replace(
+            "bump(alias)",
+            "bump(alias)
+other.age = 3"
+        )),
+        NONE
+    );
+
+    // Even when the declaration has too many borrow sources (§7.3), keep
+    // both loans at the call site so a later use cannot outlive either one.
+    let with_arg = program(
+        "source.age = 3",
+        "var source = mk()
+alias = other.withRef(&mut source)",
+    )
+    .replace(
+        "fn with(self: &mut Self, n: i64) &mut Self = self",
+        "fn withRef(self: &mut Self, u: &mut User) &mut Self = self",
+    );
+    assert_eq!(codes(&with_arg), ["E0706", "E0708"]);
 }
 
 #[test]

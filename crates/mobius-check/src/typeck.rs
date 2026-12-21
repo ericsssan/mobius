@@ -664,7 +664,22 @@ struct MethodDecl {
     vis: Vis,
     /// Declared receiver mode and written result of a supported inherent method.
     inherent_result: Option<(SelfMode, Ty)>,
-    ref_result: Option<(SelfMode, BorrowAccess)>,
+    ref_signature: Option<usize>,
+}
+
+struct MethodRefSignature {
+    mode: SelfMode,
+    access: BorrowAccess,
+    pointee: Ty,
+    args: FnSig,
+    ref_params: Vec<Option<(BorrowAccess, Ty)>>,
+}
+
+pub(crate) struct MethodRefResult {
+    pub(crate) mode: SelfMode,
+    pub(crate) access: BorrowAccess,
+    pointee: Ty,
+    pub(crate) ref_args: Vec<(Span, BorrowAccess)>,
 }
 
 /// A function type (§2 `type`, §7.6). `escaping` is kept for display;
@@ -964,6 +979,9 @@ struct Checker<'a> {
     cur: Option<usize>,
     /// Methods by resolved owner name and method name.
     method_vis: HashMap<(String, String), MethodDecl>,
+    method_ref_signatures: Vec<MethodRefSignature>,
+    method_ref_callees: HashMap<Span, usize>,
+    exclusive_pointees: HashMap<Span, Ty>,
     hidden_exprs: std::collections::HashSet<Span>,
     /// Element hints of `Hint::Coll`; index 0 is a collection of std values.
     hint_elems: Vec<Hint>,
@@ -1064,7 +1082,7 @@ struct Checker<'a> {
     option_case_patterns: std::collections::HashSet<Span>,
     expr_owner: HashMap<Span, Owner>,
     call_ref_access: HashMap<Span, BorrowAccess>,
-    method_ref_results: HashMap<Span, (SelfMode, BorrowAccess)>,
+    method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
     split_calls: std::collections::HashSet<Span>,
@@ -1126,8 +1144,8 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Reference modes from resolved direct calls' written return types.
     pub(crate) call_ref_access: HashMap<Span, BorrowAccess>,
-    /// Receiver and return modes of resolved inherent reference-returning calls.
-    pub(crate) method_ref_results: HashMap<Span, (SelfMode, BorrowAccess)>,
+    /// Written modes of resolved reference-returning calls with checked arguments.
+    pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
     /// Actual parameter slots for arguments in checked direct calls with names.
     pub named_call_arg_slots: HashMap<Span, usize>,
     /// Resolved std calls whose result carries receiver and argument loans.
@@ -1168,6 +1186,9 @@ pub(crate) fn check_module(
         me,
         cur: None,
         method_vis: HashMap::new(),
+        method_ref_signatures: Vec::new(),
+        method_ref_callees: HashMap::new(),
+        exclusive_pointees: HashMap::new(),
         hidden_exprs: std::collections::HashSet::new(),
         hint_elems: vec![Hint::Std, Hint::Str],
         lambda_hints: HashMap::new(),
@@ -3101,18 +3122,21 @@ impl Checker<'_> {
     }
 
     fn concrete_impl_owner(&self, imp: &SyntaxNode) -> Option<u32> {
-        if imp.kind() != K::IMPL_DECL
-            || first_token(imp, K::FOR_KW).is_some()
-            || child(imp, K::GENERIC_PARAMS).is_some()
-        {
+        if imp.kind() != K::IMPL_DECL || child(imp, K::GENERIC_PARAMS).is_some() {
             return None;
         }
-        let target = imp.children().find(|c| is_type(c.kind()))?;
+        let after_for = first_token(imp, K::FOR_KW).map(|t| t.text_range().end());
+        let target = imp
+            .children()
+            .filter(|c| is_type(c.kind()))
+            .find(|c| after_for.is_none_or(|end| c.text_range().start() >= end))?;
         if target.kind() != K::PATH_TYPE || child(&target, K::GENERIC_ARGS).is_some() {
             return None;
         }
-        let name = single_ident(&child(&target, K::PATH)?)?;
-        self.struct_ids.get(&self.key(name.text())).copied()
+        let path = child(&target, K::PATH)?;
+        self.struct_ids
+            .get(&self.canon(path.text().to_string().trim()))
+            .copied()
     }
 
     fn inherent_result(
@@ -3163,38 +3187,56 @@ impl Checker<'_> {
         Some((mode, self.lower(&result)))
     }
 
-    fn inherent_ref_result(
-        &mut self,
-        f: &SyntaxNode,
-        owner: u32,
-    ) -> Option<(SelfMode, BorrowAccess)> {
+    fn method_ref_signature(&mut self, f: &SyntaxNode, owner: u32) -> Option<usize> {
         if child(f, K::GENERIC_PARAMS).is_some() {
             return None;
         }
         let mut params = child(f, K::PARAM_LIST)?.children();
         let receiver = params.next()?;
-        if receiver.kind() != K::SELF_PARAM || params.next().is_some() {
+        if receiver.kind() != K::SELF_PARAM {
             return None;
         }
+        let written = receiver.children().find(|n| is_type(n.kind()));
+        if let Some(written) = written.as_ref() {
+            if self.ref_pointee(written) != Ty::Struct(owner) {
+                return None;
+            }
+        }
+        let mode = self_mode(f)?;
         let result = ret_type(f).filter(|t| t.kind() == K::REF_TYPE)?;
         let access = ref_access(&result)?;
-        let receiver_mode = if let Some(written) = receiver.children().find(|n| is_type(n.kind())) {
-            if written.kind() != K::REF_TYPE {
-                return None;
-            }
-            let pointee = written.children().find(|n| is_type(n.kind()))?;
-            if self.lower(&pointee) != Ty::Struct(owner) {
-                return None;
-            }
-            ref_access(&written)?
-        } else {
-            ref_access(&receiver)?
-        };
-        match (receiver_mode, access) {
-            (BorrowAccess::Exclusive, _) => Some((SelfMode::Mut, access)),
-            (BorrowAccess::Shared, BorrowAccess::Shared) => Some((SelfMode::Shared, access)),
-            (BorrowAccess::Shared, BorrowAccess::Exclusive) => None,
+        if mode == SelfMode::Value
+            || (mode == SelfMode::Shared && access == BorrowAccess::Exclusive)
+        {
+            return None;
         }
+        let pointee = self.ref_pointee(&result);
+        let ref_params = params
+            .map(|p| {
+                let written = p.children().find(|n| n.kind() == K::REF_TYPE)?;
+                Some((ref_access(&written)?, self.ref_pointee(&written)))
+            })
+            .collect();
+        let args = self.signature(f);
+        let index = self.method_ref_signatures.len();
+        self.method_ref_signatures.push(MethodRefSignature {
+            mode,
+            access,
+            pointee,
+            args,
+            ref_params,
+        });
+        Some(index)
+    }
+
+    fn ref_pointee(&mut self, written: &SyntaxNode) -> Ty {
+        if written.kind() != K::REF_TYPE {
+            return Ty::Unknown;
+        }
+        written
+            .children()
+            .find(|n| is_type(n.kind()))
+            .map_or(Ty::Unknown, |n| self.lower(&n))
     }
 
     /// E0302 for a method named like a field of its struct: `s.f(x)`
@@ -3221,25 +3263,29 @@ impl Checker<'_> {
             return;
         };
         let bare = sname.text().to_string();
-        let sname = self.key(&bare);
-        let inherent_owner = self.concrete_impl_owner(item);
+        let sname = child(&target, K::PATH).map_or_else(
+            || self.key(&bare),
+            |p| self.canon(p.text().to_string().trim()),
+        );
+        let concrete_owner = self.concrete_impl_owner(item);
         for list in item.children().filter(|c| c.kind() == K::ITEM_LIST) {
             for f in list.children().filter(|c| c.kind() == K::FN_DECL) {
                 if let Some(name) = first_token(&f, K::IDENT) {
                     let key = (sname.clone(), name.text().to_string());
                     let unique_owner =
-                        inherent_owner.filter(|_| !self.method_vis.contains_key(&key));
-                    let inherent_result =
-                        unique_owner.and_then(|owner| self.inherent_result(&f, owner, name.text()));
-                    let ref_result =
-                        unique_owner.and_then(|owner| self.inherent_ref_result(&f, owner));
+                        concrete_owner.filter(|_| !self.method_vis.contains_key(&key));
+                    let inherent_result = unique_owner
+                        .filter(|_| after_for.is_none())
+                        .and_then(|owner| self.inherent_result(&f, owner, name.text()));
+                    let ref_signature =
+                        unique_owner.and_then(|owner| self.method_ref_signature(&f, owner));
                     self.method_vis.insert(
                         key,
                         MethodDecl {
                             module: self.scope_mod(),
                             vis: vis_of(&f),
                             inherent_result,
-                            ref_result,
+                            ref_signature,
                         },
                     );
                 }
@@ -5862,7 +5908,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             .as_ref()
             .is_some_and(|call| has_positional_args(call, 0));
         let zero_arg_clone = tok.text() == "clone" && zero_args;
-        let (rt, through_shared) = if rt != Ty::Unknown {
+        let reference_receiver = recv
+            .as_ref()
+            .and_then(|r| self.method_ref_results.get(&span(&Self::ungroup_expr(r))));
+        let (rt, through_shared) = if let Some(result) = reference_receiver {
+            (result.pointee, result.access == BorrowAccess::Shared)
+        } else if rt != Ty::Unknown {
             (rt, false)
         } else if callee {
             (
@@ -5903,14 +5954,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         if let Some((_, ret)) = result {
                             self.cap_rets.insert(span(e), ret);
                         }
-                        if let Some((mode, access)) = method.ref_result {
-                            if zero_args
-                                && (!through_shared || mode == SelfMode::Shared)
+                        if let Some(index) = method.ref_signature {
+                            if (!through_shared
+                                || self.method_ref_signatures[index].mode == SelfMode::Shared)
                                 && !self.diags[start_diags..]
                                     .iter()
                                     .any(|d| d.severity == Severity::Error)
                             {
-                                self.method_ref_results.insert(span(&call), (mode, access));
+                                self.method_ref_callees.insert(span(&call), index);
                             }
                         }
                     }
@@ -7890,6 +7941,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         } else if first_token(e, K::AMP).is_some() {
             self.shared_pointees.insert(span(e), t);
             Ty::Unknown
+        } else if first_token(e, K::AMP_MUT).is_some() {
+            self.exclusive_pointees.insert(span(e), t);
+            Ty::Unknown
         } else {
             Ty::Unknown
         }
@@ -9620,6 +9674,87 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         Some(expected)
     }
 
+    /// Prove argument slots and types for reference-mode evidence. Unsupported
+    /// method calls retain the usual type-checking fallback.
+    fn checked_method_reference(
+        &self,
+        index: usize,
+        args: &[SyntaxNode],
+        values: &[Option<(Ty, SyntaxNode)>],
+    ) -> Option<MethodRefResult> {
+        let method = &self.method_ref_signatures[index];
+        let sig = &method.args;
+        let mut filled = vec![false; method.ref_params.len()];
+        let mut named = false;
+        let mut ref_args = Vec::new();
+        for (i, (arg, value)) in args.iter().zip(values).enumerate() {
+            let (found, expr) = value.as_ref()?;
+            let slot = if first_token(arg, K::COLON).is_some() {
+                named = true;
+                let name = first_token(arg, K::IDENT)?;
+                sig.names[1..]
+                    .iter()
+                    .position(|n| n.as_deref() == Some(name.text()))?
+            } else if named {
+                return None;
+            } else {
+                i
+            };
+            if std::mem::replace(filled.get_mut(slot)?, true) {
+                return None;
+            }
+            let expected = sig.params[slot + 1];
+            if let Some((access, pointee)) = method.ref_params[slot] {
+                let expr = Self::ungroup_expr(expr);
+                let string_ref = access == BorrowAccess::Shared && *found == Ty::Str;
+                let found = match access {
+                    BorrowAccess::Shared if string_ref => Ty::Str,
+                    BorrowAccess::Shared => self.shared_pointee(&expr),
+                    BorrowAccess::Exclusive => self
+                        .exclusive_pointees
+                        .get(&span(&expr))
+                        .copied()
+                        .unwrap_or(Ty::Unknown),
+                };
+                let found = self
+                    .method_ref_results
+                    .get(&span(&expr))
+                    .map_or(found, |result| {
+                        if access == BorrowAccess::Shared
+                            || result.access == BorrowAccess::Exclusive
+                        {
+                            result.pointee
+                        } else {
+                            Ty::Unknown
+                        }
+                    });
+                if found == Ty::Unknown || pointee == Ty::Unknown || !self.fits(pointee, found) {
+                    return None;
+                }
+                if !string_ref {
+                    ref_args.push((span(&expr), access));
+                }
+            } else if expected == Ty::Unknown
+                || *found == Ty::Unknown
+                || !self.fits(expected, *found)
+                || matches!((expected, *found), (Ty::Int(int), Ty::IntLit)
+                    if !literal_fits(int, Some(expr.clone())))
+            {
+                return None;
+            }
+        }
+        filled
+            .iter()
+            .zip(&sig.defaults[1..])
+            .all(|(filled, default)| *filled || *default)
+            .then_some(MethodRefResult {
+                mode: method.mode,
+                access: method.access,
+                pointee: method.pointee,
+                ref_args,
+            })
+    }
+
     fn call_inner(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let start_diags = self.diags.len();
         let callee = e.children().find(|c| is_expr(c.kind()));
@@ -9633,6 +9768,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .map(|t| t.text().to_string())
             .or(module_fn);
         let callee_ty = callee.as_ref().map_or(Ty::Unknown, |c| self.expr(c));
+        let method_ref = self.method_ref_callees.remove(&span(e));
+        self.method_ref_results.remove(&span(e));
         let local_shadows = name.as_deref().is_some_and(|n| self.lookup(n).is_some());
         let named_sig = name
             .as_deref()
@@ -9815,6 +9952,17 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         }
                         return Ty::Never;
                     }
+                }
+            }
+        }
+        if let Some(index) = method_ref {
+            if !spread
+                && !self.diags[start_diags..]
+                    .iter()
+                    .any(|d| d.severity == Severity::Error)
+            {
+                if let Some(result) = self.checked_method_reference(index, &args, &arg_tys) {
+                    self.method_ref_results.insert(span(e), result);
                 }
             }
         }

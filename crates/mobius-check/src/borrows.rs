@@ -643,8 +643,10 @@ impl Mover<'_> {
                 let Some(recv) = exprs(&callee).next() else {
                     return Vec::new();
                 };
-                if let Some(&(mode, _)) = self.facts.method_ref_results.get(&span(e)) {
-                    return self.borrow_of(&recv, mode == SelfMode::Mut);
+                if let Some(result) = self.facts.method_ref_results.get(&span(e)) {
+                    let mut out = self.borrow_of(&recv, result.mode == SelfMode::Mut);
+                    out.extend(self.args_srcs(e));
+                    return out;
                 }
                 let Some(m) = super::last_ident(&callee) else {
                     return Vec::new();

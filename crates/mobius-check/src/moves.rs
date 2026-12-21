@@ -1181,22 +1181,30 @@ impl Mover<'_> {
     fn borrow_value(&self, expr: &SyntaxNode) -> Option<BorrowValue> {
         let expr = strip_parens(expr);
         if expr.kind() == K::CALL_EXPR {
-            if let Some(&(mode, access)) = self.facts.method_ref_results.get(&span(&expr)) {
-                if access == BorrowAccess::Exclusive {
-                    // The signature proves the required receiver mode. The
-                    // current binding state proves whether the receiver permits it.
-                    let receiver = exprs(&exprs(&expr).next()?).next()?;
-                    let (v, _) = self.borrow_place(&receiver)?;
-                    let exclusive = self.state.borrow_values.get(&v).map_or_else(
-                        || self.vars[v].mutable && !self.borrowish(v),
-                        |value| value.access == BorrowAccess::Exclusive,
-                    );
-                    if mode != SelfMode::Mut || !exclusive {
-                        return None;
+            if let Some(result) = self.facts.method_ref_results.get(&span(&expr)) {
+                let receiver = exprs(&strip_parens(&exprs(&expr).next()?)).next()?;
+                if result.mode == SelfMode::Mut && !self.exclusive_receiver(&receiver) {
+                    return None;
+                }
+                if let Some(args) = child(&expr, K::ARG_LIST) {
+                    for arg in args.children().filter_map(|arg| exprs(&arg).next()) {
+                        let arg = strip_parens(&arg);
+                        if let Some((_, required)) =
+                            result.ref_args.iter().find(|(at, _)| *at == span(&arg))
+                        {
+                            let value = self.borrow_value(&arg)?;
+                            if *required == BorrowAccess::Exclusive
+                                && (value.access != BorrowAccess::Exclusive
+                                    || (arg.kind() == K::PREFIX_EXPR
+                                        && !self.exclusive_receiver(&exprs(&arg).next()?)))
+                            {
+                                return None;
+                            }
+                        }
                     }
                 }
                 return Some(BorrowValue {
-                    access,
+                    access: result.access,
                     checked: false,
                 });
             }
@@ -1223,6 +1231,22 @@ impl Mover<'_> {
             return None;
         }
         self.state.borrow_values.get(&v).copied()
+    }
+
+    /// A chained receiver needs its own proven reference mode, just as a
+    /// local needs its current binding mode.
+    fn exclusive_receiver(&self, receiver: &SyntaxNode) -> bool {
+        let receiver = strip_parens(receiver);
+        if let Some((v, _)) = self.borrow_place(&receiver) {
+            return self.state.borrow_values.get(&v).map_or_else(
+                || self.vars[v].mutable && !self.borrowish(v),
+                |value| value.access == BorrowAccess::Exclusive,
+            );
+        }
+        receiver.kind() == K::CALL_EXPR
+            && self
+                .borrow_value(&receiver)
+                .is_some_and(|value| value.access == BorrowAccess::Exclusive)
     }
 
     fn assign(&mut self, s: &SyntaxNode) {
@@ -1943,7 +1967,7 @@ impl Mover<'_> {
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         let mutates = resolved.map_or_else(
                             || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
-                            |(mode, _)| *mode == SelfMode::Mut,
+                            |result| result.mode == SelfMode::Mut,
                         );
                         if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
