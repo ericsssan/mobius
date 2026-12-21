@@ -296,6 +296,82 @@ fn generic_bodies_check_reference_returns() {
 }
 
 #[test]
+fn generic_values_cannot_satisfy_reference_expectations() {
+    for (result, body) in [
+        ("&mut User", "{ let result: &mut User = VALUE\n result }"),
+        ("&mut User", "{ var result = u\n result = VALUE\n result }"),
+        (
+            "&mut User",
+            "{ var result = (u)\n if flag { result = VALUE }\n result }",
+        ),
+        (
+            "&mut User",
+            "{ let alias = u\n var result = alias\n result = VALUE\n result }",
+        ),
+        ("&mut User", "= relay(VALUE)"),
+        ("Option<&mut User>", "= Some(VALUE)"),
+        (
+            "Option<&mut User>",
+            "{ let copy = Some(VALUE)\n return copy }",
+        ),
+        (
+            "Option<&mut User>",
+            "= match flag { true => Some(VALUE), false => Some(u) }",
+        ),
+        (
+            "Option<&mut User>",
+            "= if flag { Some(VALUE) } else { None }",
+        ),
+        ("Option<&str>", "= Some(VALUE)"),
+    ] {
+        let source = if result == "Option<&str>" {
+            "&str"
+        } else {
+            "&mut User"
+        };
+        for (value, count) in [("u", 0), ("x", 1)] {
+            let src = format!(
+                "struct User {{ age: i64 }}\nfn relay(u: &mut User) &mut User = u\n\
+                 fn pick<T>(u: {source}, x: T, flag: bool) {result} {}",
+                body.replace("VALUE", value),
+            );
+            let report = check_source(&src);
+            assert_eq!(
+                report
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "E0401")
+                    .count(),
+                count,
+                "{src}\n{:?}",
+                report.diagnostics,
+            );
+            if count == 0 {
+                assert!(
+                    report.diagnostics.is_empty(),
+                    "{src}\n{:?}",
+                    report.diagnostics
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_impl_reference_expectations_use_the_instantiated_field_type() {
+    for (body, expected) in [
+        ("= self.v", &["E0401"][..]),
+        ("{ let alias = self.v\n alias }", &["E0702", "E0401"][..]),
+        ("= &mut self.v", &[][..]),
+    ] {
+        let src = format!(
+            "struct Box<V> {{ v: V }}\nimpl<T> Box<T> {{ fn pick(self: &mut Self) &mut T {body} }}"
+        );
+        assert_eq!(codes(&src), expected, "{src}");
+    }
+}
+
+#[test]
 fn generic_bodies_can_return_generic_references() {
     assert!(
         codes(

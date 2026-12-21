@@ -642,8 +642,16 @@ const MAX_INSTANCE_DEPTH: usize = 32;
 /// type is E0311 instead of growing without bound.
 const MAX_INSTANCES: usize = 10_000;
 
+/// Reference requirements that survive the value type checker's erasure.
+#[derive(Clone)]
+enum ReferenceExpectation {
+    Direct(String),
+    Option(Box<Self>),
+}
+
 struct FnSig {
     params: Vec<Ty>,
+    param_references: Vec<Option<ReferenceExpectation>>,
     /// Pointees of written shared parameters in monomorphic direct signatures.
     shared_params: Vec<(Ty, Vec<SequenceKind>)>,
     /// Parameter names, for named arguments (§3).
@@ -780,6 +788,8 @@ struct GenericEnum {
 }
 
 struct Local {
+    projected_param: Option<Ty>,
+    reference_expectation: Option<ReferenceExpectation>,
     // Field-read evidence for a simple Some binding, separate from its value type.
     borrowed_option_payload: Option<(u32, Span)>,
     option_reference: Option<(Ty, BorrowAccess)>,
@@ -1062,7 +1072,9 @@ struct Checker<'a> {
     prelude_root: SyntaxNode,
     scopes: Vec<HashMap<String, Local>>,
     ret: Ty,
-    written_ref_return: Option<SyntaxNode>,
+    return_reference: Option<ReferenceExpectation>,
+    reference_values: HashSet<Span>,
+    option_payload_values: HashMap<Span, SyntaxNode>,
     param_values: HashMap<Span, Ty>,
     unions: Vec<UnionDef>,
     union_ids: HashMap<UnionDef, u32>,
@@ -1246,7 +1258,9 @@ pub(crate) fn check_module(
         prelude_root: mobius_syntax::parse(PRELUDE).syntax(),
         scopes: Vec::new(),
         ret: Ty::Unknown,
-        written_ref_return: None,
+        return_reference: None,
+        reference_values: HashSet::new(),
+        option_payload_values: HashMap::new(),
         param_values: HashMap::new(),
         unions: Vec::new(),
         union_ids: HashMap::new(),
@@ -1464,14 +1478,15 @@ impl Checker<'_> {
         Ty::List(i as u32)
     }
 
-    /// `T` written inside a generic function that declares it (§13).
+    /// `T` written in its declaring function or impl (§13).
     fn type_param(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
         if child(n, K::GENERIC_ARGS).is_some() || text.contains('.') {
             return None;
         }
-        let owner = n
-            .ancestors()
-            .find(|a| a.kind() == K::FN_DECL && own_generics(a).iter().any(|g| g == text))?;
+        let owner = n.ancestors().find(|a| {
+            matches!(a.kind(), K::FN_DECL | K::IMPL_DECL)
+                && own_generics(a).iter().any(|g| g == text)
+        })?;
         let i = match self
             .tparams
             .iter()
@@ -1531,7 +1546,11 @@ impl Checker<'_> {
     fn foreign_params(&self, ts: &[Ty]) -> Vec<u32> {
         let mut out = Vec::new();
         for i in 0..self.tparams.len() as u32 {
-            if Some(&self.tparams[i as usize].0) != self.cur_fn.as_ref()
+            let owner = &self.tparams[i as usize].0;
+            if !self
+                .cur_fn
+                .as_ref()
+                .is_some_and(|f| f.ancestors().any(|a| &a == owner))
                 && ts.iter().any(|&t| self.mentions_params(t, &[i]))
             {
                 out.push(i);
@@ -2302,7 +2321,12 @@ impl Checker<'_> {
                         self.report_once(n, d);
                         return Ty::Unknown;
                     }
-                    if args.contains(&Ty::Unknown) {
+                    if args.contains(&Ty::Unknown)
+                        && !matches!(
+                            self.reference_expectation(n),
+                            Some(ReferenceExpectation::Option(_))
+                        )
+                    {
                         return Ty::Unknown;
                     }
                     return match self.instantiate(g, args) {
@@ -3057,6 +3081,7 @@ impl Checker<'_> {
     fn signature(&mut self, f: &SyntaxNode) -> FnSig {
         let mut params = Vec::new();
         let mut shared_params = Vec::new();
+        let mut param_references = Vec::new();
         let monomorphic = own_generics(f).is_empty();
         let mut names = Vec::new();
         let mut defaults = Vec::new();
@@ -3094,6 +3119,7 @@ impl Checker<'_> {
                     exclusive_source = Some(params.len());
                 }
                 params.push(ty);
+                param_references.push(written.as_ref().and_then(|t| self.reference_expectation(t)));
                 let pointee = if monomorphic && ty == Ty::Unknown {
                     self.deref_of(written.as_ref())
                 } else {
@@ -3122,6 +3148,7 @@ impl Checker<'_> {
         };
         FnSig {
             params,
+            param_references,
             shared_params,
             names,
             defaults,
@@ -3490,14 +3517,14 @@ impl Checker<'_> {
         // so it sees items but not the other parameters.
         self.ret = Ty::Unknown;
         if let Some(list) = child(f, K::PARAM_LIST) {
-            for (p, &ty) in list.children().zip(sig.params.iter()) {
+            for (i, (p, &ty)) in list.children().zip(sig.params.iter()).enumerate() {
                 if let Some(d) = p.children().find(|c| is_expr(c.kind())) {
                     self.leaves_default(&d);
                     self.scopes.push(HashMap::new());
                     self.in_default = true;
                     let t = self.expr_as(&d, ty);
                     self.in_default = false;
-                    self.expect(ty, t, &d);
+                    self.expect_reference(ty, sig.param_references[i].as_ref(), t, &d);
                     self.scopes.pop();
                 }
             }
@@ -3543,6 +3570,10 @@ impl Checker<'_> {
                     scope.insert(
                         t.text().to_string(),
                         Local {
+                            projected_param: None,
+                            reference_expectation: written
+                                .as_ref()
+                                .and_then(|t| self.reference_expectation(t)),
                             borrowed_option_payload: None,
                             option_reference: None,
                             mutable,
@@ -3565,7 +3596,7 @@ impl Checker<'_> {
         }
         self.prove_shared_list_parameters(f, &mut scope);
         self.scopes.push(scope);
-        self.written_ref_return = ret_type(f).filter(|t| t.kind() == K::REF_TYPE);
+        self.return_reference = ret_type(f).and_then(|t| self.reference_expectation(&t));
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
@@ -3597,7 +3628,9 @@ impl Checker<'_> {
                 self.expect_return(ty, &e);
             }
         }
-        self.written_ref_return = None;
+        self.return_reference = None;
+        self.reference_values.clear();
+        self.option_payload_values.clear();
         self.param_values.clear();
         self.scopes.pop();
     }
@@ -3733,6 +3766,8 @@ impl Checker<'_> {
                 self.declare(
                     b.text(),
                     Local {
+                        projected_param: None,
+                        reference_expectation: None,
                         borrowed_option_payload: None,
                         option_reference: None,
                         mutable: false,
@@ -3909,6 +3944,8 @@ impl Checker<'_> {
                     self.declare(
                         t.text(),
                         Local {
+                            projected_param: None,
+                            reference_expectation: None,
                             borrowed_option_payload: None,
                             option_reference: None,
                             mutable,
@@ -4118,13 +4155,26 @@ impl Checker<'_> {
         let start_diags = self.diags.len();
         let written = s.children().find(|c| is_type(c.kind()));
         let declared = written.as_ref().map(|t| self.lower(t));
+        let mut reference_expectation =
+            written.as_ref().and_then(|t| self.reference_expectation(t));
         let init = s.children().find(|c| is_expr(c.kind()));
         let found = init.as_ref().map_or(Ty::Unknown, |e| {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
         });
+        let projected_param = if declared.is_none() && found == Ty::Unknown {
+            init.as_ref().and_then(|e| {
+                let mut results = Vec::new();
+                tails(e, &mut results);
+                results
+                    .iter()
+                    .find_map(|e| self.param_values.get(&span(e)).copied())
+            })
+        } else {
+            None
+        };
         let ty = match (declared, &init) {
             (Some(d), Some(e)) => {
-                self.expect(d, found, e);
+                self.expect_reference(d, reference_expectation.as_ref(), found, e);
                 d
             }
             (Some(d), None) => d,
@@ -4136,6 +4186,13 @@ impl Checker<'_> {
             }
             (None, None) => found.defaulted(),
         };
+        if written.is_none()
+            && init
+                .as_ref()
+                .is_some_and(|e| self.reference_values.contains(&span(e)))
+        {
+            reference_expectation = Some(ReferenceExpectation::Direct("a reference".into()));
+        }
         let mutable = s.kind() == K::VAR_STMT;
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
         let pats: Vec<_> = s
@@ -4277,6 +4334,8 @@ impl Checker<'_> {
                 self.declare(
                     t.text(),
                     Local {
+                        projected_param,
+                        reference_expectation: reference_expectation.clone(),
                         borrowed_option_payload: None,
                         option_reference,
                         mutable,
@@ -4443,9 +4502,13 @@ impl Checker<'_> {
             }
         }
         let mut shared_list = None;
+        let mut reference_expectation = None;
         if root.kind() == K::PATH_EXPR {
             if let Some(name) = single_ident(&root) {
                 if let Some(local) = self.lookup(name.text()) {
+                    if !through_field {
+                        reference_expectation = local.reference_expectation.clone();
+                    }
                     if local.mutable
                         && !through_field
                         && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
@@ -4500,10 +4563,12 @@ impl Checker<'_> {
                     ),
                     span(&target),
                 ));
-            } else if let Some((expected, shape)) = shared_list {
-                self.expect_shared_list_assignment(expected, &shape, value_ty, &v);
-            } else {
-                self.expect(target_ty, value_ty, &v);
+            } else if !self.check_reference(reference_expectation.as_ref(), value_ty, &v) {
+                if let Some((expected, shape)) = shared_list {
+                    self.expect_shared_list_assignment(expected, &shape, value_ty, &v);
+                } else {
+                    self.expect(target_ty, value_ty, &v);
+                }
             }
         }
     }
@@ -4679,40 +4744,111 @@ impl Checker<'_> {
         self.type_mismatch(expected, found, at);
     }
 
-    fn expect_return(&mut self, found: Ty, value: &SyntaxNode) {
-        // Lowering erases most references, but a known type parameter
-        // cannot supply a written reference. Check branch tails too, since
-        // an unresolved scrutinee can erase the type of the whole match.
-        if let Some(written) = &self.written_ref_return
-            && self.lambdas == 0
-            && !value
-                .ancestors()
-                .take_while(|n| n.kind() != K::FN_DECL)
-                .any(|n| n.kind() == K::DEFER_STMT)
+    fn reference_expectation(&self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
+        if written.kind() == K::REF_TYPE {
+            return Some(ReferenceExpectation::Direct(
+                written.text().to_string().trim().into(),
+            ));
+        }
+        let path = child(written, K::PATH)?;
+        if path.text() != "Option"
+            || !self.prelude_name_unshadowed("Option")
+            || generic_in_scope(written, "Option")
         {
-            let mut results = Vec::new();
-            if matches!(found, Ty::Param(_)) {
-                results.push(value.clone());
-            } else {
-                tails(value, &mut results);
+            return None;
+        }
+        let item = child(written, K::GENERIC_ARGS)?
+            .children()
+            .find(|t| is_type(t.kind()))?;
+        Some(ReferenceExpectation::Option(Box::new(
+            self.reference_expectation(&item)?,
+        )))
+    }
+
+    fn expect_return(&mut self, found: Ty, value: &SyntaxNode) {
+        let reference = self.return_reference.clone().filter(|_| {
+            self.lambdas == 0
+                && !value
+                    .ancestors()
+                    .take_while(|n| n.kind() != K::FN_DECL)
+                    .any(|n| n.kind() == K::DEFER_STMT)
+        });
+        self.expect_reference(self.ret, reference.as_ref(), found, value);
+    }
+
+    fn expect_reference(
+        &mut self,
+        expected: Ty,
+        reference: Option<&ReferenceExpectation>,
+        found: Ty,
+        value: &SyntaxNode,
+    ) {
+        if !self.check_reference(reference, found, value) {
+            self.expect(expected, found, value);
+        }
+    }
+
+    /// An unconstrained parameter is a value type. The ordinary compatibility
+    /// check still handles the resolved types and the existing unknown fallback.
+    fn check_reference(
+        &mut self,
+        reference: Option<&ReferenceExpectation>,
+        found: Ty,
+        value: &SyntaxNode,
+    ) -> bool {
+        let Some(reference) = reference else {
+            return false;
+        };
+        let mut results = Vec::new();
+        tails(value, &mut results);
+        let Some((at, expected, actual)) = results
+            .iter()
+            .find_map(|result| self.reference_mismatch(reference, found, result))
+        else {
+            return false;
+        };
+        let value_span = span(value);
+        // Branch unification and the typed constructor may already have
+        // reported this mismatch while checking the expression.
+        if !self.diags.iter().any(|d| {
+            d.code == "E0401" && d.span.start >= value_span.start && d.span.end <= value_span.end
+        }) {
+            self.diags.push(Diagnostic::error(
+                "E0401",
+                format!(
+                    "mismatched types: expected {expected}, found {}",
+                    self.tn(actual)
+                ),
+                at,
+            ));
+        }
+        true
+    }
+
+    fn reference_mismatch<'a>(
+        &self,
+        reference: &'a ReferenceExpectation,
+        found: Ty,
+        result: &SyntaxNode,
+    ) -> Option<(Span, &'a str, Ty)> {
+        match reference {
+            ReferenceExpectation::Direct(expected) => {
+                let at = span(result);
+                let actual = self.param_values.get(&at).copied().unwrap_or(found);
+                matches!(actual, Ty::Param(_)).then_some((at, expected, actual))
             }
-            if let Some((result, ty)) = results
-                .iter()
-                .find_map(|e| self.param_values.get(&span(e)).map(|ty| (e, *ty)))
-            {
-                self.diags.push(Diagnostic::error(
-                    "E0401",
-                    format!(
-                        "mismatched types: expected {}, found {}",
-                        written.text().to_string().trim(),
-                        self.tn(ty)
-                    ),
-                    span(result),
-                ));
-                return;
+            ReferenceExpectation::Option(item) => {
+                let payload = self.prelude_option_payload(found).unwrap_or(Ty::Unknown);
+                if let Some(value) = self.option_payload_values.get(&span(result)) {
+                    let mut tails_of_payload = Vec::new();
+                    tails(value, &mut tails_of_payload);
+                    return tails_of_payload
+                        .iter()
+                        .find_map(|tail| self.reference_mismatch(item, payload, tail));
+                }
+                self.reference_mismatch(item, payload, result)
             }
         }
-        self.expect(self.ret, found, value);
     }
 
     fn type_mismatch(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
@@ -4839,7 +4975,7 @@ impl Checker<'_> {
     /// enum case such as `None`.
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
-        self.record_param_value(e, t);
+        self.record_reference_value(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
@@ -4848,15 +4984,55 @@ impl Checker<'_> {
 
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
+        self.record_reference_value(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
         t
     }
 
-    fn record_param_value(&mut self, e: &SyntaxNode, ty: Ty) {
-        if self.written_ref_return.is_some() && matches!(ty, Ty::Param(_)) {
-            self.param_values.insert(span(e), ty);
+    fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
+        let at = span(e);
+        if matches!(ty, Ty::Param(_)) {
+            self.param_values.insert(at.clone(), ty);
+        }
+        if e.kind() == K::PATH_EXPR {
+            if let Some(param) = single_ident(e)
+                .and_then(|name| self.lookup(name.text()))
+                .and_then(|local| local.projected_param)
+            {
+                self.param_values.insert(at.clone(), param);
+            }
+        }
+        let reference = ty == Ty::Str
+            || match e.kind() {
+                K::PREFIX_EXPR => {
+                    first_token(e, K::AMP).is_some() || first_token(e, K::AMP_MUT).is_some()
+                }
+                K::CALL_EXPR => {
+                    self.call_ref_access.contains_key(&at)
+                        || self.method_ref_results.contains_key(&at)
+                }
+                K::PATH_EXPR => single_ident(e).is_some_and(|name| {
+                    self.lookup(name.text()).is_some_and(|local| {
+                        matches!(
+                            local.reference_expectation,
+                            Some(ReferenceExpectation::Direct(_))
+                        ) || local.borrowed_option_payload.is_some()
+                    })
+                }),
+                K::PAREN_EXPR | K::BLOCK | K::IF_EXPR | K::MATCH_EXPR => {
+                    let mut results = Vec::new();
+                    tails(e, &mut results);
+                    !results.is_empty()
+                        && results
+                            .iter()
+                            .all(|r| self.reference_values.contains(&span(r)))
+                }
+                _ => false,
+            };
+        if reference {
+            self.reference_values.insert(at);
         }
     }
 
@@ -5292,6 +5468,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     self.declare(
                         t.text(),
                         Local {
+                            projected_param: None,
+                            reference_expectation: None,
                             borrowed_option_payload: None,
                             option_reference: None,
                             mutable: true,
@@ -5317,6 +5495,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         self.declare(
                             t.text(),
                             Local {
+                                projected_param: None,
+                                reference_expectation: None,
                                 borrowed_option_payload: None,
                                 option_reference: None,
                                 mutable: false,
@@ -6242,6 +6422,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if !visible {
                 self.hidden_exprs.insert(span(e));
             }
+            if visible && !callee {
+                if let Some(ty) = recv
+                    .as_ref()
+                    .and_then(|r| self.generic_self_field(r, tok.text()))
+                {
+                    self.param_values.insert(span(e), ty);
+                }
+            }
             return Ty::Unknown;
         };
         if !self.member_visible(id, &tok, callee) {
@@ -6339,6 +6527,42 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
         }
         Some((*id, member.ty, binding.clone()))
+    }
+
+    /// Find parameter evidence for reference expectations without changing
+    /// the visibility and ownership fallback for unresolved projections.
+    fn generic_self_field(&mut self, recv: &SyntaxNode, field: &str) -> Option<Ty> {
+        let recv = Self::ungroup_expr(recv);
+        let token = recv.first_token()?;
+        if self.in_default
+            || recv.kind() != K::PATH_EXPR
+            || token.kind() != K::SELF_KW
+            || recv.last_token()? != token
+        {
+            return None;
+        }
+        let function = self.cur_fn.as_ref()?;
+        let imp = function.parent()?.parent()?;
+        if imp.kind() != K::IMPL_DECL || child(&imp, K::GENERIC_PARAMS).is_none() {
+            return None;
+        }
+        let receiver = child(function, K::PARAM_LIST)?.children().next()?;
+        if receiver.kind() != K::SELF_PARAM {
+            return None;
+        }
+        let after_for = first_token(&imp, K::FOR_KW).map(|t| t.text_range().end());
+        let target = imp
+            .children()
+            .filter(|c| is_type(c.kind()))
+            .find(|t| after_for.is_none_or(|end| t.text_range().start() >= end))?;
+        let Ty::Struct(id) = self.lower(&target) else {
+            return None;
+        };
+        self.structs[id as usize]
+            .fields
+            .iter()
+            .find(|f| f.name == field && matches!(f.ty, Ty::Param(_)))
+            .map(|f| f.ty)
     }
 
     /// Resolve a direct `self` field receiver in a concrete inherent impl.
@@ -7902,6 +8126,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             scope.insert(
                 t.text().to_string(),
                 Local {
+                    projected_param: None,
+                    reference_expectation: None,
                     borrowed_option_payload: None,
                     option_reference: None,
                     mutable: false,
@@ -8660,6 +8886,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.declare(
             name,
             Local {
+                projected_param: None,
+                reference_expectation: None,
                 borrowed_option_payload: None,
                 option_reference: None,
                 mutable: false,
@@ -8818,6 +9046,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .iter()
             .map(|a| a.children().find(|c| is_expr(c.kind())))
             .collect();
+        if Some(g) == self.prelude_option_id() && tok.text() == "Some" {
+            if let [Some(value)] = values.as_slice() {
+                self.option_payload_values.insert(span(e), value.clone());
+            }
+        }
         if let Some(id) = want {
             let payload = self.enums[id as usize].cases[c].payload.clone();
             for (v, k) in values.iter().zip(&slots) {
@@ -9925,6 +10158,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .and_then(|n| self.fns.get(n));
         let direct_call = named_sig.is_some();
         let ret_access = named_sig.and_then(|s| s.ret_access);
+        let param_references = named_sig.map(|s| s.param_references.clone());
         let exclusive_source = named_sig.and_then(|s| s.exclusive_source);
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
@@ -10199,7 +10433,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             filled[slot] = Some(span(a));
             if let Some((t, v)) = ty {
-                self.expect(params[slot], t, &v);
+                let reference = param_references
+                    .as_ref()
+                    .and_then(|refs| refs[slot].as_ref());
+                self.expect_reference(params[slot], reference, t, &v);
                 if let Some(shared_params) = &shared_params {
                     self.check_shared_argument(&shared_params[slot], &v);
                     if named_iter {
