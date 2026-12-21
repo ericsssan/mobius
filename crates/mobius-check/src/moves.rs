@@ -1696,7 +1696,7 @@ impl Mover<'_> {
         let pat = s
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
-        let scalar_view = init.as_ref().and_then(|init| {
+        let exclusive_view = init.as_ref().and_then(|init| {
             if !pat.as_ref().is_some_and(|pat| pat.kind() == K::IDENT_PAT) {
                 return None;
             }
@@ -1709,13 +1709,7 @@ impl Mover<'_> {
             } else {
                 init.clone()
             };
-            if !self
-                .facts
-                .exclusive_scalar_referents
-                .contains(&span(&source))
-                || self.expression_storage(&source)
-                    != Storage::IteratorView(BorrowAccess::Exclusive)
-            {
+            if self.expression_storage(&source) != Storage::IteratorView(BorrowAccess::Exclusive) {
                 return None;
             }
             let access = match ty.as_ref() {
@@ -1787,7 +1781,7 @@ impl Mover<'_> {
                     (_, storage_writes) = self.lambda(&e, true, None, track);
                 }
                 _ => {
-                    if let Some((access, true)) = scalar_view {
+                    if let Some((access, true)) = exclusive_view {
                         self.bw.next_acc = Some(if access == BorrowAccess::Exclusive {
                             Acc::Mut
                         } else {
@@ -1810,7 +1804,7 @@ impl Mover<'_> {
         }
         let mut srcs = init
             .as_ref()
-            .map(|e| match scalar_view {
+            .map(|e| match exclusive_view {
                 Some((access, true)) => self.borrow_of(e, access == BorrowAccess::Exclusive),
                 _ => self.srcs(e),
             })
@@ -1843,7 +1837,7 @@ impl Mover<'_> {
             let init_storage = init
                 .as_ref()
                 .map_or(Storage::Unknown, |e| self.expression_storage(e));
-            let storage = if let Some((access, _)) = scalar_view {
+            let storage = if let Some((access, _)) = exclusive_view {
                 Storage::IteratorView(access)
             } else {
                 ty.as_ref().map_or_else(

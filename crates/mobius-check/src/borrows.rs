@@ -602,6 +602,11 @@ impl Mover<'_> {
                 return out;
             }
             if self.reference_holder(v) {
+                if self.iterator_view_access(&e) == Some(BorrowAccess::Exclusive) {
+                    // The external referent has no local source loan, but a
+                    // child view still restricts its checked parent holder.
+                    return vec![Src::Ext, self.holder_source(v, f, mutable)];
+                }
                 return vec![Src::Ext];
             }
             return vec![self.holder_source(v, f, mutable)];

@@ -1421,6 +1421,93 @@ fn checked_scalar_payloads_copy_in_print_and_generic_calls() {
 }
 
 #[test]
+fn checked_noncopy_payload_reborrows_keep_parent_loans_through_last_use() {
+    for (setup, close) in [
+        ("fn f(xs: &mut List<User>) { let u = xs.getMut(0)!\n", "}"),
+        (
+            "fn f(xs: &mut List<User>) { let u = xs.getMut(0).unwrap()\n",
+            "}",
+        ),
+        (
+            "fn f(xs: &mut List<User>) { if let Some(u) = xs.getMut(0) {\n",
+            "}}",
+        ),
+        (
+            "fn f(input: List<(User, i64)>) { var xs = input\n if let (u, _) = xs.getMut(0)! {\n",
+            "}}",
+        ),
+        (
+            "fn f(input: Map<i64, (User, i64)>) { var xs = input\n if let (u, _) = xs.getMut(0)! {\n",
+            "}}",
+        ),
+        (
+            "fn f(xs: &mut Map<i64, (User, i64)>) { if let (u, _) = xs.getMut(0)! {\n",
+            "}}",
+        ),
+    ] {
+        for (body, expected) in [
+            (
+                "let a: &mut User = u\n let b: &mut User = u\n bump(a)\n bump(b)",
+                &["E0708"][..],
+            ),
+            ("let a = u\n let b = u\n bump(a)\n bump(b)", &["E0708"]),
+            ("let a: &mut User = u\n show(u)\n bump(a)", &["E0708"]),
+            ("let a = u\n u.age = 1\n bump(a)", &["E0708"]),
+            (
+                "let a: &mut User = u\n let b = a\n show(u)\n bump(b)",
+                &["E0708"],
+            ),
+            (
+                "let a: &mut User = u\n let b = &mut a\n bump(a)\n bump(b)",
+                &["E0708"],
+            ),
+            (
+                "let a: &mut User = u\n bump(a)\n let b = u\n bump(b)\n show(u)",
+                NONE.as_slice(),
+            ),
+            (
+                "let a: &mut User = u\n let b = &mut a\n bump(b)\n bump(a)\n show(u)",
+                NONE.as_slice(),
+            ),
+            ("bump(u)\n bump(u)\n show(u)", NONE.as_slice()),
+            ("take(u)", &["E0702"]),
+        ] {
+            let source = format!("{setup}{body}\n{close}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+
+    for (body, expected) in [
+        ("xs.clear()\n bump(a)", &["E0708"][..]),
+        ("bump(a)\n xs.clear()", NONE.as_slice()),
+    ] {
+        let source = format!(
+            "fn f(xs: &mut List<User>) {{
+                let alias = xs
+                let u = alias.getMut(0)!
+                let a: &mut User = u
+                {body}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    for (body, expected) in [
+        ("show(pair.0)\n bump(a)", &["E0708"][..]),
+        ("show(pair.1)\n bump(a)\n show(pair.0)", NONE.as_slice()),
+    ] {
+        let source = format!(
+            "fn f(xs: &mut List<(User, User)>) {{
+                let pair = xs.getMut(0)!
+                let a: &mut User = pair.0
+                {body}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
 fn checked_scalar_payload_reborrows_restrict_the_parent_until_last_use() {
     for initializer in ["xs.getMut(0)!", "xs.getMut(0).unwrap()"] {
         for (scope, expected) in [
