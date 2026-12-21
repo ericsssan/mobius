@@ -2139,7 +2139,7 @@ impl Mover<'_> {
                         );
                         if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
-                                let owned = !self.borrowish(v) || self.written_option_local(v);
+                                let owned = !self.borrowish(v) || self.reference_option_local(v);
                                 if self.checked_access(v).is_some() || owned {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
                                 }
@@ -2338,7 +2338,7 @@ impl Mover<'_> {
                             self.pattern_sources(scrutinee.as_ref(), std::slice::from_ref(&pat));
                         success_binding = Some((pat, scrutinee, srcs, live_holder));
                     } else if let Some(scrutinee) = exprs(&c).next() {
-                        self.scrutinee(&scrutinee, &[]);
+                        self.scrutinee(&scrutinee, &[], None);
                     }
                 }
                 K::BLOCK => {
@@ -2440,12 +2440,24 @@ impl Mover<'_> {
         tokens
     }
 
-    fn scrutinee(&mut self, s: &SyntaxNode, pats: &[SyntaxNode]) {
+    fn scrutinee(
+        &mut self,
+        s: &SyntaxNode,
+        pats: &[SyntaxNode],
+        live_sources: Option<&[borrows::Src]>,
+    ) {
         let mut moves = false;
         let mut unsure = false;
         for p in pats {
             for t in self.pattern_binders(p) {
-                match self.binder_copy(&t) {
+                let inferred_copy = live_sources.and_then(|sources| {
+                    let binding = self.facts.borrowed_option_bindings.get(&tspan(&t))?;
+                    let exclusive = binding.access == BorrowAccess::Exclusive;
+                    (binding.source == OptionBindingSource::InferredPayload
+                        && self.proves_option_payload_source(sources, exclusive))
+                    .then_some(!exclusive)
+                });
+                match inferred_copy.or_else(|| self.binder_copy(&t)) {
                     Some(true) => {}
                     Some(false) => moves = true,
                     None => {
@@ -2541,9 +2553,9 @@ impl Mover<'_> {
         self.state = out.unwrap_or(start);
     }
 
-    pub(super) fn written_option_local(&self, v: usize) -> bool {
+    pub(super) fn reference_option_local(&self, v: usize) -> bool {
         self.facts
-            .written_option_locals
+            .reference_option_locals
             .contains(&self.vars[v].decl)
     }
 
@@ -2571,7 +2583,7 @@ impl Mover<'_> {
         if borrowed {
             self.expr(s, Mode::Read);
         } else {
-            self.scrutinee(s, pats);
+            self.scrutinee(s, pats, live_holder.then_some(srcs.as_slice()));
         }
         (srcs, live_holder)
     }
@@ -2600,8 +2612,8 @@ impl Mover<'_> {
                 srcs
             };
             let proven = match binding.source {
-                OptionBindingSource::WrittenPayload => {
-                    live_holder && self.proves_written_option_source(sources, mutable)
+                OptionBindingSource::WrittenPayload | OptionBindingSource::InferredPayload => {
+                    live_holder && self.proves_option_payload_source(sources, mutable)
                 }
                 source => self.proves_option_match_source(
                     sources,
@@ -2753,7 +2765,7 @@ impl Mover<'_> {
         });
         for _ in 0..2 {
             let first_local = self.vars.len();
-            self.scrutinee(&scrutinee, std::slice::from_ref(&pattern));
+            self.scrutinee(&scrutinee, std::slice::from_ref(&pattern), None);
             let end = span(&body).end;
             let mut failed = self.state.clone();
             failed.end_iteration(first_local, end, &self.bw.loans);
