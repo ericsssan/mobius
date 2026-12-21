@@ -1181,6 +1181,25 @@ impl Mover<'_> {
     fn borrow_value(&self, expr: &SyntaxNode) -> Option<BorrowValue> {
         let expr = strip_parens(expr);
         if expr.kind() == K::CALL_EXPR {
+            if let Some(&(mode, access)) = self.facts.method_ref_results.get(&span(&expr)) {
+                if access == BorrowAccess::Exclusive {
+                    // The signature proves the required receiver mode. The
+                    // current binding state proves whether the receiver permits it.
+                    let receiver = exprs(&exprs(&expr).next()?).next()?;
+                    let (v, _) = self.borrow_place(&receiver)?;
+                    let exclusive = self.state.borrow_values.get(&v).map_or_else(
+                        || self.vars[v].mutable && !self.borrowish(v),
+                        |value| value.access == BorrowAccess::Exclusive,
+                    );
+                    if mode != SelfMode::Mut || !exclusive {
+                        return None;
+                    }
+                }
+                return Some(BorrowValue {
+                    access,
+                    checked: false,
+                });
+            }
             return Some(BorrowValue {
                 access: *self.facts.call_ref_access.get(&span(&expr))?,
                 checked: false,
@@ -1919,8 +1938,14 @@ impl Mover<'_> {
                         .last()
                         .map(|t| t.text().to_string());
                     if let Some(recv) = exprs(&c).next() {
-                        let consuming = method.as_ref().is_none_or(|m| self.consumes(&recv, m));
-                        if !consuming && method.as_ref().is_some_and(|m| self.mutates(&recv, m)) {
+                        let resolved = self.facts.method_ref_results.get(&span(e));
+                        let consuming = resolved.is_none()
+                            && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
+                        let mutates = resolved.map_or_else(
+                            || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
+                            |(mode, _)| *mode == SelfMode::Mut,
+                        );
+                        if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
                                 if self.pattern_access(v).is_some() || !self.borrowish(v) {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());

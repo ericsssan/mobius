@@ -1525,6 +1525,27 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
         ("item", "alias = pick(&mut other)", &NONE[..]),
         ("item", "alias = (pick(u: &mut other))", &NONE[..]),
         ("item", "if flag { alias = pick(&mut other) }", &NONE[..]),
+        ("item", "alias = other.me()", &NONE[..]),
+        ("item", "if flag { alias = (other.me()) }", &NONE[..]),
+        ("item", "alias = other.view()", &["E0301"][..]),
+        ("item", "alias = other.readOnly()", &["E0301"][..]),
+        (
+            "item",
+            "if flag { alias = other.me() } else { alias = other.view() }",
+            &["E0301"][..],
+        ),
+        ("item", "alias = opaque.me()", &["E0301"][..]),
+        (
+            "item",
+            "let shared = &other\nalias = shared.me()",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "var view = ViewUser { age: 0 }\nalias = view.me()",
+            &["E0301"][..],
+        ),
+        ("item", "alias = other.me(1)", &["E0301"][..]),
         ("item", "alias = inspect(&mut other)", &["E0301"][..]),
         (
             "item",
@@ -1561,7 +1582,14 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
             let program = format!(
                 "fn pick(u: &mut User) &mut User = u
                 fn inspect(u: &mut User) &User = &u
-                fn exercise(flag: bool) {{
+                impl User {{
+                    fn me(self: &mut User) &mut User = self
+                    fn view(self: &mut User) &User = &self
+                    fn readOnly(self: &User) &User = self
+                }}
+                struct ViewUser {{ age: i64 }}
+                impl ViewUser {{ fn me(self: &Self) &Self = self }}
+                fn exercise<T>(flag: bool, var opaque: T) {{
                     var value: Option<User> = Some(mk())
                     var other = mk()
                     match &mut value {{
@@ -1588,6 +1616,7 @@ fn borrowed_option_match_call_reassignment_keeps_source_loans() {
     let program = |write: &str, change: &str| {
         format!(
             "fn pick(u: &mut User) &mut User = u
+            impl User {{ fn me(self: &mut Self) &mut Self = self }}
             fn exercise(flag: bool) {{
                 var value: Option<User> = Some(mk())
                 var other = mk()
@@ -1605,6 +1634,12 @@ fn borrowed_option_match_call_reassignment_keeps_source_loans() {
     };
     let conditional = "if flag { alias = pick(&mut other) }";
     for change in ["alias = pick(&mut other)", conditional] {
+        assert_eq!(codes(&program("other.age = 3", change)), ["E0708"]);
+    }
+    assert_eq!(codes(&program("value = None", conditional)), ["E0708"]);
+    let conditional = "if flag { alias = other.me() }";
+    for change in ["alias = other.me()", conditional] {
+        assert_eq!(codes(&program("", change)), NONE);
         assert_eq!(codes(&program("other.age = 3", change)), ["E0708"]);
     }
     assert_eq!(codes(&program("value = None", conditional)), ["E0708"]);
