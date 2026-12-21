@@ -408,6 +408,7 @@ impl Mover<'_> {
     /// A loan of this reference binding only restricts access through it.
     fn reference_holder(&self, v: usize) -> bool {
         self.vars[v].borrow
+            || self.vars[v].storage == Storage::Reference
             || self
                 .facts
                 .inferred_reference_bindings
@@ -415,10 +416,9 @@ impl Mover<'_> {
     }
 
     fn holder_source(&self, v: usize, path: Vec<String>, mutable: bool) -> Src {
-        // Carried loans say what a value borrows, but do not establish that
-        // the holder itself owns the storage reached by this access.
-        let var = &self.vars[v];
-        if self.reference_holder(v) || (var.carry && !var.storage.is_owned()) {
+        // Only positive reference evidence makes this a reborrow. An
+        // aggregate can carry loans independently of its own storage.
+        if self.reference_holder(v) {
             Src::Reborrow(v, path, mutable)
         } else {
             Src::Place(v, path, mutable)

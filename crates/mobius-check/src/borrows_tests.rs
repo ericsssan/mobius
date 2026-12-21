@@ -3003,6 +3003,44 @@ fn reference_holder_scope_tracks_whole_owned_containers() {
 }
 
 #[test]
+fn reference_holder_scope_tracks_container_results() {
+    for (initial, result, last_use) in [
+        (
+            "Some(&u)",
+            "if true { Some(&u) } else { None }",
+            "saved.isSome()",
+        ),
+        ("Some(&u)", "{ Some(&u) }", "saved.isSome()"),
+        ("Some(&u)", "match 1 { _ => Some(&u) }", "saved.isSome()"),
+        ("[o]", "if true { [o] } else { [o] }", "show(&saved[0])"),
+        ("[o]", "{ [o] }", "show(&saved[0])"),
+        ("[o]", "match 1 { _ => [o] }", "show(&saved[0])"),
+        ("Some(&u)", "Some(1).map(x => &u)", "saved.isSome()"),
+    ] {
+        let setup = format!(
+            "fn f(o: &User) {{
+                let u = mk()
+                let init = {initial}
+                var saved = &init
+                {{
+                    let h = {result}
+                    saved = &h
+"
+        );
+        assert_eq!(
+            codes(&format!("{setup}{last_use}\n}}\n}}")),
+            NONE,
+            "{result}"
+        );
+        assert_eq!(
+            codes(&format!("{setup}}}\n{last_use}\n}}")),
+            ["E0707"],
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn reference_holder_scope_keeps_owned_container_borrows_until_last_use() {
     for (initial, access, last, conflict) in [
         ("[&user]", "local = [&user]", "show(&saved[0])", "E0709"),

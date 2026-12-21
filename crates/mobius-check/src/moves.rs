@@ -399,6 +399,7 @@ fn join(a: State, mut b: State) -> State {
 pub(super) enum Storage {
     #[default]
     Unknown,
+    Reference,
     Owned,
     Tuple(Box<[Self]>),
     Option(Box<Self>),
@@ -408,10 +409,13 @@ pub(super) enum Storage {
 impl Storage {
     pub(super) fn written(ty: &SyntaxNode) -> Self {
         match ty.kind() {
-            K::REF_TYPE | K::SLICE_TYPE => Self::Unknown,
+            K::REF_TYPE | K::SLICE_TYPE => Self::Reference,
             K::PATH_TYPE => {
                 let head = path_head(ty);
-                if head == "str" || generic_in_scope(ty, &head) {
+                if head == "str" {
+                    return Self::Reference;
+                }
+                if generic_in_scope(ty, &head) {
                     return Self::Unknown;
                 }
                 if matches!(head.as_str(), "Option" | "List") {
@@ -440,10 +444,6 @@ impl Storage {
                 .map_or(Self::Owned, |c| Self::written(&c)),
             _ => Self::Owned,
         }
-    }
-
-    pub(super) fn is_owned(&self) -> bool {
-        !matches!(self, Self::Unknown)
     }
 
     fn project(&self, pat: &SyntaxNode, bindings: &mut HashMap<Span, Self>) {
@@ -1191,6 +1191,7 @@ impl Mover<'_> {
                 .place(&e)
                 .map_or(Storage::Unknown, |(id, _)| self.vars[id].storage.clone()),
             K::STRUCT_LIT | K::LAMBDA => Storage::Owned,
+            K::PREFIX_EXPR if ref_access(&e).is_some() => Storage::Reference,
             K::LIST_EXPR => {
                 let mut items = exprs(&e).map(|item| self.expression_storage(&item));
                 let first = items.next().unwrap_or_default();
@@ -1241,7 +1242,7 @@ impl Mover<'_> {
                         if self.std_collection(&receiver)
                             && matches!(method.as_str(), "get" | "getMut" | "first" | "last")
                         {
-                            return Storage::Option(Box::new(Storage::Unknown));
+                            return Storage::Option(Box::new(Storage::Reference));
                         }
                     }
                 }
