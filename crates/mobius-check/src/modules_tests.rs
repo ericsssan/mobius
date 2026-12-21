@@ -5984,3 +5984,36 @@ fn checked_rebound_map_receiver_uses_its_payload_declaration() {
         );
     }
 }
+
+#[test]
+fn checked_option_reference_parameter_uses_its_payload_declaration() {
+    for (setup, signature, public, expected) in [
+        ("", "&Option<m.Payload>", "pub ", NONE.as_slice()),
+        ("", "&mut Option<m.Payload>", "pub ", NONE.as_slice()),
+        ("", "&mut Option<m.Payload>", "", &["E1505"][..]),
+        (
+            "enum Option<T> { Some(value: T)\n None }",
+            "&Option<m.Payload>",
+            "pub ",
+            &["E1505"][..],
+        ),
+        ("", "&Option<&m.Payload>", "pub ", &["E1505"][..]),
+    ] {
+        let defs = format!(
+            "pub struct Payload {{ {public}n: i64 }}
+                            pub struct Decoy {{ n: String }}"
+        );
+        let main = format!(
+            "import app.m
+            {setup}
+            fn f(opt: {signature}) {{
+                match opt {{ Some(item) => {{ let n: i64 = item.n }}, _ => {{}} }}
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", &defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}

@@ -1058,6 +1058,18 @@ impl Mover<'_> {
                 for v in &mut self.vars[first..] {
                     v.param = true;
                 }
+                for id in first..self.vars.len() {
+                    let at = self.vars[id].decl.clone();
+                    if let Some(&access) = self.facts.borrowed_option_parameters.get(&at) {
+                        self.set_storage(id, Storage::IteratorReference(access));
+                        self.establish_iterator_item_access(id);
+                        self.hold_external_option_reference(
+                            id,
+                            access == BorrowAccess::Exclusive,
+                            at,
+                        );
+                    }
+                }
             }
         }
         if let Some(body) = child(f, K::BLOCK) {
@@ -3981,14 +3993,27 @@ impl Mover<'_> {
         });
         // A borrowed Option is read through its holder. An Option that
         // contains a reference still moves as an enum.
-        let borrowed = place.is_some()
-            && pats
-                .iter()
+        let reborrows = || {
+            pats.iter()
                 .flat_map(|p| self.pattern_binders(p))
                 .filter_map(|t| self.facts.borrowed_option_bindings.get(&tspan(&t)))
-                .any(|b| b.source == OptionBindingSource::Reborrow);
+        };
+        let borrowed = place.is_some()
+            && reborrows().any(|b| {
+                matches!(
+                    b.source,
+                    OptionBindingSource::Reborrow | OptionBindingSource::ParameterReborrow
+                )
+            });
         if borrowed {
+            if reborrows().any(|b| {
+                b.source == OptionBindingSource::ParameterReborrow
+                    && b.access == BorrowAccess::Exclusive
+            }) {
+                self.bw.next_acc = Some(Acc::Mut);
+            }
             self.expr(s, Mode::Read);
+            self.bw.next_acc = None;
         } else {
             let live_sources = live_holder.then(|| self.srcs(s));
             self.scrutinee(s, pats, live_sources.as_deref());
@@ -4042,10 +4067,10 @@ impl Mover<'_> {
             })
         {
             let mutable = binding.access == BorrowAccess::Exclusive;
+            let external = binding.source == OptionBindingSource::ParameterReborrow;
+            let is_reborrow = external || binding.source == OptionBindingSource::Reborrow;
             let reborrow;
-            let sources = if binding.source == OptionBindingSource::Reborrow
-                && self.place(scrutinee).is_some()
-            {
+            let sources = if is_reborrow && self.place(scrutinee).is_some() {
                 reborrow = self.borrow_of(scrutinee, mutable);
                 &reborrow
             } else {
@@ -4060,11 +4085,7 @@ impl Mover<'_> {
                 (live_holder || direct_call)
                     && self.proves_value_option_source(scrutinee, binding, sources)
             } else {
-                self.proves_option_match_source(
-                    sources,
-                    mutable,
-                    binding.source == OptionBindingSource::Reborrow,
-                )
+                self.proves_option_match_source(sources, mutable, is_reborrow, external)
             };
             let at = tspan(&token);
             if !self.state.dead {
@@ -4088,7 +4109,7 @@ impl Mover<'_> {
                     || (binding.source == OptionBindingSource::CallPayload
                         && matches!(sources, [borrows::Src::Ext]))
                 {
-                    self.hold_external_option_payload(id, mutable, at);
+                    self.hold_external_option_reference(id, mutable, at);
                 } else {
                     self.hold(id, sources, at, false);
                 }
