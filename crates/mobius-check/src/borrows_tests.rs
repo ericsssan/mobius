@@ -1489,6 +1489,10 @@ value = None"
             "item.rename(\"x\".toString())",
             "let alias = item
 bump(alias)",
+            "var alias = item
+alias.age = 2",
+            "var alias = item
+bump(alias)",
         ] {
             let found = body(&program(op));
             if exclusive {
@@ -1505,6 +1509,73 @@ let age: bool = item.age"
             )),
             ["E0401"]
         );
+    }
+}
+
+#[test]
+fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
+    for (initial, change, expected) in [
+        ("item", "alias = &item", &["E0301"][..]),
+        ("&item", "alias = item", &NONE[..]),
+        ("item", "alias = &other", &["E0301"][..]),
+        ("&item", "alias = &mut other", &NONE[..]),
+        ("item", "if flag { alias = &item }", &["E0301"][..]),
+        ("item", "if flag {} else { alias = &item }", &["E0301"][..]),
+        ("item", "if flag { alias = &mut other }", &NONE[..]),
+        (
+            "&item",
+            "if flag { alias = item } else { alias = &mut other }",
+            &NONE[..],
+        ),
+        (
+            "&item",
+            "if flag { return } else { alias = item }",
+            &NONE[..],
+        ),
+    ] {
+        for use_alias in ["alias.age = 2", "bump(alias)"] {
+            let program = format!(
+                "fn exercise(flag: bool) {{
+                    var value: Option<User> = Some(mk())
+                    var other = mk()
+                    match &mut value {{
+                        Some(item) => {{
+                            var alias = {initial}
+                            {change}
+                            {use_alias}
+                        }},
+                        None => {{}}
+                    }}
+                }}"
+            );
+            assert_eq!(
+                codes(&program),
+                expected,
+                "{initial} / {change} / {use_alias}"
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_match_assignment_access_joins_across_arms() {
+    for (scrutinee, expected) in [("&value", &["E0301"][..]), ("&mut value", &NONE[..])] {
+        for use_alias in ["alias.age = 2", "bump(alias)"] {
+            assert_eq!(
+                body(&format!(
+                    "var value: Option<User> = Some(mk())
+                    var other = mk()
+                    var alias = &mut other
+                    match {scrutinee} {{
+                        Some(item) => {{ alias = item }},
+                        None => {{}}
+                    }}
+                    {use_alias}"
+                )),
+                expected,
+                "{scrutinee} / {use_alias}"
+            );
+        }
     }
 }
 

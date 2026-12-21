@@ -903,6 +903,9 @@ impl Mover<'_> {
     /// At the end of a scope: holders declared outside it that hold a loan
     /// of a binding declared in it.
     pub(super) fn scope_end(&mut self, inner: &[usize], end: usize) {
+        for id in inner {
+            self.state.borrow_values.remove(id);
+        }
         if self.state.dead {
             return;
         }
@@ -1009,7 +1012,7 @@ impl Mover<'_> {
             return;
         };
         if f.is_empty() && self.borrowish(v) {
-            if mutable && self.vars[v].pattern_access.is_some() {
+            if mutable && self.pattern_access(v).is_some() {
                 self.check_mut_borrow(v, &x);
                 self.bw.next_acc = Some(Acc::Mut);
             }
@@ -1047,7 +1050,7 @@ impl Mover<'_> {
 
     pub(super) fn check_mut_borrow_via(&mut self, v: usize, e: &SyntaxNode, via: Option<&str>) {
         let var = &self.vars[v];
-        if let Some(access) = var.pattern_access {
+        if let Some(access) = self.pattern_access(v) {
             if access == BorrowAccess::Shared {
                 self.push(Diagnostic::error(
                     "E0301",

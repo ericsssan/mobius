@@ -1093,7 +1093,7 @@ pub(crate) enum BorrowAccess {
     Exclusive,
 }
 
-fn ref_access(node: &SyntaxNode) -> Option<BorrowAccess> {
+pub(crate) fn ref_access(node: &SyntaxNode) -> Option<BorrowAccess> {
     if first_token(node, K::AMP_MUT).is_some() {
         Some(BorrowAccess::Exclusive)
     } else if first_token(node, K::AMP).is_some() {
