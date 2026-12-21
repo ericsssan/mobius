@@ -1274,6 +1274,36 @@ fn if_let_binding_borrows() {
 }
 
 #[test]
+fn option_pattern_list_lookup_keeps_a_shared_loan_through_last_use() {
+    let setup =
+        "fn f(xs: &mut List<User>) {\n let first = xs.first()\n if let Some(item) = first {\n";
+    for (body, expected) in [
+        ("show(item)\n xs.push(mk())", NONE.as_slice()),
+        ("xs.push(mk())\n show(item)", &["E0709"]),
+        ("bump(item)", &["E0301"]),
+        ("take(item)", &["E0702"]),
+    ] {
+        assert_eq!(codes(&format!("{setup}{body}\n}}\n}}")), expected, "{body}");
+    }
+}
+
+#[test]
+fn option_pattern_exclusive_iterator_payload_keeps_its_loan() {
+    let setup =
+        "var xs = users()\n let cursor = xs.iterMut()\n if let Some(item) = cursor.next() {\n";
+    for (body_src, expected) in [
+        ("bump(item)\n xs.push(mk())", NONE.as_slice()),
+        ("xs.push(mk())\n bump(item)", &["E0708"]),
+    ] {
+        assert_eq!(
+            body(&format!("{setup}{body_src}\n}}")),
+            expected,
+            "{body_src}"
+        );
+    }
+}
+
+#[test]
 fn if_let_payload_loan_is_used_only_in_success_branch() {
     assert_eq!(
         body(

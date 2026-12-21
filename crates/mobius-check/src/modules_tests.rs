@@ -1705,13 +1705,20 @@ fn option_patterns_use_the_resolved_case_payload() {
 }
 
 #[test]
-fn option_pattern_keeps_the_hint_for_an_untyped_collection_result() {
-    for (field, expected) in [("id", NONE.as_slice()), ("qty", &["E1505"])] {
+fn option_pattern_checks_the_result_of_a_borrowed_list_lookup() {
+    for (field, ty, expected) in [
+        ("id", "i64", NONE.as_slice()),
+        ("id", "bool", &["E0401"]),
+        ("qty", "i64", &["E1505"]),
+    ] {
         for branch in [
-            format!("if let Some(xs) = xs.first() {{ print(xs.{field}) }}"),
-            format!("match xs.first() {{ Some(xs) => print(xs.{field}), _ => {{}} }}"),
+            format!("if let Some(xs) = found {{ let n: {ty} = xs.{field} }}"),
+            format!("match found {{ Some(xs) => {{ let n: {ty} = xs.{field} }}, _ => {{}} }}"),
+            format!("while let Some(xs) = found {{ let n: {ty} = xs.{field}\n break }}"),
         ] {
-            let main = format!("import app.om\nfn f(xs: &mut List<om.O>) {{\n {branch}\n}}\n");
+            let main = format!(
+                "import app.om\nfn f(xs: &mut List<om.O>) {{\n let alias = xs\n let found = (alias).first()\n {branch}\n}}\n"
+            );
             assert_eq!(
                 all(&[
                     ("app", "main", &main),
@@ -1722,6 +1729,39 @@ fn option_pattern_keeps_the_hint_for_an_untyped_collection_result() {
                 "{main}",
             );
         }
+    }
+}
+
+#[test]
+fn option_pattern_keeps_strict_visibility_for_unresolved_some_payloads() {
+    for (decl, param, lookup) in [
+        ("", "xs: &mut List<om.O>", "xs.first(0)"),
+        ("", "xs: &mut [2]om.O", "xs.first()"),
+        ("", "xs: &mut Set<om.O>", "xs.first()"),
+        ("", "xs: &mut List<om.O>", "todo()"),
+        (
+            "enum Option<T> { None, Some(value: bool) }",
+            "xs: &mut List<om.O>",
+            "xs.first()",
+        ),
+        (
+            "fn Some(x: bool) bool = x",
+            "xs: List<om.O>",
+            "xs.iter().next()",
+        ),
+    ] {
+        let main = format!(
+            "import app.om\n{decl}\nfn f({param}) {{\n if let Some(x) = {lookup} {{ print(x.id) }}\n}}\n"
+        );
+        assert_eq!(
+            all(&[
+                ("app", "main", &main),
+                ("app", "om", OM),
+                ("app", "other", "pub struct Other { id: i64 }"),
+            ]),
+            ["E1505"],
+            "{main}"
+        );
     }
 }
 

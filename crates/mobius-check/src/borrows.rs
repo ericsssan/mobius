@@ -886,7 +886,16 @@ impl Mover<'_> {
                     let iterator = self.iterator_storage(&recv);
                     if !iterator {
                         if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last" | "find") {
-                            return self.borrow_of(&recv, m == "iterMut");
+                            let mut sources = self.borrow_of(&recv, m == "iterMut");
+                            if matches!(m.as_str(), "first" | "last")
+                                && self.facts.list_method_callees.contains(&span(&callee))
+                                && matches!(sources.as_slice(), [Src::Ext])
+                            {
+                                if let Some((holder, path)) = self.borrow_place(&recv) {
+                                    sources.push(self.holder_source(holder, path, false));
+                                }
+                            }
+                            return sources;
                         }
                         if let Some(result) = self.map_results.get(&span(e)) {
                             return result.sources.clone();

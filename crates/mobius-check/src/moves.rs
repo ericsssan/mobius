@@ -3153,7 +3153,12 @@ impl Mover<'_> {
                                 if self.checked_access(v).is_some() || owned {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
                                 }
-                                if self.tracks_borrow_access(v) || owned {
+                                if self.tracks_borrow_access(v)
+                                    || owned
+                                    || self.binding_borrow_value(v).is_some_and(|value| {
+                                        value.access == Some(BorrowAccess::Exclusive)
+                                    })
+                                {
                                     self.bw.next_acc = Some(Acc::Write);
                                 }
                             }
@@ -3646,12 +3651,7 @@ impl Mover<'_> {
 
     fn check_borrowed_tuple_struct_patterns(&mut self, p: &SyntaxNode) {
         for sub in p.descendants().filter(|sub| sub.kind() == K::STRUCT_PAT) {
-            if let Some(storage) = self
-                .facts
-                .borrowed_tuple_pattern_slots
-                .get(&span(&sub))
-                .cloned()
-            {
+            if let Some(storage) = self.facts.borrowed_pattern_slots.get(&span(&sub)).cloned() {
                 self.check_reference_destructure(&sub, &storage, false);
             }
         }
@@ -3669,7 +3669,7 @@ impl Mover<'_> {
             let at = tspan(&t);
             let storage = self
                 .facts
-                .borrowed_tuple_pattern_slots
+                .borrowed_pattern_slots
                 .get(&at)
                 .cloned()
                 .or_else(|| bindings.remove(&at))
