@@ -440,6 +440,25 @@ fn f(opt: Option<&payloads.Payload>) {
 }
 
 #[test]
+fn option_payload_string_method_uses_the_field_visibility() {
+    let main = "import app.payloads
+struct Other { pub name: String }
+fn f(value: Option<payloads.Payload>) {
+    while let Some(item) = &value {
+        let name: String = item.name.clone()
+        break
+    }
+}";
+    for (field, expected) in [("pub name", &NONE[..]), ("name", &["E1505"][..])] {
+        let payload = format!("pub struct Payload {{ {field}: String }}");
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "payloads", &payload)]),
+            expected
+        );
+    }
+}
+
+#[test]
 fn option_reference_payload_resolves_visibility_and_copy_on_its_owner() {
     for if_let in [false, true] {
         let branch = if if_let {

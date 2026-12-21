@@ -6820,10 +6820,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Ty::Struct(id) = rt else {
             // The payload's declaration supplies members once the move pass
             // verifies its source loan.
+            let method_receiver = !callee && Self::is_method_receiver(e);
             if let Some((id, binding, _)) = recv
                 .as_ref()
                 .and_then(|r| self.option_payload_view(r))
-                .filter(|(_, _, source)| source.is_value_payload())
+                .filter(|(_, _, source)| source.is_value_payload() || method_receiver)
             {
                 let at = span(e);
                 self.borrowed_option_reads.insert(at.clone(), binding);
@@ -6839,6 +6840,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             .find(|f| f.name == tok.text())
                         {
                             self.expr_copy.insert(at, self.copy_of(field.ty));
+                            if method_receiver && matches!(field.ty, Ty::String | Ty::Str) {
+                                return field.ty;
+                            }
                         }
                         if let Some((_, ty, _)) = recv
                             .as_ref()
@@ -6976,6 +6980,22 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let d = with_suggestion(d, &tok, best);
         self.diags.push(d);
         Ty::Unknown
+    }
+
+    /// Whether this projection is the receiver of a method call.
+    fn is_method_receiver(e: &SyntaxNode) -> bool {
+        let mut receiver = e.clone();
+        while let Some(parent) = receiver.parent().filter(|p| p.kind() == K::PAREN_EXPR) {
+            receiver = parent;
+        }
+        receiver.parent().is_some_and(|member| {
+            member.kind() == K::FIELD_EXPR
+                && member.children().find(|c| is_expr(c.kind())) == Some(receiver)
+                && member.parent().is_some_and(|call| {
+                    call.kind() == K::CALL_EXPR
+                        && call.children().find(|c| is_expr(c.kind())) == Some(member)
+                })
+        })
     }
 
     fn borrowed_option_copy_field(
@@ -9194,7 +9214,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn if_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
         self.loose += 1;
         let (ty, hint) = self.pattern_scrutinee(cond);
-        let payload = self.value_option_match_payload(cond);
+        let payload = self
+            .value_option_match_payload(cond)
+            .or_else(|| self.borrowed_match_payload(cond));
         let mut branches = e.children().filter(|c| is_expr(c.kind()));
         if let Some(success) = branches.next() {
             self.scopes.push(HashMap::new());

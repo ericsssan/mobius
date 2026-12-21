@@ -253,7 +253,7 @@ struct State {
     borrow_values: HashMap<usize, BorrowValue>,
     /// Loans retained by an outer holder after their local owner died.
     expired_loans: HashMap<usize, usize>,
-    /// Borrow accesses on paths that reach this point inside an owned while-let.
+    /// Borrow accesses on paths that reach this point inside a while-let.
     condition_accesses: HashSet<usize>,
 }
 
@@ -3518,16 +3518,12 @@ impl Mover<'_> {
     /// moved, which is what the next iteration would see.
     fn loop_expr(&mut self, e: &SyntaxNode) {
         if let Some(cond) = child(e, K::LET_COND) {
-            if let Some(pattern) = child(&cond, K::CASE_PAT) {
-                let borrowed = self.pattern_binders(&pattern).iter().any(|token| {
-                    self.facts
-                        .borrowed_option_bindings
-                        .contains_key(&tspan(token))
-                });
-                if borrowed || self.facts.owned_while_conditions.contains(&span(&cond)) {
-                    self.while_let(e, &cond, &pattern, borrowed);
-                    return;
-                }
+            if let Some(pattern) = cond
+                .children()
+                .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+            {
+                self.while_let(e, &cond, &pattern);
+                return;
             }
         }
         let is_loop = e.kind() == K::LOOP_EXPR;
@@ -3628,13 +3624,7 @@ impl Mover<'_> {
         });
     }
 
-    fn while_let(
-        &mut self,
-        e: &SyntaxNode,
-        cond: &SyntaxNode,
-        pattern: &SyntaxNode,
-        borrowed: bool,
-    ) {
+    fn while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode, pattern: &SyntaxNode) {
         let Some(body) = child(e, K::BLOCK) else {
             return;
         };
@@ -3642,6 +3632,7 @@ impl Mover<'_> {
             return;
         };
         let entry = self.state.clone();
+        let owned = self.facts.owned_while_conditions.contains(&span(cond));
         let mut exit = State {
             dead: true,
             ..State::default()
@@ -3655,11 +3646,11 @@ impl Mover<'_> {
         for _ in 0..2 {
             let first_local = self.vars.len();
             let patterns = std::slice::from_ref(pattern);
-            let sources = if borrowed {
-                Some(self.pattern_sources(Some(&scrutinee), patterns))
-            } else {
+            let (sources, live_holder) = if owned {
                 self.scrutinee(&scrutinee, patterns, None);
-                None
+                (Vec::new(), false)
+            } else {
+                self.pattern_sources(Some(&scrutinee), patterns)
             };
             let end = span(&body).end;
             let mut failed = self.state.clone();
@@ -3668,11 +3659,7 @@ impl Mover<'_> {
 
             let first_payload = self.vars.len();
             self.scopes.push(Vec::new());
-            if let Some((srcs, live_holder)) = sources {
-                self.declare_option_binders(pattern, Some(&scrutinee), &srcs, live_holder);
-            } else {
-                self.declare_binders(pattern, &[], Storage::Unknown);
-            }
+            self.declare_option_binders(pattern, Some(&scrutinee), &sources, live_holder);
             let payloads = first_payload..self.vars.len();
             let first_access = self.bw.accesses.len();
             self.block(&body);

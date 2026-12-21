@@ -1554,6 +1554,103 @@ fn while_let_borrowed_option_keeps_access_and_source() {
 }
 
 #[test]
+fn option_payload_string_receivers_borrow_the_field() {
+    for (params, setup, source) in [
+        ("", "var value: Option<User> = Some(mk())", "&value"),
+        ("", "var value: Option<User> = Some(mk())", "&mut value"),
+        ("opt: Option<&User>", "", "opt"),
+        ("", "let user = mk()", "pick(&user)"),
+    ] {
+        for (read, expected) in [
+            ("let name: String = item.name.clone()", &NONE[..]),
+            ("let len: i64 = (item.name).len()", &NONE[..]),
+            ("let name = item.name", &["E0702"][..]),
+        ] {
+            for branch in [
+                format!("match {source} {{ Some(item) => {{ {read} }}, None => {{}} }}"),
+                format!("if let Some(item) = {source} {{ {read} }}"),
+                format!("while let Some(item) = {source} {{ {read}\nbreak }}"),
+            ] {
+                assert_eq!(
+                    codes(&format!(
+                        "fn pick(user: &User) Option<&User> = Some(user)
+                         struct Other {{ name: bool }}
+                         impl Other {{
+                             fn clone(self) Other = self
+                             fn len(self) i64 = 0
+                         }}
+                         fn f({params}) {{ {setup}\n{branch} }}"
+                    )),
+                    expected,
+                    "{branch}",
+                );
+            }
+        }
+    }
+    assert_eq!(
+        codes(
+            "struct Label { text: String }
+             impl Label { fn len(self) i64 = 0 }
+             struct Message { name: Label }
+             fn f(opt: Option<&Message>) {
+                 while let Some(item) = opt {
+                     let n = item.name.len()
+                     break
+                 }
+             }"
+        ),
+        ["E0702"]
+    );
+}
+
+#[test]
+fn while_let_fallback_patterns_keep_source_loans() {
+    for (setup, pattern, read) in [
+        (
+            "var value: Option<User> = Some(mk())",
+            "Option.Some(item)",
+            "show(item)",
+        ),
+        (
+            "var value: Option<Option<User>> = Some(Some(mk()))",
+            "Some(Some(item))",
+            "show(item)",
+        ),
+        (
+            "var value: Option<User> = Some(mk())",
+            "Some({ name: item, .. })",
+            "print(item)",
+        ),
+    ] {
+        for edge in ["break", "continue"] {
+            for (statements, expected) in [
+                (format!("value = None\n{read}"), &["E0709"][..]),
+                (format!("{read}\nvalue = None"), &NONE[..]),
+            ] {
+                assert_eq!(
+                    body(&format!(
+                        "{setup}\nwhile let {pattern} = &value {{ {statements}\n{edge} }}"
+                    )),
+                    expected,
+                    "{pattern} / {statements} / {edge}",
+                );
+            }
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn f(external: &User) &User {
+                let user = mk()
+                var opt = Some(&user)
+                while let Some(item) = opt { return item }
+                panic(\"empty\")
+            }"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
 fn while_let_reference_options_read_shared_holders_and_move_exclusive_holders() {
     for (ty, use_item, repeated) in [
         ("&User", "show(item)", &NONE[..]),
