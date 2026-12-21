@@ -471,6 +471,32 @@ impl Storage {
         }
     }
 
+    fn at_fields_mut(&mut self, fields: &[String]) -> Option<&mut Self> {
+        let mut current = self;
+        for field in fields {
+            let Self::Tuple(items) = current else {
+                return None;
+            };
+            current = items.get_mut(field.parse::<usize>().ok()?)?;
+        }
+        Some(current)
+    }
+
+    fn conflicts(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => false,
+            (Self::Tuple(a), Self::Tuple(b)) => {
+                a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.conflicts(b))
+            }
+            (Self::Option(a), Self::Option(b))
+            | (Self::List(a), Self::List(b))
+            | (Self::Iter(a), Self::Iter(b)) => a.conflicts(b),
+            (Self::Reference, Self::Reference) => false,
+            (Self::Reference, _) | (_, Self::Reference) => true,
+            _ => false,
+        }
+    }
+
     fn project(&self, pat: &SyntaxNode, bindings: &mut HashMap<Span, Self>) {
         match (pat.kind(), self) {
             (K::IDENT_PAT, _) => {
@@ -550,6 +576,24 @@ struct LambdaCtx {
     outer: State,
     captures: Vec<(usize, Mv)>,
     shared_return: bool,
+    map_result: Option<CallbackResult>,
+}
+
+#[derive(Default)]
+struct CallbackResult {
+    storage: Option<Storage>,
+    sources: Vec<borrows::Src>,
+}
+
+impl CallbackResult {
+    fn add(&mut self, storage: Storage, sources: Vec<borrows::Src>) {
+        self.storage = Some(
+            self.storage
+                .take()
+                .map_or_else(|| storage.clone(), |other| other.common(&storage)),
+        );
+        self.sources.extend(sources);
+    }
 }
 
 /// The per-function context a lambda body replaces.
@@ -576,6 +620,8 @@ struct Mover<'a> {
     branch_values: HashMap<Span, Option<BorrowValue>>,
     /// Sources captured before the scope of a yielding branch or block closes.
     pub(super) branch_sources: HashMap<Span, Vec<borrows::Src>>,
+    block_storage: HashMap<Span, Storage>,
+    map_results: HashMap<Span, CallbackResult>,
     cx: FnCtx,
     lambdas: Vec<LambdaCtx>,
     /// Inside a defer body run at an exit.
@@ -625,6 +671,8 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         state: State::default(),
         branch_values: HashMap::new(),
         branch_sources: HashMap::new(),
+        block_storage: HashMap::new(),
+        map_results: HashMap::new(),
         cx: FnCtx::default(),
         lambdas: Vec::new(),
         in_defer: 0,
@@ -870,6 +918,8 @@ impl Mover<'_> {
         self.state = State::default();
         self.branch_values.clear();
         self.branch_sources.clear();
+        self.block_storage.clear();
+        self.map_results.clear();
         self.cx = FnCtx::default();
         self.lambdas.clear();
         self.bw = Borrows::default();
@@ -1140,6 +1190,11 @@ impl Mover<'_> {
             .map(|e| self.srcs(e))
             .unwrap_or_default();
         self.branch_sources.insert(span(b), sources);
+        let storage = tail
+            .as_ref()
+            .filter(|_| !self.state.dead)
+            .map_or(Storage::Unknown, |e| self.expression_storage(e));
+        self.block_storage.insert(span(b), storage);
         let frame = self.cx.frames.pop().unwrap_or_default();
         if !self.state.dead {
             self.run_frame(&frame);
@@ -1225,13 +1280,28 @@ impl Mover<'_> {
     fn expression_storage(&self, e: &SyntaxNode) -> Storage {
         let e = strip_parens(e);
         match e.kind() {
-            K::PATH_EXPR => self.place(&e).map_or(Storage::Unknown, |(id, _)| {
-                self.state
-                    .tuples
-                    .get(&id)
-                    .unwrap_or(&self.vars[id].storage)
-                    .clone()
-            }),
+            K::PATH_EXPR | K::FIELD_EXPR => {
+                if let Some((id, fields)) = self.place(&e) {
+                    let mut storage = self
+                        .state
+                        .tuples
+                        .get(&id)
+                        .unwrap_or(&self.vars[id].storage)
+                        .clone();
+                    if let Some(storage) = storage.at_fields_mut(&fields) {
+                        return storage.clone();
+                    }
+                }
+                self.written_ty(&e)
+                    .map_or(Storage::Unknown, |(ty, module)| {
+                        Storage::written(&ty, self.shadow(module.as_deref()))
+                    })
+            }
+            K::BLOCK => self
+                .block_storage
+                .get(&span(&e))
+                .cloned()
+                .unwrap_or_default(),
             K::STRUCT_LIT | K::LAMBDA => Storage::Owned,
             K::PREFIX_EXPR if ref_access(&e).is_some() => Storage::Reference,
             K::LIST_EXPR => {
@@ -1314,8 +1384,9 @@ impl Mover<'_> {
         method: &str,
     ) -> Option<Storage> {
         let arity = match method {
-            "iter" | "iterMut" | "next" | "first" | "last" | "unwrap" => 0,
-            "find" | "or" | "unwrapOr" | "filter" | "map" => 1,
+            "iter" | "iterMut" | "intoIter" | "next" | "first" | "last" | "unwrap" | "rev"
+            | "copied" | "cloned" => 0,
+            "find" | "or" | "unwrapOr" | "filter" | "map" | "skip" | "take" => 1,
             _ => return None,
         };
         let args = child(call, K::ARG_LIST)?;
@@ -1353,23 +1424,41 @@ impl Mover<'_> {
             }
         }
         match (receiver_storage, method) {
-            (Storage::Iter(item), "next") => Some(Storage::Option(item)),
+            (Storage::List(item), "intoIter") => Some(Storage::Iter(item)),
+            (Storage::Iter(item), "next" | "find") => Some(Storage::Option(item)),
+            (Storage::Iter(item), "filter" | "skip" | "rev" | "take") => Some(Storage::Iter(item)),
+            (Storage::Iter(_), "copied" | "cloned") => {
+                Some(Storage::Iter(Box::new(Storage::Owned)))
+            }
+            (Storage::Iter(_), "map") => {
+                Some(Storage::Iter(Box::new(self.map_result_storage(call))))
+            }
             (Storage::Option(payload), "unwrap") => Some(*payload),
             (Storage::Option(payload), "filter") => Some(Storage::Option(payload)),
-            (Storage::Option(payload), "or" | "unwrapOr" | "map") => {
-                let argument = strip_parens(&exprs(&argument?).next()?);
-                match method {
-                    "or" => {
-                        Some(Storage::Option(payload).common(&self.expression_storage(&argument)))
-                    }
-                    "unwrapOr" => Some(payload.common(&self.expression_storage(&argument))),
-                    // Only an identity lambda proves map returns its input.
-                    "map" if identity_lambda(&argument) => Some(Storage::Option(payload)),
-                    _ => None,
-                }
+            (Storage::Option(_), "map") => {
+                Some(Storage::Option(Box::new(self.map_result_storage(call))))
+            }
+            (Storage::Option(payload), "or") => {
+                let argument = exprs(&argument?).next()?;
+                Some(Storage::Option(payload).common(&self.expression_storage(&argument)))
+            }
+            (Storage::Option(payload), "unwrapOr") => {
+                let argument = exprs(&argument?).next()?;
+                Some(payload.common(&self.expression_storage(&argument)))
             }
             _ => None,
         }
+    }
+
+    fn map_result_storage(&self, call: &SyntaxNode) -> Storage {
+        self.map_results
+            .get(&span(call))
+            .and_then(|result| result.storage.clone())
+            .unwrap_or_default()
+    }
+
+    fn iterator_storage(&self, e: &SyntaxNode) -> bool {
+        matches!(self.expression_storage(e), Storage::Iter(_))
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
@@ -1409,7 +1498,9 @@ impl Mover<'_> {
                 }
                 // A lambda kept in a local is non-escaping (§7.6): it
                 // borrows its captures.
-                _ if e.kind() == K::LAMBDA => self.lambda(&e, true),
+                _ if e.kind() == K::LAMBDA => {
+                    self.lambda(&e, true, None);
+                }
                 _ => self.expr(&e, Mode::Move),
             }
         }
@@ -1829,14 +1920,6 @@ impl Mover<'_> {
             Some((v, fields)) if plain => {
                 if fields.is_empty() {
                     self.state.slots.remove(&v);
-                    if matches!(self.vars[v].storage, Storage::Tuple(_)) {
-                        let rhs = value
-                            .as_ref()
-                            .map_or(Storage::Unknown, |e| self.expression_storage(e));
-                        self.state
-                            .tuples
-                            .insert(v, self.vars[v].storage.common(&rhs));
-                    }
                     let checked = self.tracks_borrow_access(v);
                     let mut rhs = borrow_value.unwrap_or_default();
                     rhs.checked |= checked;
@@ -1863,6 +1946,13 @@ impl Mover<'_> {
                     // A use of a moved parent field is still an error.
                     let parent = &fields[..fields.len() - 1];
                     self.check_use(v, parent, &target);
+                    if self.state.tuples.contains_key(&v) && !self.captured(v) {
+                        srcs.extend(self.holds_of(v).into_iter().map(borrows::Src::Loan));
+                        self.hold(v, &srcs, span(s), true);
+                    }
+                }
+                if let Some(value) = &value {
+                    self.assign_tuple_storage(v, &fields, value);
                 }
             }
             Some((v, f)) => self.check_use(v, &f, &target),
@@ -1871,6 +1961,34 @@ impl Mover<'_> {
                 self.expr(&target, Mode::Read);
                 self.bw.next_acc = None;
             }
+        }
+    }
+
+    fn assign_tuple_storage(&mut self, v: usize, fields: &[String], value: &SyntaxNode) {
+        if !matches!(self.vars[v].storage, Storage::Tuple(_)) {
+            return;
+        }
+        let mut declared = self.vars[v].storage.clone();
+        let Some(expected) = declared.at_fields_mut(fields) else {
+            return;
+        };
+        let rhs = self.expression_storage(value);
+        if expected.conflicts(&rhs) {
+            self.push(Diagnostic::error(
+                "E0401",
+                "tuple assignment changes the reference storage of an element",
+                span(value),
+            ));
+        }
+        let written = expected.common(&rhs);
+        if let Some(current) = self
+            .state
+            .tuples
+            .entry(v)
+            .or_insert(declared)
+            .at_fields_mut(fields)
+        {
+            *current = written;
         }
     }
 
@@ -2246,6 +2364,19 @@ impl Mover<'_> {
                             .last_mut()
                             .expect("lambda context")
                             .shared_return |= shared;
+                        if self
+                            .lambdas
+                            .last()
+                            .is_some_and(|lambda| lambda.map_result.is_some())
+                        {
+                            let storage = self.expression_storage(&x);
+                            let sources = self.srcs(&x);
+                            if let Some(result) =
+                                self.lambdas.last_mut().and_then(|l| l.map_result.as_mut())
+                            {
+                                result.add(storage, sources);
+                            }
+                        }
                     }
                 }
                 let saved = self.state.clone();
@@ -2295,7 +2426,9 @@ impl Mover<'_> {
                     self.state = join(before, after);
                 }
             }
-            K::LAMBDA => self.lambda(e, false),
+            K::LAMBDA => {
+                self.lambda(e, false, None);
+            }
             K::STRUCT_LIT => {
                 for c in e.children() {
                     match c.kind() {
@@ -2593,7 +2726,33 @@ impl Mover<'_> {
                 if esc {
                     self.bw.escaping_lambdas.push(span(&x));
                 }
-                self.lambda(&x, nonesc);
+                let map_input = if i == 0
+                    && first_token(&a, K::COLON).is_none()
+                    && args.children().count() == 1
+                {
+                    callee.as_ref().and_then(|callee| {
+                        let callee = strip_parens(callee);
+                        if callee.kind() != K::FIELD_EXPR
+                            || last_ident(&callee).as_deref() != Some("map")
+                            || self.module_fn(&callee).is_some()
+                        {
+                            return None;
+                        }
+                        let recv = exprs(&callee).next()?;
+                        let (item, eager) = match self.expression_storage(&recv) {
+                            Storage::Option(item) => (item, true),
+                            Storage::Iter(item) => (item, false),
+                            _ => return None,
+                        };
+                        Some((*item, self.srcs(&recv), eager))
+                    })
+                } else {
+                    None
+                };
+                let eager = map_input.as_ref().is_some_and(|(_, _, eager)| *eager);
+                if let Some(result) = self.lambda(&x, nonesc || eager, map_input) {
+                    self.map_results.insert(span(e), result);
+                }
             } else {
                 let named = a.children_with_tokens().any(|y| y.kind() == K::COLON);
                 let r = sig.as_ref().and_then(|s| {
@@ -2689,7 +2848,12 @@ impl Mover<'_> {
     /// A lambda body is its own function. `nonescaping`: passed straight to
     /// a non-escaping function parameter, so it borrows its captures;
     /// otherwise non-copy captures move in at the lambda (§7.6).
-    fn lambda(&mut self, e: &SyntaxNode, nonescaping: bool) {
+    fn lambda(
+        &mut self,
+        e: &SyntaxNode,
+        nonescaping: bool,
+        map_input: Option<(Storage, Vec<borrows::Src>, bool)>,
+    ) -> Option<CallbackResult> {
         let first_access = self.bw.accesses.len();
         let outer = std::mem::take(&mut self.state);
         self.state.borrow_values = outer.borrow_values.clone();
@@ -2703,6 +2867,7 @@ impl Mover<'_> {
             outer: outer.clone(),
             captures: Vec::new(),
             shared_return: false,
+            map_result: map_input.as_ref().map(|_| CallbackResult::default()),
         });
         self.scopes.push(Vec::new());
         let params = child(e, K::PARAM_LIST).map_or_else(
@@ -2711,15 +2876,40 @@ impl Mover<'_> {
         );
         for p in params.iter().filter(|c| c.kind() == K::LAMBDA_PARAM) {
             let t = param_type(p);
+            let first = self.vars.len();
             self.declare_pattern_vars(p, t.as_ref());
+            if let Some((storage, sources, _)) = &map_input {
+                if self.vars.len() == first + 1 && child(p, K::IDENT_PAT).is_some() {
+                    if t.is_none() {
+                        self.set_storage(first, storage.clone());
+                        if *storage == Storage::Reference {
+                            self.vars[first].copy = Some(true);
+                        }
+                    }
+                    self.hold(first, sources, span(p), true);
+                }
+            }
         }
         let mut result = None;
+        let mut tail = None;
         for b in exprs(e) {
             self.expr(&b, Mode::Move);
             result = self.borrow_value(&b);
+            tail = Some(b);
+        }
+        let tail_result = tail
+            .filter(|_| map_input.is_some() && !self.state.dead)
+            .map(|tail| (self.expression_storage(&tail), self.srcs(&tail)));
+        let mut l = self.lambdas.pop().expect("lambda context");
+        if let Some(result) = &mut l.map_result {
+            if let Some((storage, sources)) = tail_result {
+                result.add(storage, sources);
+            }
+            for var in &mut self.vars[l.var_base..] {
+                var.scope_end.get_or_insert(span(e).end);
+            }
         }
         self.scopes.pop();
-        let l = self.lambdas.pop().expect("lambda context");
         let shared = l.shared_return
             || (!self.state.dead
                 && result.is_some_and(|value| value.access == Some(BorrowAccess::Shared)));
@@ -2746,6 +2936,7 @@ impl Mover<'_> {
             }
             self.state.slots.insert(v, Slot::Moved(mv));
         }
+        l.map_result
     }
 
     fn if_expr(&mut self, e: &SyntaxNode) {
@@ -3303,27 +3494,6 @@ impl Mover<'_> {
 }
 
 /// The last identifier of a node (a method name in `x.m`).
-fn identity_lambda(e: &SyntaxNode) -> bool {
-    if e.kind() != K::LAMBDA {
-        return false;
-    }
-    let list = child(e, K::PARAM_LIST).unwrap_or_else(|| e.clone());
-    let mut params = list.children().filter(|p| p.kind() == K::LAMBDA_PARAM);
-    let Some(param) = params.next().and_then(|p| {
-        if p.children().any(|c| is_type(c.kind())) {
-            return None;
-        }
-        first_token(&child(&p, K::IDENT_PAT)?, K::IDENT)
-    }) else {
-        return false;
-    };
-    params.next().is_none()
-        && exprs(e).last().is_some_and(|body| {
-            let body = strip_parens(&body);
-            body.kind() == K::PATH_EXPR && body.text().to_string().trim() == param.text()
-        })
-}
-
 fn last_ident(n: &SyntaxNode) -> Option<String> {
     n.children_with_tokens()
         .filter_map(|x| x.into_token())

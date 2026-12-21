@@ -815,12 +815,28 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
-                if self.extraction_storage(e, &callee, &recv, &m).is_some() {
-                    if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last" | "find") {
+                if let Some(storage) = self.extraction_storage(e, &callee, &recv, &m) {
+                    let iterator = self.iterator_storage(&recv);
+                    if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last")
+                        || (m == "find" && !iterator)
+                    {
                         return self.borrow_of(&recv, m == "iterMut");
                     }
+                    if !iterator {
+                        if let Some(result) = self.map_results.get(&span(e)) {
+                            return result.sources.clone();
+                        }
+                    }
+                    if iterator
+                        && matches!(m.as_str(), "next" | "find")
+                        && matches!(storage, Storage::Option(payload) if *payload == Storage::Owned)
+                    {
+                        return Vec::new();
+                    }
                     let mut out = self.srcs(&recv);
-                    out.extend(self.args_srcs(e));
+                    if m != "find" {
+                        out.extend(self.args_srcs(e));
+                    }
                     return out;
                 }
                 let pass_through = self.facts.pass_through_calls.contains(&span(e));
