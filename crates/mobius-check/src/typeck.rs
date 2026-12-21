@@ -823,6 +823,7 @@ struct Local {
     projected_param: Option<(Ty, Option<BorrowAccess>)>,
     generic_self: Option<(u32, SelfMode)>,
     reference_expectation: Option<ReferenceExpectation>,
+    tuple_references: Box<[bool]>,
     // Field-read evidence for a simple Some binding, separate from its value type.
     borrowed_option_payload: Option<(u32, Span, OptionBindingSource)>,
     option_payload_reference: Option<(u32, BorrowAccess, OptionBindingSource)>,
@@ -1112,6 +1113,7 @@ struct Checker<'a> {
     reference_values: HashSet<Span>,
     inferred_reference_bindings: HashSet<Span>,
     option_payload_values: HashMap<Span, SyntaxNode>,
+    prelude_some_calls: HashSet<Span>,
     param_values: HashMap<Span, (Ty, Option<BorrowAccess>)>,
     unions: Vec<UnionDef>,
     union_ids: HashMap<UnionDef, u32>,
@@ -1238,6 +1240,8 @@ pub struct Facts {
     /// Reference modes from resolved direct calls' written return types.
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
     pub(crate) option_call_results: HashMap<Span, OptionRefResult>,
+    pub(crate) prelude_some_calls: HashSet<Span>,
+    pub(crate) list_method_callees: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
     pub(crate) mutable_method_args: HashSet<Span>,
@@ -1334,6 +1338,7 @@ pub(crate) fn check_module(
         reference_values: HashSet::new(),
         inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
+        prelude_some_calls: HashSet::new(),
         param_values: HashMap::new(),
         unions: Vec::new(),
         union_ids: HashMap::new(),
@@ -1401,6 +1406,12 @@ pub(crate) fn check_module(
         expr_owner: c.expr_owner,
         call_ref_access: c.call_ref_access,
         option_call_results: c.option_call_results,
+        prelude_some_calls: c.prelude_some_calls,
+        list_method_callees: c
+            .method_recv
+            .into_iter()
+            .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
+            .collect(),
         option_unwrap_access: c.option_unwrap_access,
         mutable_method_args: c.mutable_method_args,
         owned_call_results: c.owned_call_results,
@@ -3711,6 +3722,20 @@ impl Checker<'_> {
                 } else {
                     None
                 };
+                let tuple_references: Box<[bool]> = written
+                    .filter(|t| {
+                        !mutable
+                            && child(&p, K::IDENT_PAT).is_some()
+                            && t.kind() == K::TUPLE_TYPE
+                            && first_token(t, K::COMMA).is_some()
+                    })
+                    .map(|t| {
+                        t.children()
+                            .filter(|c| is_type(c.kind()))
+                            .map(|c| c.kind() == K::REF_TYPE)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 for t in idents_of_pat(&p) {
                     if option_payload_reference.is_some() {
                         self.reference_option_holders.insert(tspan(&t));
@@ -3722,6 +3747,7 @@ impl Checker<'_> {
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: reference_expectation.clone(),
+                            tuple_references: tuple_references.clone(),
                             borrowed_option_payload: None,
                             option_payload_reference,
                             option_reference: None,
@@ -3919,6 +3945,7 @@ impl Checker<'_> {
                         projected_param: None,
                         generic_self: None,
                         reference_expectation: None,
+                        tuple_references: Box::default(),
                         borrowed_option_payload: None,
                         option_payload_reference: None,
                         option_reference: None,
@@ -4100,6 +4127,7 @@ impl Checker<'_> {
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: None,
+                            tuple_references: Box::default(),
                             borrowed_option_payload: None,
                             option_payload_reference: None,
                             option_reference: None,
@@ -4566,8 +4594,23 @@ impl Checker<'_> {
                 }
             }
         }
+        let tuple_references = init
+            .as_ref()
+            .map(|e| self.tuple_reference_elements(e))
+            .unwrap_or_default();
         for p in &pats {
+            if p.kind() == K::TUPLE_PAT && p.children().count() == tuple_references.len() {
+                for (element, &reference) in p.children().zip(&tuple_references) {
+                    if reference && element.kind() == K::IDENT_PAT {
+                        if let Some(name) = first_token(&element, K::IDENT) {
+                            self.inferred_reference_bindings.insert(tspan(&name));
+                        }
+                    }
+                }
+            }
             for t in idents_of_pat(p) {
+                let tuple_reference = p.kind() == K::TUPLE_PAT
+                    && self.inferred_reference_bindings.contains(&tspan(&t));
                 if single {
                     self.record_type(tspan(&t), ty);
                 }
@@ -4580,7 +4623,19 @@ impl Checker<'_> {
                         method_receiver,
                         projected_param,
                         generic_self,
-                        reference_expectation: reference_expectation.clone(),
+                        reference_expectation: if tuple_reference {
+                            Some(ReferenceExpectation::Direct {
+                                written: "a reference".into(),
+                                target: None,
+                            })
+                        } else {
+                            reference_expectation.clone()
+                        },
+                        tuple_references: if single && !mutable {
+                            tuple_references.clone()
+                        } else {
+                            Box::default()
+                        },
                         borrowed_option_payload: borrowed_option_payload.clone(),
                         option_payload_reference,
                         option_reference,
@@ -4600,6 +4655,24 @@ impl Checker<'_> {
                     },
                 );
             }
+        }
+    }
+
+    /// Tuple shapes are not lowered into Ty. Keep reference evidence for
+    /// each position of a literal or an immutable tuple binding.
+    fn tuple_reference_elements(&self, e: &SyntaxNode) -> Box<[bool]> {
+        let e = Self::ungroup_expr(e);
+        match e.kind() {
+            K::TUPLE_EXPR => e
+                .children()
+                .filter(|c| is_expr(c.kind()))
+                .map(|c| self.reference_values.contains(&span(&c)))
+                .collect(),
+            K::PATH_EXPR => single_ident(&e)
+                .and_then(|name| self.lookup(name.text()))
+                .map(|l| l.tuple_references.clone())
+                .unwrap_or_default(),
+            _ => Box::default(),
         }
     }
 
@@ -5285,6 +5358,7 @@ impl Checker<'_> {
             }
         }
         let reference = ty == Ty::Str
+            || self.option_unwrap_access.contains_key(&at)
             || self
                 .param_values
                 .get(&at)
@@ -5724,8 +5798,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         // Resolve element hints here as well, while the same names are visible.
         let iterable_types = iterable.as_ref().map(|c| {
             let it = self.expr(c);
+            let shared_collection = self.shared_collection(c);
             let it = if it == Ty::Unknown {
-                self.shared_collection(c)
+                shared_collection
             } else {
                 it
             };
@@ -5744,7 +5819,17 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             } else {
                 Hint::None
             };
-            (el, hint, string_item)
+            let call = Self::ungroup_expr(c);
+            let reference_item = matches!(shared_collection, Ty::List(_))
+                || (call.kind() == K::CALL_EXPR
+                    && has_positional_args(&call, 0)
+                    && self
+                        .std_callee(call.children().find(|n| is_expr(n.kind())).as_ref())
+                        .is_some_and(|(recv, method)| {
+                            matches!(recv, Ty::List(_))
+                                && matches!(method.as_str(), "iter" | "iterMut")
+                        }));
+            (el, hint, string_item, reference_item)
         });
         self.scopes.push(HashMap::new());
         for d in e.descendants() {
@@ -5757,6 +5842,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: None,
+                            tuple_references: Box::default(),
                             borrowed_option_payload: None,
                             option_payload_reference: None,
                             option_reference: None,
@@ -5787,6 +5873,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 projected_param: None,
                                 generic_self: None,
                                 reference_expectation: None,
+                                tuple_references: Box::default(),
                                 borrowed_option_payload: None,
                                 option_payload_reference: None,
                                 option_reference: None,
@@ -5819,7 +5906,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                 }
             } else if is_expr(c.kind()) {
-                if let Some((el, hint, string_item)) =
+                if let Some((el, hint, string_item, reference_item)) =
                     iterable_types.filter(|_| iterable.as_ref() == Some(&c))
                 {
                     // `for (i, v) in xs.enumerate()`: an index and an element.
@@ -5841,6 +5928,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         if let Some(l) = scope.get_mut(n.text()) {
                             l.hint = hint;
                             l.ty = el;
+                            if reference_item {
+                                l.reference_expectation = Some(ReferenceExpectation::Direct {
+                                    written: "a reference".into(),
+                                    target: None,
+                                });
+                                self.inferred_reference_bindings.insert(tspan(&n));
+                            }
                         }
                     }
                 } else {
@@ -8716,6 +8810,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     projected_param: None,
                     generic_self: None,
                     reference_expectation: None,
+                    tuple_references: Box::default(),
                     borrowed_option_payload: None,
                     option_payload_reference: None,
                     option_reference: None,
@@ -9599,6 +9694,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 projected_param: None,
                 generic_self: None,
                 reference_expectation: None,
+                tuple_references: Box::default(),
                 borrowed_option_payload: None,
                 option_payload_reference: None,
                 option_reference: None,
@@ -9760,6 +9856,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .collect();
         if Some(g) == self.prelude_option_id() && tok.text() == "Some" {
             if let [Some(value)] = values.as_slice() {
+                self.prelude_some_calls.insert(span(e));
                 self.option_payload_values.insert(span(e), value.clone());
             }
         }

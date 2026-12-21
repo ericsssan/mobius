@@ -2974,6 +2974,351 @@ fn reference_holder_scope_preserves_loans_through_if_let_and_loop_exits() {
 }
 
 #[test]
+fn reference_holder_scope_tracks_whole_owned_containers() {
+    for (container, use_ref) in [
+        ("Some(external)", "saved.isSome()"),
+        ("[external]", "show(&saved[0])"),
+        ("someRef(external)", "saved.isSome()"),
+    ] {
+        for (body, expected) in [
+            (
+                format!("{{ let local = {container}\n saved = &local\n {use_ref} }}"),
+                &NONE[..],
+            ),
+            (
+                format!("{{ let local = {container}\n saved = &local }}\n{use_ref}"),
+                &["E0707"][..],
+            ),
+        ] {
+            let input = format!(
+                "{MATCH_REBORROW_PRELUDE}fn f(external: &User) {{
+                    let initial = {container}
+                    var saved = &initial
+                    {body}
+                }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_tracks_container_results() {
+    for (initial, result, last_use) in [
+        (
+            "Some(&u)",
+            "if true { Some(&u) } else { None }",
+            "saved.isSome()",
+        ),
+        ("Some(&u)", "{ Some(&u) }", "saved.isSome()"),
+        ("Some(&u)", "match 1 { _ => Some(&u) }", "saved.isSome()"),
+        ("[o]", "if true { [o] } else { [o] }", "show(&saved[0])"),
+        ("[o]", "{ [o] }", "show(&saved[0])"),
+        ("[o]", "match 1 { _ => [o] }", "show(&saved[0])"),
+        ("Some(&u)", "Some(1).map(x => &u)", "saved.isSome()"),
+    ] {
+        let setup = format!(
+            "fn f(o: &User) {{
+                let u = mk()
+                let init = {initial}
+                var saved = &init
+                {{
+                    let h = {result}
+                    saved = &h
+"
+        );
+        assert_eq!(
+            codes(&format!("{setup}{last_use}\n}}\n}}")),
+            NONE,
+            "{result}"
+        );
+        assert_eq!(
+            codes(&format!("{setup}}}\n{last_use}\n}}")),
+            ["E0707"],
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn reference_holder_scope_keeps_owned_container_borrows_until_last_use() {
+    for (initial, access, last, conflict) in [
+        ("[&user]", "local = [&user]", "show(&saved[0])", "E0709"),
+        (
+            "Some(&user)",
+            "local = Some(&user)",
+            "saved.isSome()",
+            "E0709",
+        ),
+        ("[&user]", "local.len()", "show(&saved[0])", "E0708"),
+        ("Some(&user)", "local.isSome()", "saved.isSome()", "E0708"),
+    ] {
+        let borrow = if conflict == "E0708" { "&mut " } else { "&" };
+        let setup = format!("let user = mk()\nvar local = {initial}\nlet saved = {borrow}local");
+        assert_eq!(
+            body(&format!("{setup}\n{access}\n{last}")),
+            [conflict],
+            "{setup}"
+        );
+        assert_eq!(body(&format!("{setup}\n{last}\n{access}")), NONE, "{setup}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_distinguishes_destructured_tuple_elements() {
+    for (setup, binding, expected) in [
+        ("", "a", &NONE[..]),
+        ("let p = (first, second)", "a", &NONE[..]),
+        ("let p = (first, mk())", "a", &NONE[..]),
+        ("let p = (first, mk())", "b", &["E0707"][..]),
+        (
+            "let local = mk()\n let p = (&local, second)",
+            "a",
+            &["E0707"][..],
+        ),
+    ] {
+        let input = format!(
+            "fn showS(s: &String) {{}}
+            fn f(p: (&User, &User), first: &User, second: &User) {{
+                let r = {{ {setup}
+                    let (a, b) = p
+                    (&{binding}.name) }}
+                showS(r)
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_preserves_tuple_provenance() {
+    let prelude = "fn showS(s: &String) {}\nfn pair(u: &User) (&User, User) = (u, mk())";
+    for (setup, init) in [
+        ("", "{ let (a, b) = pair(o)\n (&a.name) }"),
+        ("", "match (o, mk()) { (a, b) => &a.name }"),
+        (
+            "",
+            "if let Some((a, b)) = Some((o, mk())) { (&a.name) } else { (&fallback.name) }",
+        ),
+        ("var p = (o, mk())", "{ let (a, b) = p\n (&a.name) }"),
+        ("", "{ let (a, b) = tuple\n (&a.name) }"),
+        ("", "{ let ((a, b), c) = ((o, mk()), mk())\n (&a.name) }"),
+        ("", "{ let (c, (a, b)) = (mk(), (o, mk()))\n (&a.name) }"),
+    ] {
+        for (field, expected) in [("a", &NONE[..]), ("b", &["E0707"][..])] {
+            let init = init.replace("&a.name", &format!("&{field}.name"));
+            let source = format!(
+                "{prelude}
+                 fn f(o: &User, fallback: &User, var tuple: (&User, User)) {{
+                     {setup}
+                     let r = {init}
+                     showS(r)
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_retains_local_tuple_referents() {
+    let setup = "fn showS(s: &String) {}
+        fn pair(u: &User) (&User, User) = (u, mk())
+        fn f() {
+            var local = mk()
+            let r = { let (a, b) = pair(&local)
+                (&a.name) }
+";
+    for (tail, expected) in [
+        ("local = mk()\n showS(r)", &["E0709"][..]),
+        ("showS(r)\n local = mk()", &NONE[..]),
+    ] {
+        assert_eq!(codes(&format!("{setup}{tail}\n}}")), expected);
+    }
+    assert_eq!(
+        codes(
+            "fn showS(s: &String) {}
+             fn f() {
+                 let r = { let local = mk()
+                     let ((a, b), c) = ((&local, mk()), mk())
+                     (&a.name) }
+                 showS(r)
+             }"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn reference_holder_scope_preserves_map_lookup_provenance() {
+    for (map, setup, expected) in [
+        ("&Map<String, User>", "", &NONE[..]),
+        ("Map<String, User>", "let local = m", &["E0707"][..]),
+    ] {
+        let receiver = if setup.is_empty() { "m" } else { "local" };
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(m: {map}, k: String) {{
+                 let r = {{ {setup}
+                     let t = {receiver}.get(k)!
+                     (&t.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    assert_eq!(
+        codes(
+            "fn f(m: &Map<String, User>, k: String) {
+                 let r = { let t = m.get(k)
+                     (&t) }
+                 r.isSome()
+             }"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn reference_holder_scope_distinguishes_borrowed_and_owned_list_items() {
+    for (list, setup, item, expected) in [
+        ("&List<User>", "", "x", &NONE[..]),
+        ("&List<User>", "let t = x", "t", &NONE[..]),
+        ("List<User>", "let t = x", "t", &["E0707"][..]),
+    ] {
+        let input = format!(
+            "fn showS(s: &String) {{}}
+            fn f(xs: {list}) {{
+                for x in xs {{
+                    let r = {{ {setup}
+                        (&{item}.name) }}
+                    showS(r)
+                }}
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_retains_shared_list_owner_through_item_alias() {
+    for (init, expected) in [
+        ("let xs = users()\n let items = &xs", &["E0707"][..]),
+        ("let items = external", &NONE[..]),
+    ] {
+        let input = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f(external: &List<User>, user: &User) {{
+                var saved = user
+                {{
+                    {init}
+                    for x in items {{
+                        saved = {{ let t = x
+                            idr(t) }}
+                        show(saved)
+                    }}
+                }}
+                show(saved)
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_accepts_iterator_item_aliases() {
+    for (method, identity, last) in [("iter", "idr", "show"), ("iterMut", "idm", "bump")] {
+        let input = format!(
+            "{MATCH_REBORROW_PRELUDE}fn idm(s: &mut User) &mut User = s
+            fn f() {{
+                var a = users()
+                for x in a.{method}() {{
+                    let r = {{ let t = x
+                        {identity}(t) }}
+                    {last}(r)
+                }}
+                a = users()
+            }}"
+        );
+        assert_eq!(codes(&input), NONE, "{input}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_accepts_unwrap_aliases() {
+    for (setup, init) in [
+        ("", "someRef(&user)!"),
+        ("", "someRef(&user).unwrap()"),
+        ("let opt = someRef(&user)", "(opt!)"),
+        ("let opt = Some(&user)", "opt!"),
+    ] {
+        let start = format!(
+            "{MATCH_REBORROW_PRELUDE}fn f() {{
+                var user = mk()
+                {setup}
+                let r = {{ let t = {init}
+                    idr(t) }}
+"
+        );
+        for (tail, expected) in [
+            ("show(r)", &NONE[..]),
+            ("user = mk()\nshow(r)", &["E0709"][..]),
+            ("show(r)\nuser = mk()", &NONE[..]),
+        ] {
+            assert_eq!(codes(&format!("{start}{tail}\n}}")), expected, "{init}");
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_checks_iterator_and_unwrap_referents() {
+    let input = format!(
+        "{MATCH_REBORROW_PRELUDE}fn f(external: &User) {{
+            var saved = external
+            {{
+                let a = users()
+                for x in a.iter() {{
+                    saved = {{ let t = x
+                        idr(t) }}
+                    show(saved)
+                }}
+            }}
+            show(saved)
+        }}"
+    );
+    assert_eq!(codes(&input), ["E0707"], "{input}");
+
+    let input = format!(
+        "{MATCH_REBORROW_PRELUDE}fn f() {{
+            let r = {{
+                let user = mk()
+                let t = someRef(&user)!
+                idr(t)
+            }}
+            show(r)
+        }}"
+    );
+    assert_eq!(codes(&input), ["E0707"], "{input}");
+}
+
+#[test]
+fn reference_holder_scope_rejects_owned_loop_item_aliases() {
+    for iterable in ["[Some(&user)]", "user.iter()"] {
+        let input = format!(
+            "impl User {{ fn iter(self: &User) List<Option<User>> = todo() }}
+            fn f() {{
+                let user = mk()
+                for item in {iterable} {{
+                    let r = {{ let t = item
+                        (&t) }}
+                    r.isSome()
+                }}
+            }}"
+        );
+        assert_eq!(codes(&input), ["E0707"], "{input}");
+    }
+}
+
+#[test]
 fn reference_holder_scope_still_rejects_owned_referents() {
     for init in [
         "{ let local = wrap()\n (&local.u) }",
@@ -3937,4 +4282,499 @@ fn var_list_parameter_inference_preserves_call_source_loans() {
         )),
         ["E0707"]
     );
+}
+
+#[test]
+fn reference_holder_scope_preserves_standard_extraction_provenance() {
+    let prelude = "fn showS(s: &String) {}
+        fn idr(x: &User) &User = x
+        struct Wrapper { u: User }";
+    for init in [
+        "a.iter().next()!",
+        "a.first().or(Some(u))!",
+        "Some(u).filter(x => true)!",
+        "o.unwrapOr(u)",
+        "a.find(x => true)!",
+        "a.last().map(x => x)!",
+        "Some(u).map(x => x)!",
+        "a.iter().filter(x => true).skip(1).rev().take(2).next()!",
+        "a.iter().filter(x => true).find(x => true)!",
+        "a.iter().map(x => { x }).skip(1).next()!",
+        "a.first().map(x => { x })!",
+        "Some(w).map(x => (&x.u))!",
+        "Some(u).map(x => v)!",
+        "Some(u).map(x => idr(x))!",
+    ] {
+        let source = format!(
+            "{prelude}
+            fn f(a: &List<User>, u: &User, o: Option<&User>, w: &Wrapper, v: &User) {{
+                let r = {{ let t = {init}
+                    (&t.name) }}
+                showS(r)
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_checks_reassigned_tuple_elements() {
+    for annotation in ["", ": (&User, User)"] {
+        for (initial, assignment, binding, invalid) in [
+            ("(o, mk())", "", "a", false),
+            ("(o, mk())", "p = (other, mk())", "a", false),
+            ("(o, mk())", "if flag { p = (other, mk()) }", "a", false),
+            ("(o, mk())", "p.0 = other", "a", false),
+            ("(o, mk())", "if flag { p.0 = other }", "a", false),
+            (
+                "(o, mk())",
+                "let write = () => { p.0 = other }\n write()",
+                "a",
+                false,
+            ),
+            (
+                "(o, mk())",
+                "let write = () => { p = (other, mk()) }\n write()",
+                "a",
+                false,
+            ),
+            ("(o, mk())", "p = (mk(), mk())", "a", true),
+            ("(o, mk())", "if flag { p = (mk(), mk()) }", "a", true),
+            ("(o, mk())", "p.0 = mk()", "a", true),
+            ("(o, mk())", "if flag { p.0 = mk() }", "a", true),
+            (
+                "(o, mk())",
+                "let write = () => { p.0 = mk() }\n write()",
+                "a",
+                true,
+            ),
+            (
+                "(o, mk())",
+                "let write = () => { p = (mk(), mk()) }\n write()",
+                "a",
+                true,
+            ),
+            ("(mk(), mk())", "p = (o, mk())", "a", true),
+            ("(mk(), mk())", "if flag { p = (o, mk()) }", "a", true),
+            ("(o, mk())", "", "b", true),
+            ("(o, mk())", "p = (other, mk())", "b", true),
+        ] {
+            let source = format!(
+                "fn showS(s: &String) {{}}
+                 fn f(o: &User, other: &User, flag: bool) {{
+                    var p{annotation} = {initial}
+                    {assignment}
+                    let r = {{ let (a, b) = p
+                        (&{binding}.name) }}
+                    showS(r)
+                 }}"
+            );
+            let found = codes(&source);
+            if invalid && assignment.contains("=>") {
+                assert!(found.contains(&"E0401"), "{source}: {found:?}");
+            } else if invalid {
+                assert!(
+                    found.contains(&"E0401") || found.contains(&"E0707"),
+                    "{source}: {found:?}"
+                );
+            } else {
+                assert_eq!(found, NONE, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reference_holder_scope_retains_local_standard_extraction_loans() {
+    for (setup, init, owner) in [
+        ("let a = &xs", "a.iter().next()!", "xs"),
+        ("let a = &xs", "a.iter().chain(a.iter()).next()!", "xs"),
+        ("let a = &xs", "a.iter().stepBy(2).next()!", "xs"),
+        ("let a = &xs", "a.iter().peekable().next()!", "xs"),
+        ("let a = &xs", "a.iter().nth(0)!", "xs"),
+        (
+            "let a = &xs",
+            "a.iter().takeWhile(x => true).skipWhile(x => false).nth(0)!",
+            "xs",
+        ),
+        (
+            "let a = &xs",
+            "a.iter().filterMap(x => Some(x)).next()!",
+            "xs",
+        ),
+        ("let a = &xs", "a.iter().flatMap(x => [x]).next()!", "xs"),
+        ("let a = &xs", "a.iter().map(x => idr(x)).next()!", "xs"),
+        (
+            "let a = &xs",
+            "a.iter().filter(x => true).skip(1).rev().take(2).next()!",
+            "xs",
+        ),
+        (
+            "let a = &xs",
+            "a.iter().filter(x => true).find(x => true)!",
+            "xs",
+        ),
+        ("let a = &xs", "a.first().map(x => { x })!", "xs"),
+        ("let a = &xs", "a.first().map(x => idr(x))!", "xs"),
+        (
+            "let a = &xs\n let v = &user",
+            "a.first().map(x => v)!",
+            "user",
+        ),
+        (
+            "let a = &xs
+ let u = &user",
+            "a.first().or(Some(u))!",
+            "user",
+        ),
+        ("let u = &user", "Some(u).filter(x => true)!", "user"),
+        (
+            "let u = &user
+ let o: Option<&User> = None",
+            "o.unwrapOr(u)",
+            "user",
+        ),
+        ("let a = &xs", "a.find(x => true)!", "xs"),
+        ("let a = &xs", "a.last().map(x => x)!", "xs"),
+        ("let u = &user", "Some(u).map(x => x)!", "user"),
+    ] {
+        let prelude = "fn showS(s: &String) {}\n fn idr(x: &User) &User = x";
+        let locals = "var xs = users()
+ var user = mk()";
+        let reborrow = format!(
+            "let t = {init}
+ (&t.name)"
+        );
+        let change = if owner == "xs" {
+            "xs = users()"
+        } else {
+            "user = mk()"
+        };
+        for (tail, expected) in [
+            (
+                format!(
+                    "{change}
+ showS(r)"
+                ),
+                &["E0709"][..],
+            ),
+            (
+                format!(
+                    "showS(r)
+ {change}"
+                ),
+                &NONE[..],
+            ),
+        ] {
+            let source = format!(
+                "{prelude}
+ fn f() {{
+                    {locals}
+                    {setup}
+                    let r = {{ {reborrow} }}
+                    {tail}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+        let source = format!(
+            "{prelude}
+ fn f() {{
+                let r = {{ {locals}
+                    {setup}
+                    {reborrow} }}
+                showS(r)
+            }}"
+        );
+        let expected = if init.contains(".or(") {
+            &["E0707", "E0707"][..]
+        } else {
+            &["E0707"][..]
+        };
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_still_rejects_owned_extraction_results() {
+    for init in [
+        "a.last().map(x => mk())!",
+        "a.first().map(x => { let x = mk()\n x })!",
+        "a.iter().map(x => mk()).filter(x => true).next()!",
+        "a.iter().cloned().find(x => true)!",
+        "a.iter().cloned().chain(a.iter().cloned()).next()!",
+        "a.iter().cloned().stepBy(2).next()!",
+        "a.iter().cloned().peekable().next()!",
+        "a.iter().cloned().nth(0)!",
+        "Some(u).map(x => mk())!",
+        "Some(mk()).map(x => x)!",
+        "Some(mk()).filter(x => true)!",
+        "Some(mk()).or(Some(mk()))!",
+        "Some(mk()).unwrapOr(mk())",
+        "users().find(x => true)!",
+    ] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(a: &List<User>, u: &User) {{
+                let r = {{ let t = {init}
+                    (&t.name) }}
+                showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), ["E0707"], "{source}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_tracks_callback_field_referents() {
+    for (payload, expected) in [("(&wrapper)", &NONE[..]), ("wrapper", &["E0707"][..])] {
+        let source = format!(
+            "struct Wrapper {{ u: User }}
+             fn showS(s: &String) {{}}
+             fn f(wrapper: Wrapper) {{
+                let r = {{ let t = Some({payload}).map(x => (&x.u))!
+                    (&t.name) }}
+                showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (tail, expected) in [
+        ("wrapper = wrap()\n showS(r)", &["E0709"][..]),
+        ("showS(r)\n wrapper = wrap()", &NONE[..]),
+    ] {
+        let source = format!(
+            "struct Wrapper {{ u: User }}
+             fn wrap() Wrapper = todo()
+             fn showS(s: &String) {{}}
+             fn f() {{
+                var wrapper = wrap()
+                let r = {{ let t = Some(&wrapper).map(x => (&x.u))!
+                    (&t.name) }}
+                {tail}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_keeps_loans_written_to_tuple_fields() {
+    for (tail, expected) in [
+        ("owner = mk()\n showS(r)", &["E0709"][..]),
+        ("showS(r)\n owner = mk()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(o: &User) {{
+                var owner = mk()
+                var p = (o, mk())
+                p.0 = &owner
+                let r = {{ let (a, b) = p
+                    (&a.name) }}
+                {tail}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn reference_holder_scope_requires_standard_receiver_for_extraction() {
+    assert_eq!(
+        codes(
+            "fn showS(s: &String) {}
+             struct Iter<T> { value: T }
+             impl Iter {
+                 fn next(self: &Iter<&User>) Option<User> = Some(mk())
+             }
+             fn f(it: &Iter<&User>) {
+                 let r = { let t = it.next()!
+                     (&t.name) }
+                 showS(r)
+             }"
+        ),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes(
+            "struct Other { value: i64 }
+             impl Other {
+                 fn next(self: &Other) i64 = self.value
+                 fn map(self: &Other) i64 = self.value
+             }
+             fn showS(s: &String) {}
+             fn f(a: &List<User>) {
+                 let r = { let t = a.iter().next().map(x => x)!
+                     (&t.name) }
+                 showS(r)
+             }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn chained_reference_items_keep_both_source_loans() {
+    for (owner, other) in [("left", "right"), ("right", "left")] {
+        for (tail, expected) in [
+            (format!("{owner} = users()\n showS(r)"), &["E0709"][..]),
+            (format!("showS(r)\n {owner} = users()"), &NONE[..]),
+        ] {
+            let source = format!(
+                "fn showS(s: &String) {{}}
+                 fn f() {{
+                     var {owner} = users()
+                     var {other} = users()
+                     let r = {{ let t = left.iter().chain(right.iter()).next()!
+                         (&t.name) }}
+                     {tail}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn captured_tuple_writes_preserve_storage_and_loans() {
+    for (assignment, invalid) in [
+        (
+            "let write = () => { p = (if true { mk() } else { mk() }, mk()) }\n write()",
+            true,
+        ),
+        ("let write = () => { p.0 = id(mk()) }\n write()", true),
+        ("p.0 = id(other)", false),
+        ("let write = () => { p.0 = id(other) }\n write()", false),
+        (
+            "let write = () => { p = (if flag { o } else { other }, mk()) }\n write()",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "fn id<T>(x: T) T = x
+             fn showS(s: &String) {{}}
+             fn f(o: &User, other: &User, flag: bool) {{
+                 var p = (o, mk())
+                 {assignment}
+                 let r = {{ let (a, b) = p
+                     (&a.name) }}
+                 showS(r)
+             }}"
+        );
+        let found = codes(&source);
+        if invalid {
+            assert!(
+                found.contains(&"E0401") || found.contains(&"E0707"),
+                "{source}: {found:?}"
+            );
+        } else {
+            assert_eq!(found, NONE, "{source}");
+        }
+    }
+
+    for (owner, inner, tail, expected) in [
+        ("", "var owner = mk()", "showS(r)", &["E0707"][..]),
+        (
+            "var owner = mk()",
+            "",
+            "owner = mk()\n showS(r)",
+            &["E0709"][..],
+        ),
+        ("var owner = mk()", "", "showS(r)\n owner = mk()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(o: &User) {{
+                 {owner}
+                 var p = (o, mk())
+                 let r = {{
+                     {inner}
+                     let write = () => {{ p.0 = &owner }}
+                     write()
+                     let (a, b) = p
+                     (&a.name)
+                 }}
+                 {tail}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (call, expected) in [("write()", &["E0707"][..]), ("", &NONE[..])] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(o: &User, flag: bool) {{
+                 var p = (o, mk())
+                 {{
+                     let write = () => {{
+                         let owner = mk()
+                         if flag {{ p.0 = &owner }}
+                     }}
+                     {call}
+                 }}
+                 let r = {{ let (a, b) = p
+                     (&a.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn iterator_adapters_preserve_item_shape_and_ignore_shadowed_methods() {
+    for (init, pattern) in [
+        ("a.iter().enumerate().next()!", "(_, t)"),
+        ("a.iter().zip(a.iter()).next()!", "(t, _)"),
+    ] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(a: &List<User>) {{
+                 let r = {{ let {pattern} = {init}
+                     (&t.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+    for (method, args, params) in [
+        ("chain", "it", ", other: &Iter<&User>"),
+        ("peekable", "", ""),
+        ("stepBy", "2", ", step: i64"),
+        ("nth", "0", ", index: i64"),
+    ] {
+        let source = format!(
+            "struct Iter<T> {{ value: T }}
+             impl Iter {{
+                 fn {method}(self: &Iter<&User>{params}) Option<User> = Some(mk())
+             }}
+             fn showS(s: &String) {{}}
+             fn f(it: &Iter<&User>) {{
+                 let r = {{ let t = it.{method}({args})!
+                     (&t.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), ["E0707"], "{source}");
+    }
+}
+
+#[test]
+fn iterator_map_item_loans_follow_the_callback_result() {
+    for (owner, expected) in [("xs", &NONE[..]), ("user", &["E0709"][..])] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f() {{
+                 var xs = users()
+                 var user = mk()
+                 let v = &user
+                 let r = {{ let t = xs.iter().map(x => v).peekable().next()!
+                     (&t.name) }}
+                 {owner} = {}
+                 showS(r)
+             }}",
+            if owner == "xs" { "users()" } else { "mk()" }
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
 }
