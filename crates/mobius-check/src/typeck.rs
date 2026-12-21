@@ -1004,8 +1004,7 @@ struct Checker<'a> {
     checked_option_reads: &'a std::collections::HashSet<Span>,
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
-    reference_option_locals: HashSet<Span>,
-    reference_option_params: HashMap<Span, BorrowAccess>,
+    reference_option_holders: HashSet<Span>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1124,6 +1123,7 @@ struct Checker<'a> {
     expr_owner: HashMap<Span, Owner>,
     call_ref_access: HashMap<Span, CallRefResult>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
+    mutable_method_args: HashSet<Span>,
     owned_call_results: HashSet<Span>,
     method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
@@ -1197,8 +1197,7 @@ pub struct Facts {
     /// Candidate member uses and the pattern bindings they depend on.
     pub borrowed_option_reads: HashMap<Span, Span>,
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
-    pub(crate) reference_option_locals: HashSet<Span>,
-    pub(crate) reference_option_params: HashMap<Span, BorrowAccess>,
+    pub(crate) reference_option_holders: HashSet<Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Bare names resolved to prelude Option cases, which introduce no binding.
@@ -1209,6 +1208,7 @@ pub struct Facts {
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
+    pub(crate) mutable_method_args: HashSet<Span>,
     pub(crate) owned_call_results: HashSet<Span>,
     /// Written modes of resolved reference-returning calls with checked arguments.
     pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
@@ -1247,8 +1247,7 @@ pub(crate) fn check_module(
         checked_option_reads,
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
-        reference_option_locals: HashSet::new(),
-        reference_option_params: HashMap::new(),
+        reference_option_holders: HashSet::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1321,6 +1320,7 @@ pub(crate) fn check_module(
         expr_owner: HashMap::new(),
         call_ref_access: HashMap::new(),
         option_unwrap_access: HashMap::new(),
+        mutable_method_args: HashSet::new(),
         owned_call_results: HashSet::new(),
         method_ref_results: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
@@ -1357,14 +1357,14 @@ pub(crate) fn check_module(
     let facts = Facts {
         borrowed_option_reads: c.borrowed_option_reads,
         borrowed_option_bindings: c.borrowed_option_bindings,
-        reference_option_locals: c.reference_option_locals,
-        reference_option_params: c.reference_option_params,
+        reference_option_holders: c.reference_option_holders,
         expr_copy: c.expr_copy,
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
         call_ref_access: c.call_ref_access,
         option_unwrap_access: c.option_unwrap_access,
+        mutable_method_args: c.mutable_method_args,
         owned_call_results: c.owned_call_results,
         method_ref_results: c.method_ref_results,
         named_call_arg_slots: c.named_call_arg_slots,
@@ -3656,8 +3656,8 @@ impl Checker<'_> {
                     None
                 };
                 for t in idents_of_pat(&p) {
-                    if let Some((_, access, _)) = option_payload_reference {
-                        self.reference_option_params.insert(tspan(&t), access);
+                    if option_payload_reference.is_some() {
+                        self.reference_option_holders.insert(tspan(&t));
                     }
                     scope.insert(
                         t.text().to_string(),
@@ -4401,14 +4401,21 @@ impl Checker<'_> {
                 .any(|d| d.severity == Severity::Error)
         {
             init.as_ref().and_then(|init| {
+                let alias = single_ident(&Self::ungroup_expr(init))
+                    .and_then(|name| self.lookup(name.text()))
+                    .and_then(|local| local.option_payload_reference);
                 if written.is_some() {
                     let (id, access) =
                         self.written_option_payload(ty, reference_expectation.as_ref())?;
+                    if let Some((owner, _, source)) = alias {
+                        return (owner == id).then_some((id, access, source));
+                    }
                     let (owner, _) = self.option_constructor_borrow(init, Some(access))?;
                     (owner == id).then_some((id, access, OptionBindingSource::WrittenPayload))
                 } else {
                     self.option_constructor_borrow(init, None)
                         .map(|(id, access)| (id, access, OptionBindingSource::InferredPayload))
+                        .or(alias)
                 }
             })
         } else {
@@ -4501,7 +4508,7 @@ impl Checker<'_> {
                     self.record_type(tspan(&t), ty);
                 }
                 if option_payload_reference.is_some() {
-                    self.reference_option_locals.insert(tspan(&t));
+                    self.reference_option_holders.insert(tspan(&t));
                 }
                 self.declare(
                     t.text(),
@@ -5008,22 +5015,8 @@ impl Checker<'_> {
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
                 let (actual, access) = self.param_values.get(&at).copied().unwrap_or((found, None));
-                let prefix = match access {
-                    None if matches!(actual, Ty::Param(_)) => "",
-                    Some(access)
-                        if target.is_some_and(|(want_access, pointee)| {
-                            (want_access == BorrowAccess::Exclusive && access != want_access)
-                                || (pointee != Ty::Unknown && !self.fits(pointee, actual))
-                        }) =>
-                    {
-                        match access {
-                            BorrowAccess::Shared => "&",
-                            BorrowAccess::Exclusive => "&mut ",
-                        }
-                    }
-                    _ => return None,
-                };
-                Some((at, written, format!("{prefix}{}", self.tn(actual))))
+                let actual = self.incompatible_reference(*target, actual, access)?;
+                Some((at, written, actual))
             }
             ReferenceExpectation::Option(item) => {
                 let payload = self.prelude_option_payload(found).unwrap_or(Ty::Unknown);
@@ -5034,9 +5027,43 @@ impl Checker<'_> {
                         .iter()
                         .find_map(|tail| self.reference_mismatch(item, payload, tail));
                 }
+                let local_payload = single_ident(result)
+                    .and_then(|name| self.lookup(name.text()))
+                    .and_then(|local| local.option_payload_reference);
+                if let (Some((id, access, _)), ReferenceExpectation::Direct { written, target }) =
+                    (local_payload, item.as_ref())
+                {
+                    let actual =
+                        self.incompatible_reference(*target, Ty::Struct(id), Some(access))?;
+                    return Some((span(result), written, actual));
+                }
                 self.reference_mismatch(item, payload, result)
             }
         }
+    }
+
+    fn incompatible_reference(
+        &self,
+        target: Option<(BorrowAccess, Ty)>,
+        actual: Ty,
+        access: Option<BorrowAccess>,
+    ) -> Option<String> {
+        let prefix = match access {
+            None if matches!(actual, Ty::Param(_)) => "",
+            Some(access)
+                if target.is_some_and(|(want_access, pointee)| {
+                    (want_access == BorrowAccess::Exclusive && access != want_access)
+                        || (pointee != Ty::Unknown && !self.fits(pointee, actual))
+                }) =>
+            {
+                match access {
+                    BorrowAccess::Shared => "&",
+                    BorrowAccess::Exclusive => "&mut ",
+                }
+            }
+            _ => return None,
+        };
+        Some(format!("{prefix}{}", self.tn(actual)))
     }
 
     fn type_mismatch(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
@@ -10976,7 +11003,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             let references = signature.args.param_references.clone();
             for (&slot, value) in slots.iter().zip(&arg_tys) {
                 if let Some((found, value)) = value {
-                    self.check_reference(references[slot + 1].as_ref(), *found, value);
+                    let reference = references[slot + 1].as_ref();
+                    if matches!(
+                        reference,
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((BorrowAccess::Exclusive, _)),
+                            ..
+                        })
+                    ) {
+                        self.mutable_method_args
+                            .insert(span(&Self::ungroup_expr(value)));
+                    }
+                    self.check_reference(reference, *found, value);
                 }
             }
             if infer_result

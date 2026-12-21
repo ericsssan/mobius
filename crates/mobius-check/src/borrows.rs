@@ -1133,11 +1133,8 @@ impl Mover<'_> {
             return;
         };
         if f.is_empty() && self.borrowish(v) && !self.reference_option_holder(v) {
-            if mutable && self.tracks_borrow_access(v) {
-                if self.checked_access(v).is_some() {
-                    self.check_mut_borrow(v, &x);
-                }
-                self.bw.next_acc = Some(Acc::Mut);
+            if mutable {
+                self.check_checked_mut_arg(&x);
             }
             return;
         }
@@ -1163,6 +1160,30 @@ impl Mover<'_> {
             }],
         );
         self.push(d);
+    }
+
+    pub(super) fn check_checked_mut_arg(&mut self, x: &SyntaxNode) {
+        if let Some((v, path)) = self.place(x) {
+            if path.is_empty() && self.tracks_borrow_access(v) {
+                if self.checked_access(v).is_some() {
+                    self.check_mut_borrow(v, x);
+                }
+                self.bw.next_acc = Some(Acc::Mut);
+            }
+        }
+    }
+
+    pub(super) fn check_shared_mut_arg(&mut self, x: &SyntaxNode) {
+        if self
+            .borrow_value(x)
+            .is_some_and(|value| value.checked && value.access == Some(BorrowAccess::Shared))
+        {
+            self.push(Diagnostic::error(
+                "E0301",
+                "cannot pass a shared borrow to a mutable reference parameter",
+                span(x),
+            ));
+        }
     }
 
     /// `&mut x` needs `x` declared `var` (or itself `&mut`); so does a
