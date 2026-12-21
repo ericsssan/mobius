@@ -10196,14 +10196,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     return;
                 }
             }
-            // An extraction can establish the borrow without resolving the
-            // element. Leave the bindings and their possible loans to fallback.
-            if let IteratorItem::Value(Ty::Unknown | Ty::Param(_), Some(access)) = item {
-                if pattern.kind() == K::TUPLE_PAT {
-                    self.borrowed_match_tuples.insert(span(&pattern), access);
-                    return;
-                }
-            }
             if matches!(iterator, Some(IteratorValue::Payload(_))) {
                 self.project_iterator_item(&pattern, item, false, None);
             }

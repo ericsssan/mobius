@@ -6791,6 +6791,38 @@ fn checked_tuple_patterns_keep_unresolved_iterator_fallback() {
 }
 
 #[test]
+fn unchecked_borrowed_tuple_patterns_keep_source_loans() {
+    for (init, scrutinee) in [
+        ("var xs = input", "xs.first()!"),
+        ("var xs = input", "xs.get(0)!"),
+        ("var xs = input", "xs.last()!"),
+        ("var xs = input", "xs.first().unwrap()"),
+        ("var xs = input", "xs.get(0).unwrap()"),
+        ("var xs = input", "xs.last().unwrap()"),
+        ("var xs = []\nxs.push((1, 2))\nlet r = &xs[0]", "r"),
+    ] {
+        for (action, expected) in [
+            ("use(a)\nuse(n)\nxs.clear()", &NONE[..]),
+            ("xs.clear()\nuse(a)\nuse(n)", &["E0709"][..]),
+        ] {
+            for statement in [
+                format!("match {scrutinee} {{ (a, n) => {{ {action} }} }}"),
+                format!("if let (a, n) = {scrutinee} {{ {action} }}"),
+                format!("while let (a, n) = {scrutinee} {{ {action}\nbreak }}"),
+            ] {
+                let source = format!(
+                    "fn f(input: List<(i64, i64)>) {{
+                        {init}
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
 fn checked_tuple_match_owned_and_unresolved_controls() {
     for (pattern, action, expected) in [
         ("(u, _)", "take(u)", &NONE[..]),
@@ -6808,10 +6840,7 @@ fn checked_tuple_match_owned_and_unresolved_controls() {
         codes("fn f(p: &(User, i64)) { let (u, n) = p\nshow(u)\nuse(n) }"),
         ["E0702"]
     );
-    assert_eq!(
-        codes("fn f<T>(p: &T) { match p { (u, _) => {} } }"),
-        ["E0702"]
-    );
+    assert_eq!(codes("fn f<T>(p: &T) { match p { (u, _) => {} } }"), NONE);
     for (value, ty, expected) in [("1", "i64", &NONE[..]), ("mk()", "User", &["E0702"][..])] {
         let source = format!(
             "fn pairs<T>(x: T) List<(T, i64)> = [(x, 0)]

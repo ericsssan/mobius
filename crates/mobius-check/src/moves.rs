@@ -3657,20 +3657,18 @@ impl Mover<'_> {
         live_sources: Option<&[borrows::Src]>,
     ) {
         let storage = self.expression_storage(s);
-        let checked_tuple =
-            |pat: &SyntaxNode| self.facts.borrowed_match_tuples.contains_key(&span(pat));
-        if pats.iter().any(checked_tuple)
-            || storage.is_reference() && pats.iter().any(|p| p.kind() == K::TUPLE_PAT)
-            || matches!(storage, Storage::IteratorView(_))
-        {
+        let checked_tuple = pats
+            .iter()
+            .any(|pat| self.facts.borrowed_match_tuples.contains_key(&span(pat)));
+        if checked_tuple || matches!(storage, Storage::IteratorView(_)) {
             self.expr(s, Mode::Read);
-            for pat in pats {
-                if !self.facts.borrowed_match_tuples.contains_key(&span(pat)) {
-                    self.check_reference_destructure(pat, &storage, false);
-                }
+            for pat in pats.iter().filter(|pat| pat.kind() == K::STRUCT_PAT) {
+                self.check_reference_destructure(pat, &storage, false);
             }
             return;
         }
+        // A reference alone does not establish tuple slot storage. Use the
+        // ordinary pattern path so unknown slots keep their possible loans.
         let mut moves = false;
         let mut unsure = false;
         for p in pats {
