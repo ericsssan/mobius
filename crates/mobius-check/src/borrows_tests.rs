@@ -1322,6 +1322,121 @@ fn checked_list_copy_payloads_end_the_lookup_loan() {
 }
 
 #[test]
+fn checked_list_exclusive_scalar_payloads_can_be_read_by_value() {
+    for (ty, value, consume, wrong) in [
+        ("i64", "1", "use", "bool"),
+        ("bool", "true", "truth", "i64"),
+    ] {
+        for (setup, receiver) in [("", "xs"), ("let alias = (xs)\n", "alias")] {
+            for extract in [
+                format!("{receiver}.getMut(0)!"),
+                format!("{receiver}.getMut(0).unwrap()"),
+            ] {
+                for (result, body, expected) in [
+                    ("", format!("{consume}({extract})"), NONE.as_slice()),
+                    (ty, extract.clone(), NONE.as_slice()),
+                    (wrong, extract.clone(), &["E0401"]),
+                    (
+                        "",
+                        format!(
+                            "let n = ({extract})\n let copied: {ty} = n\n xs.push({value})\n {consume}(copied)"
+                        ),
+                        NONE.as_slice(),
+                    ),
+                    (
+                        "",
+                        format!("let n = {extract}\n xs.push({value})\n {consume}(n)"),
+                        &["E0708"],
+                    ),
+                ] {
+                    let source = format!(
+                        "fn truth(n: bool) {{}}\nfn f(xs: &mut List<{ty}>) {result} {{\n {setup}{body}\n}}"
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+            for (result, body, expected) in [
+                (
+                    "",
+                    format!("if let Some(n) = {receiver}.getMut(0) {{ {consume}(n) }}"),
+                    NONE.as_slice(),
+                ),
+                (
+                    "",
+                    format!(
+                        "if let Some(n) = {receiver}.getMut(0) {{ xs.push({value})\n {consume}(n) }}"
+                    ),
+                    &["E0708"],
+                ),
+                (
+                    ty,
+                    format!("match {receiver}.getMut(0) {{ Some(n) => n, None => {value} }}"),
+                    NONE.as_slice(),
+                ),
+                (
+                    wrong,
+                    format!("match {receiver}.getMut(0) {{ Some(n) => n, None => {value} }}"),
+                    &["E0401"],
+                ),
+            ] {
+                let source = format!(
+                    "fn truth(n: bool) {{}}\nfn f(xs: &mut List<{ty}>) {result} {{\n {setup}{body}\n}}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_scalar_reads_preserve_exclusive_reference_controls() {
+    for (src, expected) in [
+        (
+            "var n = 1\n let r = &mut n\n use(r)\n n = 2",
+            NONE.as_slice(),
+        ),
+        ("var n = 1\n let r = &mut n\n n = 2\n use(r)", &["E0708"]),
+        (
+            "var n = 1\n let r = &mut n\n let copied: bool = r",
+            &["E0401"],
+        ),
+        (
+            "var n = 1\n let r = &mut n\n let alias = r\n n = 2\n useRef(alias)",
+            &["E0708"],
+        ),
+        (
+            "var xs = [1]\n for n in xs.iterMut() { use(n)\n use(n) }",
+            NONE.as_slice(),
+        ),
+        (
+            "var xs = [1]\n let it = xs.iterMut()\n if let Some(n) = it.next() { let alias = n\n useRef(alias)\n useRef(n) }",
+            &["E0701"],
+        ),
+    ] {
+        assert_eq!(body(src), expected, "{src}");
+    }
+    assert_eq!(
+        codes(
+            "fn touch(n: &mut i64) {}
+             fn f(xs: &mut List<i64>) i64 {
+                 let n = xs.getMut(0)!
+                 touch(n)
+                 let copied: i64 = n
+                 xs.push(3)
+                 copied
+             }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(xs: &mut List<User>) { if let Some(item) = xs.getMut(0) { item.age = 2\n show(item) } }"
+        ),
+        NONE
+    );
+}
+
+#[test]
 fn checked_list_payloads_keep_loans_through_receiver_aliases() {
     for (lookup, conflict) in [
         ("first()", "E0709"),

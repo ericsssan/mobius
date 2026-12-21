@@ -1981,6 +1981,9 @@ impl Mover<'_> {
 
     fn borrow_value(&self, expr: &SyntaxNode) -> Option<BorrowValue> {
         let expr = strip_parens(expr);
+        if self.facts.scalar_reference_reads.contains(&span(&expr)) {
+            return None;
+        }
         if let Some(Storage::IteratorView(access)) =
             self.facts.tuple_field_storage.get(&span(&expr))
         {
@@ -2633,7 +2636,11 @@ impl Mover<'_> {
     fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
         let returned = self.bw.ret_carry && self.bw.returned.contains(&span(e));
         // A place returned as a borrow is borrowed, not moved (§4.3).
-        let view = mode != Mode::Read && self.iterator_view_access(e).is_some();
+        let scalar_read = self
+            .facts
+            .scalar_reference_reads
+            .contains(&span(&strip_parens(e)));
+        let view = !scalar_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
         if view
             && !returned
             && (mode == Mode::Own
@@ -2644,7 +2651,14 @@ impl Mover<'_> {
         {
             self.reject_iterator_view_move(e);
         }
-        self.expr_inner(e, if returned || view { Mode::Read } else { mode });
+        self.expr_inner(
+            e,
+            if returned || view || scalar_read {
+                Mode::Read
+            } else {
+                mode
+            },
+        );
         if returned {
             self.check_return(e);
         }
@@ -3067,7 +3081,7 @@ impl Mover<'_> {
     fn reject_iterator_view_move(&mut self, expr: &SyntaxNode) {
         self.push(Diagnostic::error(
             "E0702",
-            format!("cannot move `{}` out of a borrowed tuple", expr.text()),
+            format!("cannot move `{}` out of a borrowed value", expr.text()),
             span(expr),
         ));
     }

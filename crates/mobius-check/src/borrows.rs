@@ -697,6 +697,9 @@ impl Mover<'_> {
     /// What the value of `e` borrows.
     pub(super) fn srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         let e = strip_parens(e);
+        if self.facts.scalar_reference_reads.contains(&span(&e)) {
+            return Vec::new();
+        }
         if matches!(
             self.facts.tuple_field_storage.get(&span(&e)),
             Some(Storage::IteratorView(_))

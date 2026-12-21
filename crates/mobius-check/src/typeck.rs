@@ -1175,6 +1175,8 @@ struct Checker<'a> {
     // Indexing provides a tuple view to a pattern, while value reads still move.
     indexed_tuple_items: HashMap<Span, IteratorItem>,
     owned_value_uses: HashSet<Span>,
+    scalar_referents: HashMap<Span, Ty>,
+    scalar_reference_reads: HashSet<Span>,
     owned_pattern_bindings: std::collections::HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
@@ -1291,6 +1293,8 @@ pub struct Facts {
     pub(super) borrowed_match_tuples: HashMap<Span, BorrowAccess>,
     /// Return expressions checked against an owned non-copy type.
     pub(super) owned_value_uses: HashSet<Span>,
+    /// By-value reads of checked scalar referents.
+    pub(super) scalar_reference_reads: HashSet<Span>,
     /// Scalar bindings whose iterator slot type has no reference access.
     /// Loan checking still requires ownership evidence from the slot storage.
     pub owned_pattern_bindings: std::collections::HashSet<Span>,
@@ -1421,6 +1425,8 @@ pub(crate) fn check_module(
         borrowed_match_tuples: HashMap::new(),
         indexed_tuple_items: HashMap::new(),
         owned_value_uses: HashSet::new(),
+        scalar_referents: HashMap::new(),
+        scalar_reference_reads: HashSet::new(),
         owned_pattern_bindings: std::collections::HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
@@ -1484,6 +1490,7 @@ pub(crate) fn check_module(
         borrowed_pattern_slots: c.borrowed_pattern_slots,
         borrowed_match_tuples: c.borrowed_match_tuples,
         owned_value_uses: c.owned_value_uses,
+        scalar_reference_reads: c.scalar_reference_reads,
         owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
@@ -4623,6 +4630,14 @@ impl Checker<'_> {
                 } else {
                     self.borrowed_struct_receiver(init)
                         .map(|(id, access)| (access, Ty::Struct(id)))
+                        .or_else(|| {
+                            let IteratorItem::Value(ty, Some(access)) =
+                                self.expression_item(init, found)?
+                            else {
+                                return None;
+                            };
+                            Self::scalar_copies(ty).then_some((access, ty))
+                        })
                 },
             });
         }
@@ -5385,6 +5400,19 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
+        if reference.is_none() && Self::scalar_copies(expected) {
+            let mut results = Vec::new();
+            tails(value, &mut results);
+            for result in results {
+                let result = Self::ungroup_expr(&result);
+                if let Some(&actual) = self.scalar_referents.get(&span(&result)) {
+                    self.scalar_reference_reads.insert(span(&result));
+                    if found == Ty::Unknown || found == expected {
+                        self.expect(expected, actual, &result);
+                    }
+                }
+            }
+        }
         if !self.check_reference(reference, found, value) {
             self.expect(expected, found, value);
         }
@@ -5654,6 +5682,21 @@ impl Checker<'_> {
     }
 
     fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
+        if (ty == Ty::Unknown || Self::scalar_copies(ty))
+            && matches!(e.kind(), K::PATH_EXPR | K::CALL_EXPR | K::UNWRAP_EXPR)
+        {
+            let at = span(e);
+            match self.expression_item(e, ty) {
+                Some(IteratorItem::Value(pointee, Some(BorrowAccess::Exclusive)))
+                    if Self::scalar_copies(pointee) =>
+                {
+                    self.scalar_referents.insert(at, pointee);
+                }
+                _ => {
+                    self.scalar_referents.remove(&at);
+                }
+            }
+        }
         let at = span(e);
         if matches!(ty, Ty::Param(_)) {
             self.param_values.insert(at.clone(), (ty, None));
@@ -5755,6 +5798,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             Ty::Caps | Ty::Param(_) | Ty::Map(_) | Ty::StrIter => Some(false),
             Ty::List(_) | Ty::Unknown => None,
         }
+    }
+
+    fn scalar_copies(t: Ty) -> bool {
+        matches!(
+            t,
+            Ty::Int(_) | Ty::Distinct(..) | Ty::Bool | Ty::Char | Ty::F64
+        )
     }
 
     fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
@@ -9095,10 +9145,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     Storage::IteratorView(BorrowAccess::Exclusive),
                     Some(BorrowAccess::Exclusive),
                 )
-            } else if matches!(
-                item,
-                Ty::Int(_) | Ty::Distinct(..) | Ty::Bool | Ty::Char | Ty::F64
-            ) {
+            } else if Self::scalar_copies(item) {
                 (Storage::OwnedCopy, None)
             } else {
                 (
