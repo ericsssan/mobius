@@ -1531,20 +1531,20 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
         ("item", "alias = other.me().me()", &NONE[..]),
         ("item", "alias = (other.me()).with(1)", &NONE[..]),
         ("item", "alias = other.tp()", &NONE[..]),
-        ("item", "alias = other.with(false)", &["E0301"][..]),
-        ("item", "alias = other.with()", &["E0301"][..]),
-        ("item", "alias = other.with(1, 2)", &["E0301"][..]),
-        ("item", "alias = other.with(wrong: 1)", &["E0301"][..]),
-        ("item", "alias = other.with(opaque.me())", &["E0301"][..]),
+        ("item", "alias = other.with(false)", &NONE[..]),
+        ("item", "alias = other.with()", &NONE[..]),
+        ("item", "alias = other.with(1, 2)", &NONE[..]),
+        ("item", "alias = other.with(wrong: 1)", &NONE[..]),
+        ("item", "alias = other.with(opaque.me())", &NONE[..]),
         (
             "item",
             "let fixed = mk()
 alias = fixed.me().me()",
-            &["E0301", "E0301"][..],
+            &["E0301"][..],
         ),
         ("item", "alias = other.me().view()", &["E0301"][..]),
         ("item", "alias = other.view().me()", &["E0301"][..]),
-        ("item", "alias = other.ambiguous()", &["E0301"][..]),
+        ("item", "alias = other.ambiguous()", &NONE[..]),
         (
             "item",
             "if flag { alias = other.tp() } else { alias = other.me().view() }",
@@ -1558,7 +1558,7 @@ alias = fixed.me().me()",
             "if flag { alias = other.me() } else { alias = other.view() }",
             &["E0301"][..],
         ),
-        ("item", "alias = opaque.me()", &["E0301"][..]),
+        ("item", "alias = opaque.me()", &NONE[..]),
         (
             "item",
             "let shared = &other\nalias = shared.me()",
@@ -1569,7 +1569,7 @@ alias = fixed.me().me()",
             "var view = ViewUser { age: 0 }\nalias = view.me()",
             &["E0301"][..],
         ),
-        ("item", "alias = other.me(1)", &["E0301"][..]),
+        ("item", "alias = other.me(1)", &NONE[..]),
         ("item", "alias = inspect(&mut other)", &["E0301"][..]),
         (
             "item",
@@ -1639,6 +1639,196 @@ alias = fixed.me().me()",
                 "{initial} / {change} / {use_alias}"
             );
         }
+    }
+}
+
+#[test]
+fn borrowed_option_match_unresolved_reassignment_checks_shared_sources() {
+    for (borrow, setup, change, expected) in [
+        ("&mut", "", "alias = other.gen(1)", &NONE[..]),
+        (
+            "&mut",
+            "let get = () => &mut other",
+            "alias = get()",
+            &NONE[..],
+        ),
+        (
+            "&mut",
+            "let get = () => &other",
+            "alias = get()",
+            &["E0301"][..],
+        ),
+        ("&mut", "", "alias = id(item)", &NONE[..]),
+        ("&", "", "alias = id(item)", &["E0301"][..]),
+        ("&mut", "", "alias = f(item)", &NONE[..]),
+        ("&", "", "alias = f(item)", &["E0301"][..]),
+        (
+            "&mut",
+            "let shared = &item",
+            "alias = id(shared)",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let shared = &item",
+            "alias = f(shared)",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let shared = &item",
+            "alias = shared.gen(1)",
+            &["E0301", "E0301"][..],
+        ),
+        (
+            "&mut",
+            "let shared = &item\nlet get = () => shared",
+            "alias = get()",
+            &["E0301"][..],
+        ),
+        ("&mut", "", "if flag { alias = f(item) }", &NONE[..]),
+        (
+            "&mut",
+            "",
+            "if flag { alias = f(item) } else { alias = &other }",
+            &["E0301"][..],
+        ),
+        ("&mut", "", "alias = f(id(item))", &NONE[..]),
+        ("&", "", "alias = f(id(item))", &["E0301"][..]),
+        ("&", "", "alias = own(item)", &NONE[..]),
+        (
+            "&mut",
+            "",
+            "alias = if flag { let shared = &item\nshared } else { item }",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let get = () => inspect(&mut other)",
+            "alias = get()",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let other_ref = &other",
+            "alias = inspect(other_ref)",
+            &["E0301"][..],
+        ),
+    ] {
+        for action in ["alias.age = 2", "bump(alias)"] {
+            let src = format!(
+                "fn id<T>(x: T) T = x
+                fn inspect(x: &User) &User = x
+                fn own(x: &User) User = mk()
+                impl User {{ fn gen<T>(self: &mut User, x: T) &mut User = self }}
+                fn exercise(flag: bool, f: fn(&User) &mut User) {{
+                    var value: Option<User> = Some(mk())
+                    var other = mk()
+                    match {borrow} value {{
+                        Some(item) => {{
+                            var alias = item
+                            {setup}
+                            {change}
+                            {action}
+                        }},
+                        None => {{}}
+                    }}
+                }}"
+            );
+            assert_eq!(
+                codes(&src),
+                expected,
+                "{borrow} / {setup} / {change} / {action}: {:?}",
+                check_source(&format!("{PRELUDE}{src}")).diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_match_indirect_results_keep_loans() {
+    for (change, before, after, expected) in [
+        ("alias = f(&mut other)", "other.age = 3", "", &["E0708"][..]),
+        ("alias = f(&mut other)", "", "other.age = 3", &NONE[..]),
+        (
+            "let get = () => &mut other\nalias = get()",
+            "other.age = 3",
+            "",
+            &["E0708"][..],
+        ),
+        (
+            "let get = () => &mut other\nalias = get()",
+            "",
+            "other.age = 3",
+            &NONE[..],
+        ),
+        (
+            "if flag { var local = mk()\nalias = f(&mut local) }",
+            "",
+            "",
+            &["E0707"][..],
+        ),
+    ] {
+        let src = format!(
+            "fn exercise(flag: bool, f: fn(&mut User) &mut User) {{
+                var value: Option<User> = Some(mk())
+                var other = mk()
+                match &mut value {{
+                    Some(item) => {{
+                        var alias = item
+                        {change}
+                        {before}
+                        bump(alias)
+                        {after}
+                    }},
+                    None => {{}}
+                }}
+            }}"
+        );
+        assert_eq!(codes(&src), expected, "{change} / {before} / {after}");
+    }
+}
+
+#[test]
+fn borrowed_option_match_unresolved_access_still_checks_conflicts() {
+    let src = "fn id<T>(x: T) T = x
+        fn exercise() {
+            var value: Option<User> = Some(mk())
+            match &mut value {
+                Some(item) => {
+                    var alias = item
+                    alias = id(item)
+                    let read = &alias.age
+                    bump(alias)
+                    useRef(read)
+                },
+                None => {}
+            }
+        }";
+    assert_eq!(codes(src), ["E0709"]);
+}
+
+#[test]
+fn borrowed_option_match_captured_reassignment_checks_new_value() {
+    for (input, expected) in [("item", &NONE[..]), ("&item", &["E0301"][..])] {
+        let src = format!(
+            "fn id<T>(x: T) T = x
+             fn exercise() {{
+                 var value: Option<User> = Some(mk())
+                 match &mut value {{
+                     Some(item) => {{
+                         var alias = item
+                         let write = () => {{
+                             alias = id({input})
+                             alias.age = 2
+                         }}
+                         write()
+                     }},
+                     None => {{}}
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&src), expected, "{input}");
     }
 }
 

@@ -121,6 +121,12 @@ pub(super) struct Loan {
     at: Span,
 }
 
+impl Loan {
+    pub(super) fn is_shared(&self) -> bool {
+        self.kind == LoanKind::Shared
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Acc {
     Read,
@@ -171,6 +177,7 @@ pub(super) struct FnSig {
     /// and whether it is an `escaping fn`.
     pub(super) params: Vec<(Option<String>, Option<bool>, bool)>,
     pub(super) ret_carry: bool,
+    pub(super) shared_result: bool,
 }
 
 /// The per-function borrow records.
@@ -247,7 +254,11 @@ pub(super) fn fn_sig(f: &SyntaxNode) -> FnSig {
                 .collect()
         })
         .unwrap_or_default();
+    let shared_result = ret_type(f).as_ref().is_some_and(|t| {
+        t.kind() == K::REF_TYPE && super::ref_access(t) == Some(BorrowAccess::Shared)
+    });
     FnSig {
+        shared_result,
         params,
         ret_carry: ret_type(f).is_some_and(|t| carrying(&t)),
     }
@@ -346,6 +357,14 @@ fn reaches(a: &Access, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
 }
 
 impl Src {
+    pub(super) fn is_shared(&self, loans: &[Loan]) -> bool {
+        match self.split_role().0 {
+            Src::Loan(id) => loans[*id].is_shared(),
+            Src::Place(_, _, mutable) => !mutable,
+            _ => false,
+        }
+    }
+
     /// Strip all composed roles without losing the underlying loan.
     /// The outer operation decides whether its item needs this source.
     fn split_role(&self) -> (&Src, Option<bool>) {
@@ -630,6 +649,46 @@ impl Mover<'_> {
         out
     }
 
+    /// An unresolved result can carry a borrow from its arguments or callable
+    /// even when the regular signature-based source analysis found none.
+    pub(super) fn fallback_result_srcs(&self, call: &SyntaxNode) -> Vec<Src> {
+        let call = strip_parens(call);
+        if call.kind() != K::CALL_EXPR || self.facts.owned_call_results.contains(&span(&call)) {
+            return Vec::new();
+        }
+        let Some(callee) = exprs(&call).next() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if strip_parens(&callee).kind() == K::PATH_EXPR && self.place(&callee).is_some() {
+            out.extend(self.srcs(&callee));
+            out.extend(self.args_srcs(&call));
+        } else if self.call_srcs(&call).is_empty() {
+            out.extend(self.args_srcs(&call));
+        }
+        if let Some(args) = child(&call, K::ARG_LIST) {
+            for arg in args.children().filter_map(|arg| exprs(&arg).next()) {
+                out.extend(self.fallback_result_srcs(&arg));
+            }
+        }
+        out
+    }
+
+    pub(super) fn has_shared_receiver_loan(
+        &self,
+        recv: &SyntaxNode,
+        method: &str,
+        call: &SyntaxNode,
+    ) -> bool {
+        if self.facts.split_calls.contains(&span(call)) {
+            return true;
+        }
+        if let Some(info) = self.method_info(recv, method) {
+            return info.ret_carry && info.mode == SelfMode::Shared;
+        }
+        BORROW_RESULT.contains(&method) && !matches!(method, "iterMut" | "getMut")
+    }
+
     fn call_srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         let Some(callee) = exprs(e).next().map(|c| strip_parens(&c)) else {
             return Vec::new();
@@ -752,6 +811,13 @@ impl Mover<'_> {
     /// A lambda borrows the outer locals it refers to (§7.2): mutably the
     /// ones it assigns to or calls a mutating method on.
     fn lambda_srcs(&self, e: &SyntaxNode) -> Vec<Src> {
+        self.lambda_captures(e)
+            .into_iter()
+            .flat_map(|(place, mutable)| self.borrow_of(&place, mutable))
+            .collect()
+    }
+
+    pub(super) fn lambda_captures(&self, e: &SyntaxNode) -> Vec<(SyntaxNode, bool)> {
         // An escaping lambda owns its captures (E0705 guards the rest).
         if self.bw.escaping_lambdas.contains(&span(e)) {
             return Vec::new();
@@ -785,6 +851,9 @@ impl Mover<'_> {
             let mutable = e.descendants().any(|x| {
                 let target = match x.kind() {
                     K::ASSIGN_STMT => exprs(&x).next(),
+                    K::PREFIX_EXPR if super::ref_access(&x) == Some(BorrowAccess::Exclusive) => {
+                        exprs(&x).next()
+                    }
                     K::CALL_EXPR => exprs(&x)
                         .next()
                         .filter(|c| c.kind() == K::FIELD_EXPR)
@@ -798,7 +867,7 @@ impl Mover<'_> {
                 };
                 target.is_some_and(|t| self.borrow_place(&t).is_some_and(|(w, _)| w == v))
             });
-            out.extend(self.borrow_of(&d, mutable));
+            out.push((d, mutable));
         }
         out
     }
@@ -1017,8 +1086,10 @@ impl Mover<'_> {
             return;
         };
         if f.is_empty() && self.borrowish(v) {
-            if mutable && self.pattern_access(v).is_some() {
-                self.check_mut_borrow(v, &x);
+            if mutable && self.tracks_borrow_access(v) {
+                if self.checked_access(v).is_some() {
+                    self.check_mut_borrow(v, &x);
+                }
                 self.bw.next_acc = Some(Acc::Mut);
             }
             return;
@@ -1055,7 +1126,7 @@ impl Mover<'_> {
 
     pub(super) fn check_mut_borrow_via(&mut self, v: usize, e: &SyntaxNode, via: Option<&str>) {
         let var = &self.vars[v];
-        if let Some(access) = self.pattern_access(v) {
+        if let Some(access) = self.checked_access(v) {
             if access == BorrowAccess::Shared {
                 self.push(Diagnostic::error(
                     "E0301",

@@ -1082,6 +1082,7 @@ struct Checker<'a> {
     option_case_patterns: std::collections::HashSet<Span>,
     expr_owner: HashMap<Span, Owner>,
     call_ref_access: HashMap<Span, BorrowAccess>,
+    owned_call_results: HashSet<Span>,
     method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
@@ -1144,6 +1145,7 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Reference modes from resolved direct calls' written return types.
     pub(crate) call_ref_access: HashMap<Span, BorrowAccess>,
+    pub(crate) owned_call_results: HashSet<Span>,
     /// Written modes of resolved reference-returning calls with checked arguments.
     pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
     /// Actual parameter slots for arguments in checked direct calls with names.
@@ -1248,6 +1250,7 @@ pub(crate) fn check_module(
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
         call_ref_access: HashMap::new(),
+        owned_call_results: HashSet::new(),
         method_ref_results: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
@@ -1288,6 +1291,7 @@ pub(crate) fn check_module(
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
         call_ref_access: c.call_ref_access,
+        owned_call_results: c.owned_call_results,
         method_ref_results: c.method_ref_results,
         named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
@@ -2221,6 +2225,7 @@ impl Checker<'_> {
                         .and_then(|f| f.parent())
                         .filter(|list| list.kind() == K::ITEM_LIST)
                         .and_then(|list| list.parent())
+                        .filter(|imp| first_token(imp, K::FOR_KW).is_none())
                         .and_then(|imp| self.concrete_impl_owner(&imp))
                     {
                         return Ty::Struct(owner);
@@ -3198,7 +3203,7 @@ impl Checker<'_> {
         }
         let written = receiver.children().find(|n| is_type(n.kind()));
         if let Some(written) = written.as_ref() {
-            if self.ref_pointee(written) != Ty::Struct(owner) {
+            if self.ref_pointee(written, owner) != Ty::Struct(owner) {
                 return None;
             }
         }
@@ -3210,11 +3215,11 @@ impl Checker<'_> {
         {
             return None;
         }
-        let pointee = self.ref_pointee(&result);
+        let pointee = self.ref_pointee(&result, owner);
         let ref_params = params
             .map(|p| {
                 let written = p.children().find(|n| n.kind() == K::REF_TYPE)?;
-                Some((ref_access(&written)?, self.ref_pointee(&written)))
+                Some((ref_access(&written)?, self.ref_pointee(&written, owner)))
             })
             .collect();
         let args = self.signature(f);
@@ -3229,14 +3234,22 @@ impl Checker<'_> {
         Some(index)
     }
 
-    fn ref_pointee(&mut self, written: &SyntaxNode) -> Ty {
+    fn ref_pointee(&mut self, written: &SyntaxNode, owner: u32) -> Ty {
         if written.kind() != K::REF_TYPE {
             return Ty::Unknown;
         }
         written
             .children()
             .find(|n| is_type(n.kind()))
-            .map_or(Ty::Unknown, |n| self.lower(&n))
+            .map_or(Ty::Unknown, |n| {
+                if n.kind() == K::PATH_TYPE
+                    && child(&n, K::PATH).is_some_and(|p| p.text().to_string().trim() == "Self")
+                {
+                    Ty::Struct(owner)
+                } else {
+                    self.lower(&n)
+                }
+            })
     }
 
     /// E0302 for a method named like a field of its struct: `s.f(x)`
@@ -4788,6 +4801,28 @@ parameter without a default and let the caller pass it (spec §3, §10)",
     }
 
     fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
+        if e.kind() == K::CALL_EXPR {
+            let at = span(e);
+            if matches!(
+                t,
+                Ty::Int(_)
+                    | Ty::IntLit
+                    | Ty::Distinct(..)
+                    | Ty::F64
+                    | Ty::Bool
+                    | Ty::Char
+                    | Ty::String
+                    | Ty::Struct(_)
+                    | Ty::Cap(_)
+                    | Ty::Caps
+                    | Ty::Void
+                    | Ty::Never
+            ) {
+                self.owned_call_results.insert(at);
+            } else {
+                self.owned_call_results.remove(&at);
+            }
+        }
         let copy = self.copy_of(t);
         // A copy fact already found for an expression of unknown type (a
         // field through a borrow) is kept.
