@@ -762,8 +762,23 @@ impl Mover<'_> {
                         let ty_name = self.impl_self.clone();
                         let id = self.declare("self", borrow, Some(borrow), ty_name);
                         self.vars[id].decl = span(&p);
-                        self.vars[id].mutable = self_mode(f) == Some(SelfMode::Mut)
-                            || first_token(&p, K::VAR_KW).is_some();
+                        let mode = self_mode(f);
+                        self.vars[id].mutable =
+                            mode == Some(SelfMode::Mut) || first_token(&p, K::VAR_KW).is_some();
+                        if borrow {
+                            let access = if mode == Some(SelfMode::Mut) {
+                                BorrowAccess::Exclusive
+                            } else {
+                                BorrowAccess::Shared
+                            };
+                            self.state.borrow_values.insert(
+                                id,
+                                BorrowValue {
+                                    access: Some(access),
+                                    checked: false,
+                                },
+                            );
+                        }
                     }
                     K::PARAM => {
                         let t = param_type(&p);
@@ -790,10 +805,17 @@ impl Mover<'_> {
         }
         if let Some(body) = child(f, K::BLOCK) {
             let tail = self.block(&body);
+            if let Some(e) = &tail {
+                let value = self.branch_values.get(&span(&body)).copied().flatten();
+                self.check_return_access(e, value);
+            }
             self.fn_exit(tail);
         } else if let Some(body) = child(f, K::FN_BODY) {
             if let Some(e) = exprs(&body).next() {
                 self.expr(&e, Mode::Move);
+                if self.bw.ret_exclusive {
+                    self.check_return_access(&e, self.borrow_value(&e));
+                }
                 self.fn_exit(Some(e));
             }
         }
@@ -1283,6 +1305,20 @@ impl Mover<'_> {
             });
         }
         self.shared_loan_value(&expr)
+    }
+
+    fn check_return_access(&mut self, e: &SyntaxNode, value: Option<BorrowValue>) {
+        if self.bw.ret_exclusive
+            && self.lambdas.is_empty()
+            && self.in_defer == 0
+            && value.is_some_and(|v| v.access == Some(BorrowAccess::Shared))
+        {
+            self.push(Diagnostic::error(
+                "E0401",
+                "mismatched types: expected a mutable reference, found a shared reference",
+                span(&strip_parens(e)),
+            ));
+        }
     }
 
     fn binding_borrow_value(&self, v: usize) -> Option<BorrowValue> {
@@ -1839,6 +1875,9 @@ impl Mover<'_> {
             K::RETURN_EXPR => {
                 for x in exprs(e) {
                     self.expr(&x, Mode::Move);
+                    if self.bw.ret_exclusive && self.lambdas.is_empty() && self.in_defer == 0 {
+                        self.check_return_access(&x, self.borrow_value(&x));
+                    }
                     if !self.state.dead && !self.lambdas.is_empty() {
                         let shared = self
                             .borrow_value(&x)

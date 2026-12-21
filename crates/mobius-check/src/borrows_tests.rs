@@ -2495,6 +2495,63 @@ fn lambda_use_while_mut_borrowed() {
 // ---- §7.3, §7.5: borrows outliving their owner ----
 
 #[test]
+fn return_reference_preserves_source_access() {
+    for (source, result, expected) in [
+        ("&", "&mut ", &["E0401"][..]),
+        ("&", "&", &NONE[..]),
+        ("&mut ", "&mut ", &NONE[..]),
+        ("&mut ", "&", &NONE[..]),
+    ] {
+        for body in [
+            "= u",
+            "{ return u }",
+            "{ let alias = u\nalias }",
+            "{ let alias = u\nreturn alias }",
+            "= if flag { u } else { u }",
+            "{ return if flag { u } else { u } }",
+            "{ let alias = if flag { u } else { u }\nreturn alias }",
+        ] {
+            let input = format!("fn f(u: {source}User, flag: bool) {result}User {body}");
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+        for body in [
+            "= match opt { Some(item) => item, None => panic(\"None\") }",
+            "{ if let Some(item) = opt { let alias = item\nreturn alias }\npanic(\"None\") }",
+            "{ let alias = match opt { Some(item) => item, None => panic(\"None\") }\nalias }",
+        ] {
+            let input = format!("fn f(opt: Option<{source}User>) {result}User {body}");
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn f(u: &mut User, flag: bool) &mut User {
+            let alias = if flag { u } else { (&u) }
+            alias
+        }"
+        ),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("impl User { fn view(self: &User) &mut User = self }"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("impl User { fn view(self: &mut User) &mut User = self }"),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(u: &mut User) &mut User {
+            let view = () => { return (&u) }
+            u
+        }"
+        ),
+        NONE
+    );
+}
+
+#[test]
 fn return_borrow_of_local() {
     assert_eq!(
         codes("fn bad() &User {\n    let u = mk()\n    (&u)\n}\n"),
@@ -2502,6 +2559,10 @@ fn return_borrow_of_local() {
     );
     assert_eq!(
         codes("fn bad(x: &i64) &User {\n    let u = mk()\n    return &u\n}\n"),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes("fn bad(x: &mut User) &mut User { var u = mk()\nreturn &mut u }"),
         ["E0707"]
     );
     assert_eq!(
