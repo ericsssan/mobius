@@ -7942,3 +7942,84 @@ fn checked_for_item_loans_and_scope() {
         NONE
     );
 }
+
+#[test]
+fn checked_filter_map_reference_results_reject_owned_transfer() {
+    for (producer, action, expected) in [
+        ("iter", "take(it.next().unwrap())", &["E0702"][..]),
+        ("iterMut", "take(it.next()!)", &["E0702"][..]),
+        ("iter", "bump(it.next().unwrap())", &["E0301"][..]),
+        (
+            "iterMut",
+            "let v = it.next().unwrap()\nbump(v)\nbump(v)",
+            &NONE[..],
+        ),
+        (
+            "iterMut",
+            "let v = it.next()!\nlet alias = v\nshow(v)\nshow(alias)",
+            &["E0701"][..],
+        ),
+        ("iter", "for v in it { take(v) }", &["E0702"][..]),
+        ("iterMut", "for v in it { bump(v) }", &NONE[..]),
+        (
+            "iter",
+            "let v = it.next()!\nxs.clear()\nshow(v)",
+            &["E0709"][..],
+        ),
+        (
+            "iterMut",
+            "let v = it.next().unwrap()\nxs.clear()\nbump(v)",
+            &["E0708"][..],
+        ),
+        (
+            "iterMut",
+            "let v = it.next().unwrap()\nbump(v)\nxs.clear()",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let cursor = xs.{producer}()
+             let mapped = cursor.filterMap((x => {{ let alias = x
+                 Some(alias) }}))
+             let it = mapped.rev()
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_filter_map_owned_results_do_not_keep_item_loans() {
+    for (result, action, expected) in [
+        ("mk()", "xs.clear()\ntake(v)", &NONE[..]),
+        ("mk()", "take(v)\ntake(v)", &["E0701"][..]),
+        ("x.age", "xs.clear()\nuse(v)\nuse(v)", &NONE[..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.iter().filterMap(x => Some({result}))
+             let v = it.next().unwrap()
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_filter_map_payload_retains_the_callback_source() {
+    for (actions, expected) in [
+        ("xs.clear()\nshow(v)\nowner.age = 1", &NONE[..]),
+        ("owner.age = 1\nshow(v)", &["E0709"][..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             var owner = mk()
+             let captured = &owner
+             let it = xs.iter().filterMap(x => Some(captured))
+             let v = it.next().unwrap()
+             {actions}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
