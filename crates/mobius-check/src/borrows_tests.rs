@@ -1604,6 +1604,169 @@ fn option_payload_string_receivers_borrow_the_field() {
 }
 
 #[test]
+fn iterator_next_keeps_the_cursor_available() {
+    for (params, init) in [
+        ("xs: List<i64>", "xs.iter()"),
+        ("xs: List<i64>", "xs.intoIter()"),
+        ("text: String", "text.chars()"),
+        ("text: String", "text.chars().peekable()"),
+        ("xs: List<i64>", "xs.iter().peekable()"),
+        ("input: Iter<i64>", "input"),
+    ] {
+        for binding in ["let", "var"] {
+            for statement in [
+                "while let Some(x) = it.next() {}",
+                "while let Some(x) = it.next() { continue }",
+                "match it.next() { Some(x) => {}, None => {} }",
+                "if let Some(x) = it.next() {}",
+            ] {
+                let source = format!(
+                    "fn f({params}) {{
+                        {binding} it = {init}
+                        {statement}
+                        {statement}
+                    }}"
+                );
+                assert_eq!(codes(&source), NONE, "{source}");
+            }
+        }
+    }
+
+    for (setup, call) in [
+        ("let it = ints().intoIter()", "it.peekable()"),
+        (
+            r#"let it = Cursor { name: "cursor".toString() }"#,
+            "it.next()",
+        ),
+        (
+            r#"var it = "a".chars()
+             it = Cursor { name: "cursor".toString() }"#,
+            "it.next()",
+        ),
+    ] {
+        let source = format!(
+            r#"struct Cursor {{ name: String }}
+             impl Cursor {{ fn next(self) Option<i64> = Some(1) }}
+             fn f() {{ {setup}
+                 let _ = {call}
+                 while let Some(x) = it.next() {{ break }}
+             }}"#
+        );
+        assert_eq!(codes(&source), ["E0701"], "{source}");
+    }
+
+    for (last_use, expected) in [
+        (
+            "xs = users()
+show(saved)",
+            &["E0709"][..],
+        ),
+        (
+            "show(saved)
+xs = users()",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.iter()
+             let other = mk()
+             var saved = &other
+             while let Some(x) = it.next() {{
+                 saved = x
+                 continue
+             }}
+             {last_use}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn rebindable_option_holder_still_moves_on_match() {
+    for prefix in ["&", "&mut "] {
+        let source = format!(
+            "var user = mk()
+             var opt = Some({prefix}user)
+             while let Some(item) = opt {{ continue }}"
+        );
+        assert_eq!(body(&source), ["E0701"], "{source}");
+    }
+}
+
+#[test]
+fn option_payload_field_methods_use_the_resolved_receiver() {
+    for (params, setup, source, mutable) in [
+        ("", "var w: Option<Wrap> = Some(wrap())", "&w", false),
+        ("", "var w: Option<Wrap> = Some(wrap())", "&mut w", true),
+        ("opt: Option<&Wrap>", "", "opt", false),
+        ("opt: Option<&mut Wrap>", "", "opt", true),
+    ] {
+        for (action, expected) in [
+            ("item.u.greet()", &NONE[..]),
+            (
+                "let view: &str = (item.u).nameRef()
+print(view)",
+                &NONE[..],
+            ),
+            ("let n: i64 = item.u.name.len()", &NONE[..]),
+            (
+                r#"item.u.rename("new".toString())"#,
+                if mutable { &NONE[..] } else { &["E0301"][..] },
+            ),
+            ("item.u.consume()", &["E0702"][..]),
+            ("let name = item.u.name", &["E0702"][..]),
+        ] {
+            for branch in [
+                format!("match {source} {{ Some(item) => {{ {action} }}, None => {{}} }}"),
+                format!("if let Some(item) = {source} {{ {action} }}"),
+                format!(
+                    "while let Some(item) = {source} {{ {action}
+break }}"
+                ),
+            ] {
+                let program = format!(
+                    "struct Wrap {{ u: User }}
+                     struct Other {{ name: bool }}
+                     impl Other {{
+                         fn greet(self) {{}}
+                         fn nameRef(self) bool = false
+                         fn len(self) bool = false
+                     }}
+                     impl User {{ fn consume(self) {{}} }}
+                     fn wrap() Wrap = Wrap {{ u: mk() }}
+                     fn f({params}) {{ {setup}
+{branch} }}"
+                );
+                assert_eq!(codes(&program), expected, "{program}");
+            }
+        }
+    }
+}
+
+#[test]
+fn option_payload_field_method_results_keep_the_source_loan() {
+    for (last_use, expected) in [
+        ("w = None\nprint(saved)", &["E0709"][..]),
+        ("print(saved)\nw = None", &NONE[..]),
+    ] {
+        let source = format!(
+            r#"struct Wrap {{ u: User }}
+               fn f() {{
+                   var w: Option<Wrap> = Some(Wrap {{ u: mk() }})
+                   var saved = "initial"
+                   while let Some(item) = &w {{
+                       saved = item.u.nameRef()
+                       break
+                   }}
+                   {last_use}
+               }}"#
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
 fn while_let_fallback_patterns_keep_source_loans() {
     for (setup, pattern, read) in [
         (

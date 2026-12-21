@@ -1023,6 +1023,7 @@ const ELEM_LAMBDA: &[&str] = &[
 ];
 
 struct Checker<'a> {
+    option_field_receivers: HashMap<Span, (Ty, BorrowAccess)>,
     checked_option_reads: &'a std::collections::HashSet<Span>,
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
@@ -1280,6 +1281,7 @@ pub(crate) fn check_module(
 ) -> (Vec<Diagnostic>, Facts) {
     let root = &pkg.mods[me].root;
     let mut c = Checker {
+        option_field_receivers: HashMap::new(),
         checked_option_reads,
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
@@ -6609,6 +6611,59 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        let projected = recv.as_ref().and_then(|r| {
+            self.option_field_receivers
+                .get(&span(&Self::ungroup_expr(r)))
+                .copied()
+        });
+        let receiver_projection = !callee && Self::is_method_receiver(e);
+        if let Some((ty, access)) = projected {
+            if let Some(recv) = recv
+                .as_ref()
+                .filter(|r| self.hidden_exprs.contains(&span(&Self::ungroup_expr(r))))
+            {
+                self.hidden_exprs.insert(span(recv));
+                self.hidden_exprs.insert(span(e));
+                if receiver_projection {
+                    self.option_field_receivers.insert(span(e), (ty, access));
+                }
+                return Ty::Unknown;
+            }
+        }
+        if receiver_projection {
+            let base = projected.or_else(|| {
+                let (id, binding, _) = self.option_payload_view(recv.as_ref()?)?;
+                let at = span(e);
+                self.borrowed_option_reads
+                    .insert(at.clone(), binding.clone());
+                self.checked_option_reads.contains(&at).then(|| {
+                    (
+                        Ty::Struct(id),
+                        self.borrowed_option_bindings[&binding].access,
+                    )
+                })
+            });
+            if let Some((ty, access)) = base {
+                let field_ty = if let Ty::Struct(id) = ty {
+                    if self.member_visible(id, &tok, false) {
+                        self.structs[id as usize]
+                            .fields
+                            .iter()
+                            .find(|f| f.name == tok.text())
+                            .map_or(Ty::Unknown, |field| field.ty)
+                    } else {
+                        self.hidden_exprs.insert(span(e));
+                        Ty::Unknown
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                self.expr_copy.insert(span(e), self.copy_of(field_ty));
+                self.option_field_receivers
+                    .insert(span(e), (field_ty, access));
+                return Ty::Unknown;
+            }
+        }
         if matches!(rt, Ty::Cap(_) | Ty::Caps) {
             return self.cap_member(rt, &tok, e, callee);
         }
@@ -6619,7 +6674,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let reference_receiver = recv
             .as_ref()
             .and_then(|r| self.method_ref_results.get(&span(&Self::ungroup_expr(r))));
-        let (rt, through_shared) = if let Some(result) = reference_receiver {
+        let (rt, through_shared) = if let Some((ty, access)) = projected.filter(|_| callee) {
+            let receiver = recv.as_ref().expect("projected receiver");
+            let owner = match ty {
+                Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
+                Ty::String | Ty::Str | Ty::List(_) | Ty::Map(_) => Some(Owner::Std),
+                _ => None,
+            };
+            if let Some(owner) = owner {
+                self.expr_owner.insert(span(receiver), owner);
+            }
+            (ty, access == BorrowAccess::Shared)
+        } else if let Some(result) = reference_receiver {
             (result.pointee, result.access == BorrowAccess::Shared)
         } else if rt != Ty::Unknown {
             (rt, false)
@@ -6705,6 +6771,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 if let Some(method) = self.user_method(id, tok.text()) {
                     if !self.member_visible(id, &tok, true) {
                         self.hidden_exprs.insert(span(e));
+                        if let Some(recv) = recv.as_ref().filter(|_| projected.is_some()) {
+                            self.hidden_exprs.insert(span(recv));
+                        }
                     } else {
                         let result = method.inherent_result.filter(|&(mode, _)| {
                             !argument_only
@@ -6820,11 +6889,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Ty::Struct(id) = rt else {
             // The payload's declaration supplies members once the move pass
             // verifies its source loan.
-            let method_receiver = !callee && Self::is_method_receiver(e);
             if let Some((id, binding, _)) = recv
                 .as_ref()
                 .and_then(|r| self.option_payload_view(r))
-                .filter(|(_, _, source)| source.is_value_payload() || method_receiver)
+                .filter(|(_, _, source)| source.is_value_payload())
             {
                 let at = span(e);
                 self.borrowed_option_reads.insert(at.clone(), binding);
@@ -6840,9 +6908,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             .find(|f| f.name == tok.text())
                         {
                             self.expr_copy.insert(at, self.copy_of(field.ty));
-                            if method_receiver && matches!(field.ty, Ty::String | Ty::Str) {
-                                return field.ty;
-                            }
                         }
                         if let Some((_, ty, _)) = recv
                             .as_ref()
@@ -6982,20 +7047,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         Ty::Unknown
     }
 
-    /// Whether this projection is the receiver of a method call.
+    /// Whether this field is part of a method receiver projection.
     fn is_method_receiver(e: &SyntaxNode) -> bool {
         let mut receiver = e.clone();
-        while let Some(parent) = receiver.parent().filter(|p| p.kind() == K::PAREN_EXPR) {
-            receiver = parent;
+        while let Some(parent) = receiver.parent() {
+            let first = parent.children().find(|c| is_expr(c.kind())).as_ref() == Some(&receiver);
+            match parent.kind() {
+                K::PAREN_EXPR | K::FIELD_EXPR if first => receiver = parent,
+                K::CALL_EXPR => return first && receiver.kind() == K::FIELD_EXPR,
+                _ => return false,
+            }
         }
-        receiver.parent().is_some_and(|member| {
-            member.kind() == K::FIELD_EXPR
-                && member.children().find(|c| is_expr(c.kind())) == Some(receiver)
-                && member.parent().is_some_and(|call| {
-                    call.kind() == K::CALL_EXPR
-                        && call.children().find(|c| is_expr(c.kind())) == Some(member)
-                })
-        })
+        false
     }
 
     fn borrowed_option_copy_field(
@@ -10702,6 +10765,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
+        if self.string_iterator_item(e) == Some(Ty::Char) {
+            self.expr_owner.insert(span(e), Owner::StdIter);
+        }
         if self.std_iter_adapter(e, &c) {
             self.expr_owner.insert(span(e), Owner::StdIter);
             if first_token(&c, K::IDENT).is_some_and(|m| m.text() == "filter")

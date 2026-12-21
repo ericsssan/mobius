@@ -459,6 +459,35 @@ fn f(value: Option<payloads.Payload>) {
 }
 
 #[test]
+fn option_payload_field_methods_check_every_members_visibility() {
+    let main = "import app.payloads
+fn f(value: Option<payloads.Wrap>) {
+    while let Some(item) = &value {
+        let n: i64 = (item.inner.user).age()
+        break
+    }
+}";
+    for (inner, user, method, expected) in [
+        ("pub", "pub", "pub", &NONE[..]),
+        ("", "pub", "pub", &["E1505"][..]),
+        ("pub", "", "pub", &["E1505"][..]),
+        ("pub", "pub", "", &["E1505"][..]),
+    ] {
+        let payload = format!(
+            "pub struct Wrap {{ {inner} inner: Inner }}
+             pub struct Inner {{ {user} user: User }}
+             pub struct User {{ name: String }}
+             impl User {{ {method} fn age(self: &User) i64 = 0 }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", main), ("app", "payloads", &payload)]),
+            expected,
+            "{payload}",
+        );
+    }
+}
+
+#[test]
 fn option_reference_payload_resolves_visibility_and_copy_on_its_owner() {
     for if_let in [false, true] {
         let branch = if if_let {

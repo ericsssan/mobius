@@ -242,11 +242,11 @@ struct State {
     slots: HashMap<usize, Slot>,
     /// No path reaches here (after `return`, `break`, `continue`).
     dead: bool,
-    /// Current tuple storage, tracked through rebinding and control-flow joins.
-    tuples: HashMap<usize, Storage>,
-    /// Captured tuples written on any path, or fully replaced on every path.
-    tuple_writes: HashSet<usize>,
-    tuple_replacements: HashSet<usize>,
+    /// Current tuple and iterator storage, tracked through rebinding and control-flow joins.
+    storage: HashMap<usize, Storage>,
+    /// Captured bindings written on any path, or fully replaced on every path.
+    storage_writes: HashSet<usize>,
+    storage_replacements: HashSet<usize>,
     /// Per binding, the loans it holds (§7.4).
     holds: HashMap<usize, Vec<usize>>,
     /// The access mode of a reference value, independent of its source loans.
@@ -309,7 +309,7 @@ impl State {
         loans: &[borrows::Loan],
     ) {
         self.slots.retain(|&id, _| !is_local(id));
-        self.tuples.retain(|&id, _| !is_local(id));
+        self.storage.retain(|&id, _| !is_local(id));
         self.holds.retain(|&id, _| !is_local(id));
         self.borrow_values.retain(|&id, _| !is_local(id));
         for &loan in self.holds.values().flatten() {
@@ -347,17 +347,17 @@ fn join(a: State, mut b: State) -> State {
         return a;
     }
     let mut out = a;
-    out.tuples.retain(|id, storage| {
-        if let Some(other) = b.tuples.get(id) {
+    out.storage.retain(|id, storage| {
+        if let Some(other) = b.storage.get(id) {
             *storage = storage.common(other);
             true
         } else {
             false
         }
     });
-    out.tuple_writes.extend(b.tuple_writes);
-    out.tuple_replacements
-        .retain(|id| b.tuple_replacements.contains(id));
+    out.storage_writes.extend(b.storage_writes);
+    out.storage_replacements
+        .retain(|id| b.storage_replacements.contains(id));
     out.expired_loans.extend(b.expired_loans);
     out.condition_accesses.extend(b.condition_accesses);
     out.borrow_values.retain(|v, value| {
@@ -583,11 +583,11 @@ struct LambdaCtx {
     captures: Vec<(usize, Mv)>,
     shared_return: bool,
     map_result: Option<CallbackResult>,
-    tuple_exits: Option<Vec<State>>,
+    storage_exits: Option<Vec<State>>,
 }
 
 #[derive(Clone)]
-struct TupleWrite {
+struct StorageWrite {
     binding: usize,
     storage: Storage,
     loans: Vec<usize>,
@@ -640,7 +640,7 @@ struct Mover<'a> {
     map_results: HashMap<Span, CallbackResult>,
     cx: FnCtx,
     lambdas: Vec<LambdaCtx>,
-    local_tuple_writes: HashMap<usize, Vec<TupleWrite>>,
+    local_storage_writes: HashMap<usize, Vec<StorageWrite>>,
     /// Inside a defer body run at an exit.
     in_defer: usize,
     /// Top-level functions: per parameter, its name and whether it is a
@@ -692,7 +692,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         map_results: HashMap::new(),
         cx: FnCtx::default(),
         lambdas: Vec::new(),
-        local_tuple_writes: HashMap::new(),
+        local_storage_writes: HashMap::new(),
         in_defer: 0,
         fns: HashMap::new(),
         typed_methods: HashMap::new(),
@@ -940,7 +940,7 @@ impl Mover<'_> {
         self.map_results.clear();
         self.cx = FnCtx::default();
         self.lambdas.clear();
-        self.local_tuple_writes.clear();
+        self.local_storage_writes.clear();
         self.bw = Borrows::default();
     }
 
@@ -1110,7 +1110,7 @@ impl Mover<'_> {
                     self.declare(t.text(), false, c, None)
                 };
                 let at = tspan(&t);
-                self.vars[id].storage = storage.remove(&at).unwrap_or_default();
+                self.set_storage(id, storage.remove(&at).unwrap_or_default());
                 self.vars[id].decl = at;
             }
         }
@@ -1290,8 +1290,8 @@ impl Mover<'_> {
     }
 
     fn set_storage(&mut self, id: usize, storage: Storage) {
-        if matches!(storage, Storage::Tuple(_)) {
-            self.state.tuples.insert(id, storage.clone());
+        if matches!(storage, Storage::Tuple(_) | Storage::Iter(_)) {
+            self.state.storage.insert(id, storage.clone());
         }
         self.vars[id].storage = storage;
     }
@@ -1303,7 +1303,7 @@ impl Mover<'_> {
                 if let Some((id, fields)) = self.place(&e) {
                     let mut storage = self
                         .state
-                        .tuples
+                        .storage
                         .get(&id)
                         .unwrap_or(&self.vars[id].storage)
                         .clone();
@@ -1380,6 +1380,12 @@ impl Mover<'_> {
                     }
                 }
                 if matches!(self.facts.expr_owner.get(&span(&e)), Some(Owner::StdIter)) {
+                    if last_ident(&callee).as_deref() == Some("chars") {
+                        return Storage::Iter(Box::new(Storage::Owned));
+                    }
+                    if self.facts.split_calls.contains(&span(&e)) {
+                        return Storage::Iter(Box::new(Storage::Reference));
+                    }
                     return Storage::Owned;
                 }
                 Storage::Unknown
@@ -1549,7 +1555,7 @@ impl Mover<'_> {
         let pat = s
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
-        let mut tuple_writes = Vec::new();
+        let mut storage_writes = Vec::new();
         let mut borrow_init = false;
         let mut ty_name = ty.as_ref().and_then(|t| self.tname(t));
         if let Some(e) = &init {
@@ -1573,7 +1579,11 @@ impl Mover<'_> {
                 if f.is_empty() {
                     ty_name = ty_name.or_else(|| self.vars[v].ty_name.clone());
                     borrow_init = self.vars[v].borrow;
-                    tuple_writes = self.local_tuple_writes.get(&v).cloned().unwrap_or_default();
+                    storage_writes = self
+                        .local_storage_writes
+                        .get(&v)
+                        .cloned()
+                        .unwrap_or_default();
                 }
             }
             match &pat {
@@ -1585,7 +1595,7 @@ impl Mover<'_> {
                 _ if e.kind() == K::LAMBDA => {
                     let track = s.kind() == K::LET_STMT
                         && pat.as_ref().is_some_and(|p| p.kind() == K::IDENT_PAT);
-                    (_, tuple_writes) = self.lambda(&e, true, None, track);
+                    (_, storage_writes) = self.lambda(&e, true, None, track);
                 }
                 _ => self.expr(&e, Mode::Move),
             }
@@ -1639,9 +1649,9 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
-                    if !var_kw && !tuple_writes.is_empty() {
-                        self.local_tuple_writes
-                            .insert(id, std::mem::take(&mut tuple_writes));
+                    if !var_kw && !storage_writes.is_empty() {
+                        self.local_storage_writes
+                            .insert(id, std::mem::take(&mut storage_writes));
                     }
                     if let Some(value) = borrow_value {
                         self.set_borrow_value(id, value);
@@ -2014,7 +2024,7 @@ impl Mover<'_> {
                     let mut rhs = borrow_value.unwrap_or_default();
                     rhs.checked |= checked;
                     self.set_borrow_value(v, rhs);
-                    if !self.captured(v) || self.state.tuples.contains_key(&v) {
+                    if !self.captured(v) || self.state.storage.contains_key(&v) {
                         if let Some(e) = value.as_ref().filter(|_| rhs.checked) {
                             srcs.extend(self.fallback_result_srcs(e));
                         }
@@ -2036,7 +2046,7 @@ impl Mover<'_> {
                     // A use of a moved parent field is still an error.
                     let parent = &fields[..fields.len() - 1];
                     self.check_use(v, parent, &target);
-                    if self.state.tuples.contains_key(&v) {
+                    if self.state.storage.contains_key(&v) {
                         // Captured writes keep the caller's existing loans at
                         // call time, so only accumulate new loans here.
                         let held = if self.captured(v) {
@@ -2049,11 +2059,11 @@ impl Mover<'_> {
                     }
                 }
                 if let Some(value) = &value {
-                    self.assign_tuple_storage(v, &fields, value);
-                    if self.captured(v) && self.state.tuples.contains_key(&v) {
-                        self.state.tuple_writes.insert(v);
+                    self.assign_storage(v, &fields, value);
+                    if self.captured(v) && self.state.storage.contains_key(&v) {
+                        self.state.storage_writes.insert(v);
                         if fields.is_empty() {
-                            self.state.tuple_replacements.insert(v);
+                            self.state.storage_replacements.insert(v);
                         }
                     }
                 }
@@ -2067,7 +2077,14 @@ impl Mover<'_> {
         }
     }
 
-    fn assign_tuple_storage(&mut self, v: usize, fields: &[String], value: &SyntaxNode) {
+    fn assign_storage(&mut self, v: usize, fields: &[String], value: &SyntaxNode) {
+        if matches!(self.vars[v].storage, Storage::Iter(_)) {
+            if fields.is_empty() {
+                let rhs = self.expression_storage(value);
+                self.state.storage.insert(v, rhs);
+            }
+            return;
+        }
         if !matches!(self.vars[v].storage, Storage::Tuple(_)) {
             return;
         }
@@ -2086,7 +2103,7 @@ impl Mover<'_> {
         let written = expected.common(&rhs);
         if let Some(current) = self
             .state
-            .tuples
+            .storage
             .entry(v)
             .or_insert(declared)
             .at_fields_mut(fields)
@@ -2485,8 +2502,10 @@ impl Mover<'_> {
                 let saved = self.state.clone();
                 self.run_exits(0, true);
                 if !self.state.dead {
-                    if let Some(exits) =
-                        self.lambdas.last_mut().and_then(|l| l.tuple_exits.as_mut())
+                    if let Some(exits) = self
+                        .lambdas
+                        .last_mut()
+                        .and_then(|l| l.storage_exits.as_mut())
                     {
                         exits.push(self.state.clone());
                     }
@@ -2752,7 +2771,7 @@ impl Mover<'_> {
 
     fn call(&mut self, e: &SyntaxNode) {
         let callee = exprs(e).next();
-        let mut tuple_writes = None;
+        let mut storage_writes = None;
         let mut fn_name = None;
         let mut fn_type = None;
         if let Some(c) = &callee {
@@ -2762,7 +2781,7 @@ impl Mover<'_> {
                     if let Some((v, f)) = self.place(&c) {
                         self.check_use(v, &f, &c);
                         fn_type = self.vars[v].ty.clone().filter(|t| t.kind() == K::FN_TYPE);
-                        tuple_writes = self.local_tuple_writes.get(&v).cloned();
+                        storage_writes = self.local_storage_writes.get(&v).cloned();
                     } else {
                         fn_name = Some(c.text().to_string().trim().to_string());
                     }
@@ -2778,14 +2797,22 @@ impl Mover<'_> {
                         .last()
                         .map(|t| t.text().to_string());
                     if let Some(recv) = exprs(&c).next() {
+                        let advances_iterator = method.as_deref() == Some("next")
+                            && self.extraction_storage(e, &c, &recv, "next").is_some();
                         let resolved = self.facts.method_ref_results.get(&span(e));
-                        let consuming = resolved.is_none()
+                        let consuming = !advances_iterator
+                            && resolved.is_none()
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         let mutates = resolved.map_or_else(
                             || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
                             |result| result.mode == SelfMode::Mut,
                         );
-                        if !consuming && mutates {
+                        if advances_iterator {
+                            // Advancing changes the cursor, even in a let binding.
+                            if self.place(&recv).is_some() {
+                                self.bw.next_acc = Some(Acc::Write);
+                            }
+                        } else if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
                                 let owned = !self.borrowish(v) || self.reference_option_holder(v);
                                 if self.checked_access(v).is_some() || owned {
@@ -2906,9 +2933,9 @@ impl Mover<'_> {
                 }
             }
         }
-        for write in tuple_writes.into_iter().flatten() {
+        for write in storage_writes.into_iter().flatten() {
             let v = write.binding;
-            if let Some(current) = self.state.tuples.get_mut(&v) {
+            if let Some(current) = self.state.storage.get_mut(&v) {
                 *current = current.common(&write.storage);
             }
             let mut loans = write.loans;
@@ -2925,9 +2952,9 @@ impl Mover<'_> {
                 true,
             );
             if self.captured(v) {
-                self.state.tuple_writes.insert(v);
+                self.state.storage_writes.insert(v);
                 if write.replaces {
-                    self.state.tuple_replacements.insert(v);
+                    self.state.storage_replacements.insert(v);
                 }
             }
         }
@@ -3002,12 +3029,12 @@ impl Mover<'_> {
         e: &SyntaxNode,
         nonescaping: bool,
         map_input: Option<(Storage, Vec<borrows::Src>, bool)>,
-        track_tuple_writes: bool,
-    ) -> (Option<CallbackResult>, Vec<TupleWrite>) {
+        track_storage_writes: bool,
+    ) -> (Option<CallbackResult>, Vec<StorageWrite>) {
         let first_access = self.bw.accesses.len();
         let outer = std::mem::take(&mut self.state);
         self.state.borrow_values = outer.borrow_values.clone();
-        self.state.tuples = outer.tuples.clone();
+        self.state.storage = outer.storage.clone();
         let cx = std::mem::take(&mut self.cx);
         let strict = self.bw.escaping_lambdas.contains(&span(e));
         self.lambdas.push(LambdaCtx {
@@ -3021,7 +3048,7 @@ impl Mover<'_> {
                 escaping: strict,
                 ..CallbackResult::default()
             }),
-            tuple_exits: track_tuple_writes.then(Vec::new),
+            storage_exits: track_storage_writes.then(Vec::new),
         });
         self.scopes.push(Vec::new());
         let params = child(e, K::PARAM_LIST).map_or_else(
@@ -3074,19 +3101,19 @@ impl Mover<'_> {
                 ..BorrowValue::default()
             }),
         );
-        let tuple_writes = l.tuple_exits.take().map_or_else(Vec::new, |mut exits| {
+        let storage_writes = l.storage_exits.take().map_or_else(Vec::new, |mut exits| {
             exits.push(std::mem::take(&mut self.state));
             let state = exits.into_iter().reduce(join).unwrap_or_default();
             state
-                .tuple_writes
+                .storage_writes
                 .iter()
                 .filter(|&&id| id < l.var_base)
                 .filter_map(|&binding| {
-                    Some(TupleWrite {
+                    Some(StorageWrite {
                         binding,
-                        storage: state.tuples.get(&binding)?.clone(),
+                        storage: state.storage.get(&binding)?.clone(),
                         loans: state.holds.get(&binding).cloned().unwrap_or_default(),
-                        replaces: state.tuple_replacements.contains(&binding),
+                        replaces: state.storage_replacements.contains(&binding),
                     })
                 })
                 .collect()
@@ -3107,7 +3134,7 @@ impl Mover<'_> {
             }
             self.state.slots.insert(v, Slot::Moved(mv));
         }
-        (l.map_result, tuple_writes)
+        (l.map_result, storage_writes)
     }
 
     fn if_expr(&mut self, e: &SyntaxNode) {

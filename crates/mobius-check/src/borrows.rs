@@ -1201,7 +1201,7 @@ impl Mover<'_> {
     /// of a binding declared in it.
     pub(super) fn scope_end(&mut self, inner: &[usize], end: usize) {
         for id in inner {
-            self.state.tuples.remove(id);
+            self.state.storage.remove(id);
             self.state.borrow_values.remove(id);
             self.vars[*id].scope_end = Some(end);
         }
