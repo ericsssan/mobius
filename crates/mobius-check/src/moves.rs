@@ -13,10 +13,11 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::Pkg;
-use crate::typeck::{Facts, Owner};
+use crate::typeck::{BorrowAccess, Facts, Owner, ref_access};
 
 #[path = "borrows.rs"]
 mod borrows;
+pub(crate) use borrows::check_signature;
 use borrows::{Acc, Borrows, FnSig, MethodInfo};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -240,10 +241,44 @@ struct State {
     dead: bool,
     /// Per binding, the loans it holds (§7.4).
     holds: HashMap<usize, Vec<usize>>,
+    /// The access mode of a reference value, independent of its source loans.
+    borrow_values: HashMap<usize, BorrowValue>,
     /// Loans retained by an outer holder after their local owner died.
     expired_loans: HashMap<usize, usize>,
     /// Borrow accesses on paths that reach this point inside an owned while-let.
     condition_accesses: HashSet<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct BorrowValue {
+    access: Option<BorrowAccess>,
+    /// The value or binding participates in checked pattern borrowing.
+    checked: bool,
+}
+
+impl BorrowValue {
+    fn restrict(&mut self, source: Option<Self>) {
+        if let Some(source) = source {
+            self.checked |= source.checked;
+            if source.access == Some(BorrowAccess::Shared) {
+                self.access = source.access;
+            }
+        }
+    }
+
+    fn join(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        let access = match (a.and_then(|v| v.access), b.and_then(|v| v.access)) {
+            (Some(BorrowAccess::Shared), _) | (_, Some(BorrowAccess::Shared)) => {
+                Some(BorrowAccess::Shared)
+            }
+            (Some(BorrowAccess::Exclusive), Some(BorrowAccess::Exclusive)) => {
+                Some(BorrowAccess::Exclusive)
+            }
+            _ => None,
+        };
+        let checked = a.is_some_and(|v| v.checked) || b.is_some_and(|v| v.checked);
+        (access.is_some() || checked).then_some(Self { access, checked })
+    }
 }
 
 impl State {
@@ -259,6 +294,7 @@ impl State {
     ) {
         self.slots.retain(|&id, _| !is_local(id));
         self.holds.retain(|&id, _| !is_local(id));
+        self.borrow_values.retain(|&id, _| !is_local(id));
         for &loan in self.holds.values().flatten() {
             if loans[loan].owner.is_some_and(&is_local) {
                 self.expired_loans.entry(loan).or_insert(end);
@@ -286,7 +322,7 @@ fn joined(slot: Slot) -> Slot {
     }
 }
 
-fn join(a: State, b: State) -> State {
+fn join(a: State, mut b: State) -> State {
     if a.dead {
         return b;
     }
@@ -296,6 +332,19 @@ fn join(a: State, b: State) -> State {
     let mut out = a;
     out.expired_loans.extend(b.expired_loans);
     out.condition_accesses.extend(b.condition_accesses);
+    out.borrow_values.retain(|v, value| {
+        if let Some(joined) = BorrowValue::join(Some(*value), b.borrow_values.remove(v)) {
+            *value = joined;
+            true
+        } else {
+            false
+        }
+    });
+    out.borrow_values.extend(
+        b.borrow_values.into_iter().filter_map(|(v, value)| {
+            BorrowValue::join(None, Some(value)).map(|joined| (v, joined))
+        }),
+    );
     for (k, ls) in &b.holds {
         let e = out.holds.entry(*k).or_default();
         for l in ls {
@@ -383,6 +432,7 @@ struct LambdaCtx {
     strict: bool,
     outer: State,
     captures: Vec<(usize, Mv)>,
+    shared_return: bool,
 }
 
 /// The per-function context a lambda body replaces.
@@ -399,14 +449,14 @@ struct Mover<'a> {
     /// While collecting another module: its resolved-name prefix.
     prefix: Option<String>,
     facts: &'a Facts,
-    candidate_scrutinees: HashSet<&'a Span>,
-    direct_match_loans: HashMap<Span, bool>,
+    checked_match_bindings: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
     seen: HashSet<(&'static str, Span)>,
     vars: Vec<Var>,
     scopes: Vec<Vec<(String, usize)>>,
     state: State,
+    branch_values: HashMap<Span, Option<BorrowValue>>,
     cx: FnCtx,
     lambdas: Vec<LambdaCtx>,
     /// Inside a defer body run at an exit.
@@ -447,14 +497,14 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         me,
         prefix: None,
         facts,
-        candidate_scrutinees: facts.borrowed_option_reads.values().collect(),
-        direct_match_loans: HashMap::new(),
+        checked_match_bindings: HashMap::new(),
         src: root.text().to_string(),
         diags: Vec::new(),
         seen: HashSet::new(),
         vars: Vec::new(),
         scopes: Vec::new(),
         state: State::default(),
+        branch_values: HashMap::new(),
         cx: FnCtx::default(),
         lambdas: Vec::new(),
         in_defer: 0,
@@ -484,7 +534,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         m.item(&item);
     }
     for f in root.descendants().filter(|d| d.kind() == K::FN_DECL) {
-        if let Some(d) = borrows::check_signature(&f) {
+        if let Some(d) = check_signature(&f) {
             m.diags.push(d);
         }
     }
@@ -493,7 +543,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
     let checked_reads = facts
         .borrowed_option_reads
         .iter()
-        .filter(|(_, scrutinee)| m.direct_match_loans.get(*scrutinee) == Some(&true))
+        .filter(|(_, binding)| m.checked_match_bindings.get(*binding) == Some(&true))
         .map(|(read, _)| read.clone())
         .collect();
     (m.diags, checked_reads)
@@ -689,6 +739,7 @@ impl Mover<'_> {
         self.vars.clear();
         self.scopes = vec![Vec::new()];
         self.state = State::default();
+        self.branch_values.clear();
         self.cx = FnCtx::default();
         self.lambdas.clear();
         self.bw = Borrows::default();
@@ -795,6 +846,17 @@ impl Mover<'_> {
         };
         self.vars[id].std = std_type(ty, self.shadow(None));
         self.vars[id].ty = Some(ty.clone());
+        if ty.kind() == K::REF_TYPE {
+            if let Some(access) = ref_access(ty) {
+                self.state.borrow_values.insert(
+                    id,
+                    BorrowValue {
+                        access: Some(access),
+                        checked: false,
+                    },
+                );
+            }
+        }
         self.vars[id].elem =
             elem_type(ty, self.shadow(None)).map(|t| (syn_copy(&t), self.tname(&t)));
     }
@@ -910,6 +972,8 @@ impl Mover<'_> {
                 _ => {}
             }
         }
+        let value = tail.as_ref().and_then(|e| self.borrow_value(e));
+        self.branch_values.insert(span(b), value);
         let frame = self.cx.frames.pop().unwrap_or_default();
         if !self.state.dead {
             self.run_frame(&frame);
@@ -993,7 +1057,7 @@ impl Mover<'_> {
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
         let mut borrow_init = false;
         let mut ty_name = ty.as_ref().and_then(|t| self.tname(t));
-        let srcs = init.as_ref().map(|e| self.srcs(e)).unwrap_or_default();
+        let mut srcs = init.as_ref().map(|e| self.srcs(e)).unwrap_or_default();
         if let Some(e) = &init {
             let e = strip_parens(e);
             if e.kind() == K::PREFIX_EXPR
@@ -1027,6 +1091,13 @@ impl Mover<'_> {
                 _ => self.expr(&e, Mode::Move),
             }
         }
+        let borrow_value = init.as_ref().and_then(|e| self.borrow_value(e));
+        if let Some(e) = init
+            .as_ref()
+            .filter(|_| borrow_value.is_some_and(|v| v.checked))
+        {
+            srcs.extend(self.fallback_result_srcs(e));
+        }
         // What the new bindings borrow: nothing when the written type
         // carries no borrow.
         let srcs = match (&init, &ty) {
@@ -1049,6 +1120,9 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
+                    if let Some(value) = borrow_value {
+                        self.set_borrow_value(id, value);
+                    }
                     if ty.is_none() {
                         self.vars[id].std = init.as_ref().is_some_and(|e| {
                             strip_parens(e).kind() == K::LIST_EXPR
@@ -1107,26 +1181,273 @@ impl Mover<'_> {
         }
     }
 
+    fn checked_access(&self, v: usize) -> Option<BorrowAccess> {
+        let value = self.state.borrow_values.get(&v)?;
+        value.access.filter(|_| value.checked)
+    }
+
+    fn tracks_borrow_access(&self, v: usize) -> bool {
+        self.state
+            .borrow_values
+            .get(&v)
+            .is_some_and(|value| value.checked)
+    }
+
+    fn set_borrow_value(&mut self, v: usize, mut value: BorrowValue) {
+        if self.vars[v].ty.as_ref().is_some_and(|ty| {
+            ty.kind() == K::REF_TYPE && ref_access(ty) == Some(BorrowAccess::Shared)
+        }) {
+            value.access = Some(BorrowAccess::Shared);
+        }
+        self.state.borrow_values.insert(v, value);
+    }
+
+    fn borrow_value(&self, expr: &SyntaxNode) -> Option<BorrowValue> {
+        let expr = strip_parens(expr);
+        if expr.kind() == K::CALL_EXPR {
+            if self.facts.owned_call_results.contains(&span(&expr)) {
+                return None;
+            }
+            return Some(self.call_borrow_value(&expr));
+        }
+        if expr.kind() == K::PREFIX_EXPR {
+            if let Some(access) = ref_access(&expr) {
+                let operand = exprs(&expr).next()?;
+                let source = self
+                    .borrow_place(&operand)
+                    .and_then(|(v, _)| self.binding_borrow_value(v))
+                    .or_else(|| self.borrow_value(&operand));
+                return Some(BorrowValue {
+                    access: if access == BorrowAccess::Shared
+                        || source.is_some_and(|v| v.access == Some(BorrowAccess::Shared))
+                    {
+                        Some(BorrowAccess::Shared)
+                    } else {
+                        self.exclusive_receiver(&operand, source)
+                            .then_some(BorrowAccess::Exclusive)
+                    },
+                    checked: source.is_some_and(|v| v.checked),
+                });
+            }
+        }
+        if let Some((v, path)) = self.place(&expr) {
+            return path
+                .is_empty()
+                .then(|| self.binding_borrow_value(v))
+                .flatten();
+        }
+        if expr.kind() == K::PATH_EXPR {
+            let name = expr.text().to_string();
+            if self
+                .sigs
+                .get(name.trim())
+                .is_some_and(|sig| sig.shared_result)
+            {
+                return Some(BorrowValue {
+                    access: Some(BorrowAccess::Shared),
+                    checked: false,
+                });
+            }
+        }
+        if expr.kind() == K::LAMBDA {
+            let inputs = self.lambda_captures(&expr);
+            let shared = self
+                .branch_values
+                .get(&span(&expr))
+                .is_some_and(Option::is_some)
+                || inputs.iter().any(|(place, mutable)| {
+                    !mutable
+                        || self.borrow_place(place).is_some_and(|(v, _)| {
+                            self.binding_borrow_value(v)
+                                .is_some_and(|v| v.access == Some(BorrowAccess::Shared))
+                        })
+                });
+            return shared.then_some(BorrowValue {
+                access: Some(BorrowAccess::Shared),
+                checked: false,
+            });
+        }
+        if matches!(expr.kind(), K::IF_EXPR | K::MATCH_EXPR | K::BLOCK) {
+            return self.branch_values.get(&span(&expr)).copied().flatten();
+        }
+        if matches!(expr.kind(), K::CAST_EXPR | K::UNWRAP_EXPR)
+            || (expr.kind() == K::PREFIX_EXPR && first_token(&expr, K::TRY_KW).is_some())
+        {
+            let source = self.borrow_value(&exprs(&expr).next()?)?;
+            return Some(BorrowValue {
+                access: source.access.filter(|a| *a == BorrowAccess::Shared),
+                checked: source.checked,
+            });
+        }
+        self.shared_loan_value(&expr)
+    }
+
+    fn binding_borrow_value(&self, v: usize) -> Option<BorrowValue> {
+        self.state.borrow_values.get(&v).copied().or_else(|| {
+            self.holds_of(v)
+                .iter()
+                .any(|&id| self.bw.loans[id].is_shared())
+                .then_some(BorrowValue {
+                    access: Some(BorrowAccess::Shared),
+                    checked: false,
+                })
+        })
+    }
+
+    fn shared_loan_value(&self, expr: &SyntaxNode) -> Option<BorrowValue> {
+        self.srcs(expr)
+            .iter()
+            .any(|source| source.is_shared(&self.bw.loans))
+            .then_some(BorrowValue {
+                access: Some(BorrowAccess::Shared),
+                checked: false,
+            })
+    }
+
+    fn call_borrow_value(&self, expr: &SyntaxNode) -> BorrowValue {
+        let mut value = BorrowValue {
+            access: None,
+            checked: false,
+        };
+        let method = self.facts.method_ref_results.get(&span(expr));
+        let direct_result = self.facts.call_ref_access.get(&span(expr));
+        let mut exclusive_source = false;
+        let mut checked_shared_arg = false;
+        let mut compatible = true;
+        let mut direct = None;
+        if let Some(callee) = exprs(expr).next().map(|c| strip_parens(&c)) {
+            if callee.kind() == K::FIELD_EXPR && self.module_fn(&callee).is_none() {
+                if let Some(receiver) = exprs(&callee).next() {
+                    let source = self
+                        .borrow_place(&receiver)
+                        .and_then(|(v, _)| self.binding_borrow_value(v))
+                        .or_else(|| self.borrow_value(&receiver));
+                    compatible = method.is_none_or(|m| {
+                        m.mode != SelfMode::Mut || self.exclusive_receiver(&receiver, source)
+                    });
+                    value.restrict(source);
+                    if last_ident(&callee)
+                        .is_some_and(|name| self.has_shared_receiver_loan(&receiver, &name, expr))
+                    {
+                        value.access = Some(BorrowAccess::Shared);
+                    }
+                }
+            } else if self.place(&callee).is_some() || callee.kind() != K::PATH_EXPR {
+                value.restrict(self.borrow_value(&callee));
+                if self.place(&callee).is_some_and(|(v, path)| {
+                    path.is_empty()
+                        && self.vars[v].ty.as_ref().is_some_and(|ty| {
+                            ty.kind() == K::FN_TYPE
+                                && ret_type(ty).is_some_and(|ret| {
+                                    ret.kind() == K::REF_TYPE
+                                        && ref_access(&ret) == Some(BorrowAccess::Shared)
+                                })
+                        })
+                }) {
+                    value.access = Some(BorrowAccess::Shared);
+                }
+            } else {
+                direct = self.sigs.get(callee.text().to_string().trim());
+            }
+        }
+        if let Some(args) = child(expr, K::ARG_LIST) {
+            for (index, node) in args
+                .children()
+                .filter(|arg| arg.kind() == K::ARG)
+                .enumerate()
+            {
+                let Some(arg) = exprs(&node).next() else {
+                    continue;
+                };
+                let source = self.borrow_value(&arg);
+                checked_shared_arg |=
+                    source.is_some_and(|v| v.checked && v.access == Some(BorrowAccess::Shared));
+                if direct_result.and_then(|r| r.exclusive_source.as_ref()) == Some(&span(&node)) {
+                    exclusive_source =
+                        source.is_some_and(|v| v.access == Some(BorrowAccess::Exclusive));
+                }
+                let slot = self
+                    .facts
+                    .named_call_arg_slots
+                    .get(&span(&node))
+                    .copied()
+                    .unwrap_or(index);
+                if direct
+                    .and_then(|sig| sig.params.get(slot))
+                    .is_some_and(|param| param.1 == Some(true))
+                    || method.is_some_and(|m| {
+                        m.ref_args.iter().any(|(at, required)| {
+                            *required == BorrowAccess::Exclusive && *at == span(&strip_parens(&arg))
+                        })
+                    })
+                {
+                    compatible &= source.is_some_and(|v| v.access == Some(BorrowAccess::Exclusive));
+                }
+                value.restrict(source);
+            }
+        }
+        // Reference modes are erased during type checking, so a generic
+        // body can return a checked shared argument even with a separate
+        // exclusive receiver or parameter.
+        if let Some(method) = method.filter(|m| compatible && !(m.generic && checked_shared_arg)) {
+            value.access = Some(method.access);
+        } else if let Some(result) = direct_result {
+            if result.access == BorrowAccess::Shared
+                || (compatible
+                    && (value.access.is_none() || (exclusive_source && !checked_shared_arg)))
+            {
+                value.access = Some(result.access);
+            }
+        }
+        value
+    }
+
+    fn exclusive_receiver(&self, receiver: &SyntaxNode, source: Option<BorrowValue>) -> bool {
+        source.is_some_and(|v| v.access == Some(BorrowAccess::Exclusive))
+            || (source.is_none_or(|v| v.access.is_none() && !v.checked)
+                && self
+                    .borrow_place(receiver)
+                    .is_some_and(|(v, _)| self.vars[v].mutable && !self.borrowish(v)))
+    }
+
     fn assign(&mut self, s: &SyntaxNode) {
         let mut es = exprs(s);
         let (Some(target), value) = (es.next(), es.next()) else {
             return;
         };
         let plain = first_token(s, K::EQ).is_some();
-        let srcs = value.as_ref().map(|v| self.srcs(v)).unwrap_or_default();
+        let mut srcs = value.as_ref().map(|v| self.srcs(v)).unwrap_or_default();
         if let Some(v) = &value {
             // `x += v` is arithmetic: `v` is read.
             self.expr(v, if plain { Mode::Move } else { Mode::Read });
         }
+        let borrow_value = value.as_ref().and_then(|e| self.borrow_value(e));
         let target = strip_parens(&target);
         if let Some((v, fields)) = self.place(&target) {
+            if !fields.is_empty() && self.checked_access(v).is_some() {
+                self.check_mut_borrow(v, &target);
+            }
             self.access(v, fields, Acc::Write, &target);
+        } else if let Some((v, _)) = self.borrow_place(&target) {
+            if self.checked_access(v).is_some() {
+                self.check_mut_borrow(v, &target);
+            }
         }
         match self.place(&target) {
             Some((v, fields)) if plain => {
                 if fields.is_empty() {
                     self.state.slots.remove(&v);
+                    let checked = self.tracks_borrow_access(v);
+                    let mut rhs = borrow_value.unwrap_or(BorrowValue {
+                        access: None,
+                        checked: false,
+                    });
+                    rhs.checked |= checked;
+                    self.set_borrow_value(v, rhs);
                     if !self.captured(v) {
+                        if let Some(e) = value.as_ref().filter(|_| rhs.checked) {
+                            srcs.extend(self.fallback_result_srcs(e));
+                        }
                         self.hold(v, &srcs, span(s), true);
                     }
                 } else {
@@ -1516,6 +1837,15 @@ impl Mover<'_> {
             K::RETURN_EXPR => {
                 for x in exprs(e) {
                     self.expr(&x, Mode::Move);
+                    if !self.state.dead && !self.lambdas.is_empty() {
+                        let shared = self
+                            .borrow_value(&x)
+                            .is_some_and(|value| value.access == Some(BorrowAccess::Shared));
+                        self.lambdas
+                            .last_mut()
+                            .expect("lambda context")
+                            .shared_return |= shared;
+                    }
                 }
                 let saved = self.state.clone();
                 self.run_exits(0, true);
@@ -1800,11 +2130,20 @@ impl Mover<'_> {
                         .last()
                         .map(|t| t.text().to_string());
                     if let Some(recv) = exprs(&c).next() {
-                        let consuming = method.as_ref().is_none_or(|m| self.consumes(&recv, m));
-                        if !consuming && method.as_ref().is_some_and(|m| self.mutates(&recv, m)) {
+                        let resolved = self.facts.method_ref_results.get(&span(e));
+                        let consuming = resolved.is_none()
+                            && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
+                        let mutates = resolved.map_or_else(
+                            || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
+                            |result| result.mode == SelfMode::Mut,
+                        );
+                        if !consuming && mutates {
                             if let Some((v, _)) = self.borrow_place(&recv) {
-                                if !self.borrowish(v) {
+                                let owned = !self.borrowish(v);
+                                if self.checked_access(v).is_some() || owned {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
+                                }
+                                if self.tracks_borrow_access(v) || owned {
                                     self.bw.next_acc = Some(Acc::Write);
                                 }
                             }
@@ -1929,6 +2268,7 @@ impl Mover<'_> {
     fn lambda(&mut self, e: &SyntaxNode, nonescaping: bool) {
         let first_access = self.bw.accesses.len();
         let outer = std::mem::take(&mut self.state);
+        self.state.borrow_values = outer.borrow_values.clone();
         let cx = std::mem::take(&mut self.cx);
         let strict = self.bw.escaping_lambdas.contains(&span(e));
         self.lambdas.push(LambdaCtx {
@@ -1937,6 +2277,7 @@ impl Mover<'_> {
             strict,
             outer: outer.clone(),
             captures: Vec::new(),
+            shared_return: false,
         });
         self.scopes.push(Vec::new());
         let params = child(e, K::PARAM_LIST).map_or_else(
@@ -1947,11 +2288,23 @@ impl Mover<'_> {
             let t = param_type(p);
             self.declare_pattern_vars(p, t.as_ref());
         }
+        let mut result = None;
         for b in exprs(e) {
             self.expr(&b, Mode::Move);
+            result = self.borrow_value(&b);
         }
         self.scopes.pop();
         let l = self.lambdas.pop().expect("lambda context");
+        let shared = l.shared_return
+            || (!self.state.dead
+                && result.is_some_and(|value| value.access == Some(BorrowAccess::Shared)));
+        self.branch_values.insert(
+            span(e),
+            shared.then_some(BorrowValue {
+                access: Some(BorrowAccess::Shared),
+                checked: false,
+            }),
+        );
         self.cx = cx;
         self.state = outer;
         // Conservatively associate accesses in the lambda with its creation path.
@@ -2003,7 +2356,11 @@ impl Mover<'_> {
                     } else {
                         self.block(&c);
                     }
-                    branches.push((before, std::mem::take(&mut self.state)));
+                    branches.push((
+                        before,
+                        std::mem::take(&mut self.state),
+                        self.branch_values.get(&span(&c)).copied().flatten(),
+                    ));
                     // The else branch starts from the condition's state.
                     self.state = branches.last().map(|b| b.0.clone()).unwrap_or_default();
                 }
@@ -2011,7 +2368,11 @@ impl Mover<'_> {
                     // `else if`
                     let before = self.state.clone();
                     self.if_expr(&c);
-                    branches.push((before, std::mem::take(&mut self.state)));
+                    branches.push((
+                        before,
+                        std::mem::take(&mut self.state),
+                        self.branch_values.get(&span(&c)).copied().flatten(),
+                    ));
                 }
                 k if is_expr(k) => self.expr(&c, Mode::Move),
                 _ => {}
@@ -2020,7 +2381,11 @@ impl Mover<'_> {
         let has_else = first_token(e, K::ELSE_KW).is_some();
         let mut out: Option<State> = None;
         let mut start = None;
-        for (before, after) in branches {
+        let mut yielded = Vec::new();
+        for (before, after, value) in branches {
+            if !after.dead {
+                yielded.push(value);
+            }
             start.get_or_insert(before);
             out = Some(match out {
                 None => after,
@@ -2030,9 +2395,16 @@ impl Mover<'_> {
         let mut out = out.unwrap_or_else(|| self.state.clone());
         if !has_else {
             if let Some(s) = start {
+                if !s.dead {
+                    yielded.push(None);
+                }
                 out = join(out, s);
             }
         }
+        self.branch_values.insert(
+            span(e),
+            yielded.into_iter().reduce(BorrowValue::join).flatten(),
+        );
         self.state = out;
     }
 
@@ -2114,29 +2486,36 @@ impl Mover<'_> {
                     .find(|c| !is_expr(c.kind()) && c.kind() != K::MATCH_GUARD)
             })
             .collect();
-        let mut srcs = Vec::new();
-        if let Some(s) = exprs(e).next() {
-            srcs = self.srcs(&s);
-            let at = span(&s);
-            if !self.state.dead && self.candidate_scrutinees.contains(&at) {
-                // The normal match binder will hold this source. Reject
-                // reborrows and external sources, and require the same
-                // evidence on all visits (e.g. across loop backedges).
-                let direct = matches!(srcs.as_slice(), [borrows::Src::Place(owner, path, mutable)]
-                    if path.is_empty() && !self.captured(*owner)
-                        && (!*mutable || self.vars[*owner].mutable));
-                self.direct_match_loans
-                    .entry(at)
-                    .and_modify(|checked| *checked &= direct)
-                    .or_insert(direct);
+        let scrutinee = exprs(e).next();
+        let srcs = scrutinee.as_ref().map_or_else(Vec::new, |s| self.srcs(s));
+        if let Some(s) = &scrutinee {
+            // A borrowed local is read through its holder even when a
+            // different arm would make an owned scrutinee move.
+            let local_match = self.place(s).is_some()
+                && pats
+                    .iter()
+                    .flat_map(|p| self.pattern_binders(p))
+                    .any(|t| self.facts.borrowed_option_bindings.contains_key(&tspan(&t)));
+            if local_match {
+                self.expr(s, Mode::Read);
+            } else {
+                self.scrutinee(s, &pats);
             }
-            self.scrutinee(&s, &pats);
         }
         let start = self.state.clone();
         let mut out: Option<State> = None;
+        let mut yielded = Vec::new();
         for arm in &arms {
             self.state = start.clone();
             self.scopes.push(Vec::new());
+            let first_binding = self.vars.len();
+            let (breaks, conts) = self
+                .cx
+                .loops
+                .last()
+                .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
+            let mut checked_pattern = false;
+            let mut value = None;
             for c in arm.children() {
                 if c.kind() == K::MATCH_GUARD {
                     for x in exprs(&c) {
@@ -2144,18 +2523,83 @@ impl Mover<'_> {
                     }
                 } else if is_expr(c.kind()) {
                     self.expr(&c, Mode::Move);
+                    value = self.borrow_value(&c);
                 } else {
-                    self.declare_binders(&c, &srcs);
+                    checked_pattern |= self.declare_match_binders(&c, scrutinee.as_ref(), &srcs);
                 }
             }
+            if !self.state.dead {
+                yielded.push(value);
+            }
+            let bindings = first_binding..self.vars.len();
             self.scopes.pop();
+            if checked_pattern {
+                let end = span(arm).end;
+                let is_local = |id| bindings.contains(&id);
+                self.state.end_local_scope(is_local, end, &self.bw.loans);
+                if let Some(l) = self.cx.loops.last_mut() {
+                    for state in l.breaks[breaks..].iter_mut().chain(&mut l.conts[conts..]) {
+                        state.end_local_scope(is_local, end, &self.bw.loans);
+                    }
+                }
+            }
             let after = std::mem::take(&mut self.state);
             out = Some(match out {
                 None => after,
                 Some(o) => join(o, after),
             });
         }
+        self.branch_values.insert(
+            span(e),
+            yielded.into_iter().reduce(BorrowValue::join).flatten(),
+        );
         self.state = out.unwrap_or(start);
+    }
+
+    fn declare_match_binders(
+        &mut self,
+        pat: &SyntaxNode,
+        scrutinee: Option<&SyntaxNode>,
+        srcs: &[borrows::Src],
+    ) -> bool {
+        if let Some((token, binding, scrutinee)) =
+            self.pattern_binders(pat).into_iter().find_map(|token| {
+                let binding = self.facts.borrowed_option_bindings.get(&tspan(&token))?;
+                Some((token, binding, scrutinee?))
+            })
+        {
+            let mutable = binding.access == BorrowAccess::Exclusive;
+            let reborrow;
+            let sources = if self.place(scrutinee).is_some() {
+                reborrow = self.borrow_of(scrutinee, mutable);
+                &reborrow
+            } else {
+                srcs
+            };
+            let proven = self.proves_option_match_source(sources, mutable, binding.reborrow);
+            let at = tspan(&token);
+            if !self.state.dead {
+                self.checked_match_bindings
+                    .entry(at.clone())
+                    .and_modify(|checked| *checked &= proven)
+                    .or_insert(proven);
+            }
+            if proven {
+                let id = self.declare(token.text(), true, None, Some(binding.owner.clone()));
+                self.vars[id].decl = at.clone();
+                self.state.borrow_values.insert(
+                    id,
+                    BorrowValue {
+                        access: Some(binding.access),
+                        checked: true,
+                    },
+                );
+                self.hold(id, sources, at, false);
+                return true;
+            }
+        }
+        self.declare_binders(pat, srcs);
+        false
     }
 
     /// Loops run their body twice: the second pass sees what the first

@@ -1385,7 +1385,21 @@ fn borrowed_option_match_copy_field_reads() {
 fn borrowed_option_match_copy_field_fallbacks() {
     for (setup, scrutinee, pattern, read, field) in [
         (
-            "let reference = &value",
+            "var reference = &value",
+            "reference",
+            "Some(item)",
+            "item.age",
+            "age",
+        ),
+        (
+            "let reference: &Option<User> = todo()",
+            "reference",
+            "Some(item)",
+            "item.age",
+            "age",
+        ),
+        (
+            "let reference: &Option<User> = &mut value",
             "reference",
             "Some(item)",
             "item.age",
@@ -1420,6 +1434,676 @@ fn borrowed_option_match_copy_field_fallbacks() {
             !result.found.is_some_and(|(at, _)| at == (start..end)),
             "{setup} / {scrutinee} / {pattern} / {read}"
         );
+    }
+}
+
+#[test]
+fn borrowed_option_match_locals_keep_mode_and_source_loan() {
+    for (setup, scrutinee, exclusive, conflict) in [
+        ("", "&value", false, "E0709"),
+        ("", "&mut value", true, "E0708"),
+        ("let r: &Option<User> = &value", "r", false, "E0709"),
+        ("let r = &value", "(r)", false, "E0709"),
+        ("let r: &mut Option<User> = &mut value", "r", true, "E0708"),
+        ("let r = &mut value", "&r", false, "E0708"),
+        ("let r = &mut value", "&mut r", true, "E0708"),
+    ] {
+        let program = |arm: &str| {
+            format!(
+                "var value: Option<User> = Some(mk())
+{setup}
+match {scrutinee} {{
+                Some(item) => {{ {arm} }},
+                _ => {{ value = None }}
+            }}
+value = None"
+            )
+        };
+        let read = "let age = item.age
+use(age)
+use(age)";
+        assert_eq!(body(&program(read)), NONE, "{scrutinee} / {setup}");
+        assert_eq!(
+            body(&program("let age: bool = item.age")),
+            ["E0401"],
+            "{scrutinee} / {setup}"
+        );
+        assert_eq!(
+            body(&program(&format!(
+                "value = None
+{read}"
+            ))),
+            [conflict]
+        );
+        assert_eq!(
+            body(&program(&format!(
+                "{read}
+value = None"
+            ))),
+            NONE
+        );
+        for op in [
+            "item.age = 2",
+            "let write = &mut item.age",
+            "bump(item)",
+            "item.rename(\"x\".toString())",
+            "let alias = item
+bump(alias)",
+            "var alias = item
+alias.age = 2",
+            "var alias = item
+bump(alias)",
+        ] {
+            let found = body(&program(op));
+            if exclusive {
+                assert_eq!(found, NONE, "{setup} / {scrutinee} / {op}");
+            } else {
+                assert_eq!(found, ["E0301"], "{setup} / {scrutinee} / {op}");
+            }
+        }
+        assert_eq!(body(&program("let name = item.name")), ["E0702"]);
+        assert_eq!(
+            body(&program(
+                "let item = mk()
+let age: bool = item.age"
+            )),
+            ["E0401"]
+        );
+    }
+}
+
+#[test]
+fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
+    for (initial, change, expected) in [
+        ("item", "alias = &item", &["E0301"][..]),
+        ("&item", "alias = item", &NONE[..]),
+        ("item", "alias = &other", &["E0301"][..]),
+        ("&item", "alias = &mut other", &NONE[..]),
+        ("item", "if flag { alias = &item }", &["E0301"][..]),
+        ("item", "if flag {} else { alias = &item }", &["E0301"][..]),
+        ("item", "if flag { alias = &mut other }", &NONE[..]),
+        ("item", "alias = pick(&mut other)", &NONE[..]),
+        ("item", "alias = (pick(u: &mut other))", &NONE[..]),
+        ("item", "if flag { alias = pick(&mut other) }", &NONE[..]),
+        ("item", "alias = other.me()", &NONE[..]),
+        ("item", "alias = other.with(1)", &NONE[..]),
+        ("item", "alias = other.with(n: 1)", &NONE[..]),
+        ("item", "alias = other.me().me()", &NONE[..]),
+        ("item", "alias = (other.me()).with(1)", &NONE[..]),
+        ("item", "alias = other.tp()", &NONE[..]),
+        ("item", "alias = other.with(false)", &NONE[..]),
+        ("item", "alias = other.with()", &NONE[..]),
+        ("item", "alias = other.with(1, 2)", &NONE[..]),
+        ("item", "alias = other.with(wrong: 1)", &NONE[..]),
+        ("item", "alias = other.with(opaque.me())", &NONE[..]),
+        (
+            "item",
+            "let fixed = mk()
+alias = fixed.me().me()",
+            &["E0301"][..],
+        ),
+        ("item", "alias = other.me().view()", &["E0301"][..]),
+        ("item", "alias = other.view().me()", &["E0301"][..]),
+        ("item", "alias = other.ambiguous()", &NONE[..]),
+        (
+            "item",
+            "if flag { alias = other.tp() } else { alias = other.me().view() }",
+            &["E0301"][..],
+        ),
+        ("item", "if flag { alias = (other.me()) }", &NONE[..]),
+        ("item", "alias = other.view()", &["E0301"][..]),
+        ("item", "alias = other.readOnly()", &["E0301"][..]),
+        (
+            "item",
+            "if flag { alias = other.me() } else { alias = other.view() }",
+            &["E0301"][..],
+        ),
+        ("item", "alias = opaque.me()", &NONE[..]),
+        (
+            "item",
+            "let shared = &other\nalias = shared.me()",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "var view = ViewUser { age: 0 }\nalias = view.me()",
+            &["E0301"][..],
+        ),
+        ("item", "alias = other.me(1)", &NONE[..]),
+        ("item", "alias = inspect(&mut other)", &["E0301"][..]),
+        (
+            "item",
+            "if flag { alias = inspect(&mut other) }",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "alias = pick(&mut other)\nalias = &alias",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "var alias: &User = item\nalias = pick(&mut other)",
+            &["E0301"][..],
+        ),
+        (
+            "item",
+            "let pick = inspect\nalias = pick(&mut other)",
+            &["E0301"][..],
+        ),
+        (
+            "&item",
+            "if flag { alias = item } else { alias = &mut other }",
+            &NONE[..],
+        ),
+        (
+            "&item",
+            "if flag { return } else { alias = item }",
+            &NONE[..],
+        ),
+    ] {
+        for use_alias in ["alias.age = 2", "bump(alias)"] {
+            let program = format!(
+                "fn pick(u: &mut User) &mut User = u
+                fn inspect(u: &mut User) &User = &u
+                impl User {{
+                    fn me(self: &mut User) &mut User = self
+                    fn with(self: &mut Self, n: i64) &mut Self = self
+                    fn view(self: &mut User) &User = &self
+                    fn readOnly(self: &User) &User = self
+                }}
+                trait Pick {{ fn tp(self: &mut Self) &mut Self }}
+                impl Pick for User {{ fn tp(self: &mut Self) &mut Self = self }}
+                trait First {{ fn ambiguous(self: &mut Self) &mut Self }}
+                trait Second {{ fn ambiguous(self: &mut Self) &mut Self }}
+                impl First for User {{ fn ambiguous(self: &mut Self) &mut Self = self }}
+                impl Second for User {{ fn ambiguous(self: &mut Self) &mut Self = self }}
+                struct ViewUser {{ age: i64 }}
+                impl ViewUser {{ fn me(self: &Self) &Self = self }}
+                fn exercise<T>(flag: bool, var opaque: T) {{
+                    var value: Option<User> = Some(mk())
+                    var other = mk()
+                    match &mut value {{
+                        Some(item) => {{
+                            var alias = {initial}
+                            {change}
+                            {use_alias}
+                        }},
+                        None => {{}}
+                    }}
+                }}"
+            );
+            assert_eq!(
+                codes(&program),
+                expected,
+                "{initial} / {change} / {use_alias}"
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_match_unresolved_reassignment_checks_shared_sources() {
+    for (borrow, setup, change, expected) in [
+        ("&mut", "", "alias = other.gen(1)", &NONE[..]),
+        (
+            "&mut",
+            "let get = () => &mut other",
+            "alias = get()",
+            &NONE[..],
+        ),
+        (
+            "&mut",
+            "let get = () => &other",
+            "alias = get()",
+            &["E0301"][..],
+        ),
+        ("&mut", "", "alias = id(item)", &NONE[..]),
+        ("&", "", "alias = id(item)", &["E0301"][..]),
+        ("&mut", "", "alias = f(item)", &NONE[..]),
+        ("&", "", "alias = f(item)", &["E0301"][..]),
+        (
+            "&mut",
+            "let shared = &item",
+            "alias = id(shared)",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let shared = &item",
+            "alias = f(shared)",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let shared = &item",
+            "alias = shared.gen(1)",
+            &["E0301", "E0301"][..],
+        ),
+        (
+            "&mut",
+            "let shared = &item\nlet get = () => shared",
+            "alias = get()",
+            &["E0301"][..],
+        ),
+        ("&mut", "", "if flag { alias = f(item) }", &NONE[..]),
+        (
+            "&mut",
+            "",
+            "if flag { alias = f(item) } else { alias = &other }",
+            &["E0301"][..],
+        ),
+        ("&mut", "", "alias = f(id(item))", &NONE[..]),
+        ("&", "", "alias = f(id(item))", &["E0301"][..]),
+        ("&", "", "alias = own(item)", &NONE[..]),
+        (
+            "&mut",
+            "",
+            "alias = if flag { let shared = &item\nshared } else { item }",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let get = () => inspect(&mut other)",
+            "alias = get()",
+            &["E0301"][..],
+        ),
+        (
+            "&mut",
+            "let other_ref = &other",
+            "alias = inspect(other_ref)",
+            &["E0301"][..],
+        ),
+    ] {
+        for action in ["alias.age = 2", "bump(alias)"] {
+            let src = format!(
+                "fn id<T>(x: T) T = x
+                fn inspect(x: &User) &User = x
+                fn own(x: &User) User = mk()
+                impl User {{ fn gen<T>(self: &mut User, x: T) &mut User = self }}
+                fn exercise(flag: bool, f: fn(&User) &mut User) {{
+                    var value: Option<User> = Some(mk())
+                    var other = mk()
+                    match {borrow} value {{
+                        Some(item) => {{
+                            var alias = item
+                            {setup}
+                            {change}
+                            {action}
+                        }},
+                        None => {{}}
+                    }}
+                }}"
+            );
+            assert_eq!(
+                codes(&src),
+                expected,
+                "{borrow} / {setup} / {change} / {action}: {:?}",
+                check_source(&format!("{PRELUDE}{src}")).diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_match_generic_concrete_reference_results_use_exclusive_source() {
+    for (call, before, after, expected) in [
+        ("u.gen(&k)", "", "", &NONE[..]),
+        ("u.gen(() => k + 1)", "", "", &NONE[..]),
+        ("u.gen(() => k)", "", "", &NONE[..]),
+        ("u.gen(get)", "", "", &NONE[..]),
+        ("u.gen(&u)", "", "", &NONE[..]),
+        ("u.gen(&k).me()", "", "", &NONE[..]),
+        ("gpick(&mut other, &k)", "", "", &NONE[..]),
+        ("gpick(x: &k, u: &mut other)", "", "", &NONE[..]),
+        ("gpick(&mut other, &k)", "k = 2", "", &["E0709"][..]),
+        ("u.gen(&k)", "", "k = 2", &NONE[..]),
+        ("u.gen(&k)", "u.age = 3", "", &["E0708"][..]),
+        ("u.dependent(&k)", "", "", &["E0301"][..]),
+        ("dependent(&mut u, &k)", "", "", &["E0301"][..]),
+        ("gpick(&u, &k)", "", "", &["E0301"][..]),
+        ("u.gen(&k)", "if flag { alias = &item }", "", &["E0301"][..]),
+        (
+            "u.gen(&k)",
+            "if flag { let local = 2\nalias = other.gen(&local) }",
+            "",
+            &["E0707"][..],
+        ),
+        ("unknown(get)", "", "", &["E0301"][..]),
+    ] {
+        for action in ["alias.age = 2", "bump(alias)"] {
+            let src = format!(
+                "fn gpick<T>(u: &mut User, x: T) &mut User = u
+                fn dependent<T>(u: &mut User, x: T) &mut T = todo()
+                impl User {{
+                    fn gen<T>(self: &mut User, x: T) &mut User = self
+                    fn me(self: &mut User) &mut User = self
+                    fn dependent<T>(self: &mut User, x: T) &mut T = todo()
+                }}
+                fn exercise(flag: bool, unknown: fn(fn() i64) &mut User) {{
+                    var value: Option<User> = Some(mk())
+                    var u = mk()
+                    var other = mk()
+                    var k = 1
+                    let get = () => k
+                    match &mut value {{
+                        Some(item) => {{
+                            var alias = item
+                            alias = {call}
+                            {before}
+                            {action}
+                            {after}
+                        }},
+                        None => {{}}
+                    }}
+                }}"
+            );
+            assert_eq!(
+                codes(&src),
+                expected,
+                "{call} / {before} / {action} / {after}"
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_match_generic_reference_results_keep_checked_payload_access() {
+    for (borrow, expected) in [("&", &["E0301"][..]), ("&mut", &NONE[..])] {
+        for (setup, input) in [
+            ("", "item"),
+            ("let input = item", "input"),
+            (
+                "var input = &mut alternate\nif flag { input = item }",
+                "input",
+            ),
+        ] {
+            for call in [
+                format!("gpick(&mut other, {input})"),
+                format!("gpick(x: {input}, u: &mut other)"),
+                format!("other.gen({input})"),
+            ] {
+                for result in [
+                    format!("let alias = {call}"),
+                    format!("var alias = &mut spare\nif flag {{ alias = {call} }}"),
+                ] {
+                    for action in ["alias.age = 2", "bump(alias)"] {
+                        let src = format!(
+                            "fn gpick<T>(u: &mut User, x: T) &mut User = x
+                            impl User {{ fn gen<T>(self: &mut User, x: T) &mut User = x }}
+                            fn exercise(flag: bool) {{
+                                var value: Option<User> = Some(mk())
+                                var other = mk()
+                                var alternate = mk()
+                                var spare = mk()
+                                match {borrow} value {{
+                                    Some(item) => {{
+                                        {setup}
+                                        {result}
+                                        {action}
+                                    }},
+                                    None => {{}}
+                                }}
+                            }}"
+                        );
+                        assert_eq!(
+                            codes(&src),
+                            expected,
+                            "{borrow} / {setup} / {result} / {action}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_reference_parameters_still_have_no_single_return_source() {
+    assert_eq!(
+        codes("fn pick(u: &mut User, k: &i64) &mut User = u"),
+        ["E0706"]
+    );
+}
+
+#[test]
+fn borrowed_option_match_indirect_results_keep_loans() {
+    for (change, before, after, expected) in [
+        ("alias = f(&mut other)", "other.age = 3", "", &["E0708"][..]),
+        ("alias = f(&mut other)", "", "other.age = 3", &NONE[..]),
+        (
+            "let get = () => &mut other\nalias = get()",
+            "other.age = 3",
+            "",
+            &["E0708"][..],
+        ),
+        (
+            "let get = () => &mut other\nalias = get()",
+            "",
+            "other.age = 3",
+            &NONE[..],
+        ),
+        (
+            "if flag { var local = mk()\nalias = f(&mut local) }",
+            "",
+            "",
+            &["E0707"][..],
+        ),
+    ] {
+        let src = format!(
+            "fn exercise(flag: bool, f: fn(&mut User) &mut User) {{
+                var value: Option<User> = Some(mk())
+                var other = mk()
+                match &mut value {{
+                    Some(item) => {{
+                        var alias = item
+                        {change}
+                        {before}
+                        bump(alias)
+                        {after}
+                    }},
+                    None => {{}}
+                }}
+            }}"
+        );
+        assert_eq!(codes(&src), expected, "{change} / {before} / {after}");
+    }
+}
+
+#[test]
+fn borrowed_option_match_unresolved_access_still_checks_conflicts() {
+    let src = "fn id<T>(x: T) T = x
+        fn exercise() {
+            var value: Option<User> = Some(mk())
+            match &mut value {
+                Some(item) => {
+                    var alias = item
+                    alias = id(item)
+                    let read = &alias.age
+                    bump(alias)
+                    useRef(read)
+                },
+                None => {}
+            }
+        }";
+    assert_eq!(codes(src), ["E0709"]);
+}
+
+#[test]
+fn borrowed_option_match_captured_reassignment_checks_new_value() {
+    for (input, expected) in [("item", &NONE[..]), ("&item", &["E0301"][..])] {
+        let src = format!(
+            "fn id<T>(x: T) T = x
+             fn exercise() {{
+                 var value: Option<User> = Some(mk())
+                 match &mut value {{
+                     Some(item) => {{
+                         var alias = item
+                         let write = () => {{
+                             alias = id({input})
+                             alias.age = 2
+                         }}
+                         write()
+                     }},
+                     None => {{}}
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&src), expected, "{input}");
+    }
+}
+
+#[test]
+fn borrowed_option_match_call_reassignment_keeps_source_loans() {
+    let program = |write: &str, change: &str| {
+        format!(
+            "fn pick(u: &mut User) &mut User = u
+            impl User {{
+                fn me(self: &mut Self) &mut Self = self
+                fn with(self: &mut Self, n: i64) &mut Self = self
+            }}
+            trait Pick {{ fn tp(self: &mut Self) &mut Self }}
+            impl Pick for User {{ fn tp(self: &mut Self) &mut Self = self }}
+            fn exercise(flag: bool) {{
+                var value: Option<User> = Some(mk())
+                var other = mk()
+                match &mut value {{
+                    Some(item) => {{
+                        var alias = item
+                        {change}
+                        {write}
+                        bump(alias)
+                    }},
+                    None => {{}}
+                }}
+            }}"
+        )
+    };
+    let conditional = "if flag { alias = pick(&mut other) }";
+    for change in ["alias = pick(&mut other)", conditional] {
+        assert_eq!(codes(&program("other.age = 3", change)), ["E0708"]);
+    }
+    assert_eq!(codes(&program("value = None", conditional)), ["E0708"]);
+    let conditional = "if flag { alias = other.me() }";
+    for change in [
+        "alias = other.me()",
+        "alias = other.with(1)",
+        "alias = other.me().me()",
+        "alias = other.tp()",
+        conditional,
+    ] {
+        assert_eq!(codes(&program("", change)), NONE);
+        assert_eq!(codes(&program("other.age = 3", change)), ["E0708"]);
+    }
+    assert_eq!(codes(&program("value = None", conditional)), ["E0708"]);
+    assert_eq!(
+        codes(&program(
+            "",
+            "if flag {\nvar local = mk()\nalias = local.me().me()\n}"
+        )),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes(&program("", "alias = other.me().me()").replace(
+            "bump(alias)",
+            "bump(alias)
+other.age = 3"
+        )),
+        NONE
+    );
+
+    // Even when the declaration has too many borrow sources (§7.3), keep
+    // both loans at the call site so a later use cannot outlive either one.
+    let with_arg = program(
+        "source.age = 3",
+        "var source = mk()
+alias = other.withRef(&mut source)",
+    )
+    .replace(
+        "fn with(self: &mut Self, n: i64) &mut Self = self",
+        "fn withRef(self: &mut Self, u: &mut User) &mut Self = self",
+    );
+    assert_eq!(codes(&with_arg), ["E0706", "E0708"]);
+}
+
+#[test]
+fn borrowed_option_match_assignment_access_joins_across_arms() {
+    for (scrutinee, expected) in [("&value", &["E0301"][..]), ("&mut value", &NONE[..])] {
+        for use_alias in ["alias.age = 2", "bump(alias)"] {
+            assert_eq!(
+                body(&format!(
+                    "var value: Option<User> = Some(mk())
+                    var other = mk()
+                    var alias = &mut other
+                    match {scrutinee} {{
+                        Some(item) => {{ alias = item }},
+                        None => {{}}
+                    }}
+                    {use_alias}"
+                )),
+                expected,
+                "{scrutinee} / {use_alias}"
+            );
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_match_reborrows_respect_last_use() {
+    for (before, after, expected) in [
+        ("bump(item)", "", &["E0709"][..]),
+        ("", "bump(item)", &NONE[..]),
+    ] {
+        let src = format!(
+            "var value: Option<User> = Some(mk())
+             match &mut value {{
+                 Some(item) => {{
+                     let age = &item.age
+                     {before}
+                     useRef(age)
+                     {after}
+                 }},
+                 _ => {{}}
+             }}"
+        );
+        assert_eq!(body(&src), expected, "{before} / {after}");
+    }
+
+    for (before, after, expected) in [
+        ("later = &item.age", "", &["E0707"][..]),
+        (
+            "",
+            "later = &item.age\nuseRef(later)\nlater = &other",
+            &NONE[..],
+        ),
+    ] {
+        let src = format!(
+            "let value: Option<User> = Some(mk())
+             let other = 0
+             var later: &i64 = &other
+             match &value {{ Some(item) => {{ {before}\n{after} }}, _ => {{}} }}
+             useRef(later)"
+        );
+        assert_eq!(body(&src), expected, "{before} / {after}");
+    }
+}
+
+#[test]
+fn borrowed_option_match_arm_loans_join_only_via_outer_holders() {
+    for (alternate, expected) in [("", &["E0709"][..]), ("later = &other", &NONE[..])] {
+        let src = format!(
+            "var value: Option<User> = Some(mk())
+             let other = mk()
+             var later: &User = &other
+             match &value {{
+                 Some(item) => {{ later = item
+ {alternate} }},
+                 None => {{}}
+             }}
+             value = None
+             show(later)"
+        );
+        assert_eq!(body(&src), expected, "{alternate}");
     }
 }
 
