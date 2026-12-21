@@ -1732,7 +1732,7 @@ fn checked_option_unwraps_follow_the_payload_declaration() {
 #[test]
 fn unresolved_postfix_payloads_use_strict_visibility() {
     for (decl, parameter, result) in [
-        ("", "xs: &mut Set<om.O>", "xs.first()"),
+        ("", "xs: &mut Set<om.O>", "xs.first(0)"),
         ("", "xs: &mut List<om.O>", "xs.get(true)"),
         ("", "xs: Map<i64, om.O>", "xs.get(false)"),
         ("struct Iter<T> { value: T }", "xs: Iter<om.O>", "xs.next()"),
@@ -1838,7 +1838,7 @@ fn option_pattern_keeps_strict_visibility_for_unresolved_some_payloads() {
     for (decl, param, lookup) in [
         ("", "xs: &mut List<om.O>", "xs.first(0)"),
         ("", "xs: &mut [2]om.O", "xs.first()"),
-        ("", "xs: &mut Set<om.O>", "xs.first()"),
+        ("", "xs: &mut Set<om.O>", "xs.last(0)"),
         ("", "xs: &mut List<om.O>", "todo()"),
         ("", "xs: &mut List<om.O>", "xs.get(true)"),
         ("", "xs: &mut List<om.O>", "xs.getMut()"),
@@ -5213,6 +5213,58 @@ fn checked_lambda_receivers_keep_item_access_and_loans() {
             expected,
             "{main}",
         );
+    }
+}
+
+#[test]
+fn checked_set_lookups_use_the_element_declaration() {
+    let model = "pub struct Public { pub n: i64 }\npub struct Private { n: i64 }";
+    for access in ["", "&", "&mut "] {
+        for lookup in ["first", "last"] {
+            for (declaration, element, call_args, ty, expected) in [
+                ("", "Public", "", "i64", NONE.as_slice()),
+                ("", "Public", "", "bool", &["E0401"]),
+                ("", "Private", "", "i64", &["E1505"]),
+                ("", "Public", "0", "i64", &["E1505"]),
+                ("", "Public", "index: 0", "i64", &["E1505"]),
+                ("", "Public", "...[]", "i64", &["E1505"]),
+                (
+                    "struct Set<T> { value: T }",
+                    "Public",
+                    "",
+                    "i64",
+                    &["E1505"],
+                ),
+                (
+                    "enum Option<T> { Some(value: T), None }",
+                    "Public",
+                    "",
+                    "i64",
+                    &["E1505"],
+                ),
+            ] {
+                let lookup = format!("{lookup}({call_args})");
+                for body in [
+                    format!("let x: {ty} = xs.{lookup}!.n"),
+                    format!("let value = alias.{lookup}\n let x: {ty} = value.unwrap().n"),
+                    format!("if let Some(item) = alias.{lookup} {{ let x: {ty} = item.n }}"),
+                ] {
+                    let main = format!(
+                        "import app.model\n{declaration}\nfn f(xs: {access}Set<model.{element}>) {{\n{} {body}\n}}",
+                        if body.contains("alias.") {
+                            "let alias = xs\n"
+                        } else {
+                            ""
+                        },
+                    );
+                    assert_eq!(
+                        all(&[("app", "main", &main), ("app", "model", model)]),
+                        expected,
+                        "{main}"
+                    );
+                }
+            }
+        }
     }
 }
 

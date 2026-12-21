@@ -1288,6 +1288,56 @@ fn option_pattern_list_lookup_keeps_a_shared_loan_through_last_use() {
 }
 
 #[test]
+fn checked_set_lookups_preserve_shared_loans_and_copy_evidence() {
+    for lookup in ["first()", "last()"] {
+        for scope in [
+            format!("let item = alias.{lookup}!\n ACTION"),
+            format!("let found = alias.{lookup}\n let item = found.unwrap()\n ACTION"),
+            format!("if let Some(item) = alias.{lookup} {{ ACTION }}"),
+        ] {
+            for (action, expected) in [
+                ("show(item)\n xs.clear()", NONE.as_slice()),
+                ("xs.clear()\n show(item)", &["E0709"]),
+                ("alias.clear()\n show(item)", &["E0709"]),
+                ("bump(item)", &["E0301"]),
+                ("take(item)", &["E0702"]),
+            ] {
+                let source = format!(
+                    "fn f(xs: &mut Set<User>) {{\n let alias = xs\n{}\n}}",
+                    scope.replace("ACTION", action)
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+            let copied = format!(
+                "fn f(xs: &mut Set<i64>) {{\n let alias = xs\n{}\n}}",
+                scope.replace("ACTION", "xs.clear()\n alias.clear()\n use(item)")
+            );
+            assert_eq!(codes(&copied), NONE, "{copied}");
+        }
+        for (setup, action, expected) in [
+            ("", "show(item)\n show(item)", NONE.as_slice()),
+            ("", "take(item)", &["E0702"]),
+            ("let alias = xs", "print(xs)\n show(item)", &["E0701"]),
+        ] {
+            let receiver = if setup.is_empty() { "xs" } else { "alias" };
+            let source = format!(
+                "fn f(xs: Set<User>) {{\n {setup}\n let item = {receiver}.{lookup}!\n {action}\n}}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+        for (action, expected) in [
+            ("xs.clear()\n show(item)", &["E0709"][..]),
+            ("show(item)\n xs.clear()", NONE.as_slice()),
+        ] {
+            let source = format!(
+                "fn f(input: Set<User>) {{\n var xs = input\n let item = xs.{lookup}!\n {action}\n}}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
 fn checked_option_unwraps_preserve_reference_payload_loans() {
     for (reference, usage, conflict) in [("&", "show", "E0709"), ("&mut ", "bump", "E0708")] {
         for (expr, setup) in [

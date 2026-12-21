@@ -828,8 +828,8 @@ enum IteratorItem {
 
 #[derive(Clone, Copy)]
 enum IteratorValue {
-    /// A resolved standard Set supplies element evidence for callbacks and iter().
-    Set(Ty),
+    /// A resolved standard Set supplies element and receiver evidence.
+    Set(Ty, Option<BorrowAccess>),
     Cursor(IteratorItem),
     Payload(IteratorItem),
     Item(IteratorItem),
@@ -1150,8 +1150,8 @@ struct Checker<'a> {
     expr_owner: HashMap<Span, Owner>,
     call_ref_access: HashMap<Span, CallRefResult>,
     option_call_results: HashMap<Span, OptionRefResult>,
-    checked_list_lookups: HashMap<Span, Storage>,
-    checked_list_aliases: HashSet<Span>,
+    checked_collection_lookups: HashMap<Span, Storage>,
+    checked_collection_aliases: HashSet<Span>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
     option_unwrap_views: HashMap<Span, BorrowAccess>,
     tuple_field_storage: HashMap<Span, Storage>,
@@ -1259,10 +1259,10 @@ pub struct Facts {
     pub(crate) option_predicate_calls: HashSet<Span>,
     pub(crate) iterator_producers: HashMap<Span, Option<BorrowAccess>>,
     pub(crate) list_method_callees: HashSet<Span>,
-    /// Copy or view storage for payloads of checked borrowed-list lookups.
-    pub(super) checked_list_lookups: HashMap<Span, Storage>,
-    /// Immutable local aliases of checked list reference bindings.
-    pub(super) checked_list_aliases: HashSet<Span>,
+    /// Copy or view storage for checked collection lookup payloads.
+    pub(super) checked_collection_lookups: HashMap<Span, Storage>,
+    /// Stable local aliases of checked collection reference bindings.
+    pub(super) checked_collection_aliases: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
     /// Unwraps of reference payloads with a checked declaration and source.
@@ -1406,8 +1406,8 @@ pub(crate) fn check_module(
         expr_owner: HashMap::new(),
         call_ref_access: HashMap::new(),
         option_call_results: HashMap::new(),
-        checked_list_lookups: HashMap::new(),
-        checked_list_aliases: HashSet::new(),
+        checked_collection_lookups: HashMap::new(),
+        checked_collection_aliases: HashSet::new(),
         option_unwrap_access: HashMap::new(),
         option_unwrap_views: HashMap::new(),
         tuple_field_storage: HashMap::new(),
@@ -1473,8 +1473,8 @@ pub(crate) fn check_module(
             .into_iter()
             .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
             .collect(),
-        checked_list_lookups: c.checked_list_lookups,
-        checked_list_aliases: c.checked_list_aliases,
+        checked_collection_lookups: c.checked_collection_lookups,
+        checked_collection_aliases: c.checked_collection_aliases,
         option_unwrap_access: c.option_unwrap_access,
         option_unwrap_views: c.option_unwrap_views,
         tuple_field_storage: c.tuple_field_storage,
@@ -4687,8 +4687,11 @@ impl Checker<'_> {
         } else {
             None
         };
-        if !mutable && matches!(method_receiver, Some((Ty::List(_), _))) {
-            self.checked_list_aliases.insert(span(s));
+        if (!mutable && matches!(method_receiver, Some((Ty::List(_), _))))
+            || (declared.is_none()
+                && matches!(iterator_value, Some(IteratorValue::Set(_, Some(_)))))
+        {
+            self.checked_collection_aliases.insert(span(s));
         }
         let generic_self = if single && !mutable && declared.is_none() {
             init.as_ref().and_then(|e| self.generic_self_receiver(e))
@@ -5861,6 +5864,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             self.expr_copy.insert(span(e), copy);
         }
         let owner = match t {
+            Ty::Unknown if matches!(self.iterator_value(e), Some(IteratorValue::Set(..))) => {
+                Some(Owner::Std)
+            }
             Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
             Ty::Enum(id) => Some(Owner::Named(match &self.enums[id as usize].generic {
                 Some((g, _)) => self.generics[*g as usize].name.clone(),
@@ -8328,7 +8334,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             let item = items.next()?;
             if items.next().is_none() {
                 let ty = self.lower(&item);
-                return (ty != Ty::Unknown).then_some(IteratorValue::Set(ty));
+                return (ty != Ty::Unknown).then_some(IteratorValue::Set(ty, ref_access(written)));
             }
         }
         if !self.is_written_std_iter(written) {
@@ -8887,7 +8893,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let positional = has_single_positional_arg(call);
         let receiver = callee.children().find(|c| is_expr(c.kind()))?;
         let set_element = match self.iterator_value(&receiver) {
-            Some(IteratorValue::Set(ty)) => Some(ty),
+            Some(IteratorValue::Set(ty, _)) => Some(ty),
             _ => None,
         };
         let element = self
@@ -9158,26 +9164,27 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             .is_some_and(|(ty, _)| ty == Ty::List(list))
             || self.shared_pointee(&receiver) == Ty::List(list)
         {
-            let (storage, access) = if method == "getMut" {
-                (
-                    Storage::IteratorView(BorrowAccess::Exclusive),
-                    Some(BorrowAccess::Exclusive),
-                )
-            } else if Self::scalar_copies(item) {
-                (Storage::OwnedCopy, None)
+            let access = if method == "getMut" {
+                BorrowAccess::Exclusive
             } else {
-                (
-                    Storage::IteratorView(BorrowAccess::Shared),
-                    Some(BorrowAccess::Shared),
-                )
+                BorrowAccess::Shared
             };
-            self.checked_list_lookups.insert(span(call), storage);
-            self.iterator_values.insert(
-                span(call),
-                IteratorValue::Payload(IteratorItem::Value(item, access)),
-            );
+            self.record_collection_lookup(call, item, access);
         }
         Some(result)
+    }
+
+    fn record_collection_lookup(&mut self, call: &SyntaxNode, item: Ty, access: BorrowAccess) {
+        let (storage, access) = if access == BorrowAccess::Shared && Self::scalar_copies(item) {
+            (Storage::OwnedCopy, None)
+        } else {
+            (Storage::IteratorView(access), Some(access))
+        };
+        self.checked_collection_lookups.insert(span(call), storage);
+        self.iterator_values.insert(
+            span(call),
+            IteratorValue::Payload(IteratorItem::Value(item, access)),
+        );
     }
 
     /// A Map or prelude Option result needs evidence from the checked arguments.
@@ -11943,7 +11950,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.iterator_values.remove(&span(e));
         self.option_unwrap_access.remove(&span(e));
         self.option_unwrap_views.remove(&span(e));
-        self.checked_list_lookups.remove(&span(e));
+        self.checked_collection_lookups.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
@@ -12009,6 +12016,26 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let checked_args = !self.diags[start_diags..]
             .iter()
             .any(|d| d.severity == Severity::Error);
+        if c.kind() == K::FIELD_EXPR
+            && first_token(&c, K::IDENT).is_some_and(|m| matches!(m.text(), "first" | "last"))
+        {
+            if let Some(IteratorValue::Set(item, _)) = c
+                .children()
+                .find(|receiver| is_expr(receiver.kind()))
+                .and_then(|receiver| self.iterator_value(&receiver))
+            {
+                let ret = if checked_args && has_positional_args(e, 0) {
+                    self.option_of(item).map_or(Ty::Unknown, |ret| {
+                        self.record_collection_lookup(e, item, BorrowAccess::Shared);
+                        ret
+                    })
+                } else {
+                    Ty::Unknown
+                };
+                self.checked_method_results.insert(span(e), ret);
+                return ret;
+            }
+        }
         if let Some(element) = self.checked_list_map_element(&c) {
             let ret = checked_args
                 .then(|| self.checked_list_map_result(e, element))
@@ -12099,7 +12126,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 _ => None,
             };
         }
-        if let Some(IteratorValue::Set(ty)) = self.iterator_value(&receiver) {
+        if let Some(IteratorValue::Set(ty, _)) = self.iterator_value(&receiver) {
             return match method {
                 "iter" if zero => {
                     let access = Some(BorrowAccess::Shared);
