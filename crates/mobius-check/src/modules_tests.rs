@@ -1733,12 +1733,55 @@ fn option_pattern_checks_the_result_of_a_borrowed_list_lookup() {
 }
 
 #[test]
+fn checked_list_indexed_payloads_use_the_selected_declaration() {
+    for parameter in ["xs: &mut List<om.O>", "var xs: &mut List<om.O>"] {
+        for (lookup, field, use_item, expected) in [
+            ("get", "id", "", NONE.as_slice()),
+            ("get", "qty", "", &["E1505"]),
+            ("getMut", "id", "x.id = 2\n", NONE.as_slice()),
+            ("getMut", "qty", "", &["E1505"]),
+        ] {
+            let main = format!(
+                "import app.om\nfn f({parameter}, i: usize) {{\n let alias = xs\n if let Some(x) = alias.{lookup}(i) {{ {use_item} let n: i64 = x.{field} }}\n}}"
+            );
+            assert_eq!(
+                all(&[
+                    ("app", "main", &main),
+                    ("app", "om", OM),
+                    ("app", "other", "pub struct Other { id: i64, pub qty: i64 }"),
+                ]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
 fn option_pattern_keeps_strict_visibility_for_unresolved_some_payloads() {
     for (decl, param, lookup) in [
         ("", "xs: &mut List<om.O>", "xs.first(0)"),
         ("", "xs: &mut [2]om.O", "xs.first()"),
         ("", "xs: &mut Set<om.O>", "xs.first()"),
         ("", "xs: &mut List<om.O>", "todo()"),
+        ("", "xs: &mut List<om.O>", "xs.get(true)"),
+        ("", "xs: &mut List<om.O>", "xs.getMut()"),
+        ("", "xs: &mut List<om.O>", "xs.get(0, 1)"),
+        (
+            "struct List<T> { n: i64 }",
+            "xs: &mut List<om.O>",
+            "xs.get(0)",
+        ),
+        (
+            "fn Some(x: bool) bool = x",
+            "xs: &mut List<om.O>",
+            "xs.get(0)",
+        ),
+        (
+            "enum Option<T> { None, Some(value: bool) }",
+            "xs: &mut List<om.O>",
+            "xs.getMut(0)",
+        ),
         (
             "enum Option<T> { None, Some(value: bool) }",
             "xs: &mut List<om.O>",
@@ -1763,6 +1806,15 @@ fn option_pattern_keeps_strict_visibility_for_unresolved_some_payloads() {
             "{main}"
         );
     }
+    let rebound = "import app.om\nfn f(var xs: &mut List<om.O>, other: &mut List<om.O>) {\n xs = other\n let alias = xs\n if let Some(x) = alias.get(0) { print(x.id) }\n}";
+    assert_eq!(
+        all(&[
+            ("app", "main", rebound),
+            ("app", "om", OM),
+            ("app", "other", "pub struct Other { id: i64 }"),
+        ]),
+        ["E1505"]
+    );
 }
 
 #[test]

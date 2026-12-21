@@ -1288,6 +1288,87 @@ fn option_pattern_list_lookup_keeps_a_shared_loan_through_last_use() {
 }
 
 #[test]
+fn checked_list_copy_payloads_end_the_lookup_loan() {
+    for lookup in ["first()", "last()", "get(0)"] {
+        for body in [
+            format!("let n = xs.{lookup}!\n xs.push(1)\n use(n)"),
+            format!("let n = xs.{lookup}.unwrap()\n xs.push(1)\n use(n)"),
+            format!("match xs.{lookup} {{ Some(n) => {{ xs.push(1)\n use(n) }}, _ => {{}} }}"),
+            format!("if let Some(n) = xs.{lookup} {{ xs.push(1)\n use(n) }}"),
+        ] {
+            assert_eq!(
+                codes(&format!("fn f(xs: &mut List<i64>) {{\n{body}\n}}")),
+                NONE,
+                "{body}"
+            );
+        }
+    }
+    for (body, expected) in [
+        ("xs.push(1)\n useRef(n)", &["E0708"][..]),
+        ("useRef(n)\n xs.push(1)", NONE.as_slice()),
+    ] {
+        for binding in [
+            format!("if let Some(n) = xs.getMut(0) {{ {body} }}"),
+            format!("let n = xs.getMut(0)!\n {body}"),
+            format!("let n = xs.getMut(0).unwrap()\n {body}"),
+        ] {
+            assert_eq!(
+                codes(&format!("fn f(xs: &mut List<i64>) {{\n {binding}\n}}")),
+                expected,
+                "{binding}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_list_payloads_keep_loans_through_receiver_aliases() {
+    for (lookup, conflict) in [
+        ("first()", "E0709"),
+        ("last()", "E0709"),
+        ("get(0)", "E0709"),
+        ("getMut(0)", "E0708"),
+    ] {
+        for receiver in ["xs", "alias", "sibling"] {
+            for (before, after, expected) in [
+                (
+                    format!("{receiver}.push(mk())"),
+                    String::new(),
+                    vec![conflict],
+                ),
+                (String::new(), format!("{receiver}.push(mk())"), vec![]),
+            ] {
+                let source = format!(
+                    "fn f(xs: &mut List<User>) {{\n let alias = xs\n let sibling = xs\n if let Some(item) = alias.{lookup} {{\n {before}\n show(item)\n {after}\n }}\n}}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_list_payloads_preserve_lookup_access() {
+    for (lookup, expected) in [("get(0)", &["E0301"][..]), ("getMut(0)", NONE.as_slice())] {
+        for body in [
+            format!("if let Some(item) = xs.{lookup} {{ bump(item) }}"),
+            format!("let item = xs.{lookup}!\n bump(item)"),
+            format!("let item = xs.{lookup}.unwrap()\n bump(item)"),
+        ] {
+            assert_eq!(
+                codes(&format!("fn f(xs: &mut List<User>) {{ {body} }}")),
+                expected,
+                "{body}"
+            );
+        }
+    }
+    assert_eq!(
+        codes("fn f(xs: &List<User>) { if let Some(item) = xs.getMut(0) {} }"),
+        ["E0301"]
+    );
+}
+
+#[test]
 fn option_pattern_exclusive_iterator_payload_keeps_its_loan() {
     let setup =
         "var xs = users()\n let cursor = xs.iterMut()\n if let Some(item) = cursor.next() {\n";

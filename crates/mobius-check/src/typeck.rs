@@ -1157,6 +1157,8 @@ struct Checker<'a> {
     expr_owner: HashMap<Span, Owner>,
     call_ref_access: HashMap<Span, CallRefResult>,
     option_call_results: HashMap<Span, OptionRefResult>,
+    checked_list_lookups: HashMap<Span, Storage>,
+    checked_list_aliases: HashSet<Span>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
     tuple_field_storage: HashMap<Span, Storage>,
     reference_method_args: HashMap<Span, BorrowAccess>,
@@ -1261,6 +1263,10 @@ pub struct Facts {
     pub(crate) option_predicate_calls: HashSet<Span>,
     pub(crate) iterator_producers: HashMap<Span, Option<BorrowAccess>>,
     pub(crate) list_method_callees: HashSet<Span>,
+    /// Copy or view storage for payloads of checked borrowed-list lookups.
+    pub(super) checked_list_lookups: HashMap<Span, Storage>,
+    /// Immutable local aliases of checked list reference bindings.
+    pub(super) checked_list_aliases: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
     pub(super) tuple_field_storage: HashMap<Span, Storage>,
@@ -1398,6 +1404,8 @@ pub(crate) fn check_module(
         expr_owner: HashMap::new(),
         call_ref_access: HashMap::new(),
         option_call_results: HashMap::new(),
+        checked_list_lookups: HashMap::new(),
+        checked_list_aliases: HashSet::new(),
         option_unwrap_access: HashMap::new(),
         tuple_field_storage: HashMap::new(),
         reference_method_args: HashMap::new(),
@@ -1460,6 +1468,8 @@ pub(crate) fn check_module(
             .into_iter()
             .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
             .collect(),
+        checked_list_lookups: c.checked_list_lookups,
+        checked_list_aliases: c.checked_list_aliases,
         option_unwrap_access: c.option_unwrap_access,
         tuple_field_storage: c.tuple_field_storage,
         reference_method_args: c.reference_method_args,
@@ -3842,7 +3852,7 @@ impl Checker<'_> {
                 };
                 let reference_expectation =
                     written.as_ref().and_then(|t| self.reference_expectation(t));
-                let call_sequence = if mutable || child(&p, K::IDENT_PAT).is_none() {
+                let call_sequence = if child(&p, K::IDENT_PAT).is_none() {
                     Vec::new()
                 } else {
                     let sequence_ty = match pointee {
@@ -3893,11 +3903,22 @@ impl Checker<'_> {
                     if option_payload_reference.is_some() {
                         self.reference_option_holders.insert(tspan(&t));
                     }
+                    let method_receiver = match &reference_expectation {
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((BorrowAccess::Exclusive, ty @ Ty::List(_))),
+                            ..
+                        }) if call_sequence.first() == Some(&SequenceKind::List)
+                            && (!mutable || Self::binding_is_unrebound(&p, t.text())) =>
+                        {
+                            Some((*ty, BorrowAccess::Exclusive))
+                        }
+                        _ => None,
+                    };
                     scope.insert(
                         t.text().to_string(),
                         Local {
                             iterator_value,
-                            method_receiver: None,
+                            method_receiver,
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: reference_expectation.clone(),
@@ -4650,6 +4671,9 @@ impl Checker<'_> {
         } else {
             None
         };
+        if !mutable && matches!(method_receiver, Some((Ty::List(_), _))) {
+            self.checked_list_aliases.insert(span(s));
+        }
         let generic_self = if single && !mutable && declared.is_none() {
             init.as_ref().and_then(|e| self.generic_self_receiver(e))
         } else {
@@ -5736,7 +5760,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
     fn note_union(&mut self, e: &SyntaxNode, t: Ty) {
         if e.kind() == K::CALL_EXPR {
             let at = span(e);
-            if matches!(
+            if !matches!(
+                self.iterator_value(e),
+                Some(IteratorValue::Item(IteratorItem::Value(_, Some(_))))
+            ) && matches!(
                 t,
                 Ty::Int(_)
                     | Ty::IntLit
@@ -7238,7 +7265,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         {
                             (ty, access == BorrowAccess::Shared)
                         }
-                        _ if zero_args && matches!(tok.text(), "first" | "last") => {
+                        _ => {
                             match recv.as_ref().and_then(|r| {
                                 single_ident(&Self::ungroup_expr(r))?;
                                 self.method_argument_receiver(r)
@@ -7247,14 +7274,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                                 _ => (rt, through_shared),
                             }
                         }
-                        _ => (rt, through_shared),
                     }
                 } else {
                     (rt, through_shared)
                 };
             if through_shared
                 && tok.text() == "getMut"
-                && self.tuple_lookup_slot(rt, tok.text()).is_some()
+                && (matches!(rt, Ty::List(_)) || self.tuple_lookup_slot(rt, tok.text()).is_some())
             {
                 self.diags.push(Diagnostic::error(
                     "E0301",
@@ -7335,10 +7361,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     child(&call, K::ARG_LIST).is_some_and(|args| args.children().next().is_none())
                 })
                 .or_else(|| {
-                    if !zero_args && matches!(tok.text(), "first" | "last") {
-                        return None;
-                    }
-                    self.std_method_ret(rt, tok.text())
+                    (matches!(rt, Ty::List(_)) && matches!(tok.text(), "iter" | "intoIter"))
+                        .then_some(rt)
                 });
             if let Some(r) = ret {
                 self.cap_rets.insert(span(e), r);
@@ -7838,14 +7862,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             target: Some((access, ty @ Ty::Param(_))),
                             ..
                         }) if !local.mutable => Some((*ty, *access)),
-                        Some(ReferenceExpectation::Direct {
-                            target: Some((BorrowAccess::Exclusive, ty @ Ty::List(_))),
-                            ..
-                        }) if !local.mutable
-                            && local.call_sequence.first() == Some(&SequenceKind::List) =>
-                        {
-                            Some((*ty, BorrowAccess::Exclusive))
-                        }
                         _ => None,
                     })
             }
@@ -9043,24 +9059,60 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         Some(Ty::Enum(ty))
     }
 
-    fn checked_list_tuple_lookup(
+    fn checked_list_lookup(
         &mut self,
         call: &SyntaxNode,
-        receiver: Ty,
+        callee: &SyntaxNode,
+        list: u32,
         method: &str,
     ) -> Option<Ty> {
-        let id = self.tuple_lookup_slot(receiver, method)?;
         let valid = if matches!(method, "first" | "last") {
             has_positional_args(call, 0)
         } else {
             has_single_positional_arg(call)
                 && matches!(self.call_args.get(&span(call))?.as_slice(), [index] if index.is_int())
         };
-        if valid {
-            self.tuple_lookup_result(call, id, method)
-        } else {
-            None
+        if !valid {
+            return None;
         }
+        if let Some(id) = self.tuple_lookup_slot(Ty::List(list), method) {
+            return self.tuple_lookup_result(call, id, method);
+        }
+        let item = self.lists[list as usize];
+        if item == Ty::Unknown {
+            return None;
+        }
+        let option = self.prelude_option_id()?;
+        let result = self.instantiate(option, vec![item]).map(Ty::Enum)?;
+        let receiver = callee.children().find(|n| is_expr(n.kind()))?;
+        if self
+            .method_argument_receiver(&receiver)
+            .is_some_and(|(ty, _)| ty == Ty::List(list))
+            || self.shared_pointee(&receiver) == Ty::List(list)
+        {
+            let (storage, access) = if method == "getMut" {
+                (
+                    Storage::IteratorView(BorrowAccess::Exclusive),
+                    Some(BorrowAccess::Exclusive),
+                )
+            } else if matches!(
+                item,
+                Ty::Int(_) | Ty::Distinct(..) | Ty::Bool | Ty::Char | Ty::F64
+            ) {
+                (Storage::OwnedCopy, None)
+            } else {
+                (
+                    Storage::IteratorView(BorrowAccess::Shared),
+                    Some(BorrowAccess::Shared),
+                )
+            };
+            self.checked_list_lookups.insert(span(call), storage);
+            self.iterator_values.insert(
+                span(call),
+                IteratorValue::Payload(IteratorItem::Value(item, access)),
+            );
+        }
+        Some(result)
     }
 
     /// A Map or prelude Option result needs evidence from the checked arguments.
@@ -9157,23 +9209,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     _ => None,
                 }
             }
-            _ => None,
-        }
-    }
-
-    /// The result of the std methods that hand out a list element (§18).
-    fn std_method_ret(&mut self, rt: Ty, m: &str) -> Option<Ty> {
-        match rt {
-            Ty::List(_) if matches!(m, "iter" | "intoIter") => Some(rt),
-            Ty::List(l) if matches!(m, "first" | "last") => {
-                let option = self.prelude_option_id()?;
-                let item = self.lists[l as usize];
-                if item == Ty::Unknown {
-                    return None;
-                }
-                self.instantiate(option, vec![item]).map(Ty::Enum)
-            }
-            Ty::List(l) if matches!(m, "get" | "getMut") => self.option_of(self.lists[l as usize]),
             _ => None,
         }
     }
@@ -10302,7 +10337,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             _ => None,
         };
-        self.declare_pattern(pat, ty);
+        let pattern_ty = if matches!(iterator, Some(IteratorValue::Payload(_)))
+            && self.is_prelude_option(ty)
+            && child(pat, K::PATH)
+                .and_then(|path| single_ident(&path))
+                .is_some_and(|name| name.text() == "Some")
+            && (self.lookup("Some").is_some() || !self.prelude_name_unshadowed("Some"))
+        {
+            Ty::Unknown
+        } else {
+            ty
+        };
+        self.declare_pattern(pat, pattern_ty);
         if let Some((pattern, item)) = projection {
             if let IteratorItem::Tuple(id, Some(access)) = item {
                 if pattern.kind() == K::WILDCARD_PAT
@@ -10320,7 +10366,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         && pattern.kind() == K::IDENT_PAT
                     {
                         if let Some(name) = single_ident(&pattern) {
-                            let storage = if self.copy_of(item_ty) == Some(true) {
+                            let storage = if access == BorrowAccess::Shared
+                                && self.copy_of(item_ty) == Some(true)
+                            {
                                 Storage::IteratorReference(access)
                             } else {
                                 Storage::IteratorView(access)
@@ -11803,6 +11851,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn call(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let start_diags = self.diags.len();
         self.iterator_values.remove(&span(e));
+        self.checked_list_lookups.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
@@ -11865,9 +11914,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return ret;
         }
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
-            if checked_args && matches!(rt, Ty::List(_)) {
-                if let Some(result) = self.checked_list_tuple_lookup(e, rt, &method) {
-                    return result;
+            if let Ty::List(list) = rt {
+                if matches!(method.as_str(), "first" | "last" | "get" | "getMut") {
+                    let ret = checked_args
+                        .then(|| self.checked_list_lookup(e, &c, list, &method))
+                        .flatten()
+                        .unwrap_or(Ty::Unknown);
+                    self.checked_method_results.insert(span(e), ret);
+                    return ret;
                 }
             }
             if matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt) {
@@ -11964,7 +12018,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
         let ty = self.lists[list as usize];
         if self.prelude_option_id().is_some()
-            && (matches!(method, "first" | "last") && zero || method == "find" && one)
+            && method == "find"
+            && one
             && (self.method_argument_receiver(&receiver).is_some()
                 || self.shared_pointee(&receiver) != Ty::Unknown)
         {

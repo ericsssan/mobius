@@ -533,7 +533,7 @@ impl Mover<'_> {
             self.state.condition_accesses.insert(self.bw.accesses.len());
         }
         self.bw.accesses.push(Access {
-            v,
+            v: self.list_alias_source(v),
             path,
             kind,
             node: node.clone(),
@@ -879,6 +879,23 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
+                if let Some(payload) = self.facts.checked_list_lookups.get(&span(e)) {
+                    let Storage::IteratorView(access) = payload else {
+                        return Vec::new();
+                    };
+                    let mutable = *access == BorrowAccess::Exclusive;
+                    let mut sources = self.borrow_of(&recv, mutable);
+                    if matches!(sources.as_slice(), [Src::Ext]) {
+                        if let Some((holder, path)) = self.borrow_place(&recv) {
+                            sources.push(self.holder_source(
+                                self.list_alias_source(holder),
+                                path,
+                                mutable,
+                            ));
+                        }
+                    }
+                    return sources;
+                }
                 if self.facts.iterator_producers.contains_key(&span(e)) {
                     return self.borrow_of(&recv, false);
                 }
@@ -886,16 +903,7 @@ impl Mover<'_> {
                     let iterator = self.iterator_storage(&recv);
                     if !iterator {
                         if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last" | "find") {
-                            let mut sources = self.borrow_of(&recv, m == "iterMut");
-                            if matches!(m.as_str(), "first" | "last")
-                                && self.facts.list_method_callees.contains(&span(&callee))
-                                && matches!(sources.as_slice(), [Src::Ext])
-                            {
-                                if let Some((holder, path)) = self.borrow_place(&recv) {
-                                    sources.push(self.holder_source(holder, path, false));
-                                }
-                            }
-                            return sources;
+                            return self.borrow_of(&recv, m == "iterMut");
                         }
                         if let Some(result) = self.map_results.get(&span(e)) {
                             return result.sources.clone();
