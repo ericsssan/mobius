@@ -219,7 +219,7 @@ impl Borrows {
 /// Whether a written type is borrow-carrying (§7.2): a borrow, a slice,
 /// `str`, a std iterator, a non-escaping function type, or a type
 /// containing one (not counting an `escaping fn`'s own signature).
-pub(super) fn carrying(t: &SyntaxNode) -> bool {
+pub(crate) fn carrying(t: &SyntaxNode) -> bool {
     match t.kind() {
         K::REF_TYPE | K::SLICE_TYPE => true,
         K::FN_TYPE => first_token(t, K::ESCAPING_KW).is_none(),
@@ -588,6 +588,24 @@ impl Mover<'_> {
             })
     }
 
+    /// Checked call results can retain an external source, or both the loan
+    /// and the local reference holder when the source argument is reborrowed.
+    pub(super) fn proves_option_call_sources(&self, sources: &[Src]) -> bool {
+        let live = |v| !self.captured(v) && !self.state.slots.contains_key(&v);
+        !sources.is_empty()
+            && sources.iter().all(|source| match source {
+                Src::Loan(id) => {
+                    let loan = &self.bw.loans[*id];
+                    loan.kind != LoanKind::Temp
+                        && !loan.iterator_only
+                        && !self.state.expired_loans.contains_key(id)
+                        && loan.owner.is_none_or(live)
+                }
+                Src::Ext => true,
+                _ => false,
+            })
+    }
+
     /// What the value of `e` borrows.
     pub(super) fn srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         let e = strip_parens(e);
@@ -676,7 +694,10 @@ impl Mover<'_> {
     /// even when the regular signature-based source analysis found none.
     pub(super) fn fallback_result_srcs(&self, call: &SyntaxNode) -> Vec<Src> {
         let call = strip_parens(call);
-        if call.kind() != K::CALL_EXPR || self.facts.owned_call_results.contains(&span(&call)) {
+        if call.kind() != K::CALL_EXPR
+            || self.facts.owned_call_results.contains(&span(&call))
+            || self.facts.option_call_results.contains_key(&span(&call))
+        {
             return Vec::new();
         }
         let Some(callee) = exprs(&call).next() else {
@@ -713,6 +734,20 @@ impl Mover<'_> {
     }
 
     fn call_srcs(&self, e: &SyntaxNode) -> Vec<Src> {
+        if let Some(recv) = self.option_unwrap_receiver(e) {
+            return self.srcs(&recv);
+        }
+        if let Some(result) = self.facts.option_call_results.get(&span(e)) {
+            let Some(arg) = result.source_arg(e) else {
+                return Vec::new();
+            };
+            let sources = self.fn_call_arg_srcs(&arg, result.source_mutable);
+            return if sources.is_empty() {
+                self.fallback_result_srcs(&arg)
+            } else {
+                sources
+            };
+        }
         let Some(callee) = exprs(e).next().map(|c| strip_parens(&c)) else {
             return Vec::new();
         };
@@ -789,6 +824,17 @@ impl Mover<'_> {
         }
     }
 
+    fn fn_call_arg_srcs(&self, arg: &SyntaxNode, mutable: bool) -> Vec<Src> {
+        let mut srcs = self.srcs(arg);
+        // Reborrow the holder itself as long as the result is live.
+        if let Some((v, path)) = self.place(arg) {
+            if path.is_empty() && !self.holds_of(v).is_empty() {
+                srcs.insert(0, Src::Place(v, Vec::new(), mutable));
+            }
+        }
+        srcs
+    }
+
     /// What a call of the named function `name` holds.
     fn fn_call_srcs(&self, name: &str, e: &SyntaxNode) -> Vec<Src> {
         {
@@ -804,23 +850,15 @@ impl Mover<'_> {
                             for (i, a) in args.children().filter(|c| c.kind() == K::ARG).enumerate()
                             {
                                 let Some(x) = exprs(&a).next() else { continue };
-                                let srcs = self.srcs(&x);
-                                // A holder passed on is reborrowed for as long
-                                // as the result is live.
-                                if let Some((v, f)) = self.place(&strip_parens(&x)) {
-                                    if f.is_empty() && !self.holds_of(v).is_empty() {
-                                        let slot = self
-                                            .facts
-                                            .named_call_arg_slots
-                                            .get(&span(&a))
-                                            .copied()
-                                            .unwrap_or(i);
-                                        let m =
-                                            sig.params.get(slot).and_then(|p| p.1).unwrap_or(false);
-                                        out.push(Src::Place(v, Vec::new(), m));
-                                    }
-                                }
-                                out.extend(srcs);
+                                let slot = self
+                                    .facts
+                                    .named_call_arg_slots
+                                    .get(&span(&a))
+                                    .copied()
+                                    .unwrap_or(i);
+                                let mutable =
+                                    sig.params.get(slot).and_then(|p| p.1).unwrap_or(false);
+                                out.extend(self.fn_call_arg_srcs(&x, mutable));
                             }
                         }
                         out

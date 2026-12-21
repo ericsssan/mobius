@@ -2682,6 +2682,147 @@ fn option_unwrap_access_at_reference_arguments() {
 }
 
 #[test]
+fn option_call_reference_arguments_preserve_access() {
+    for (mode, expected) in [("&", &["E0301"][..]), ("&mut ", &NONE[..])] {
+        let signature = format!("fn someRef(s: {mode}User) Option<{mode}User> = Some(s)");
+        for accessor in ["!", ".unwrap()"] {
+            for argument in ["someRef(s)", "(someRef(s: s))"] {
+                let value = format!("{argument}{accessor}");
+                let input = format!("{signature}\nfn f(s: {mode}User) {{ bump({value}) }}");
+                assert_eq!(codes(&input), expected, "{input}");
+                let input = format!(
+                    "{signature}\nfn f(s: {mode}User) {{
+                        let opt = someRef(s)
+                        let alias = opt
+                        let item = alias{accessor}
+                        let last = item
+                        CALL
+                    }}"
+                );
+                assert_eq!(codes(&input.replace("CALL", "show(last)")), NONE, "{input}");
+                assert_eq!(
+                    codes(&input.replace("CALL", "bump(last)")),
+                    expected,
+                    "{input}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn option_call_reference_patterns_keep_source_loans_through_aliases() {
+    for (mode, mutable_arg, conflict) in [
+        ("&", &["E0301"][..], "E0709"),
+        ("&mut ", &NONE[..], "E0708"),
+    ] {
+        for (source, borrow) in [
+            ("someRef(flag: true, s: BORROW)", format!("{mode}user")),
+            ("someRef(BORROW, true)", "reference".into()),
+        ] {
+            let source = source.replace("BORROW", &borrow);
+            let setup = format!(
+                "fn someRef(s: {mode}User, flag: bool) Option<{mode}User> = Some(s)
+                 fn f() {{
+                     var user = mk()
+                     let reference = {mode}user
+                     let opt = {source}
+                     let alias = opt"
+            );
+            for (operation, expected) in [
+                ("bump(item)", mutable_arg),
+                ("let n: i64 = item.age\nshow(item)\nuser = mk()", &NONE[..]),
+                ("let n: bool = item.age", &["E0401"][..]),
+                (
+                    "let alias = item\nuser = mk()\nshow(alias)",
+                    &[conflict][..],
+                ),
+            ] {
+                for branch in [
+                    format!("if let Some(item) = alias {{ {operation} }}"),
+                    format!("match alias {{ Some(item) => {{ {operation} }}, None => {{}} }}"),
+                ] {
+                    let input = format!("{setup}\n{branch}\n}}");
+                    assert_eq!(codes(&input), expected, "{input}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn option_call_reference_unwraps_keep_source_loans_and_check_escapes() {
+    let signature = "fn someRef(s: &User) Option<&User> = Some(s)";
+    for accessor in ["!", ".unwrap()"] {
+        for (setup, receiver) in [
+            ("", "someRef(&user)"),
+            ("let option = someRef(&user)\nlet alias = option", "alias"),
+        ] {
+            let body = format!("{setup}\nlet item = {receiver}{accessor}\nlet last = item");
+            for (order, expected) in [
+                ("user = mk()\nshow(last)", &["E0709"][..]),
+                ("show(last)\nuser = mk()", &NONE[..]),
+            ] {
+                let input = format!("{signature}\nfn f() {{ var user = mk()\n{body}\n{order} }}");
+                assert_eq!(codes(&input), expected, "{input}");
+            }
+            let input = format!(
+                "{signature}\nfn f(other: &User) &User {{ let user = mk()\n{body}\nlast }}"
+            );
+            assert_eq!(codes(&input), ["E0707"], "{input}");
+        }
+        let input = format!("{signature}\nfn f(s: &User) &User = someRef(s){accessor}");
+        assert_eq!(codes(&input), NONE, "{input}");
+        let input = format!("{signature}\nfn f(s: &User) &mut User = someRef(s){accessor}");
+        assert_eq!(codes(&input), ["E0401"], "{input}");
+    }
+    for (owner, expected) in [("s", &NONE[..]), ("&user", &["E0707"][..])] {
+        let input = format!(
+            "{signature}\nfn f(s: &User) &User {{
+                 let user = mk()
+                 let opt = someRef({owner})
+                 if let Some(item) = opt {{ return item }}
+                 s
+             }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn written_shared_option_call_holder_keeps_exclusive_source_loan() {
+    let signature = "fn someRef(s: &mut User) Option<&mut User> = Some(s)";
+    let setup = format!(
+        "{signature}\nfn f() {{
+        var user = mk()
+        let opt: Option<&User> = someRef(&mut user)
+        let alias = opt"
+    );
+    for (action, expected) in [
+        ("bump(alias!)", &["E0301"][..]),
+        ("if let Some(item) = alias { bump(item) }", &["E0301"][..]),
+        ("user = mk()\nshow(alias.unwrap())", &["E0708"][..]),
+        ("show(alias!)\nuser = mk()", &NONE[..]),
+    ] {
+        let input = format!("{setup}\n{action}\n}}");
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn shadowed_option_call_uses_the_local_callable() {
+    for accessor in ["!", ".unwrap()"] {
+        let input = format!(
+            "fn someRef(s: &User) Option<&User> = Some(s)
+             fn f(s: &mut User, someRef: fn(&mut User) Option<&mut User>) {{
+                  bump(someRef(s){accessor})
+             }}"
+        );
+        assert_eq!(codes(&input), NONE, "{input}");
+    }
+}
+
+#[test]
 fn option_holder_alias_preserves_pattern_access_and_loans() {
     for if_let in [false, true] {
         let branch = |arm: &str| {
