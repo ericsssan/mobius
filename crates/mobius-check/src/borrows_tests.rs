@@ -6403,7 +6403,12 @@ fn for_reference_items_keep_their_element_types() {
         ("let xs = users()", "&xs", "{name: x, ..}", "String"),
     ];
     for (setup, iterable, pattern, ty) in simple.chain(structs) {
-        for (expected_ty, expected) in [("i64", &["E0401"][..]), (ty, &NONE[..])] {
+        let owned_transfer = if pattern.contains('{') {
+            &NONE[..]
+        } else {
+            &["E0702"][..]
+        };
+        for (expected_ty, expected) in [("i64", &["E0401"][..]), (ty, owned_transfer)] {
             for (action, tail) in [
                 ("accept(x)".to_owned(), ""),
                 (format!("let item: {expected_ty} = x"), ""),
@@ -7869,5 +7874,71 @@ fn checked_iterator_extraction_distinguishes_owned_items_and_scalar_reads() {
              fn f(it: Iter<&mut User>) { it.next().unwrap().consume() }"
         ),
         ["E0702"]
+    );
+}
+
+#[test]
+fn checked_for_items_reject_owned_transfer_and_preserve_reborrows() {
+    for (iterable, pattern) in [
+        ("xs.iter()", "u"),
+        ("xs.iter().rev()", "u"),
+        ("cursor", "u"),
+        ("xs.iter().enumerate().enumerate()", "(_, (_, u))"),
+        ("&xs", "u"),
+    ] {
+        for (action, expected) in [
+            ("take(u)", &["E0702"][..]),
+            ("let alias = u\ntake(alias)", &["E0702"][..]),
+            ("let alias = u\nshow(alias)\nshow(u)", &NONE[..]),
+            ("bump(u)", &["E0301"][..]),
+        ] {
+            let source = format!(
+                "let xs = users()\nlet cursor = xs.iter()\nfor {pattern} in {iterable} {{ {action} }}"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+    for (iterable, action, expected) in [
+        ("xs.iterMut()", "bump(u)\nbump(u)", &NONE[..]),
+        (
+            "xs.iterMut()",
+            "let alias = u\nshow(u)\nshow(alias)",
+            &["E0701"][..],
+        ),
+        ("xs.iterMut()", "take(u)", &["E0702"][..]),
+        ("&mut xs", "bump(u)\nbump(u)", &NONE[..]),
+        ("&mut xs", "take(u)", &["E0702"][..]),
+        ("xs", "take(u)", &NONE[..]),
+        ("xs.intoIter()", "take(u)", &NONE[..]),
+        ("xs.intoIter()", "take(u)\ntake(u)", &["E0701"][..]),
+    ] {
+        let source = format!("var xs = users()\nfor u in {iterable} {{ {action} }}");
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_for_item_loans_and_scope() {
+    for (tail, expected) in [
+        ("show(saved)\nxs.clear()", &NONE[..]),
+        ("xs.clear()\nshow(saved)", &["E0709"][..]),
+    ] {
+        let source = format!(
+            "fn f(fallback: &User) {{
+                var xs = users()
+                var saved = fallback
+                for u in xs.iter() {{ let alias = u
+                    saved = alias
+                    break }}
+                {tail}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    assert_eq!(
+        body(
+            "var xs = users()\nlet u = 0\nfor (n, u) in xs.iter().enumerate() { use(n)\nshow(u) }\nxs.clear()\nuse(u)"
+        ),
+        NONE
     );
 }

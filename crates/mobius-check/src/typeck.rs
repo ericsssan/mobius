@@ -826,6 +826,13 @@ enum IteratorItem {
     Tuple(usize, Option<BorrowAccess>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IteratorProjection {
+    Payload,
+    Borrowed,
+    Loop,
+}
+
 #[derive(Clone, Copy)]
 enum IteratorValue {
     /// A resolved standard Set supplies element and receiver evidence.
@@ -4326,7 +4333,7 @@ impl Checker<'_> {
                         self.borrowed_pattern_slots
                             .insert(span(&pat), Storage::IteratorReference(access));
                         self.declare_pattern(&pat, Ty::Unknown);
-                        self.project_iterator_item(&pat, item, true, None);
+                        self.project_iterator_item(&pat, item, IteratorProjection::Borrowed, None);
                     } else {
                         self.borrowed_lambda_patterns.insert(span(&pat));
                         self.declare_local_pattern(&pat, item, mutable, None);
@@ -6360,12 +6367,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
     fn for_pattern(&mut self, e: &SyntaxNode, iterable: &SyntaxNode) {
         let ty = self.expr(iterable);
         let shared = self.shared_collection(iterable);
-        let collection = if ty == Ty::Unknown { shared } else { ty };
-        let item = self.iterable_item(iterable);
+        let item = self.for_item(iterable, ty, shared);
         if ty == Ty::StrIter {
             self.string_view_iterables.insert(span(iterable));
         }
-        let hint = self.expr_elem(iterable);
         self.scopes.push(HashMap::new());
         if let Some(pat) = e
             .children()
@@ -6373,30 +6378,22 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         {
             if let Some(item) = item {
                 self.declare_pattern(&pat, Ty::Unknown);
-                self.project_iterator_item(&pat, item, true, None);
+                self.project_iterator_item(&pat, item, IteratorProjection::Loop, None);
             } else if let Some(&ty) = self.enumerated.get(&span(&Self::ungroup_expr(iterable))) {
                 self.declare_pattern(&pat, Ty::Unknown);
                 self.type_enumerated_bindings(&pat, ty);
             } else {
-                let el = match collection {
+                let el = match ty {
                     Ty::List(id) => self.lists[id as usize],
                     _ if iterable.kind() == K::RANGE_EXPR => Ty::Int(Int::I64),
                     _ => Ty::Unknown,
                 };
+                let hint = (el == Ty::Unknown).then(|| self.expr_elem(iterable));
                 self.declare_pattern(&pat, el);
-                if let Some(name) = single_ident(&pat) {
+                if let (Some(name), Some(hint)) = (single_ident(&pat), hint) {
                     if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
                     {
-                        if el == Ty::Unknown {
-                            local.hint = hint;
-                        }
-                        if matches!(shared, Ty::List(_)) {
-                            local.reference_expectation = Some(ReferenceExpectation::Direct {
-                                written: "a reference".into(),
-                                target: None,
-                            });
-                            self.inferred_reference_bindings.insert(tspan(&name));
-                        }
+                        local.hint = hint;
                     }
                 }
             }
@@ -6408,6 +6405,26 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             self.expr(&body);
         }
         self.scopes.pop();
+    }
+
+    fn for_item(&self, iterable: &SyntaxNode, ty: Ty, shared: Ty) -> Option<IteratorItem> {
+        self.iterable_item(iterable).or_else(|| {
+            let (list, access) = match self.expression_item(iterable, ty) {
+                Some(IteratorItem::Value(Ty::List(list), access)) => (list, access),
+                _ => match shared {
+                    Ty::List(list) => (list, Some(BorrowAccess::Shared)),
+                    _ => return None,
+                },
+            };
+            Some(self.list_iteration_item(list, access))
+        })
+    }
+
+    fn list_iteration_item(&self, list: u32, access: Option<BorrowAccess>) -> IteratorItem {
+        match self.list_tuple_items.get(&list) {
+            Some(IteratorItem::Tuple(id, None)) => IteratorItem::Tuple(*id, access),
+            _ => IteratorItem::Value(self.lists[list as usize], access),
+        }
     }
 
     fn type_enumerated_bindings(&mut self, pattern: &SyntaxNode, item: Ty) {
@@ -8520,9 +8537,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         &mut self,
         pat: &SyntaxNode,
         item: IteratorItem,
-        project_views: bool,
+        projection: IteratorProjection,
         tuple_access: Option<BorrowAccess>,
     ) {
+        let project_views = projection != IteratorProjection::Payload;
         let original = item;
         let item = if let Some(access) = tuple_access {
             self.borrowed_tuple_slot(item, access)
@@ -8537,7 +8555,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     self.project_iterator_item(
                         &pat,
                         self.iterator_tuples[id][index],
-                        project_views,
+                        projection,
                         if project_views {
                             access.or(tuple_access)
                         } else {
@@ -8562,6 +8580,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                                 } else {
                                     Storage::IteratorView(access)
                                 })
+                            }
+                            _ if self.iterator_item_is_owned_copy(item) => Some(Storage::OwnedCopy),
+                            _ => None,
+                        };
+                        if let Some(storage) = storage {
+                            self.borrowed_pattern_slots.insert(tspan(&name), storage);
+                        }
+                    } else if projection == IteratorProjection::Loop {
+                        let storage = match item {
+                            IteratorItem::Value(ty, Some(access)) if ty != Ty::Unknown => {
+                                Some(Storage::CheckedIteratorReference(access))
                             }
                             _ if self.iterator_item_is_owned_copy(item) => Some(Storage::OwnedCopy),
                             _ => None,
@@ -10468,7 +10497,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         && pattern.children().count() == self.iterator_tuples[id].len())
                 {
                     self.borrowed_match_tuples.insert(span(&pattern), access);
-                    self.project_iterator_item(&pattern, item, true, None);
+                    self.project_iterator_item(&pattern, item, IteratorProjection::Borrowed, None);
                     return;
                 }
             }
@@ -10489,7 +10518,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         }
                     }
                 }
-                self.project_iterator_item(&pattern, item, false, None);
+                self.project_iterator_item(&pattern, item, IteratorProjection::Payload, None);
             }
         }
         if let (Some(name), Some((id, access, source))) = (name, payload) {
@@ -12035,7 +12064,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         && first_token(&c, K::IDENT).is_some_and(|m| m.text() == "next")
                     {
                         let storage = match access {
-                            Some(access) => Storage::IteratorResultReference(access),
+                            Some(access) => Storage::CheckedIteratorReference(access),
                             None if self.copy_of(ty) == Some(true) => Storage::OwnedCopy,
                             None => Storage::Owned,
                         };
@@ -12113,6 +12142,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
             if let Ty::List(list) = rt {
+                if matches!(method.as_str(), "iter" | "iterMut" | "intoIter")
+                    && !has_positional_args(e, 0)
+                {
+                    self.checked_method_results.insert(span(e), Ty::Unknown);
+                    return Ty::Unknown;
+                }
                 if matches!(method.as_str(), "first" | "last" | "get" | "getMut") {
                     let ret = checked_args
                         .then(|| self.checked_list_lookup(e, &c, list, &method))
@@ -12227,11 +12262,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             _ => return None,
         };
-        let item = match self.list_tuple_items.get(&list) {
-            Some(IteratorItem::Tuple(id, None)) => IteratorItem::Tuple(*id, access),
-            _ => IteratorItem::Value(ty, access),
-        };
-        Some(Cursor(item))
+        Some(Cursor(self.list_iteration_item(list, access)))
     }
 
     fn enumerate_iterator_item(&mut self, item: IteratorItem) -> IteratorItem {

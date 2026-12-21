@@ -418,8 +418,8 @@ pub(super) enum Storage {
     Unknown,
     Reference,
     IteratorReference(BorrowAccess),
-    /// A reference yielded by a checked iterator extraction.
-    IteratorResultReference(BorrowAccess),
+    /// A reference yielded by a checked iterator extraction or loop.
+    CheckedIteratorReference(BorrowAccess),
     IteratorView(BorrowAccess),
     Owned,
     OwnedCopy,
@@ -495,7 +495,7 @@ impl Storage {
     fn iterator_access(&self) -> Option<BorrowAccess> {
         match *self {
             Self::IteratorReference(access)
-            | Self::IteratorResultReference(access)
+            | Self::CheckedIteratorReference(access)
             | Self::IteratorView(access) => Some(access),
             _ => None,
         }
@@ -2710,7 +2710,7 @@ impl Mover<'_> {
             && (view
                 || matches!(
                     self.expression_storage(e),
-                    Storage::IteratorResultReference(_)
+                    Storage::CheckedIteratorReference(_)
                 ));
         if owned_use || (view && !returned && mode == Mode::Own) {
             self.reject_iterator_view_move(e);
@@ -3277,7 +3277,7 @@ impl Mover<'_> {
                         let moves_referent = owns_receiver
                             && matches!(
                                 self.expression_storage(&recv),
-                                Storage::IteratorResultReference(_)
+                                Storage::CheckedIteratorReference(_)
                             );
                         if moves_referent {
                             self.reject_iterator_view_move(&recv);
@@ -3568,7 +3568,7 @@ impl Mover<'_> {
                         self.vars[id].copy = Some(!matches!(
                             slot,
                             Storage::IteratorReference(BorrowAccess::Exclusive)
-                                | Storage::IteratorResultReference(BorrowAccess::Exclusive)
+                                | Storage::CheckedIteratorReference(BorrowAccess::Exclusive)
                         ));
                     }
                     self.set_storage(id, slot);
