@@ -30,6 +30,51 @@ fn all(files: &[(&str, &str, &str)]) -> Vec<&'static str> {
 
 const NONE: [&str; 0] = [];
 
+#[test]
+fn generic_method_arguments_respect_receiver_visibility() {
+    let library = "
+        pub struct User { age: i64 }
+        pub struct Host { id: i64 }
+        pub struct Parent { pub h: Host }
+        pub struct HiddenField { h: Host }
+        pub struct Other { id: i64 }
+        pub trait Taker { fn take(self: &Self, u: &mut User) }
+        impl Host { pub fn take(self: &mut Self, u: &mut User) {} }
+        impl Other { fn take(self: &Self, u: &mut User) {} }
+    ";
+    for (generics, receiver, body, expected) in [
+        ("H: lib.Taker", "h: H", "h.take(u: x)", &["E0401"][..]),
+        ("H: lib.Taker", "h: H", "h.take(u: u)", &[][..]),
+        (
+            "H",
+            "p: &mut lib.Parent",
+            "(&mut p.h).take(x)",
+            &["E0401"][..],
+        ),
+        (
+            "H",
+            "p: &mut lib.HiddenField",
+            "(&mut p.h).take(x)",
+            &["E1505"][..],
+        ),
+        (
+            "H",
+            "h: &lib.Other",
+            "var alias = h\n alias.take(x)",
+            &["E1505"][..],
+        ),
+    ] {
+        let src = format!(
+            "import app.lib\nfn call<{generics}, T>({receiver}, x: T, u: &mut lib.User) {{ {body} }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &src), ("app", "lib", library)]),
+            expected,
+            "{src}"
+        );
+    }
+}
+
 const USERS: &str = "pub struct User {
     pub name: String
     pub age: i64 = 0

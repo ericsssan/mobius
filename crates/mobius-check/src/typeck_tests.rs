@@ -476,6 +476,71 @@ fn generic_method_arguments_resolve_on_borrowed_receivers() {
 }
 
 #[test]
+fn generic_method_arguments_use_checked_receiver_evidence() {
+    let declarations = "
+        struct User { age: i64 }
+        struct Host { id: i64 }
+        struct Parent { h: Host }
+        struct Other { id: i64 }
+        trait Taker { fn take(self: &Self, u: &mut User) }
+        trait OtherTaker { fn take<V>(self: &Self, u: V) }
+        impl Host { fn take(self: &mut Self, u: &mut User) {} }
+        impl Other { fn take<V>(self: &mut Self, u: V) {} }
+    ";
+    for (generics, receiver, body, reject) in [
+        ("H: Taker", "h: H", "h.take(VALUE)", true),
+        ("H: Taker", "h: H", "h.take(u: VALUE)", true),
+        ("H: Taker", "h: &H", "(h).take(VALUE)", true),
+        ("H: Taker + OtherTaker", "h: H", "h.take(VALUE)", false),
+        ("H", "h: H", "h.take(VALUE)", false),
+        (
+            "H",
+            "initial: Parent",
+            "var p = initial\n (&mut p.h).take(u: VALUE)",
+            true,
+        ),
+        ("H", "p: &mut Parent", "(&mut p.h).take(VALUE)", true),
+        (
+            "H",
+            "h: &mut Host",
+            "var alias = h\n alias.take(VALUE)",
+            true,
+        ),
+        (
+            "H",
+            "h: &mut Host, other: &mut Other",
+            "var alias = h\n alias = other\n alias.take(VALUE)",
+            false,
+        ),
+        (
+            "H",
+            "h: &mut Host, other: &mut Other",
+            "var alias = h\n if true { let alias = other\n alias.take(VALUE) }",
+            false,
+        ),
+        (
+            "H",
+            "h: &mut Host, other: &mut Other",
+            "var alias = h\n if true { let alias = other\n alias.take(true) }\n alias.take(VALUE)",
+            true,
+        ),
+    ] {
+        for value in ["x", "u"] {
+            let body = body.replace("VALUE", value);
+            let src = format!(
+                "{declarations}\nfn call<{generics}, T>({receiver}, x: T, u: &mut User) {{ {body} }}"
+            );
+            let expected: &[&str] = if reject && value == "x" {
+                &["E0401"]
+            } else {
+                &[]
+            };
+            assert_eq!(codes(&src), expected, "{generics} / {receiver} / {body}");
+        }
+    }
+}
+
+#[test]
 fn generic_method_arguments_do_not_select_ambiguous_trait_methods() {
     for (first, second) in [("&mut User", "i64"), ("i64", "&mut User")] {
         let src = format!(
