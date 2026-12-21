@@ -1151,6 +1151,7 @@ struct Checker<'a> {
     call_ref_access: HashMap<Span, CallRefResult>,
     option_call_results: HashMap<Span, OptionRefResult>,
     checked_collection_lookups: HashMap<Span, Storage>,
+    checked_iterator_next: HashMap<Span, Storage>,
     checked_collection_aliases: HashSet<Span>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
     option_unwrap_views: HashMap<Span, BorrowAccess>,
@@ -1261,6 +1262,8 @@ pub struct Facts {
     pub(crate) list_method_callees: HashSet<Span>,
     /// Copy or view storage for checked collection lookup payloads.
     pub(super) checked_collection_lookups: HashMap<Span, Storage>,
+    /// Item storage proved by a resolved standard iterator and its next call.
+    pub(super) checked_iterator_next: HashMap<Span, Storage>,
     /// Stable local aliases of checked collection reference bindings.
     pub(super) checked_collection_aliases: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
@@ -1407,6 +1410,7 @@ pub(crate) fn check_module(
         call_ref_access: HashMap::new(),
         option_call_results: HashMap::new(),
         checked_collection_lookups: HashMap::new(),
+        checked_iterator_next: HashMap::new(),
         checked_collection_aliases: HashSet::new(),
         option_unwrap_access: HashMap::new(),
         option_unwrap_views: HashMap::new(),
@@ -1474,6 +1478,7 @@ pub(crate) fn check_module(
             .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
             .collect(),
         checked_collection_lookups: c.checked_collection_lookups,
+        checked_iterator_next: c.checked_iterator_next,
         checked_collection_aliases: c.checked_collection_aliases,
         option_unwrap_access: c.option_unwrap_access,
         option_unwrap_views: c.option_unwrap_views,
@@ -5438,6 +5443,20 @@ impl Checker<'_> {
                     if !matches!(expected, Ty::Param(_))
                         && (found == Ty::Unknown || found == expected)
                     {
+                        self.expect(expected, actual, &result);
+                    }
+                } else if let Some(IteratorValue::Item(IteratorItem::Value(actual, Some(_)))) =
+                    self.iterator_value(&result)
+                {
+                    if actual == Ty::Unknown || matches!(expected, Ty::Param(_)) {
+                        continue;
+                    }
+                    if Self::scalar_copies(actual) {
+                        self.scalar_reference_reads.insert(span(&result));
+                    } else if expected == actual && self.copy_of(actual) == Some(false) {
+                        self.owned_value_uses.insert(span(&result));
+                    }
+                    if found == Ty::Unknown {
                         self.expect(expected, actual, &result);
                     }
                 }
@@ -10548,7 +10567,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     .get(&span(&receiver))
                     .map(OptionRefResult::access)
             })
-            .or(reference_payload.map(|(_, access)| access));
+            .or(reference_payload.map(|(_, access)| access))
+            .or_else(|| match iterator_payload {
+                Some(IteratorItem::Value(ty, access)) if ty != Ty::Unknown => access,
+                _ => None,
+            });
         if let Some(access) = access {
             self.option_unwrap_access.insert(span(unwrap), access);
         }
@@ -11981,6 +12004,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.option_unwrap_access.remove(&span(e));
         self.option_unwrap_views.remove(&span(e));
         self.checked_collection_lookups.remove(&span(e));
+        self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
@@ -12005,6 +12029,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             if let Some(reference) = self.iterator_call_reference(e, &c) {
                 self.iterator_values.insert(span(e), reference);
+                if let IteratorValue::Payload(IteratorItem::Value(ty, access)) = reference {
+                    if ty != Ty::Unknown
+                        && self.prelude_option_id().is_some()
+                        && first_token(&c, K::IDENT).is_some_and(|m| m.text() == "next")
+                    {
+                        let storage = match access {
+                            Some(access) => Storage::IteratorResultReference(access),
+                            None if self.copy_of(ty) == Some(true) => Storage::OwnedCopy,
+                            None => Storage::Owned,
+                        };
+                        self.checked_iterator_next.insert(span(e), storage);
+                    }
+                }
                 if matches!(reference, IteratorValue::Cursor(_)) {
                     self.expr_owner.insert(span(e), Owner::StdIter);
                 }

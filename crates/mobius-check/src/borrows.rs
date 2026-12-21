@@ -908,7 +908,8 @@ impl Mover<'_> {
                     return self.borrow_of(&recv, false);
                 }
                 if let Some(storage) = self.extraction_storage(e, &callee, &recv, &m) {
-                    let iterator = self.iterator_storage(&recv);
+                    let iterator = self.facts.checked_iterator_next.contains_key(&span(e))
+                        || self.iterator_storage(&recv);
                     if !iterator {
                         if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last" | "find") {
                             return self.borrow_of(&recv, m == "iterMut");

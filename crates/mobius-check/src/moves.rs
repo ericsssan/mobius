@@ -418,6 +418,8 @@ pub(super) enum Storage {
     Unknown,
     Reference,
     IteratorReference(BorrowAccess),
+    /// A reference yielded by a checked iterator extraction.
+    IteratorResultReference(BorrowAccess),
     IteratorView(BorrowAccess),
     Owned,
     OwnedCopy,
@@ -492,7 +494,9 @@ impl Storage {
 
     fn iterator_access(&self) -> Option<BorrowAccess> {
         match *self {
-            Self::IteratorReference(access) | Self::IteratorView(access) => Some(access),
+            Self::IteratorReference(access)
+            | Self::IteratorResultReference(access)
+            | Self::IteratorView(access) => Some(access),
             _ => None,
         }
     }
@@ -1539,7 +1543,13 @@ impl Mover<'_> {
         receiver: &SyntaxNode,
         method: &str,
     ) -> Option<Storage> {
-        if let Some(payload) = self.facts.checked_collection_lookups.get(&span(call)) {
+        let at = span(call);
+        if let Some(payload) = self
+            .facts
+            .checked_collection_lookups
+            .get(&at)
+            .or_else(|| self.facts.checked_iterator_next.get(&at))
+        {
             return Some(Storage::Option(Box::new(payload.clone())));
         }
         let arity = match method {
@@ -2694,19 +2704,20 @@ impl Mover<'_> {
         let scalar_read = self.facts.scalar_reference_reads.contains(&at)
             || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
         let view = !scalar_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
-        if view
+        let owned_use = !scalar_read
             && !returned
-            && (mode == Mode::Own
-                || self
-                    .facts
-                    .owned_value_uses
-                    .contains(&span(&strip_parens(e))))
-        {
+            && self.facts.owned_value_uses.contains(&at)
+            && (view
+                || matches!(
+                    self.expression_storage(e),
+                    Storage::IteratorResultReference(_)
+                ));
+        if owned_use || (view && !returned && mode == Mode::Own) {
             self.reject_iterator_view_move(e);
         }
         self.expr_inner(
             e,
-            if returned || view || scalar_read {
+            if returned || owned_use || view || scalar_read {
                 Mode::Read
             } else {
                 mode
@@ -3263,9 +3274,19 @@ impl Mover<'_> {
                                     .is_some_and(|info| info.mode == SelfMode::Value)
                                     || (self.std_collection(&recv) && std_consuming(method))
                             });
+                        let moves_referent = owns_receiver
+                            && matches!(
+                                self.expression_storage(&recv),
+                                Storage::IteratorResultReference(_)
+                            );
+                        if moves_referent {
+                            self.reject_iterator_view_move(&recv);
+                        }
                         self.expr(
                             &recv,
-                            if owns_receiver {
+                            if moves_referent {
+                                Mode::Read
+                            } else if owns_receiver {
                                 Mode::Own
                             } else if consuming {
                                 Mode::Move
@@ -3544,8 +3565,11 @@ impl Mover<'_> {
                     && !self.facts.borrowed_pattern_slots.contains_key(&at)
                 {
                     if slot.is_reference() {
-                        self.vars[id].copy =
-                            Some(slot != Storage::IteratorReference(BorrowAccess::Exclusive));
+                        self.vars[id].copy = Some(!matches!(
+                            slot,
+                            Storage::IteratorReference(BorrowAccess::Exclusive)
+                                | Storage::IteratorResultReference(BorrowAccess::Exclusive)
+                        ));
                     }
                     self.set_storage(id, slot);
                 }
