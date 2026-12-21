@@ -885,7 +885,7 @@ impl Mover<'_> {
                         }
                     }
                     if iterator && matches!(storage, Storage::Option(_)) {
-                        if matches!(storage, Storage::Option(payload) if matches!(*payload, Storage::Owned | Storage::OwnedCopy))
+                        if matches!(storage, Storage::Option(payload) if payload.owned_iterator_item())
                         {
                             return Vec::new();
                         }

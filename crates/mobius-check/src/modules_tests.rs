@@ -4681,26 +4681,52 @@ fn borrowed_option_payload_checks_projected_enum_method_visibility() {
 
 #[test]
 fn iterator_item_receivers_respect_visibility() {
-    for (field_vis, method_vis, expected) in [
-        ("pub ", "pub ", NONE.as_slice()),
-        ("", "pub ", &["E1505"][..]),
-        ("pub ", "", &["E1505"][..]),
+    for (field_vis, method_vis, action, expected) in [
+        (
+            "pub ",
+            "pub ",
+            "let n: i64 = item.name.len()",
+            NONE.as_slice(),
+        ),
+        (
+            "pub ",
+            "pub ",
+            r#"item.rename("a".toString())"#,
+            NONE.as_slice(),
+        ),
+        ("", "pub ", "let n: i64 = item.name.len()", &["E1505"][..]),
+        ("pub ", "", r#"item.rename("a".toString())"#, &["E1505"][..]),
     ] {
         let model = format!(
             "pub struct Item {{ {field_vis}name: String }}
-             impl Item {{ {method_vis}fn rename(self: &mut Self, name: String) {{}} }}"
+             impl Item {{ {method_vis}fn rename(self: &mut Self, name: String) {{}} }}
+             pub fn items(xs: &mut List<Item>) Iter<&mut Item> = xs.iterMut()"
         );
-        let main = "import app.model
-            fn f(it: Iter<&mut model.Item>) {
-                for item in it {
-                    item.name.len()
-                    item.rename(\"a\".toString())
-                }
-            }";
-        assert_eq!(
-            all(&[("app", "main", main), ("app", "model", &model)]),
-            expected,
-            "{model}"
-        );
+        for body in [
+            format!("for item in it {{ {action} }}"),
+            format!(
+                "while let Some((_, item)) = it.take(1).enumerate().next() {{ {action}
+break }}"
+            ),
+            format!(
+                "let (_, item) = model.items(xs).enumerate().next()!
+{action}"
+            ),
+        ] {
+            let main = format!(
+                "import app.model
+                 struct Item {{ pub name: String }}
+                 impl Item {{ fn rename(self) {{}} }}
+                 fn f(it: Iter<&mut model.Item>, xs: &mut List<model.Item>) {{
+                     {body}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "model", &model)]),
+                expected,
+                "{main}
+{model}",
+            );
+        }
     }
 }

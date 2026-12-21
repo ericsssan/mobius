@@ -5581,3 +5581,226 @@ fn loop_match_backedge_propagates_conditionally_reassigned_iterator_loans() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn iterator_adapter_tuple_receivers() {
+    for (action, expected) in [
+        (
+            "let n: i64 = x.name.len()
+let a = i
+let b = i",
+            &NONE[..],
+        ),
+        ("let name = x.name", &["E0702"][..]),
+    ] {
+        for branch in [
+            format!("while let Some((i, x)) = it.next() {{ {action} }}"),
+            format!("if let Some((i, x)) = it.next() {{ {action} }}"),
+            format!("match it.next() {{ Some((i, x)) => {{ {action} }}, None => {{}} }}"),
+            format!("for (i, x) in it {{ {action} }}"),
+            format!(
+                "let (i, x) = it.next()!
+{action}"
+            ),
+            format!(
+                "let (i, x) = it.next().unwrap()
+{action}"
+            ),
+        ] {
+            let source = format!(
+                "let xs = users()
+                 let it = xs.iter().enumerate()
+                 {branch}"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn iterator_adapters_preserve_reference_receivers() {
+    for adapter in [
+        "filter(u => true)",
+        "peekable()",
+        "chain(ys.iter())",
+        "skip(1)",
+        "take(2)",
+        "rev()",
+        "stepBy(2)",
+        "takeWhile(u => true)",
+        "skipWhile(u => false)",
+        "inspect(u => {})",
+    ] {
+        for (action, expected) in [
+            (
+                "let n: i64 = x.name.len()
+show(x)
+show(x)",
+                &NONE[..],
+            ),
+            ("let name = x.name", &["E0702"][..]),
+            ("x.rename(\"n\".toString())", &["E0301"][..]),
+        ] {
+            let source = format!(
+                "let xs = users()
+                 let ys = users()
+                 let it = xs.iter().{adapter}
+                 let pending = it.next()
+                 if let Some(x) = pending {{ {action} }}"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn nested_zip_slots_keep_their_declarations_and_access() {
+    for (actions, expected) in [
+        (
+            "let n: i64 = x.name.len()
+             let flag: bool = y.flag
+             show(x)
+             show(x)
+             bump(x)
+             bump(x)
+             x.rename(\"n\".toString())",
+            &NONE[..],
+        ),
+        (
+            "let alias = x
+x.greet()
+alias.greet()",
+            &["E0701"][..],
+        ),
+        ("let name = x.name", &["E0702"][..]),
+    ] {
+        let source = format!(
+            "struct Other {{ flag: bool }}
+             fn others() List<Other> = todo()
+             fn f() {{
+                 var xs = users()
+                 let ys = others()
+                 let it = xs.iterMut().take(2).enumerate().zip(ys.iter()).peekable()
+                 while let Some(((_, x), y)) = it.next() {{ {actions} }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn adapted_items_keep_source_loans_through_last_use() {
+    for (iter, pat, live) in [
+        (
+            "xs.iter().chain(ys.iter()).enumerate()",
+            "(_, x)",
+            "show(x)",
+        ),
+        (
+            "xs.iter().zip(ys.iter())",
+            "(x, y)",
+            "show(x)
+show(y)",
+        ),
+    ] {
+        for owner in ["xs", "ys"] {
+            for (tail, expected) in [
+                (
+                    format!(
+                        "{live}
+{owner}.push(mk())"
+                    ),
+                    &NONE[..],
+                ),
+                (
+                    format!(
+                        "{owner}.push(mk())
+{live}"
+                    ),
+                    &["E0709"][..],
+                ),
+            ] {
+                let source = format!(
+                    "var xs = users()
+                     var ys = users()
+                     let it = {iter}.peekable()
+                     let {pat} = it.next().unwrap()
+                     {tail}"
+                );
+                assert_eq!(body(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn iterator_owned_slots_follow_copy_and_move_rules() {
+    for (decl, item, tail, expected) in [
+        (
+            "distinct UserId = u64",
+            "UserId",
+            "let a = x
+let b = x",
+            &NONE[..],
+        ),
+        (
+            "",
+            "u8",
+            "let a = x
+let b = x",
+            &NONE[..],
+        ),
+        (
+            "",
+            "User",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+        (
+            "struct u8 { v: String }",
+            "u8",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "{decl}
+             fn f(it: Iter<{item}>) {{
+                 while let Some((i, x)) = it.skip(1).enumerate().next() {{
+                     let a = i
+                     let b = i
+                     {tail}
+                     break
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (adapter, action, expected) in [
+        ("cloned()", "let name: String = x.name", &NONE[..]),
+        (
+            "cloned()",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+        ("map(x => mk())", "let name = x.name", &NONE[..]),
+        (
+            "map(x => mk())",
+            "let a = x
+let b = x",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.iter().{adapter}.enumerate()
+             let (_, x) = it.next()!
+             xs.push(mk())
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}

@@ -428,12 +428,24 @@ pub(super) enum Storage {
 
 impl Storage {
     pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Self {
+        Self::written_value(ty, shadowed, false)
+    }
+
+    fn written_value(ty: &SyntaxNode, shadowed: &HashSet<String>, iterator_item: bool) -> Self {
+        let reference = |access| {
+            if iterator_item {
+                Self::IteratorReference(access)
+            } else {
+                Self::Reference
+            }
+        };
         match ty.kind() {
-            K::REF_TYPE | K::SLICE_TYPE => Self::Reference,
+            K::REF_TYPE => reference(ref_access(ty).unwrap_or(BorrowAccess::Shared)),
+            K::SLICE_TYPE => reference(BorrowAccess::Shared),
             K::PATH_TYPE => {
                 let head = path_head(ty);
                 if std_named(ty, &["str"], shadowed).is_some() {
-                    return Self::Reference;
+                    return reference(BorrowAccess::Shared);
                 }
                 if generic_in_scope(ty, &head) {
                     return Self::Unknown;
@@ -442,23 +454,8 @@ impl Storage {
                     if let Some(payload) = child(ty, K::GENERIC_ARGS)
                         .and_then(|args| args.children().find(|c| is_type(c.kind())))
                     {
-                        let payload = Box::new(if head == "Iter" {
-                            match payload.kind() {
-                                K::REF_TYPE => Self::IteratorReference(
-                                    ref_access(&payload).unwrap_or(BorrowAccess::Shared),
-                                ),
-                                K::SLICE_TYPE => Self::IteratorReference(BorrowAccess::Shared),
-                                _ if std_named(&payload, &["str"], shadowed).is_some() => {
-                                    Self::IteratorReference(BorrowAccess::Shared)
-                                }
-                                K::PATH_TYPE if std_named(&payload, PRIMS, shadowed).is_some() => {
-                                    Self::OwnedCopy
-                                }
-                                _ => Self::written(&payload, shadowed),
-                            }
-                        } else {
-                            Self::written(&payload, shadowed)
-                        });
+                        let payload =
+                            Box::new(Self::written_value(&payload, shadowed, head == "Iter"));
                         return match head.as_str() {
                             "Option" => Self::Option(payload),
                             "Iter" => Self::Iter(payload),
@@ -466,24 +463,38 @@ impl Storage {
                         };
                     }
                 }
-                Self::Owned
+                if iterator_item && std_named(ty, PRIMS, shadowed).is_some() {
+                    Self::OwnedCopy
+                } else {
+                    Self::Owned
+                }
             }
             K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::Tuple(
                 ty.children()
                     .filter(|c| is_type(c.kind()))
-                    .map(|c| Self::written(&c, shadowed))
+                    .map(|c| Self::written_value(&c, shadowed, iterator_item))
                     .collect(),
             ),
             K::TUPLE_TYPE => ty
                 .children()
                 .find(|c| is_type(c.kind()))
-                .map_or(Self::Owned, |c| Self::written(&c, shadowed)),
+                .map_or(Self::Owned, |c| {
+                    Self::written_value(&c, shadowed, iterator_item)
+                }),
             _ => Self::Owned,
         }
     }
 
     pub(super) fn is_reference(&self) -> bool {
         matches!(self, Self::Reference | Self::IteratorReference(_))
+    }
+
+    pub(super) fn owned_iterator_item(&self) -> bool {
+        match self {
+            Self::Owned | Self::OwnedCopy => true,
+            Self::Tuple(items) => items.iter().all(Self::owned_iterator_item),
+            _ => false,
+        }
     }
 
     fn contains_iterator(&self) -> bool {
@@ -1534,7 +1545,7 @@ impl Mover<'_> {
             }
             (Storage::Iter(item), "enumerate") => {
                 Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
-                    Storage::Owned,
+                    Storage::OwnedCopy,
                     *item,
                 ])))))
             }
@@ -1725,7 +1736,13 @@ impl Mover<'_> {
                 self.vars[id].decl = at;
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
-                self.hold(id, &srcs, span(s), true);
+                if !self
+                    .facts
+                    .owned_pattern_bindings
+                    .contains(&self.vars[id].decl)
+                {
+                    self.hold(id, &srcs, span(s), true);
+                }
             }
         }
     }
@@ -3335,7 +3352,7 @@ impl Mover<'_> {
             self.set_storage(id, bindings.remove(&at).unwrap_or_default());
             self.establish_iterator_item_access(id);
             self.vars[id].decl = at.clone();
-            if !self.facts.owned_loop_bindings.contains(&at) {
+            if !self.facts.owned_pattern_bindings.contains(&at) {
                 self.hold(id, srcs, at, false);
             }
         }
@@ -3644,9 +3661,7 @@ impl Mover<'_> {
             .filter(|_| pat.is_some())
             .map_or(Storage::Unknown, |e| self.expression_storage(e));
         let item_srcs = match &iterable_storage {
-            Storage::Iter(item) if matches!(**item, Storage::Owned | Storage::OwnedCopy) => {
-                Vec::new()
-            }
+            Storage::Iter(item) if item.owned_iterator_item() => Vec::new(),
             Storage::Iter(_) => self.iterator_item_srcs(&srcs),
             _ if head
                 .first()
