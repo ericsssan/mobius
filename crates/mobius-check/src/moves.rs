@@ -252,11 +252,13 @@ struct State {
     condition_accesses: HashSet<usize>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct BorrowValue {
     access: Option<BorrowAccess>,
     /// The value or binding participates in checked pattern borrowing.
     checked: bool,
+    /// A field read can supply a value or serve as a returned borrow.
+    shared_projection: bool,
 }
 
 impl BorrowValue {
@@ -280,7 +282,13 @@ impl BorrowValue {
             _ => None,
         };
         let checked = a.is_some_and(|v| v.checked) || b.is_some_and(|v| v.checked);
-        (access.is_some() || checked).then_some(Self { access, checked })
+        let shared_projection =
+            a.is_some_and(|v| v.shared_projection) || b.is_some_and(|v| v.shared_projection);
+        (access.is_some() || checked || shared_projection).then_some(Self {
+            access,
+            checked,
+            shared_projection,
+        })
     }
 }
 
@@ -775,7 +783,7 @@ impl Mover<'_> {
                                 id,
                                 BorrowValue {
                                     access: Some(access),
-                                    checked: false,
+                                    ..BorrowValue::default()
                                 },
                             );
                         }
@@ -877,7 +885,7 @@ impl Mover<'_> {
                     id,
                     BorrowValue {
                         access: Some(access),
-                        checked: false,
+                        ..BorrowValue::default()
                     },
                 );
             }
@@ -1229,6 +1237,20 @@ impl Mover<'_> {
 
     fn borrow_value(&self, expr: &SyntaxNode) -> Option<BorrowValue> {
         let expr = strip_parens(expr);
+        if let Some(&access) = self.facts.option_unwrap_access.get(&span(&expr)) {
+            let mut value = BorrowValue {
+                access: Some(access),
+                ..BorrowValue::default()
+            };
+            let inner = exprs(&expr).next()?;
+            let source = if expr.kind() == K::CALL_EXPR {
+                Some(self.call_borrow_value(&expr))
+            } else {
+                self.borrow_value(&inner)
+            };
+            value.restrict(source);
+            return Some(value);
+        }
         if expr.kind() == K::CALL_EXPR {
             if self.facts.owned_call_results.contains(&span(&expr)) {
                 return None;
@@ -1252,14 +1274,20 @@ impl Mover<'_> {
                             .then_some(BorrowAccess::Exclusive)
                     },
                     checked: source.is_some_and(|v| v.checked),
+                    ..BorrowValue::default()
                 });
             }
         }
-        if let Some((v, path)) = self.place(&expr) {
-            return path
-                .is_empty()
-                .then(|| self.binding_borrow_value(v))
-                .flatten();
+        if expr.kind() == K::FIELD_EXPR {
+            let base = self.borrow_value(&exprs(&expr).next()?)?;
+            return (base.access == Some(BorrowAccess::Shared) || base.shared_projection)
+                .then_some(BorrowValue {
+                    shared_projection: true,
+                    ..BorrowValue::default()
+                });
+        }
+        if let Some((v, _)) = self.place(&expr) {
+            return self.binding_borrow_value(v);
         }
         if expr.kind() == K::PATH_EXPR {
             let name = expr.text().to_string();
@@ -1270,7 +1298,7 @@ impl Mover<'_> {
             {
                 return Some(BorrowValue {
                     access: Some(BorrowAccess::Shared),
-                    checked: false,
+                    ..BorrowValue::default()
                 });
             }
         }
@@ -1289,7 +1317,7 @@ impl Mover<'_> {
                 });
             return shared.then_some(BorrowValue {
                 access: Some(BorrowAccess::Shared),
-                checked: false,
+                ..BorrowValue::default()
             });
         }
         if matches!(expr.kind(), K::IF_EXPR | K::MATCH_EXPR | K::BLOCK) {
@@ -1302,6 +1330,7 @@ impl Mover<'_> {
             return Some(BorrowValue {
                 access: source.access.filter(|a| *a == BorrowAccess::Shared),
                 checked: source.checked,
+                ..BorrowValue::default()
             });
         }
         self.shared_loan_value(&expr)
@@ -1311,7 +1340,7 @@ impl Mover<'_> {
         if self.bw.ret_exclusive
             && self.lambdas.is_empty()
             && self.in_defer == 0
-            && value.is_some_and(|v| v.access == Some(BorrowAccess::Shared))
+            && value.is_some_and(|v| v.access == Some(BorrowAccess::Shared) || v.shared_projection)
         {
             self.push(Diagnostic::error(
                 "E0401",
@@ -1328,7 +1357,7 @@ impl Mover<'_> {
                 .any(|&id| self.bw.loans[id].is_shared())
                 .then_some(BorrowValue {
                     access: Some(BorrowAccess::Shared),
-                    checked: false,
+                    ..BorrowValue::default()
                 })
         })
     }
@@ -1339,15 +1368,12 @@ impl Mover<'_> {
             .any(|source| source.is_shared(&self.bw.loans))
             .then_some(BorrowValue {
                 access: Some(BorrowAccess::Shared),
-                checked: false,
+                ..BorrowValue::default()
             })
     }
 
     fn call_borrow_value(&self, expr: &SyntaxNode) -> BorrowValue {
-        let mut value = BorrowValue {
-            access: None,
-            checked: false,
-        };
+        let mut value = BorrowValue::default();
         let method = self.facts.method_ref_results.get(&span(expr));
         let direct_result = self.facts.call_ref_access.get(&span(expr));
         let mut exclusive_source = false;
@@ -1476,10 +1502,7 @@ impl Mover<'_> {
                 if fields.is_empty() {
                     self.state.slots.remove(&v);
                     let checked = self.tracks_borrow_access(v);
-                    let mut rhs = borrow_value.unwrap_or(BorrowValue {
-                        access: None,
-                        checked: false,
-                    });
+                    let mut rhs = borrow_value.unwrap_or_default();
                     rhs.checked |= checked;
                     self.set_borrow_value(v, rhs);
                     if !self.captured(v) {
@@ -2350,7 +2373,7 @@ impl Mover<'_> {
             span(e),
             shared.then_some(BorrowValue {
                 access: Some(BorrowAccess::Shared),
-                checked: false,
+                ..BorrowValue::default()
             }),
         );
         self.cx = cx;
@@ -2701,6 +2724,7 @@ impl Mover<'_> {
                     BorrowValue {
                         access: Some(binding.access),
                         checked: true,
+                        ..BorrowValue::default()
                     },
                 );
                 if binding.source == OptionBindingSource::ParameterPayload {

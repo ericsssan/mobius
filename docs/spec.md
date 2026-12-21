@@ -605,7 +605,7 @@ Known gaps in the M1 checker:
 ### 7.3 Returning borrows (the only elision rule)
 A function may return a borrow-carrying type only if it has **exactly one** borrow-carrying parameter (counting `self`); the result is tied to that parameter. Otherwise E0706. Exception: a function with **zero** borrow-carrying parameters may return `&str` only if every returned value is a string literal (static).
 
-A return of type `&mut T` requires exclusive access. A shared reference source is E0401 at an explicit return or a body tail, including through an alias, a branch join, or a reference bound by an `Option` pattern. An exclusive reference can also be returned as `&T`.
+A return of type `&mut T` requires exclusive access. Returning a shared source gives E0401 at an explicit return or a body tail, including through aliases and branch joins. Projecting a field through a shared reference, including `self`, preserves shared access when returning it as a borrow. A reference extracted from a prelude `Option` with `Some(item)`, `o.unwrap()`, or `o!` keeps the payload's access mode. An exclusive reference can also be returned as `&T`.
 ```
 fn first(xs: []i64) &i64 = &xs[0]                 // ✓ tied to xs
 fn longer(a: &str, b: &str) &str = a              // ✗ E0706 two borrowed params; return String instead

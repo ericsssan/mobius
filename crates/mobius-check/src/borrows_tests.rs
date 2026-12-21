@@ -2494,6 +2494,72 @@ fn lambda_use_while_mut_borrowed() {
 
 // ---- §7.3, §7.5: borrows outliving their owner ----
 
+fn check_projected_return_access(declaration: &str, value: &str, alias_bodies: [&str; 2]) {
+    for (source, result, expected) in [
+        ("&", "&mut ", &["E0401"][..]),
+        ("&", "&", &NONE[..]),
+        ("&mut ", "&mut ", &NONE[..]),
+        ("&mut ", "&", &NONE[..]),
+    ] {
+        for body in [
+            "= VALUE",
+            "{ VALUE }",
+            "{ return VALUE }",
+            "= if flag { VALUE } else { panic(\"unreachable\") }",
+            "{ return match flag { true => VALUE, false => panic(\"unreachable\") } }",
+        ]
+        .into_iter()
+        .chain(alias_bodies)
+        {
+            let input = declaration
+                .replace("SOURCE", source)
+                .replace("RESULT", result)
+                .replace("BODY", &body.replace("VALUE", value));
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn return_field_projection_preserves_source_access() {
+    check_projected_return_access(
+        "struct Outer { inner: User }\nfn f(u: SOURCEOuter, flag: bool) RESULTUser BODY",
+        "u.inner",
+        [
+            "{ let alias = (u)\n alias.inner }",
+            "{ let alias = if flag { u } else { u }\n return alias.inner }",
+        ],
+    );
+    check_projected_return_access(
+        "struct Outer { inner: User }\nimpl Outer { fn f(self: SOURCESelf, flag: bool) RESULTUser BODY }",
+        "self.inner",
+        [
+            "{ let alias = (self)\n alias.inner }",
+            "{ let alias = if flag { self } else { self }\n return alias.inner }",
+        ],
+    );
+}
+
+#[test]
+fn return_option_unwrap_preserves_payload_access() {
+    for value in ["o.unwrap()", "o!"] {
+        check_projected_return_access(
+            "fn f(o: Option<SOURCEUser>, flag: bool) RESULTUser BODY",
+            value,
+            [
+                "{ let alias = (VALUE)\n alias }",
+                "{ let alias = (VALUE)\n return alias }",
+            ],
+        );
+        for (source, expected) in [("&", &["E0401"][..]), ("&mut ", &NONE[..])] {
+            let input = format!(
+                "fn f(input: Option<{source}User>) &mut User {{ let o = input\n {value} }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
 #[test]
 fn return_reference_preserves_source_access() {
     for (source, result, expected) in [
