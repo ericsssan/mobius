@@ -6065,3 +6065,83 @@ fn checked_local_patterns_keep_reference_access_and_source_loans() {
         assert_eq!(codes(&src), expected, "{src}");
     }
 }
+
+#[test]
+fn checked_local_patterns_borrowed_struct_projections() {
+    for borrow in ["&", "&mut "] {
+        for (pattern, expected) in [("(a, n)", &["E0702"][..]), ("(_, n)", &NONE[..])] {
+            for body in [
+                format!("fn f(w: {borrow}W) {{ let {pattern} = w.t\nuse(n) }}"),
+                format!("fn f(w: {borrow}W) {{ let alias = w\nlet {pattern} = alias.t\nuse(n) }}"),
+                format!(
+                    "impl W {{ fn f(self: {borrow}Self) {{ let {pattern} = self.t\nuse(n) }} }}"
+                ),
+            ] {
+                let source = format!("struct W {{ t: (User, i64) }}\n{body}");
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+        for (pattern, expected) in [
+            ("((a, n), { name, .. })", &["E0702", "E0702"][..]),
+            ("((_, n), { age, .. })", &NONE[..]),
+        ] {
+            let source = format!(
+                "struct W {{ t: ((User, i64), User) }}
+                 fn f(w: {borrow}W) {{ let {pattern} = w.t\nuse(n) }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_require_copy_evidence_for_borrowed_slots() {
+    for (item, pattern, expected) in [
+        ("(bool, i64)", "(a, _)", &NONE[..]),
+        ("(User, i64)", "(a, _)", &["E0702"][..]),
+        ("Set<i64>", "(a, _)", &["E0702"][..]),
+        ("Set<i64>", "(_, _)", &NONE[..]),
+    ] {
+        let source = format!(
+            "struct W {{ t: ({item}, i64) }}
+             fn f(w: &mut W) {{ let {pattern} = w.t }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_local_patterns_require_struct_inputs() {
+    for (ty, expected) in [
+        ("i64", &["E0401"][..]),
+        ("(i64, bool)", &["E0401"][..]),
+        ("User", &NONE[..]),
+    ] {
+        for body in [
+            format!("fn f(x: {ty}) {{ let {{ age, .. }} = x }}"),
+            format!("fn f(it: Iter<{ty}>) {{ for {{ age, .. }} in it {{}} }}"),
+        ] {
+            assert_eq!(codes(&body), expected, "{body}");
+        }
+    }
+}
+
+#[test]
+fn checked_local_patterns_borrowed_iterator_tuple_reference_fields() {
+    for binding in ["let a = p.1", "let (_, a) = p"] {
+        for (slot, use_slot, expected) in [
+            ("&User", "use(a.age)\nuse(a.age)", &NONE[..]),
+            ("&User", "let name = a.name", &["E0702"][..]),
+            ("&mut User", "", &["E0702"][..]),
+        ] {
+            let source = format!(
+                "fn f(it: Iter<&(bool, {slot})>) {{
+                    let p = it.next()!
+                    {binding}
+                    {use_slot}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}

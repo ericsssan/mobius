@@ -190,7 +190,7 @@ pattern     = "_" | literal | range_pat | [ "var" ] ident
 fpat        = ident [ ":" pattern ]
 range_pat   = [ "-" ] literal ( ".." | "..=" ) [ "-" ] literal   // e.g. -10..=-1
 ```
-A struct destructuring pattern must name every field or end with `..` to ignore the rest (E0503 otherwise). In `let`, a field ignored by `..` stays in the source. Local struct patterns and patterns on resolved iterator items check each named field against the struct declaration, including its visibility.
+A struct destructuring pattern must name every field or end with `..` to ignore the rest (E0503 otherwise). In `let`, a field ignored by `..` stays in the source. Local struct patterns and patterns on resolved iterator items require a struct (E0401 for a known non-struct type) and check each named field against the struct declaration, including its visibility. Use `..` for fields inaccessible from the current module. E0503 lists only visible field names.
 
 **Struct literals in conditions.** In the head of `if`, `while`, `for ... in`, and `match`, a `path {` is never a struct literal; the `{` opens the body. Wrap a literal in parentheses there: `if p == (Point { x: 0, y: 0 }) { }`.
 
@@ -415,7 +415,7 @@ A `for` binding over a shared borrow of a resolved list uses the list's element 
 
 Indexing a shared borrow of a resolved list with a known integer type also retains the list's element type, including through immutable aliases and nested indexing. Copy elements can be read by value. Non-copy elements still cannot be moved out by indexing (§7.1).
 
-Local tuple and struct patterns use the checked types of their slots and fields for their bindings, including renamed fields and nested patterns. The initializer is resolved before the new bindings enter scope, and an immutable alias can retain the resolved receiver. A copy field such as `p.1` on a borrowed tuple can be read by value. A non-copy field cannot be moved out through the borrow. The checker uses the strict fallback when the receiver is unresolved.
+Local tuple and struct patterns use the checked types of their slots and fields for their bindings, including renamed fields and nested patterns. The initializer is resolved before the new bindings enter scope, and an immutable alias can retain the resolved receiver. Reading a tuple slot such as `p.1` by value through a shared or exclusive borrow requires evidence that the slot copies. The same rule applies to each binding when a local pattern destructures a borrowed tuple or struct, including nested slots and tuple fields reached through a borrowed struct. Wildcards and `..` ignore the corresponding values without moving them. Attempting to bind a value by move through a borrow is E0702.
 
 Copy-field reads through an immutable, single-name shared struct parameter or a direct shared borrow use the resolved field type. Unannotated immutable bindings such as `let r = &value` and `let alias = r` retain the pointee for these reads. Rebindable bindings and references without checked slot or pointee information can leave the pointee unresolved. Non-copy field values still follow the borrow rules in §7.1–§7.4, and method results through inferred shared struct aliases still use the existing fallback.
 

@@ -4770,3 +4770,22 @@ fn checked_local_patterns_use_field_visibility_from_the_declaration() {
         ["E1505"]
     );
 }
+
+#[test]
+fn checked_local_patterns_missing_field_diagnostic_hides_private_names() {
+    let defs = "pub struct Item { pub age: i64, pub count: i64, private_name: String }";
+    for (fields, visible_missing) in [("age", true), ("age, count", false), ("age, ..", false)] {
+        let main = format!("import app.lib as m\nfn f(x: m.Item) {{ let {{ {fields} }} = x }}");
+        let results = check_package(&pkg(&[("app", "main", &main), ("app", "lib", defs)]));
+        let diagnostics = &results[0].diagnostics;
+        if fields.ends_with("..") {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        } else {
+            assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+            let diagnostic = &diagnostics[0];
+            assert_eq!(diagnostic.code, "E0503");
+            assert_eq!(diagnostic.message.contains("count"), visible_missing);
+            assert!(!diagnostic.message.contains("private_name"));
+        }
+    }
+}

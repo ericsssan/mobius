@@ -1357,6 +1357,9 @@ impl Mover<'_> {
         let e = strip_parens(e);
         match e.kind() {
             K::PATH_EXPR | K::FIELD_EXPR => {
+                if let Some(&access) = self.facts.tuple_field_references.get(&span(&e)) {
+                    return Storage::IteratorReference(access);
+                }
                 if let Some((id, fields)) = self.place(&e) {
                     let mut storage = self
                         .state
@@ -1678,7 +1681,7 @@ impl Mover<'_> {
                     let borrowed_place = self.place(&e).is_some_and(|(v, _)| self.vars[v].borrow);
                     self.expr(
                         &e,
-                        if borrowed_place {
+                        if borrowed_place || storage.is_reference() {
                             Mode::Read
                         } else {
                             Mode::Move
@@ -1766,7 +1769,7 @@ impl Mover<'_> {
                 let at = tspan(&t);
                 let mut storage = bindings.remove(&at).unwrap_or_default();
                 if !single
-                    && storage == Storage::Reference
+                    && matches!(storage, Storage::Unknown | Storage::Reference)
                     && self.facts.inferred_reference_bindings.contains(&at)
                 {
                     if let Some(copy) = self.binder_copy(&t) {
@@ -1798,6 +1801,9 @@ impl Mover<'_> {
             return;
         };
         self.check_use(v, &base, e);
+        if self.facts.hidden_exprs.contains(&span(p)) {
+            return;
+        }
         for fp in p.children().filter(|c| c.kind() == K::FIELD_PAT) {
             if self.facts.hidden_exprs.contains(&span(&fp)) {
                 continue;
@@ -1806,7 +1812,10 @@ impl Mover<'_> {
                 continue;
             };
             let toks = match fp.children().next() {
-                Some(sub) => binders(&sub),
+                Some(sub) => binders(&sub)
+                    .into_iter()
+                    .filter(|tok| self.pattern_binding_visible(tok))
+                    .collect(),
                 None => vec![fname.clone()],
             };
             if toks.is_empty() {
@@ -1841,7 +1850,7 @@ impl Mover<'_> {
         }
         if borrowed || storage.is_reference() {
             for tok in binders(pat) {
-                if self.facts.bind_copy.get(&tspan(&tok)) == Some(&Some(false)) {
+                if self.pattern_binding_visible(&tok) && self.binder_copy(&tok) != Some(true) {
                     self.push(Diagnostic::error(
                         "E0702",
                         format!("cannot move `{}` out of a borrowed value", tok.text()),
@@ -1856,6 +1865,11 @@ impl Mover<'_> {
                 }
             }
         }
+    }
+
+    fn pattern_binding_visible(&self, tok: &SyntaxToken) -> bool {
+        !tok.parent_ancestors()
+            .any(|node| self.facts.hidden_exprs.contains(&span(&node)))
     }
 
     fn checked_access(&self, v: usize) -> Option<BorrowAccess> {
