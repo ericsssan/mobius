@@ -196,6 +196,8 @@ pub(super) struct Borrows {
     pub(super) returned: Vec<Span>,
     /// The function returns a borrow-carrying type.
     pub(super) ret_carry: bool,
+    /// The function returns a direct `&mut T`.
+    pub(super) ret_exclusive: bool,
     /// Lambdas that escape the function (returned, stored in a struct,
     /// passed to an `escaping fn` parameter).
     pub(super) escaping_lambdas: Vec<Span>,
@@ -1282,6 +1284,9 @@ impl Mover<'_> {
     pub(super) fn begin_returns(&mut self, f: &SyntaxNode) {
         let ret = ret_type(f);
         self.bw.ret_carry = ret.as_ref().is_some_and(carrying);
+        self.bw.ret_exclusive = ret.as_ref().is_some_and(|t| {
+            t.kind() == K::REF_TYPE && super::ref_access(t) == Some(BorrowAccess::Exclusive)
+        });
         let lambdas_escape = ret.as_ref().is_some_and(|t| {
             carrying(t) || t.descendants().any(|d| d.kind() == K::FN_TYPE) || t.kind() == K::FN_TYPE
         });

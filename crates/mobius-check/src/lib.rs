@@ -140,14 +140,17 @@ fn check_module(
         (t, facts) = typeck::check_module(pkg, i, record_types, &checked_reads);
         ownership = moves::check(pkg, i, &facts).0;
     }
-    // A move error on exactly a member access reported as E1505 adds
-    // nothing: the access itself is the error.
+    ownership.retain(|m| {
+        // Keep the type checker's more specific diagnostic when both passes
+        // reject the same return expression.
+        !facts.hidden_exprs.contains(&m.span)
+            && !(m.code == "E0401"
+                && t.iter().any(|d| {
+                    d.code == m.code && d.span.start >= m.span.start && d.span.end <= m.span.end
+                }))
+    });
     d.extend(t);
-    d.extend(
-        ownership
-            .into_iter()
-            .filter(|m| !facts.hidden_exprs.contains(&m.span)),
-    );
+    d.extend(ownership);
     let types = std::mem::take(&mut facts.types);
     d.sort_by_key(|d| (d.span.start, d.span.end));
     (d, types)

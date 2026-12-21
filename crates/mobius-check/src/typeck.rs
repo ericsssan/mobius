@@ -1123,6 +1123,7 @@ struct Checker<'a> {
     option_case_patterns: std::collections::HashSet<Span>,
     expr_owner: HashMap<Span, Owner>,
     call_ref_access: HashMap<Span, CallRefResult>,
+    option_unwrap_access: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
     method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
@@ -1206,6 +1207,8 @@ pub struct Facts {
     pub expr_owner: HashMap<Span, Owner>,
     /// Reference modes from resolved direct calls' written return types.
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
+    /// Reference payload modes from resolved prelude Option unwraps.
+    pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
     pub(crate) owned_call_results: HashSet<Span>,
     /// Written modes of resolved reference-returning calls with checked arguments.
     pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
@@ -1317,6 +1320,7 @@ pub(crate) fn check_module(
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
         call_ref_access: HashMap::new(),
+        option_unwrap_access: HashMap::new(),
         owned_call_results: HashSet::new(),
         method_ref_results: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
@@ -1360,6 +1364,7 @@ pub(crate) fn check_module(
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
         call_ref_access: c.call_ref_access,
+        option_unwrap_access: c.option_unwrap_access,
         owned_call_results: c.owned_call_results,
         method_ref_results: c.method_ref_results,
         named_call_arg_slots: c.named_call_arg_slots,
@@ -4409,6 +4414,15 @@ impl Checker<'_> {
         } else {
             None
         };
+        if inferred_immutable && reference_expectation.is_none() {
+            reference_expectation = init
+                .as_ref()
+                .and_then(|e| single_ident(&Self::ungroup_expr(e)))
+                .and_then(|name| self.lookup(name.text()))
+                .and_then(|local| local.reference_expectation.as_ref())
+                .filter(|reference| matches!(reference, ReferenceExpectation::Option(_)))
+                .cloned();
+        }
         // References lower to Unknown. Keep the enum identity and store the
         // payload's pointee and access separately.
         let ty = if inferred_immutable && option_payload_reference.is_some() {
@@ -5404,15 +5418,16 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
-                let t = match e.children().find(|c| is_expr(c.kind())) {
-                    Some(v) => self.expr(&v),
-                    None => Ty::Unknown,
+                let Some(value) = e.children().find(|c| is_expr(c.kind())) else {
+                    return Ty::Unknown;
                 };
+                let t = self.expr(&value);
                 if let Ty::Union(u) = t {
                     return self.unions[u as usize].ok;
                 }
                 // `o!` unwraps an `Option` too (§9).
                 if let Some(p) = self.option_payload(t) {
+                    self.record_option_unwrap(e, &value, t);
                     return p;
                 }
                 if !matches!(t, Ty::Unknown | Ty::Never) {
@@ -9176,6 +9191,27 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         Some((*id, *access))
     }
 
+    fn record_option_unwrap(&mut self, unwrap: &SyntaxNode, receiver: &SyntaxNode, ty: Ty) {
+        if !self.is_prelude_option(ty) {
+            return;
+        }
+        let Some(local) =
+            single_ident(&Self::ungroup_expr(receiver)).and_then(|name| self.lookup(name.text()))
+        else {
+            return;
+        };
+        let access = match local.reference_expectation.as_ref() {
+            Some(ReferenceExpectation::Option(payload)) => match payload.as_ref() {
+                ReferenceExpectation::Direct { target, .. } => target.map(|(access, _)| access),
+                _ => None,
+            },
+            _ => local.option_payload_reference.map(|(_, access, _)| access),
+        };
+        if let Some(access) = access {
+            self.option_unwrap_access.insert(span(unwrap), access);
+        }
+    }
+
     /// A resolved Some constructor carrying an explicit borrow of a whole,
     /// owned struct binding.
     fn option_constructor_borrow(
@@ -10466,6 +10502,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
             if matches!(rt, Ty::Map(_)) || self.is_prelude_option(rt) {
                 let ret = if checked_args {
+                    if method == "unwrap" && has_positional_args(e, 0) {
+                        if let Some(receiver) = c.children().find(|n| is_expr(n.kind())) {
+                            self.record_option_unwrap(e, &receiver, rt);
+                        }
+                    }
                     fixed
                         .or_else(|| self.map_option_result(e, rt, &method))
                         .unwrap_or(Ty::Unknown)

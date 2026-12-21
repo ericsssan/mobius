@@ -2494,6 +2494,196 @@ fn lambda_use_while_mut_borrowed() {
 
 // ---- §7.3, §7.5: borrows outliving their owner ----
 
+fn check_projected_return_access(declaration: &str, value: &str, alias_bodies: [&str; 2]) {
+    for (source, result, expected) in [
+        ("&", "&mut ", &["E0401"][..]),
+        ("&", "&", &NONE[..]),
+        ("&mut ", "&mut ", &NONE[..]),
+        ("&mut ", "&", &NONE[..]),
+    ] {
+        for body in [
+            "= VALUE",
+            "{ VALUE }",
+            "{ return VALUE }",
+            "= if flag { VALUE } else { panic(\"unreachable\") }",
+            "{ return match flag { true => VALUE, false => panic(\"unreachable\") } }",
+        ]
+        .into_iter()
+        .chain(alias_bodies)
+        {
+            let input = declaration
+                .replace("SOURCE", source)
+                .replace("RESULT", result)
+                .replace("BODY", &body.replace("VALUE", value));
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn return_field_projection_preserves_source_access() {
+    check_projected_return_access(
+        "struct Outer { inner: User }\nfn f(u: SOURCEOuter, flag: bool) RESULTUser BODY",
+        "u.inner",
+        [
+            "{ let alias = (u)\n alias.inner }",
+            "{ let alias = if flag { u } else { u }\n return alias.inner }",
+        ],
+    );
+    check_projected_return_access(
+        "struct Outer { inner: User }\nimpl Outer { fn f(self: SOURCESelf, flag: bool) RESULTUser BODY }",
+        "self.inner",
+        [
+            "{ let alias = (self)\n alias.inner }",
+            "{ let alias = if flag { self } else { self }\n return alias.inner }",
+        ],
+    );
+}
+
+#[test]
+fn return_index_projection_preserves_source_access() {
+    for (declaration, value, alias) in [
+        (
+            "fn f(xs: SOURCEList<i64>, flag: bool) RESULTi64 BODY",
+            "xs[0]",
+            "alias[0]",
+        ),
+        (
+            "struct Outer { inner: User }\nfn f(xs: SOURCEList<Outer>, flag: bool) RESULTUser BODY",
+            "xs[0].inner",
+            "alias[0].inner",
+        ),
+        (
+            "fn f(xs: SOURCEMap<i64, User>, flag: bool) RESULTUser BODY",
+            "xs[0]",
+            "alias[0]",
+        ),
+        (
+            "struct Outer { items: List<Map<i64, User>> }\nfn f(xs: SOURCEOuter, flag: bool) RESULTUser BODY",
+            "xs.items[0][1]",
+            "alias.items[0][1]",
+        ),
+    ] {
+        check_projected_return_access(
+            declaration,
+            value,
+            [
+                &format!("{{ let alias = (xs)\n {alias} }}"),
+                &format!("{{ let alias = if flag {{ xs }} else {{ xs }}\n return {alias} }}"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn index_projection_preserves_value_reads_and_escape_checks() {
+    assert_eq!(
+        codes("fn read(xs: &List<i64>) i64 { let n: i64 = xs[0]\n n }"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn read(xs: &Map<i64, i64>) i64 { let n: i64 = xs[0]\n n }"),
+        NONE
+    );
+    assert_eq!(
+        codes("fn read(xs: &List<i64>, ys: &List<i64>) &i64 = xs[0]"),
+        ["E0706"]
+    );
+    assert_eq!(
+        codes("fn read(xs: &List<i64>) &i64 { let local = [1]\n return &local[0] }"),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn return_index_projection_join_keeps_shared_arm() {
+    for (shared_arm, expected) in [("(&xs)[0]", &["E0401"][..]), ("xs[0]", &NONE[..])] {
+        let input = format!(
+            "fn f(xs: &mut List<i64>, flag: bool) &mut i64 {{
+                return if flag {{ xs[0] }} else {{ {shared_arm} }}
+            }}"
+        );
+        assert_eq!(codes(&input), expected, "{input}");
+    }
+}
+
+#[test]
+fn return_option_unwrap_preserves_payload_access() {
+    for value in ["o.unwrap()", "o!"] {
+        check_projected_return_access(
+            "fn f(o: Option<SOURCEUser>, flag: bool) RESULTUser BODY",
+            value,
+            [
+                "{ let alias = (VALUE)\n alias }",
+                "{ let alias = (VALUE)\n return alias }",
+            ],
+        );
+        for (source, expected) in [("&", &["E0401"][..]), ("&mut ", &NONE[..])] {
+            let input = format!(
+                "fn f(input: Option<{source}User>) &mut User {{ let o = input\n {value} }}"
+            );
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+}
+
+#[test]
+fn return_reference_preserves_source_access() {
+    for (source, result, expected) in [
+        ("&", "&mut ", &["E0401"][..]),
+        ("&", "&", &NONE[..]),
+        ("&mut ", "&mut ", &NONE[..]),
+        ("&mut ", "&", &NONE[..]),
+    ] {
+        for body in [
+            "= u",
+            "{ return u }",
+            "{ let alias = u\nalias }",
+            "{ let alias = u\nreturn alias }",
+            "= if flag { u } else { u }",
+            "{ return if flag { u } else { u } }",
+            "{ let alias = if flag { u } else { u }\nreturn alias }",
+        ] {
+            let input = format!("fn f(u: {source}User, flag: bool) {result}User {body}");
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+        for body in [
+            "= match opt { Some(item) => item, None => panic(\"None\") }",
+            "{ if let Some(item) = opt { let alias = item\nreturn alias }\npanic(\"None\") }",
+            "{ let alias = match opt { Some(item) => item, None => panic(\"None\") }\nalias }",
+        ] {
+            let input = format!("fn f(opt: Option<{source}User>) {result}User {body}");
+            assert_eq!(codes(&input), expected, "{input}");
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn f(u: &mut User, flag: bool) &mut User {
+            let alias = if flag { u } else { (&u) }
+            alias
+        }"
+        ),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("impl User { fn view(self: &User) &mut User = self }"),
+        ["E0401"]
+    );
+    assert_eq!(
+        codes("impl User { fn view(self: &mut User) &mut User = self }"),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f(u: &mut User) &mut User {
+            let view = () => { return (&u) }
+            u
+        }"
+        ),
+        NONE
+    );
+}
+
 #[test]
 fn return_borrow_of_local() {
     assert_eq!(
@@ -2502,6 +2692,10 @@ fn return_borrow_of_local() {
     );
     assert_eq!(
         codes("fn bad(x: &i64) &User {\n    let u = mk()\n    return &u\n}\n"),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes("fn bad(x: &mut User) &mut User { var u = mk()\nreturn &mut u }"),
         ["E0707"]
     );
     assert_eq!(
