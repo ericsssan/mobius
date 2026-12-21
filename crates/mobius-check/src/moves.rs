@@ -1175,6 +1175,16 @@ impl Mover<'_> {
                 };
                 let at = tspan(&t);
                 self.set_storage(id, storage.remove(&at).unwrap_or_default());
+                if let Some(&(access, copy)) = self.facts.lambda_bindings.get(&at) {
+                    let storage = match access {
+                        Some(access) => Storage::IteratorReference(access),
+                        None if copy => Storage::OwnedCopy,
+                        None => Storage::Owned,
+                    };
+                    self.vars[id].copy = Some(copy);
+                    self.set_storage(id, storage);
+                    self.establish_iterator_item_access(id);
+                }
                 self.vars[id].decl = at;
             }
         }
@@ -3405,15 +3415,30 @@ impl Mover<'_> {
             let t = param_type(p);
             let first = self.vars.len();
             self.declare_pattern_vars(p, t.as_ref());
-            if let Some((storage, sources, _)) = &map_input {
-                if self.vars.len() == first + 1 && child(p, K::IDENT_PAT).is_some() {
-                    if t.is_none() {
-                        self.set_storage(first, storage.clone());
-                        if storage.is_reference() {
-                            self.vars[first].copy = Some(true);
-                        }
+            let Some(pat) = p.children().find(|c| !is_type(c.kind())) else {
+                continue;
+            };
+            let borrowed = self.facts.borrowed_lambda_patterns.contains(&span(&pat));
+            let Some((storage, sources, _)) = &map_input else {
+                self.check_reference_destructure(&pat, &Storage::Unknown, borrowed);
+                continue;
+            };
+            self.check_reference_destructure(&pat, storage, borrowed);
+            let mut slots = HashMap::new();
+            storage.project(&pat, &mut slots);
+            for id in first..self.vars.len() {
+                let at = self.vars[id].decl.clone();
+                let slot = slots.remove(&at).unwrap_or_default();
+                if t.is_none() && !self.facts.lambda_bindings.contains_key(&at) {
+                    if slot.is_reference() {
+                        self.vars[id].copy =
+                            Some(slot != Storage::IteratorReference(BorrowAccess::Exclusive));
                     }
-                    self.hold(first, sources, span(p), true);
+                    self.set_storage(id, slot);
+                }
+                let storage = &self.vars[id].storage;
+                if !self.owned_pattern_slot(&at, storage) {
+                    self.hold(id, sources, at, true);
                 }
             }
         }
@@ -4163,7 +4188,7 @@ fn strip_parens(e: &SyntaxNode) -> SyntaxNode {
 }
 
 /// Every name a pattern binds: `x`, and shorthand fields `{ name }`.
-fn binders(p: &SyntaxNode) -> Vec<SyntaxToken> {
+pub(super) fn binders(p: &SyntaxNode) -> Vec<SyntaxToken> {
     let mut out = Vec::new();
     for d in std::iter::once(p.clone()).chain(p.descendants().skip(1)) {
         match d.kind() {

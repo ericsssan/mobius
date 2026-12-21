@@ -1658,9 +1658,9 @@ fn option_pattern_keeps_the_hint_for_an_untyped_collection_result() {
 
 #[test]
 fn map_result_carries_the_lambda_body() {
-    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let q = o.qty\n    }\n}\n";
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.intoIter().map(w => w.o) {\n        let q = o.qty\n    }\n}\n";
     assert_eq!(with_o(main), ["E1505"]);
-    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.iter().map(w => w.o) {\n        let i = o.id\n    }\n}\n";
+    let main = "import app.om\nstruct W { o: om.O }\nfn f(ws: List<W>) {\n    for o in ws.intoIter().map(w => w.o) {\n        let i = o.id\n    }\n}\n";
     assert_eq!(with_o(main), NONE);
 }
 
@@ -2121,7 +2121,11 @@ fn reduce_callback_uses_receiver_visibility_and_retains_fallback() {
             );
             assert_eq!(
                 all(&[("app", "main", &main), ("app", "m", defs)]),
-                expected,
+                if collection == "Set" {
+                    &["E1505"][..]
+                } else {
+                    expected
+                },
                 "{main}"
             );
         }
@@ -2207,7 +2211,7 @@ fn grouped_callbacks_keep_contextual_result_inference_and_fallback() {
 }
 
 #[test]
-fn grouped_callbacks_keep_resolved_and_hinted_visibility() {
+fn grouped_callbacks_use_resolved_visibility_and_strict_fallback() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for collection in ["List", "Set"] {
         for (ty, expected) in [("P", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
@@ -2216,7 +2220,11 @@ fn grouped_callbacks_keep_resolved_and_hinted_visibility() {
             );
             assert_eq!(
                 all(&[("app", "main", &main), ("app", "m", defs)]),
-                expected,
+                if collection == "Set" {
+                    &["E1505"][..]
+                } else {
+                    expected
+                },
                 "{main}"
             );
         }
@@ -4834,5 +4842,147 @@ fn checked_local_patterns_nested_borrowed_fields_use_declared_visibility() {
                 "{main}"
             );
         }
+    }
+}
+
+#[test]
+fn checked_lambda_receivers_use_the_parameter_declaration() {
+    let defs = "pub struct Public { pub value: i64 }
+                pub struct Hidden { value: i64 }
+                pub type Alias = Public";
+    for (ty, expected) in [("Alias", NONE.as_slice()), ("Hidden", &["E1505"][..])] {
+        for (params, body) in [
+            (
+                String::new(),
+                format!(
+                    "let f = (item: &m.{ty}) => {{ let alias = item
+                    let nested = () => alias.value }}"
+                ),
+            ),
+            (
+                String::new(),
+                format!(
+                    "let f: fn(&m.{ty}) i64 = item => {{ let alias = item
+                    alias.value }}"
+                ),
+            ),
+            (
+                format!("run: fn(fn(&m.{ty}) i64)"),
+                "let call = run
+                 call(item => item.value)"
+                    .into(),
+            ),
+            (
+                format!("items: List<(m.{ty}, bool)>"),
+                "let f = items.inspect(((item, _)) => { let alias = item
+                    alias.value })"
+                    .into(),
+            ),
+            (
+                format!("it: Iter<&m.{ty}>"),
+                "let f = it.enumerate().filter(((_, item)) => {
+                    let alias = item
+                    alias.value == 0
+                })"
+                .into(),
+            ),
+            (
+                format!("it: Iter<m.{ty}>"),
+                "let f = it.map(item => { let alias = item
+                    alias }).filter(item => item.value == 0)"
+                    .into(),
+            ),
+        ] {
+            let main = format!(
+                "import app.model as m
+                fn f({params}) {{ {body} }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "model", defs)]),
+                expected,
+                "{main}",
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_lambda_receivers_keep_strict_fallback_for_shadowed_adapters() {
+    let defs = "pub struct Hidden { value: i64 }
+                pub struct Public { pub value: i64 }";
+    for (setup, ty, expected) in [
+        ("", "Iter<m.Public>", NONE.as_slice()),
+        ("struct Iter<T> { n: T }", "Iter<m.Public>", &["E1505"][..]),
+        ("struct List<T> { n: T }", "List<m.Public>", &["E1505"][..]),
+    ] {
+        let main = format!(
+            "import app.model as m
+            {setup}
+            fn f(values: {ty}) {{ values.filter(item => item.value == 0) }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", defs)]),
+            expected,
+            "{main}",
+        );
+    }
+}
+
+#[test]
+fn checked_lambda_receivers_keep_item_access_and_loans() {
+    let defs = "pub struct Item { pub name: String }
+                impl Item { pub fn change(self: &mut Self) {} }
+                pub fn make() Item = Item { name: \"x\".toString() }";
+    for (ty, action, expected) in [
+        ("&", "alias.change()", &["E0301"][..]),
+        ("&mut ", "alias.change()", NONE.as_slice()),
+        ("&", "let name = alias.name", &["E0702"][..]),
+        ("", "let name = alias.name", NONE.as_slice()),
+        ("&", "consume(alias)\n consume(alias)", NONE.as_slice()),
+        ("&mut ", "consume(alias)\n consume(alias)", &["E0701"][..]),
+    ] {
+        let main = format!(
+            "import app.model as m
+            fn consume<T>(x: T) {{}}
+            fn f(it: Iter<{ty}m.Item>) {{
+                let result = it.inspect(item => {{ let alias = item
+                    {action}
+                }})
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", defs)]),
+            expected,
+            "{main}",
+        );
+    }
+    for (field, expected) in [("name", &["E0702"][..]), ("count", NONE.as_slice())] {
+        let main = format!(
+            "struct Item {{ name: String, count: i64 }}
+            fn f(it: Iter<&Item>) {{ it.inspect(({{ {field}, .. }}) => ()) }}"
+        );
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+    }
+    let wrong_access = "struct Item { name: String }
+        fn f(it: Iter<&Item>) { it.inspect((item: &mut Item) => ()) }";
+    assert_eq!(all(&[("app", "main", wrong_access)]), ["E0401"]);
+    for (later, expected) in [
+        ("", NONE.as_slice()),
+        ("print(result.count())", &["E0709"][..]),
+    ] {
+        let main = format!(
+            "import app.model as m
+            fn f() {{
+                var xs = [m.make()]
+                let result = xs.iter().filter(item => item.name.len() != 0)
+                xs = [m.make()]
+                {later}
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "model", defs)]),
+            expected,
+            "{main}",
+        );
     }
 }

@@ -7040,12 +7040,60 @@ fn checked_borrowed_nested_copy_tuple_match_releases_loan() {
 }
 
 #[test]
-#[ignore = "requires the checked lambda receiver implementation from the separate lambda branch"]
 fn checked_tuple_view_reborrows_for_contextually_typed_lambda() {
-    let source = "fn f(input: List<(User, i64)>) {
-        let callback: fn(&User) void = (x) => show(x)
-        let alias = callback
-        match input.iter().next()! { (u, _) => { alias(u) } }
-    }";
-    assert_eq!(codes(source), NONE);
+    for (signature, body, use_result, expected) in [
+        ("fn(&User) void", "show(x)", "alias(u)", &NONE[..]),
+        ("fn(User) void", "take(x)", "alias(u)", &["E0702"][..]),
+        (
+            "fn(&User) User",
+            "mk()",
+            "let result = alias(u)\nxs.clear()\ntake(result)",
+            &NONE[..],
+        ),
+        (
+            "fn(&User) &User",
+            "x",
+            "let result = alias(u)\nshow(result)\nxs.clear()",
+            &NONE[..],
+        ),
+        (
+            "fn(&User) &User",
+            "x",
+            "let result = alias(u)\nxs.clear()\nshow(result)",
+            &["E0709"][..],
+        ),
+    ] {
+        for source_view in [
+            format!("match xs.iter().next()! {{ (u, _) => {{ {use_result} }} }}"),
+            format!("let pair = xs.iter().next()!\nlet u = pair.0\n{use_result}"),
+        ] {
+            let source = format!(
+                "fn f(input: List<(User, i64)>) {{
+                    var xs = input
+                    let callback: {signature} = (x) => {body}
+                    let alias = callback
+                    {source_view}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_tuple_callback_parameter_preserves_borrowed_projection() {
+    for (access, expected) in [("&", &["E0301"][..]), ("&mut ", &NONE[..])] {
+        let source = format!(
+            "fn f(it: Iter<{access}(User, i64)>) {{
+                let callback: fn({access}(User, i64)) void = pair => {{
+                    let u = pair.0
+                    show(u)
+                    bump(u)
+                }}
+                let alias = callback
+                alias(it.next()!)
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
 }

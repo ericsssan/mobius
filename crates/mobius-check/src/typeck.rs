@@ -17,7 +17,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::{Pkg, Vis, vis_of};
-use crate::moves::{SelfMode, Storage, check_signature, ret_type, self_mode, tails};
+use crate::moves::{SelfMode, Storage, binders, check_signature, ret_type, self_mode, tails};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
@@ -736,6 +736,7 @@ pub(crate) struct MethodRefResult {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FnTy {
     params: Vec<Ty>,
+    items: Vec<Option<IteratorItem>>,
     ret: Ty,
     escaping: bool,
 }
@@ -819,7 +820,7 @@ struct GenericEnum {
 }
 
 /// Slot type and access for iterator items and local tuple values.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum IteratorItem {
     Value(Ty, Option<BorrowAccess>),
     Tuple(usize, Option<BorrowAccess>),
@@ -1017,27 +1018,6 @@ const STD_RESULT: &[&str] = &[
     "repeat",
     "abs",
 ];
-/// Std methods that pass each element to their lambda argument.
-const ELEM_LAMBDA: &[&str] = &[
-    "map",
-    "filter",
-    "forEach",
-    "any",
-    "all",
-    "find",
-    "position",
-    "flatMap",
-    "takeWhile",
-    "skipWhile",
-    "sortedBy",
-    "minBy",
-    "maxBy",
-    "count",
-    "filterMap",
-    "fold",
-    "reduce",
-];
-
 struct Checker<'a> {
     option_predicate_calls: HashSet<Span>,
     iterator_producers: HashMap<Span, Option<BorrowAccess>>,
@@ -1066,11 +1046,12 @@ struct Checker<'a> {
     hidden_exprs: std::collections::HashSet<Span>,
     /// Element hints of `Hint::Coll`; index 0 is a collection of std values.
     hint_elems: Vec<Hint>,
-    /// Lambda parameters (their name token) that take a collection's
-    /// elements, with the element hint.
-    lambda_hints: HashMap<Span, Hint>,
-    /// Result hints of `xs.map(f)` calls, from the lambda body.
-    call_hints: HashMap<Span, Hint>,
+    /// Checked results of inline callbacks used by iterator adapters.
+    callback_items: HashMap<Span, IteratorItem>,
+    checked_expression_items: HashMap<Span, IteratorItem>,
+    /// Storage for parameters checked against a callback signature.
+    lambda_bindings: HashMap<Span, (Option<BorrowAccess>, bool)>,
+    borrowed_lambda_patterns: HashSet<Span>,
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
@@ -1210,7 +1191,7 @@ pub enum Owner {
     Cap,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BorrowAccess {
     Shared,
     Exclusive,
@@ -1264,6 +1245,8 @@ pub struct Facts {
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
     pub(crate) inferred_reference_bindings: HashSet<Span>,
+    pub(crate) lambda_bindings: HashMap<Span, (Option<BorrowAccess>, bool)>,
+    pub(crate) borrowed_lambda_patterns: HashSet<Span>,
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Bare names resolved to prelude Option cases, which introduce no binding.
     pub option_case_patterns: std::collections::HashSet<Span>,
@@ -1344,8 +1327,10 @@ pub(crate) fn check_module(
         exclusive_pointees: HashMap::new(),
         hidden_exprs: std::collections::HashSet::new(),
         hint_elems: vec![Hint::Std, Hint::Str],
-        lambda_hints: HashMap::new(),
-        call_hints: HashMap::new(),
+        callback_items: HashMap::new(),
+        checked_expression_items: HashMap::new(),
+        lambda_bindings: HashMap::new(),
+        borrowed_lambda_patterns: HashSet::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
         structs: Vec::new(),
@@ -1458,6 +1443,8 @@ pub(crate) fn check_module(
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
+        lambda_bindings: c.lambda_bindings,
+        borrowed_lambda_patterns: c.borrowed_lambda_patterns,
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
@@ -1751,6 +1738,10 @@ impl Checker<'_> {
             Ty::Func(f) => {
                 let d = &self.fn_tys[f as usize];
                 d.params.iter().any(|&p| self.mentions_params(p, ps))
+                    || d.items
+                        .iter()
+                        .flatten()
+                        .any(|&item| self.iterator_item_mentions_params(item, ps))
                     || self.mentions_params(d.ret, ps)
             }
             _ => false,
@@ -1848,13 +1839,15 @@ impl Checker<'_> {
                     .map_or(Ty::Unknown, Ty::Struct)
             }
             Ty::Func(f) => {
-                let (params, ret, esc) = {
-                    let d = &self.fn_tys[f as usize];
-                    (d.params.clone(), d.ret, d.escaping)
-                };
-                let params = params.into_iter().map(|p| self.subst(p, ps, map)).collect();
-                let ret = self.subst(ret, ps, map);
-                self.fn_ty(params, ret, esc)
+                let mut def = self.fn_tys[f as usize].clone();
+                for ty in &mut def.params {
+                    *ty = self.subst(*ty, ps, map);
+                }
+                for item in &mut def.items {
+                    *item = item.and_then(|item| self.subst_iterator_item(item, ps, map));
+                }
+                def.ret = self.subst(def.ret, ps, map);
+                self.intern_fn(def)
             }
             _ => t,
         }
@@ -2612,11 +2605,12 @@ impl Checker<'_> {
             }
             K::ERROR_UNION_TYPE => self.lower_union(n),
             K::FN_TYPE => {
-                let params: Vec<Ty> = n
-                    .children()
-                    .filter(|c| is_type(c.kind()))
-                    .map(|t| self.lower(&t))
-                    .collect();
+                let mut params = Vec::new();
+                let mut items = Vec::new();
+                for t in n.children().filter(|c| is_type(c.kind())) {
+                    params.push(self.lower(&t));
+                    items.push(self.callback_parameter_item(&t));
+                }
                 let ret = match child(n, K::RET_TYPE) {
                     Some(r) => r
                         .children()
@@ -2625,7 +2619,12 @@ impl Checker<'_> {
                     None => Ty::Void,
                 };
                 let escaping = first_token(n, K::ESCAPING_KW).is_some();
-                self.fn_ty(params, ret, escaping)
+                self.intern_fn(FnTy {
+                    params,
+                    items,
+                    ret,
+                    escaping,
+                })
             }
             K::SLICE_TYPE | K::ARRAY_TYPE => {
                 let el = n
@@ -3150,11 +3149,18 @@ impl Checker<'_> {
 
     /// The function type `fn(params) ret`, interned.
     fn fn_ty(&mut self, params: Vec<Ty>, ret: Ty, escaping: bool) -> Ty {
-        let def = FnTy {
+        self.intern_fn(FnTy {
             params,
+            items: Vec::new(),
             ret,
             escaping,
-        };
+        })
+    }
+
+    fn intern_fn(&mut self, mut def: FnTy) -> Ty {
+        if def.items.iter().all(Option::is_none) {
+            def.items.clear();
+        }
         if let Some(&id) = self.fn_ty_ids.get(&def) {
             return Ty::Func(id);
         }
@@ -3527,7 +3533,10 @@ impl Checker<'_> {
         }
         let reference = self.method_ref_signature(f, owner, mode, params);
         let args = self.signature(f);
-        if reference.is_none() && args.param_references.iter().all(Option::is_none) {
+        if reference.is_none()
+            && args.param_references.iter().all(Option::is_none)
+            && !args.params.iter().any(|ty| matches!(ty, Ty::Func(_)))
+        {
             return None;
         }
         let index = self.method_signatures.len();
@@ -4167,6 +4176,7 @@ impl Checker<'_> {
 
     fn lambda_inner(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let start_diags = self.diags.len();
+        self.callback_items.remove(&span(e));
         let expected = match want {
             Ty::Func(f) => Some(self.fn_tys[f as usize].clone()),
             _ => None,
@@ -4205,6 +4215,7 @@ impl Checker<'_> {
         }
         self.scopes.push(HashMap::new());
         let mut params = Vec::new();
+        let mut items = Vec::new();
         for (i, lp) in lparams.iter().enumerate() {
             let from = expected
                 .as_ref()
@@ -4236,57 +4247,102 @@ impl Checker<'_> {
                 }
                 None => from,
             };
-            if let Some(pat) = lp.children().find(|c| !is_type(c.kind())) {
-                let single = pat.kind() == K::IDENT_PAT;
-                let mutable = first_token(&pat, K::VAR_KW).is_some();
-                let written_ref = if single {
-                    self.written_reference(written.as_ref())
-                } else {
-                    None
-                };
-                let assignment_sequence = if single {
-                    self.written_sequence(written.as_ref(), ty, written_ref)
-                } else {
-                    AssignmentSequence::Unknown
-                };
-                for t in idents_of_pat(&pat) {
-                    let hint = if single && ty == Ty::Unknown {
-                        self.lambda_hints
-                            .get(&tspan(&t))
-                            .copied()
-                            .unwrap_or(Hint::None)
-                    } else {
-                        Hint::None
-                    };
-                    self.declare(
-                        t.text(),
-                        Local {
-                            iterator_value: None,
-                            method_receiver: None,
-                            projected_param: None,
-                            generic_self: None,
-                            reference_expectation: None,
-                            tuple_references: Box::default(),
-                            borrowed_option_payload: None,
-                            option_payload_reference: None,
-                            option_reference: None,
-                            mutable,
-                            ty: if single { ty } else { Ty::Unknown },
-                            let_kw: None,
-                            untyped_err: false,
-                            assignment_ref: written_ref,
-                            assignment_sequence: assignment_sequence.clone(),
-                            pointee: SharedPointee::Unknown,
-                            call_sequence: Vec::new(),
-                            named_iter_value: false,
-                            string_item: None,
-                            std_iter: false,
-                            checked_callback_return: false,
-                            hint,
-                        },
-                    );
+            let contextual_item = expected
+                .as_ref()
+                .and_then(|f| f.items.get(i).copied().flatten());
+            let written_item = written
+                .as_ref()
+                .and_then(|t| self.callback_parameter_item(t));
+            let item = if written.is_some() {
+                written_item.or_else(|| Self::value_callback_item(ty))
+            } else {
+                contextual_item.or_else(|| Self::value_callback_item(ty))
+            };
+            let contextual_shape = contextual_item.or_else(|| Self::value_callback_item(from));
+            if let (Some(written), Some(context), Some(actual)) = (&written, contextual_shape, item)
+            {
+                if as_param.is_none() && !self.compatible_callback_item(context, actual) {
+                    as_param = Some(from);
+                    self.diags.push(Diagnostic::error(
+                        "E0401",
+                        "lambda parameter type or access does not match the callback signature",
+                        span(written),
+                    ));
                 }
             }
+            if let Some(pat) = lp.children().find(|c| !is_type(c.kind())) {
+                let mutable = first_token(&pat, K::VAR_KW).is_some();
+                if matches!(pat.kind(), K::STRUCT_PAT | K::TUPLE_PAT)
+                    && matches!(
+                        item,
+                        Some(IteratorItem::Value(_, Some(_)) | IteratorItem::Tuple(_, Some(_)))
+                    )
+                {
+                    self.borrowed_lambda_patterns.insert(span(&pat));
+                }
+                self.declare_local_pattern(
+                    &pat,
+                    item.unwrap_or(IteratorItem::Value(Ty::Unknown, None)),
+                    mutable,
+                    None,
+                );
+                if pat.kind() == K::IDENT_PAT {
+                    let written_ref = self.written_reference(written.as_ref());
+                    let sequence = self.written_sequence(written.as_ref(), ty, written_ref);
+                    if let Some(local) = first_token(&pat, K::IDENT)
+                        .and_then(|name| self.scopes.last_mut()?.get_mut(name.text()))
+                    {
+                        local.assignment_ref = written_ref;
+                        if mutable
+                            && matches!(
+                                sequence,
+                                AssignmentSequence::Sequence(SequenceKind::List, _)
+                            )
+                        {
+                            local.reference_expectation = None;
+                        }
+                        local.assignment_sequence = sequence;
+                        // Preserve the value type used by the existing adapter
+                        // result checks, independently of reference access.
+                        local.ty = ty;
+                    }
+                }
+                for name in binders(&pat) {
+                    let at = tspan(&name);
+                    let Some(local) = self.lookup(name.text()) else {
+                        continue;
+                    };
+                    let access = match &local.reference_expectation {
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((access, _)),
+                            ..
+                        }) => Some(*access),
+                        _ => match local.iterator_value {
+                            Some(IteratorValue::Item(IteratorItem::Tuple(_, access))) => access,
+                            _ => None,
+                        },
+                    };
+                    if matches!(
+                        local.reference_expectation,
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((_, Ty::Unknown)),
+                            ..
+                        })
+                    ) {
+                        // Opaque items retain the ownership fallback. Their
+                        // access mode does not establish what their fields hold.
+                        continue;
+                    }
+                    if let Some(copy) = self.bind_copy.get(&at).copied().flatten() {
+                        self.lambda_bindings.insert(at, (access, copy));
+                    }
+                }
+            }
+            items.push(if as_param.is_some() {
+                contextual_item
+            } else {
+                written_item.or(contextual_item)
+            });
             params.push(as_param.unwrap_or(ty));
         }
         // A lambda passed straight to a method is left untyped until methods
@@ -4352,6 +4408,14 @@ impl Checker<'_> {
         self.ret = saved;
         self.infer_ret = saved_infer;
         let returns_fit = std::mem::replace(&mut self.lambda_returns_fit, saved_returns_fit);
+        if self.diags.len() == start_diags && returns_fit && !lambda_has_explicit_return(e) {
+            if let Some(item) = operand
+                .as_ref()
+                .and_then(|operand| self.checked_expression_items.get(&span(operand)).copied())
+            {
+                self.callback_items.insert(span(e), item);
+            }
+        }
         self.scopes.pop();
         if ret_want != Ty::Unknown
             || untyped_method
@@ -4380,7 +4444,12 @@ impl Checker<'_> {
             self.checked_return_lambdas.insert(span(e));
         }
         let escaping = expected.is_some_and(|x| x.escaping);
-        self.fn_ty(params, ret, escaping)
+        self.intern_fn(FnTy {
+            params,
+            items,
+            ret,
+            escaping,
+        })
     }
 
     /// E0809 for control flow in `n` that leaves the defer body `d`:
@@ -5018,7 +5087,8 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    let owned_struct = matches!(local.ty, Ty::Struct(_));
+                    let owned_struct =
+                        matches!(local.ty, Ty::Struct(_)) && local.reference_expectation.is_none();
                     if !local.mutable && (!through_field || owned_struct) {
                         let msg = if through_field {
                             format!(
@@ -5504,6 +5574,33 @@ impl Checker<'_> {
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
         self.record_reference_value(e, t);
+        if self.lambdas > 0 {
+            // Record the checked tail before a block can pop its bindings.
+            // A merge with unknown storage cannot prove a callback's item.
+            let inner = Self::ungroup_expr(e);
+            let item = if matches!(inner.kind(), K::BLOCK | K::IF_EXPR | K::MATCH_EXPR) {
+                let mut results = Vec::new();
+                tails(&inner, &mut results);
+                results.first().and_then(|first| {
+                    let item = *self.checked_expression_items.get(&span(first))?;
+                    results
+                        .iter()
+                        .all(|result| {
+                            self.checked_expression_items
+                                .get(&span(result))
+                                .is_some_and(|&other| self.same_iterator_item(item, other))
+                        })
+                        .then_some(item)
+                })
+            } else {
+                self.expression_item(e, t.defaulted())
+            };
+            if let Some(item) = item {
+                self.checked_expression_items.insert(span(e), item);
+            } else {
+                self.checked_expression_items.remove(&span(e));
+            }
+        }
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
@@ -7723,7 +7820,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         match place.kind() {
             K::PATH_EXPR => {
                 let local = self.lookup(single_ident(&place)?.text())?;
-                if matches!(local.ty, Ty::Struct(_)) {
+                if let Some(receiver) = self.method_argument_receiver(&place) {
+                    Some(receiver)
+                } else if matches!(local.ty, Ty::Struct(_)) {
                     let access = if local.mutable {
                         BorrowAccess::Exclusive
                     } else {
@@ -7731,7 +7830,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     };
                     Some((local.ty, access))
                 } else {
-                    self.method_argument_receiver(&place)
+                    None
                 }
             }
             K::FIELD_EXPR => {
@@ -8099,6 +8198,37 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return None;
         };
         Some(IteratorItem::Tuple(id, access.or(existing)))
+    }
+
+    fn value_callback_item(ty: Ty) -> Option<IteratorItem> {
+        (ty != Ty::Unknown).then_some(IteratorItem::Value(
+            ty,
+            (ty == Ty::Str).then_some(BorrowAccess::Shared),
+        ))
+    }
+
+    fn callback_parameter_item(&mut self, written: &SyntaxNode) -> Option<IteratorItem> {
+        match self.written_iterator_item(written) {
+            item @ (IteratorItem::Tuple(..) | IteratorItem::Value(_, Some(_))) => Some(item),
+            IteratorItem::Value(..) => None,
+        }
+    }
+
+    fn compatible_callback_item(&self, expected: IteratorItem, found: IteratorItem) -> bool {
+        match (expected, found) {
+            (IteratorItem::Value(a, aa), IteratorItem::Value(b, ba)) => {
+                aa == ba && self.fits(a, b) && self.fits(b, a)
+            }
+            (IteratorItem::Tuple(a, aa), IteratorItem::Tuple(b, ba)) => {
+                let (a, b) = (&self.iterator_tuples[a], &self.iterator_tuples[b]);
+                aa == ba
+                    && a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(&a, &b)| self.compatible_callback_item(a, b))
+            }
+            _ => false,
+        }
     }
 
     fn written_iterator_item(&mut self, item: &SyntaxNode) -> IteratorItem {
@@ -8570,74 +8700,83 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         self.result_operand_fits(want, found, operand)
     }
 
-    /// The function type a lambda passed to a std method takes: its
-    /// parameters are the receiver's elements (`xs.map(x => ...)`), so its
-    /// body is typed and the result can follow it (§18). Only a lambda
-    /// with the matching number of parameters gets one.
+    /// A resolved collection can supply a value type and separate access
+    /// evidence. The current List representation also covers list iterators.
+    fn collection_callback_item(&self, callee: &SyntaxNode) -> Option<(Ty, Option<IteratorItem>)> {
+        let receiver = callee.children().find(|c| is_expr(c.kind()))?;
+        let item = self.iterable_item(&receiver);
+        if let Some((Ty::List(list), _)) = self.std_callee(Some(callee)) {
+            let ty = self.lists[list as usize];
+            let item = item.or_else(|| self.list_tuple_items.get(&list).copied());
+            return (ty != Ty::Unknown || item.is_some()).then_some((ty, item));
+        }
+        let ty = match item? {
+            IteratorItem::Value(ty, None) | IteratorItem::Value(ty @ Ty::Str, _) => ty,
+            _ => Ty::Unknown,
+        };
+        Some((ty, item))
+    }
+
+    /// Infer inline callback parameters only for supported positional calls
+    /// on a resolved standard receiver.
     fn lambda_want(
         &mut self,
         call: &SyntaxNode,
         callee: Option<&SyntaxNode>,
         arg: Option<&SyntaxNode>,
-        prev: &[Ty],
     ) -> Option<Ty> {
-        let arg = ungrouped_lambda(arg?.clone())?;
-        let (rt, m) = self.std_callee(callee)?;
-        let el = match rt {
-            Ty::List(l) => self.lists[l as usize],
-            t => self.prelude_option_payload(t)?,
-        };
-        if el == Ty::Unknown || (m == "map" && !has_single_positional_arg(call)) {
+        let lambda = ungrouped_lambda(arg?.clone())?;
+        let callee = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
+        if !has_single_positional_arg(call) {
             return None;
         }
-        let is_list = matches!(rt, Ty::List(_));
-        if !is_list
-            && (!has_single_positional_arg(call)
-                || !matches!(
-                    m.as_str(),
-                    "map" | "andThen" | "filter" | "orElse" | "unwrapOrElse"
-                ))
-        {
-            return None;
-        }
-        // Some adapters also constrain the callback's return type.
-        let mut ret = Ty::Unknown;
-        let params = match m.as_str() {
-            "any" | "all" | "position" if is_list && has_single_positional_arg(call) => {
-                ret = Ty::Bool;
-                vec![el]
+        let method = first_token(callee, K::IDENT)?;
+        let m = method.text();
+        let (params, items, ret) = if let Some((ty, item)) = self.collection_callback_item(callee) {
+            let (arity, ret) = match m {
+                "reduce" => (2, ty),
+                "any" | "all" | "position" if self.std_callee(Some(callee)).is_some() => {
+                    (1, Ty::Bool)
+                }
+                "filter" | "find" | "any" | "all" | "position" | "takeWhile" | "skipWhile"
+                | "map" | "flatMap" | "filterMap" | "forEach" | "inspect" | "sortedBy" => {
+                    (1, Ty::Unknown)
+                }
+                _ => return None,
+            };
+            (vec![ty; arity], vec![item; arity], ret)
+        } else {
+            let (rt, _) = self.std_callee(Some(callee))?;
+            if !self.is_prelude_option(rt) {
+                return None;
             }
-            "filter" | "find" | "map" | "flatMap" | "any" | "all" | "position" | "takeWhile"
-            | "skipWhile" | "forEach" | "sortedBy" | "inspect" => vec![el],
-            "filterMap" if is_list && has_single_positional_arg(call) => vec![el],
-            "reduce" if is_list && has_single_positional_arg(call) => {
-                ret = el;
-                vec![el, el]
+            let receiver = callee.children().find(|c| is_expr(c.kind()))?;
+            let reference = self
+                .checked_option_value(&receiver)
+                .map(|(id, access, _)| IteratorItem::Value(Ty::Struct(id), Some(access)))
+                .or_else(|| match self.iterator_value(&receiver) {
+                    Some(IteratorValue::Payload(item)) => Some(item),
+                    _ => None,
+                });
+            let el = self.prelude_option_payload(rt).unwrap_or(Ty::Unknown);
+            if reference.is_none() && el == Ty::Unknown {
+                return None;
             }
-            "andThen" if !is_list => vec![el],
-            "orElse" if !is_list => {
-                ret = rt;
-                vec![]
+            match m {
+                "map" | "andThen" | "filter" => (vec![el], vec![reference], Ty::Unknown),
+                "orElse" => (vec![], vec![], rt),
+                "unwrapOrElse" => (vec![], vec![], el),
+                _ => return None,
             }
-            "unwrapOrElse" if !is_list => {
-                ret = el;
-                vec![]
-            }
-            "fold" if is_list && prev.len() == 1 && prev[0] != Ty::Unknown => {
-                ret = prev[0].defaulted();
-                vec![ret, el]
-            }
-            _ => return None,
         };
-        let n = child(&arg, K::PARAM_LIST)
-            .map_or_else(
-                || arg.children().collect::<Vec<_>>(),
-                |l| l.children().collect(),
-            )
-            .iter()
-            .filter(|c| c.kind() == K::LAMBDA_PARAM)
-            .count();
-        (n == params.len()).then(|| self.fn_ty(params, ret, false))
+        (lambda_arity(&lambda) == params.len()).then(|| {
+            self.intern_fn(FnTy {
+                params,
+                items,
+                ret,
+                escaping: false,
+            })
+        })
     }
 
     /// Checked element evidence for map. List-shaped receivers with an
@@ -9569,131 +9708,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
     }
 
-    /// `xs.map(x => ...)` on a collection of known elements: the lambda's
-    /// parameter takes the element hint.
-    fn elem_lambdas(&mut self, e: &SyntaxNode, callee: Option<&SyntaxNode>) {
-        let Some(c) = callee.filter(|c| c.kind() == K::FIELD_EXPR) else {
-            return;
-        };
-        let Some(m) = first_token(c, K::IDENT) else {
-            return;
-        };
-        if !ELEM_LAMBDA.contains(&m.text())
-            || (m.text() == "map"
-                && (!has_single_positional_arg(e) || self.checked_list_map_element(c).is_some()))
-        {
-            return;
-        }
-        let Some(recv) = c.children().find(|x| is_expr(x.kind())) else {
-            return;
-        };
-        let Hint::Coll(i) = self.expr_hint(&recv) else {
-            return;
-        };
-        let elem = self.hint_elems[i as usize];
-        let list = child(e, K::ARG_LIST);
-        for l in e.descendants().filter(|d| d.kind() == K::LAMBDA) {
-            if lambda_argument(&l).and_then(|a| a.parent()) != list {
-                continue;
-            }
-            let params: Vec<Option<SyntaxToken>> = l
-                .descendants()
-                .filter(|d| d.kind() == K::LAMBDA_PARAM)
-                .map(|p| child(&p, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT)))
-                .collect();
-            // `fold(init, (acc, x) => ...)`: the accumulator has the type of
-            // `init`; `reduce((a, b) => ...)`: both are elements.
-            let hints: Vec<Hint> = match m.text() {
-                "fold" => {
-                    let init = list
-                        .iter()
-                        .flat_map(|a| a.children().filter(|c| c.kind() == K::ARG))
-                        .next()
-                        .and_then(|a| a.children().find(|c| is_expr(c.kind())))
-                        .map_or(Hint::None, |x| self.expr_hint(&x));
-                    vec![init, elem]
-                }
-                "reduce" => vec![elem, elem],
-                _ => vec![elem],
-            };
-            for (p, h) in params.iter().zip(hints) {
-                if let Some(t) = p {
-                    self.lambda_hints.insert(tspan(t), h);
-                }
-            }
-        }
-    }
-
-    /// Legacy map result hint for receivers without checked element evidence.
-    fn map_result(&mut self, e: &SyntaxNode, callee: Option<&SyntaxNode>) {
-        let Some(c) = callee.filter(|c| c.kind() == K::FIELD_EXPR) else {
-            return;
-        };
-        if first_token(c, K::IDENT).is_none_or(|m| m.text() != "map")
-            || !has_single_positional_arg(e)
-        {
-            return;
-        }
-        let Some(Hint::Coll(i)) = c
-            .children()
-            .find(|x| is_expr(x.kind()))
-            .map(|r| self.expr_hint(&r))
-        else {
-            return;
-        };
-        let Some(l) = child(e, K::ARG_LIST)
-            .and_then(|a| a.children().find(|c| c.kind() == K::ARG))
-            .and_then(|a| a.children().find(|c| c.kind() == K::LAMBDA))
-        else {
-            return;
-        };
-        let Some(body) = l.children().filter(|c| is_expr(c.kind())).last() else {
-            return;
-        };
-        let param = l
-            .descendants()
-            .find(|d| d.kind() == K::LAMBDA_PARAM)
-            .and_then(|p| child(&p, K::IDENT_PAT))
-            .and_then(|p| first_token(&p, K::IDENT));
-        let mut scope = HashMap::new();
-        if let Some(t) = param {
-            scope.insert(
-                t.text().to_string(),
-                Local {
-                    iterator_value: None,
-                    method_receiver: None,
-                    projected_param: None,
-                    generic_self: None,
-                    reference_expectation: None,
-                    tuple_references: Box::default(),
-                    borrowed_option_payload: None,
-                    option_payload_reference: None,
-                    option_reference: None,
-                    mutable: false,
-                    ty: Ty::Unknown,
-                    let_kw: None,
-                    untyped_err: false,
-                    assignment_ref: None,
-                    assignment_sequence: AssignmentSequence::Unknown,
-                    pointee: SharedPointee::Unknown,
-                    call_sequence: Vec::new(),
-                    named_iter_value: false,
-                    string_item: None,
-                    std_iter: false,
-                    checked_callback_return: false,
-                    hint: self.hint_elems[i as usize],
-                },
-            );
-        }
-        self.scopes.push(scope);
-        let h = self.expr_hint(&body);
-        self.scopes.pop();
-        if h != Hint::None {
-            let h = self.coll(h);
-            self.call_hints.insert(span(e), h);
-        }
-    }
-
     /// `Some(p)` matched against an `Option` of known payload: `p` takes it.
     fn hint_pattern(&mut self, pat: &SyntaxNode, scrut: Hint) {
         let Hint::Opt(i) = scrut else { return };
@@ -9749,8 +9763,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     Some(rh)
                 } else if ELEM_RESULT.contains(&m) {
                     Some(Hint::Opt(i))
-                } else if m == "map" {
-                    self.call_hints.get(&span(e)).copied()
                 } else {
                     STD_RESULT.contains(&m).then_some(Hint::Std)
                 }
@@ -11806,7 +11818,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 return ret;
             }
         }
-        self.map_result(e, Some(&c));
         fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t)
     }
 
@@ -11830,6 +11841,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 "nth" | "find" if one => Some(Payload(item)),
                 "rev" | "peekable" if zero => Some(Cursor(item)),
                 "filter" if one && self.iterator_filter_callback(call) => Some(Cursor(item)),
+                "map" if one && self.iterator_callback(call, false) => {
+                    let lambda = ungrouped_lambda(first_call_argument(call)?)?;
+                    self.callback_items.get(&span(&lambda)).copied().map(Cursor)
+                }
                 "skip" | "take" | "stepBy" | "takeWhile" | "skipWhile" | "inspect" if one => {
                     Some(Cursor(item))
                 }
@@ -11869,6 +11884,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return None;
         };
         let ty = self.lists[list as usize];
+        if let Some((_, access)) = self.method_argument_receiver(&receiver).or_else(|| {
+            (self.shared_pointee(&receiver) != Ty::Unknown).then_some((ty, BorrowAccess::Shared))
+        }) {
+            if matches!(method, "first" | "last") && zero || method == "find" && one {
+                return Some(Payload(IteratorItem::Value(ty, Some(access))));
+            }
+        }
         let access = match method {
             "iter" if zero => Some(BorrowAccess::Shared),
             "iterMut" if zero => Some(BorrowAccess::Exclusive),
@@ -11952,17 +11974,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if predicate && lambda_has_explicit_return(&lambda) {
                     return false;
                 }
-                let params = child(&lambda, K::PARAM_LIST).unwrap_or_else(|| lambda.clone());
-                let arity = params
-                    .children()
-                    .filter(|p| p.kind() == K::LAMBDA_PARAM)
-                    .count();
                 let result = self
                     .contextual_lambda_bodies
                     .get(&span(&lambda))
                     .copied()
                     .unwrap_or(Ty::Unknown);
-                (arity, result)
+                (lambda_arity(&lambda), result)
             }
         };
         arity == 1 && (!predicate || matches!(result, Ty::Bool | Ty::Never))
@@ -12015,12 +12032,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if seed == Ty::Unknown || !has_positional_args(call, 2) {
             return None;
         }
-        let (Ty::List(list), method) = self.std_callee(callee)? else {
+        let callee = callee.filter(|c| c.kind() == K::FIELD_EXPR)?;
+        if first_token(callee, K::IDENT)?.text() != "fold" {
             return None;
-        };
-        let item = self.lists[list as usize];
+        }
+        let (item, storage) = self.collection_callback_item(callee)?;
         let acc = seed.defaulted();
-        (method == "fold" && item != Ty::Unknown).then(|| self.fn_ty(vec![acc, item], acc, false))
+        let items = vec![None, storage];
+        Some(self.intern_fn(FnTy {
+            params: vec![acc, item],
+            items,
+            ret: acc,
+            escaping: false,
+        }))
     }
 
     /// A contextual prelude option can fix a deferred fold initializer
@@ -12046,8 +12070,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if !self.defers(&seed) {
             return None;
         }
-        let callback = callback.children().find(|c| is_expr(c.kind()));
-        self.lambda_want(call, callee, callback.as_ref(), &[expected])?;
+        let callback = ungrouped_lambda(callback.children().find(|c| is_expr(c.kind()))?)?;
+        if lambda_arity(&callback) != 2 {
+            return None;
+        }
+        self.fold_callback_want(call, callee, &[expected])?;
         Some(expected)
     }
 
@@ -12248,7 +12275,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
         }
-        self.elem_lambdas(e, callee.as_ref());
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
         let method = method
@@ -12294,10 +12320,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if let Some((method, slots, _)) = &method {
                     let sig = &self.method_signatures[*method].args;
                     let slot = slots[index] + 1;
-                    if matches!(
-                        sig.param_references[slot],
-                        Some(ReferenceExpectation::Option(_))
-                    ) {
+                    if matches!(sig.params[slot], Ty::Func(_))
+                        || matches!(
+                            sig.param_references[slot],
+                            Some(ReferenceExpectation::Option(_))
+                        )
+                    {
                         want = sig.params[slot];
                     }
                 }
@@ -12309,8 +12337,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     .map(|t: &Option<(Ty, SyntaxNode)>| t.as_ref().map_or(Ty::Unknown, |x| x.0))
                     .collect();
                 fold_callback = self.fold_callback_want(e, callee.as_ref(), &prev);
-                if let Some(w) = fold_callback
-                    .or_else(|| self.lambda_want(e, callee.as_ref(), v.as_ref(), &prev))
+                if let Some(w) =
+                    fold_callback.or_else(|| self.lambda_want(e, callee.as_ref(), v.as_ref()))
                 {
                     want = w;
                 }
@@ -12655,6 +12683,14 @@ fn plural(n: usize) -> String {
     } else {
         format!("{n} arguments")
     }
+}
+
+fn lambda_arity(lambda: &SyntaxNode) -> usize {
+    child(lambda, K::PARAM_LIST)
+        .unwrap_or_else(|| lambda.clone())
+        .children()
+        .filter(|p| p.kind() == K::LAMBDA_PARAM)
+        .count()
 }
 
 fn lambda_has_explicit_return(lambda: &SyntaxNode) -> bool {
