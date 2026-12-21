@@ -240,7 +240,7 @@ struct State {
     dead: bool,
     /// Per binding, the loans it holds (§7.4).
     holds: HashMap<usize, Vec<usize>>,
-    /// Loans retained by an outer holder after their iteration-local owner died.
+    /// Loans retained by an outer holder after their local owner died.
     expired_loans: HashMap<usize, usize>,
     /// Borrow accesses on paths that reach this point inside an owned while-let.
     condition_accesses: HashSet<usize>,
@@ -248,10 +248,19 @@ struct State {
 
 impl State {
     fn end_iteration(&mut self, first_local: usize, end: usize, loans: &[borrows::Loan]) {
-        self.slots.retain(|&id, _| id < first_local);
-        self.holds.retain(|&id, _| id < first_local);
+        self.end_local_scope(|id| id >= first_local, end, loans);
+    }
+
+    fn end_local_scope(
+        &mut self,
+        is_local: impl Fn(usize) -> bool,
+        end: usize,
+        loans: &[borrows::Loan],
+    ) {
+        self.slots.retain(|&id, _| !is_local(id));
+        self.holds.retain(|&id, _| !is_local(id));
         for &loan in self.holds.values().flatten() {
-            if loans[loan].owner.is_some_and(|id| id >= first_local) {
+            if loans[loan].owner.is_some_and(&is_local) {
                 self.expired_loans.entry(loan).or_insert(end);
             }
         }
@@ -1962,14 +1971,38 @@ impl Mover<'_> {
     }
 
     fn if_expr(&mut self, e: &SyntaxNode) {
-        self.scopes.push(Vec::new());
+        let mut success_binding = None;
         let mut branches = Vec::new();
         for c in e.children() {
             match c.kind() {
-                K::LET_COND => self.let_cond(&c),
+                K::LET_COND => success_binding = self.let_cond(&c),
                 K::BLOCK => {
                     let before = self.state.clone();
-                    self.block(&c);
+                    if let Some((pat, srcs)) = success_binding.take() {
+                        let first_payload = self.vars.len();
+                        let (breaks, conts) = self
+                            .cx
+                            .loops
+                            .last()
+                            .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
+                        self.scopes.push(Vec::new());
+                        self.declare_binders(&pat, &srcs);
+                        let payloads = first_payload..self.vars.len();
+                        self.block(&c);
+                        self.scopes.pop();
+                        let end = span(&c).end;
+                        let is_payload = |id| payloads.contains(&id);
+                        self.state.end_local_scope(is_payload, end, &self.bw.loans);
+                        // Break and continue save their states before the scope closes.
+                        if let Some(l) = self.cx.loops.last_mut() {
+                            for state in l.breaks[breaks..].iter_mut().chain(&mut l.conts[conts..])
+                            {
+                                state.end_local_scope(is_payload, end, &self.bw.loans);
+                            }
+                        }
+                    } else {
+                        self.block(&c);
+                    }
                     branches.push((before, std::mem::take(&mut self.state)));
                     // The else branch starts from the condition's state.
                     self.state = branches.last().map(|b| b.0.clone()).unwrap_or_default();
@@ -1984,7 +2017,6 @@ impl Mover<'_> {
                 _ => {}
             }
         }
-        self.scopes.pop();
         let has_else = first_token(e, K::ELSE_KW).is_some();
         let mut out: Option<State> = None;
         let mut start = None;
@@ -2006,19 +2038,16 @@ impl Mover<'_> {
 
     /// `if let pat = scrutinee`: the scrutinee moves when the pattern binds
     /// a value that does not copy.
-    fn let_cond(&mut self, c: &SyntaxNode) {
+    fn let_cond(&mut self, c: &SyntaxNode) -> Option<(SyntaxNode, Vec<borrows::Src>)> {
         let pat = c
             .children()
             .find(|x| !is_expr(x.kind()) && !is_type(x.kind()));
         let mut srcs = Vec::new();
         if let Some(s) = exprs(c).next() {
             srcs = self.srcs(&s);
-            let pats: Vec<_> = pat.iter().cloned().collect();
-            self.scrutinee(&s, &pats);
+            self.scrutinee(&s, pat.as_slice());
         }
-        if let Some(p) = pat {
-            self.declare_binders(&p, &srcs);
-        }
+        pat.map(|p| (p, srcs))
     }
 
     /// Declare a pattern's bindings; they hold what the matched value

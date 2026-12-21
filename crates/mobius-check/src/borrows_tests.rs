@@ -1256,6 +1256,54 @@ fn if_let_binding_borrows() {
 }
 
 #[test]
+fn if_let_payload_loan_is_used_only_in_success_branch() {
+    assert_eq!(
+        body(
+            "    var xs = ints()\n    let n = 0\n    if let Some(n) = xs.get(0) {\n        print(n)\n    } else {\n        xs.push(1)\n        print(n)\n    }\n    xs.push(n)"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn if_let_payload_loan_expires_only_on_the_success_path() {
+    let branches = "    let original = 0
+    var saved = &original
+    if let Some(payload) = Some(1) {
+        saved = &payload
+    } else {
+        useRef(saved)
+    }";
+    assert_eq!(body(branches), NONE);
+    assert_eq!(body(&format!("{branches}\n    useRef(saved)")), ["E0707"]);
+    assert_eq!(
+        body(&format!(
+            "{branches}\n    saved = &original\n    useRef(saved)"
+        )),
+        NONE
+    );
+}
+
+#[test]
+fn if_let_payload_loan_expires_on_loop_exits() {
+    for exit in ["break", "continue"] {
+        let source = format!(
+            "    let original = 0
+    var saved = &original
+    while true {{
+        if let Some(payload) = Some(1) {{
+            saved = &payload
+            {exit}
+        }}
+        break
+    }}
+    useRef(saved)"
+        );
+        assert_eq!(body(&source), ["E0707"], "{exit}");
+    }
+}
+
+#[test]
 fn option_patterns_keep_the_scrutinee_loan_through_the_payload() {
     for (statements, expected) in [
         ("print(value)\n xs.push(1)", NONE.as_slice()),

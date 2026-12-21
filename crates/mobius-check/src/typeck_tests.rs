@@ -18,6 +18,39 @@ fn fixed(src: &str) -> String {
 }
 
 #[test]
+fn if_let_typed_binding_stays_in_success_branch() {
+    for failure in [
+        "",
+        "else { let failed: bool = value }",
+        "else if value { let failed: bool = value }",
+    ] {
+        let src = format!(
+            "fn next(flag: bool) Option<i64> = if flag {{ Some(1) }} else {{ None }}
+fn f(value: bool) {{
+    if let Some(value) = next(value) {{
+        let first: i64 = value
+        let second: i64 = value
+    }} {failure}
+    let joined: bool = value
+}}
+"
+        );
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{failure}");
+        assert_eq!(codes(&src.replace("first: i64", "first: bool")), ["E0401"]);
+        assert_eq!(
+            codes(&src.replace("joined: bool", "joined: i64")),
+            ["E0401"]
+        );
+        if !failure.is_empty() {
+            assert_eq!(
+                codes(&src.replace("failed: bool", "failed: i64")),
+                ["E0401"]
+            );
+        }
+    }
+}
+
+#[test]
 fn while_let_payload_types() {
     for (condition, expected) in [
         ("Some(1)", Some("i64")),

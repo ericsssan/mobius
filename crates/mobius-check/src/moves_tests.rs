@@ -484,6 +484,32 @@ fn if_let_payload_takes_scrutinee_type() {
 }
 
 #[test]
+fn if_let_shadowed_outer_move_is_joined() {
+    let src = format!(
+        "{PRELUDE}fn f(value: User, candidate: Option<User>) {{
+    if let Some(value) = candidate {{
+        take(value)
+    }} else {{
+        take(value)
+    }}
+    show(&value)
+}}
+"
+    );
+    let result = check_source(&src);
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    let diagnostic = &result.diagnostics[0];
+    assert_eq!(diagnostic.code, "E0701");
+    assert_eq!(diagnostic.span.start, src.rfind("value").unwrap());
+
+    let without_else_move = src.replace(
+        "else {\n        take(value)",
+        "else {\n        show(&value)",
+    );
+    assert!(check_source(&without_else_move).diagnostics.is_empty());
+}
+
+#[test]
 fn option_pattern_binding_can_shadow_its_scrutinee() {
     for (ty, use_value, expected) in [
         ("i64", "let copy = n\n print(n)", NONE.as_slice()),

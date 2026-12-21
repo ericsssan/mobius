@@ -433,14 +433,16 @@ impl Mover<'_> {
         });
     }
 
-    /// A use of binding `v` at `at`: recorded for liveness; E0713 if it
-    /// holds a borrow of a temporary from an earlier statement.
+    /// Record a holder use for liveness and check whether a loan it carries
+    /// has outlived its owner or temporary.
     pub(super) fn holder_use(&mut self, v: usize, at: &SyntaxNode) {
         self.bw.uses.push((v, span(at), at.clone()));
+        let held = self.holds_of(v);
         if !self.state.dead {
-            for l in self.holds_of(v) {
+            for &l in &held {
                 let end = std::iter::once(&self.state)
                     .chain(self.lambdas.iter().map(|lambda| &lambda.outer))
+                    .filter(|state| state.holds.get(&v).is_some_and(|loans| loans.contains(&l)))
                     .find_map(|state| state.expired_loans.get(&l).copied());
                 if let Some(end) = end {
                     if let Some(d) = self.scope_escape(v, &self.bw.loans[l], end, span(at)) {
@@ -449,8 +451,7 @@ impl Mover<'_> {
                 }
             }
         }
-        let temp = self
-            .holds_of(v)
+        let temp = held
             .into_iter()
             .find(|l| self.bw.loans[*l].kind == LoanKind::Temp);
         if let Some(l) = temp {
