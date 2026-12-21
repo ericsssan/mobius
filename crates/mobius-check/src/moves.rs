@@ -1312,6 +1312,7 @@ impl Mover<'_> {
         let method = self.facts.method_ref_results.get(&span(expr));
         let direct_result = self.facts.call_ref_access.get(&span(expr));
         let mut exclusive_source = false;
+        let mut checked_shared_arg = false;
         let mut compatible = true;
         let mut direct = None;
         if let Some(callee) = exprs(expr).next().map(|c| strip_parens(&c)) {
@@ -1359,6 +1360,8 @@ impl Mover<'_> {
                     continue;
                 };
                 let source = self.borrow_value(&arg);
+                checked_shared_arg |=
+                    source.is_some_and(|v| v.checked && v.access == Some(BorrowAccess::Shared));
                 if direct_result.and_then(|r| r.exclusive_source.as_ref()) == Some(&span(&node)) {
                     exclusive_source =
                         source.is_some_and(|v| v.access == Some(BorrowAccess::Exclusive));
@@ -1383,12 +1386,15 @@ impl Mover<'_> {
                 value.restrict(source);
             }
         }
-        // Source restrictions apply when the signature cannot establish a mode.
-        if let Some(method) = method.filter(|_| compatible) {
+        // Reference modes are erased during type checking, so a generic
+        // body can return a checked shared argument even with a separate
+        // exclusive receiver or parameter.
+        if let Some(method) = method.filter(|m| compatible && !(m.generic && checked_shared_arg)) {
             value.access = Some(method.access);
         } else if let Some(result) = direct_result {
             if result.access == BorrowAccess::Shared
-                || (compatible && (exclusive_source || value.access.is_none()))
+                || (compatible
+                    && (value.access.is_none() || (exclusive_source && !checked_shared_arg)))
             {
                 value.access = Some(result.access);
             }

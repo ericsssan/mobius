@@ -1808,6 +1808,57 @@ fn borrowed_option_match_generic_concrete_reference_results_use_exclusive_source
 }
 
 #[test]
+fn borrowed_option_match_generic_reference_results_keep_checked_payload_access() {
+    for (borrow, expected) in [("&", &["E0301"][..]), ("&mut", &NONE[..])] {
+        for (setup, input) in [
+            ("", "item"),
+            ("let input = item", "input"),
+            (
+                "var input = &mut alternate\nif flag { input = item }",
+                "input",
+            ),
+        ] {
+            for call in [
+                format!("gpick(&mut other, {input})"),
+                format!("gpick(x: {input}, u: &mut other)"),
+                format!("other.gen({input})"),
+            ] {
+                for result in [
+                    format!("let alias = {call}"),
+                    format!("var alias = &mut spare\nif flag {{ alias = {call} }}"),
+                ] {
+                    for action in ["alias.age = 2", "bump(alias)"] {
+                        let src = format!(
+                            "fn gpick<T>(u: &mut User, x: T) &mut User = x
+                            impl User {{ fn gen<T>(self: &mut User, x: T) &mut User = x }}
+                            fn exercise(flag: bool) {{
+                                var value: Option<User> = Some(mk())
+                                var other = mk()
+                                var alternate = mk()
+                                var spare = mk()
+                                match {borrow} value {{
+                                    Some(item) => {{
+                                        {setup}
+                                        {result}
+                                        {action}
+                                    }},
+                                    None => {{}}
+                                }}
+                            }}"
+                        );
+                        assert_eq!(
+                            codes(&src),
+                            expected,
+                            "{borrow} / {setup} / {result} / {action}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn mixed_reference_parameters_still_have_no_single_return_source() {
     assert_eq!(
         codes("fn pick(u: &mut User, k: &i64) &mut User = u"),

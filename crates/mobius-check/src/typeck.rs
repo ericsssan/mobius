@@ -672,6 +672,7 @@ struct MethodDecl {
 struct MethodRefSignature {
     mode: SelfMode,
     access: BorrowAccess,
+    generic: bool,
     pointee: Ty,
     args: FnSig,
     ref_params: Vec<Option<(BorrowAccess, Ty)>>,
@@ -687,6 +688,7 @@ pub(crate) struct CallRefResult {
 pub(crate) struct MethodRefResult {
     pub(crate) mode: SelfMode,
     pub(crate) access: BorrowAccess,
+    pub(crate) generic: bool,
     pointee: Ty,
     pub(crate) ref_args: Vec<(Span, BorrowAccess)>,
 }
@@ -3272,6 +3274,7 @@ impl Checker<'_> {
         self.method_ref_signatures.push(MethodRefSignature {
             mode,
             access,
+            generic: !generics.is_empty(),
             pointee,
             args,
             ref_params,
@@ -9843,6 +9846,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .then_some(MethodRefResult {
                 mode: method.mode,
                 access: method.access,
+                generic: method.generic,
                 pointee: method.pointee,
                 ref_args,
             })
