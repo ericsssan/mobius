@@ -5926,3 +5926,61 @@ fn checked_borrowed_option_requires_prelude_constructor_and_proven_holder() {
         );
     }
 }
+
+#[test]
+fn checked_map_literal_keys_keep_the_unresolved_fallback() {
+    let defs = "pub struct Value { pub n: i64 }
+                pub struct Other { n: String }";
+    for (key, expected) in [
+        ("\"key\"", &["E1505"][..]),
+        ("\"key\".toString()", NONE.as_slice()),
+        ("true", &["E1505"][..]),
+    ] {
+        for method in ["get", "getMut"] {
+            let main = format!(
+                "import app.m
+                 fn f(map: &mut Map<String, m.Value>) {{
+                     let n: i64 = map.{method}({key}).unwrap().n
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_rebound_map_receiver_uses_its_payload_declaration() {
+    let defs = "pub struct Value { pub n: i64 }
+                pub struct Other { n: String }";
+    for (rebind, key, expected) in [
+        ("chosen = &b", "127", NONE.as_slice()),
+        ("chosen = &b", "128", &["E1505"][..]),
+        ("chosen = &b", "true", &["E1505"][..]),
+        ("chosen = &b", "key: 0", &["E1505"][..]),
+        ("if flag { chosen = &b }", "0", &["E1505"][..]),
+        ("chosen = todo()", "0", &["E1505"][..]),
+        (
+            "let b: Map<i8, m.Value> = todo()\nchosen = &b",
+            "0",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+             fn f(a: Map<i8, m.Value>, b: Map<i8, m.Value>, flag: bool) {{
+                 var chosen: &Map<i8, m.Value> = &a
+                 {rebind}
+                 let n: i64 = chosen.get({key}).unwrap().n
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}

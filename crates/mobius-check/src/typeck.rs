@@ -4720,7 +4720,26 @@ impl Checker<'_> {
         } else {
             None
         };
-        let method_receiver = if single
+        let rebound_map = if single
+            && mutable
+            && !self.diags[start_diags..]
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+        {
+            first_token(&pats[0], K::IDENT).and_then(|name| {
+                self.rebound_map_receiver(
+                    s,
+                    name.text(),
+                    init.as_ref()?,
+                    reference_expectation.as_ref()?,
+                )
+            })
+        } else {
+            None
+        };
+        let method_receiver = if rebound_map.is_some() {
+            rebound_map
+        } else if single
             && !self.diags[start_diags..]
                 .iter()
                 .any(|d| d.severity == Severity::Error)
@@ -4750,7 +4769,7 @@ impl Checker<'_> {
         } else {
             None
         };
-        if matches!(method_receiver, Some((Ty::Map(_), _)))
+        if (rebound_map.is_none() && matches!(method_receiver, Some((Ty::Map(_), _))))
             || (!mutable && matches!(method_receiver, Some((Ty::List(_), _))))
             || (declared.is_none()
                 && matches!(iterator_value, Some(IteratorValue::Set(_, Some(_)))))
@@ -8415,6 +8434,75 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             && single_ident(&target).is_some_and(|t| t.text() == name)
                     })
             })
+    }
+
+    /// A written reference keeps its receiver type through straight-line
+    /// rebinding to previously resolved whole, owned Maps. The move pass
+    /// takes the current source from the binding's loans.
+    fn rebound_map_receiver(
+        &self,
+        binding: &SyntaxNode,
+        name: &str,
+        init: &SyntaxNode,
+        reference: &ReferenceExpectation,
+    ) -> Option<(Ty, BorrowAccess)> {
+        let ReferenceExpectation::Direct {
+            target: Some((access, ty @ Ty::Map(_))),
+            ..
+        } = reference
+        else {
+            return None;
+        };
+        let block = binding.parent().filter(|node| node.kind() == K::BLOCK)?;
+        let start = binding.text_range().end();
+        let direct_source = |rhs: &SyntaxNode| {
+            let rhs = Self::ungroup_expr(rhs);
+            if rhs.kind() != K::PREFIX_EXPR || ref_access(&rhs) != Some(*access) {
+                return false;
+            }
+            let Some(source) = rhs
+                .children()
+                .find(|node| is_expr(node.kind()))
+                .and_then(|node| single_ident(&Self::ungroup_expr(&node)))
+            else {
+                return false;
+            };
+            self.lookup(source.text()).is_some_and(|local| {
+                local.ty == *ty
+                    && local.reference_expectation.is_none()
+                    && local.assignment_ref.is_none()
+                    && (*access == BorrowAccess::Shared || local.mutable)
+            }) && !block.descendants().any(|node| {
+                node.text_range().start() >= start
+                    && matches!(node.kind(), K::IDENT_PAT | K::FIELD_PAT)
+                    && first_token(&node, K::IDENT)
+                        .is_some_and(|token| token.text() == source.text())
+            })
+        };
+        if !direct_source(init) {
+            return None;
+        }
+        let mut rebound = false;
+        for assignment in block
+            .descendants()
+            .filter(|node| node.kind() == K::ASSIGN_STMT && node.text_range().start() >= start)
+        {
+            let mut expressions = assignment.children().filter(|node| is_expr(node.kind()));
+            let Some(target) = expressions.next() else {
+                continue;
+            };
+            if single_ident(&Self::ungroup_expr(&target)).is_none_or(|token| token.text() != name) {
+                continue;
+            }
+            if assignment.parent().as_ref() != Some(&block)
+                || first_token(&assignment, K::EQ).is_none()
+                || !expressions.next().as_ref().is_some_and(direct_source)
+            {
+                return None;
+            }
+            rebound = true;
+        }
+        rebound.then_some((*ty, *access))
     }
 
     fn named_iter_arg_is_proven(
