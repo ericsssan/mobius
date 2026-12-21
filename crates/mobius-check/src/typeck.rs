@@ -17,7 +17,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::{Pkg, Vis, vis_of};
-use crate::moves::{SelfMode, check_signature, ret_type, self_mode, tails};
+use crate::moves::{SelfMode, Storage, check_signature, ret_type, self_mode, tails};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
@@ -1184,6 +1184,8 @@ struct Checker<'a> {
     string_view_filters: std::collections::HashSet<Span>,
     string_view_iterables: std::collections::HashSet<Span>,
     string_view_receivers: std::collections::HashSet<Span>,
+    for_tuple_slots: HashMap<Span, Storage>,
+    owned_value_uses: HashSet<Span>,
     owned_pattern_bindings: std::collections::HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
@@ -1288,6 +1290,10 @@ pub struct Facts {
     pub string_view_filters: std::collections::HashSet<Span>,
     /// For-loop iterables whose items exclude separator-only loans.
     pub string_view_iterables: std::collections::HashSet<Span>,
+    /// Storage of bindings projected from a borrowed tuple in a for loop.
+    pub(super) for_tuple_slots: HashMap<Span, Storage>,
+    /// Expressions in contexts that require an owned non-copy value.
+    pub(super) owned_value_uses: HashSet<Span>,
     /// Scalar bindings whose iterator slot type has no reference access.
     /// Loan checking still requires ownership evidence from the slot storage.
     pub owned_pattern_bindings: std::collections::HashSet<Span>,
@@ -1409,6 +1415,8 @@ pub(crate) fn check_module(
         string_view_filters: std::collections::HashSet::new(),
         string_view_iterables: std::collections::HashSet::new(),
         string_view_receivers: std::collections::HashSet::new(),
+        for_tuple_slots: HashMap::new(),
+        owned_value_uses: HashSet::new(),
         owned_pattern_bindings: std::collections::HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
@@ -1465,6 +1473,8 @@ pub(crate) fn check_module(
         split_calls: c.split_calls,
         string_view_filters: c.string_view_filters,
         string_view_iterables: c.string_view_iterables,
+        for_tuple_slots: c.for_tuple_slots,
+        owned_value_uses: c.owned_value_uses,
         owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
@@ -4437,6 +4447,7 @@ impl Checker<'_> {
         };
         let ty = match (declared, &init) {
             (Some(d), Some(e)) => {
+                self.record_owned_use(reference_expectation.as_ref(), d, found, e);
                 self.expect_reference(d, reference_expectation.as_ref(), found, e);
                 d
             }
@@ -5198,6 +5209,7 @@ impl Checker<'_> {
                     .take_while(|n| n.kind() != K::FN_DECL)
                     .any(|n| n.kind() == K::DEFER_STMT)
         });
+        self.record_owned_use(reference.as_ref(), self.ret, found, value);
         self.expect_reference(self.ret, reference.as_ref(), found, value);
     }
 
@@ -6036,7 +6048,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         {
             if let Some(item) = item {
                 self.declare_pattern(&pat, Ty::Unknown);
-                self.project_iterator_item(&pat, item, true);
+                self.project_iterator_item(&pat, item, true, None);
             } else if let Some(&ty) = self.enumerated.get(&span(&Self::ungroup_expr(iterable))) {
                 self.declare_pattern(&pat, Ty::Unknown);
                 self.type_enumerated_bindings(&pat, ty);
@@ -8041,22 +8053,94 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         ))
     }
 
-    fn project_iterator_item(&mut self, pat: &SyntaxNode, item: IteratorItem, for_loop: bool) {
+    fn project_iterator_item(
+        &mut self,
+        pat: &SyntaxNode,
+        item: IteratorItem,
+        for_loop: bool,
+        tuple_access: Option<BorrowAccess>,
+    ) {
+        let original = item;
+        let item = if let Some(access) = tuple_access {
+            self.borrowed_tuple_slot(item, access)
+        } else {
+            item
+        };
         match (pat.kind(), item) {
-            (K::TUPLE_PAT, IteratorItem::Tuple(id, _))
+            (K::TUPLE_PAT, IteratorItem::Tuple(id, access))
                 if pat.children().count() == self.iterator_tuples[id].len() =>
             {
                 for (index, pat) in pat.children().enumerate() {
-                    self.project_iterator_item(&pat, self.iterator_tuples[id][index], for_loop);
+                    self.project_iterator_item(
+                        &pat,
+                        self.iterator_tuples[id][index],
+                        for_loop,
+                        if for_loop {
+                            access.or(tuple_access)
+                        } else {
+                            None
+                        },
+                    );
                 }
             }
             (K::IDENT_PAT, _) => {
                 if let Some(name) = single_ident(pat) {
+                    if tuple_access.is_some() {
+                        let storage = match item {
+                            IteratorItem::Value(_, Some(access))
+                            | IteratorItem::Tuple(_, Some(access)) => {
+                                let already_reference = matches!(
+                                    original,
+                                    IteratorItem::Value(_, Some(_))
+                                        | IteratorItem::Tuple(_, Some(_))
+                                );
+                                Some(if already_reference {
+                                    Storage::IteratorReference(access)
+                                } else {
+                                    Storage::IteratorView(access)
+                                })
+                            }
+                            IteratorItem::Value(ty, None) if self.copy_of(ty) == Some(true) => {
+                                Some(Storage::OwnedCopy)
+                            }
+                            _ => None,
+                        };
+                        if let Some(storage) = storage {
+                            self.for_tuple_slots.insert(tspan(&name), storage);
+                        }
+                    }
                     self.type_pattern_binding(&name, item, false, None, for_loop);
                 }
             }
-            (K::STRUCT_PAT, _) => self.declare_local_pattern(pat, item, false, None),
+            (K::STRUCT_PAT, _) => {
+                if let (Some(_), IteratorItem::Value(Ty::Struct(_), Some(access))) =
+                    (tuple_access, item)
+                {
+                    self.for_tuple_slots
+                        .insert(span(pat), Storage::IteratorReference(access));
+                }
+                self.declare_local_pattern(pat, item, false, None);
+            }
             _ => {}
+        }
+    }
+
+    fn borrowed_tuple_slot(&self, item: IteratorItem, access: BorrowAccess) -> IteratorItem {
+        // Copy slots keep their own storage or written reference mode.
+        if self.iterator_item_copies(item) {
+            return item;
+        }
+        let reborrow = |inner| {
+            if inner == Some(BorrowAccess::Shared) {
+                BorrowAccess::Shared
+            } else {
+                access
+            }
+        };
+        match item {
+            IteratorItem::Value(Ty::Unknown, None) => item,
+            IteratorItem::Value(ty, inner) => IteratorItem::Value(ty, Some(reborrow(inner))),
+            IteratorItem::Tuple(id, inner) => IteratorItem::Tuple(id, Some(reborrow(inner))),
         }
     }
 
@@ -9939,7 +10023,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let name = payload.and_then(|_| self.simple_some_binding(pat));
         self.declare_pattern(pat, ty);
         if let (Some(item), Some(binding)) = (iterator_payload, self.some_payload_pattern(pat)) {
-            self.project_iterator_item(&binding, item, false);
+            self.project_iterator_item(&binding, item, false, None);
         }
         if let (Some(name), Some((id, access, source))) = (name, payload) {
             if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
@@ -11830,6 +11914,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         })
     }
 
+    fn record_owned_use(
+        &mut self,
+        reference: Option<&ReferenceExpectation>,
+        expected: Ty,
+        found: Ty,
+        value: &SyntaxNode,
+    ) {
+        if reference.is_none()
+            && expected == found
+            && (matches!(expected, Ty::List(_)) || self.copy_of(expected) == Some(false))
+            && !matches!(expected, Ty::Param(_))
+        {
+            let mut values = Vec::new();
+            tails(value, &mut values);
+            self.owned_value_uses
+                .extend(values.iter().map(|value| span(&Self::ungroup_expr(value))));
+        }
+    }
+
     fn call_inner(&mut self, e: &SyntaxNode, expected: Ty) -> Ty {
         let start_diags = self.diags.len();
         let callee = e.children().find(|c| is_expr(c.kind()));
@@ -11990,6 +12093,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.expect(callback, *found, at);
                 }
             }
+            if direct_call {
+                if let (Some((found, value)), Some(slot)) = (&t, slot) {
+                    let reference = param_references
+                        .as_ref()
+                        .and_then(|refs| refs.get(slot))
+                        .and_then(Option::as_ref);
+                    self.record_owned_use(reference, raw, *found, value);
+                }
+            }
             if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
                 slots.push((p, *ty));
             }
@@ -12070,6 +12182,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         self.reference_method_args
                             .insert(span(&Self::ungroup_expr(value)), *access);
                     }
+                    let expected = self.method_signatures[index].args.params[slot + 1];
+                    self.record_owned_use(reference, expected, *found, value);
                     self.check_reference(reference, *found, value);
                 }
             }

@@ -6147,6 +6147,159 @@ fn checked_local_patterns_borrowed_iterator_tuple_reference_fields() {
 }
 
 #[test]
+fn checked_for_borrowed_tuple_slots() {
+    for iter in ["iter", "iterMut"] {
+        for (pattern, operation, expected) in [
+            ("(u, n)", "show(u)\nuse(n)", &NONE[..]),
+            ("(u, n)", "u.greet()", &NONE[..]),
+            ("(u, n)", "", &NONE[..]),
+            ("(u, n)", "use(n)", &NONE[..]),
+            ("(_, n)", "use(n)", &NONE[..]),
+            ("({ age, .. }, _)", "use(age)", &NONE[..]),
+            ("({ name, .. }, _)", "", &["E0702"][..]),
+            ("(u, _)", "let name = u.name", &["E0702"][..]),
+            ("(u, _)", "u.consume()", &["E0702"][..]),
+            ("(u, _)", "take(u)", &["E0702"][..]),
+            ("(u, _)", "let alias = u\ntake(alias)", &["E0702"][..]),
+            ("(u, _)", "let owned: User = u", &["E0702"][..]),
+            (
+                "(u, _)",
+                "bump(u)",
+                if iter == "iter" {
+                    &["E0301"][..]
+                } else {
+                    &NONE[..]
+                },
+            ),
+            (
+                "(u, _)",
+                "xs.clear()\nshow(u)",
+                if iter == "iter" {
+                    &["E0709"][..]
+                } else {
+                    &["E0708"][..]
+                },
+            ),
+        ] {
+            let source = format!(
+                "impl User {{ fn consume(self: User) {{}} }}
+                fn f(input: List<(User, i64)>) {{
+                    var xs = input
+                    for {pattern} in xs.{iter}() {{ {operation} }}
+                }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_for_borrowed_tuple_reference_slots_keep_access() {
+    for (outer, slot, expected) in [
+        ("&", "&User", &["E0301"][..]),
+        ("&mut ", "&User", &["E0301"][..]),
+        ("&", "&mut User", &["E0301"][..]),
+        ("&mut ", "&mut User", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(it: Iter<{outer}({slot}, i64)>) {{
+                for (u, _) in it {{ show(u)\nbump(u) }}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_for_borrowed_tuple_slot_loans_outlive_the_cursor() {
+    for (tail, expected) in [
+        ("show(saved)\nxs.clear()", &NONE[..]),
+        ("xs.clear()\nshow(saved)", &["E0709"][..]),
+    ] {
+        let source = format!(
+            "fn f(input: List<(User, i64)>, fallback: &User) {{
+                var xs = input
+                var saved = fallback
+                for (u, _) in xs.iter() {{ saved = u
+                    break }}
+                {tail}
+            }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_for_borrowed_tuple_slot_types_and_fallback() {
+    for iter in ["iter", "iterMut"] {
+        for (operation, expected) in [
+            ("let size: i64 = s.len()\nuse(n)", &NONE[..]),
+            ("let wrong: bool = s.len()", &["E0401"][..]),
+            ("takeString(s)", &["E0702"][..]),
+        ] {
+            let source = format!(
+                "fn takeString(s: String) {{}}
+                 fn f(input: List<(String, i64)>) {{
+                    var xs = input
+                    for (s, n) in xs.{iter}() {{ {operation} }}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+
+        for source in [
+            format!("var xs = []\nxs.push((1, 2))\nfor (a, n) in xs.{iter}() {{ use(a)\nuse(n) }}"),
+            format!("var xs = singleton((1, 2))\nfor (_, n) in xs.{iter}() {{ use(n) }}"),
+        ] {
+            assert_eq!(
+                codes(&format!(
+                    "fn singleton<T>(x: T) List<T> = [x]\nfn f() {{ {source} }}"
+                )),
+                NONE,
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_for_tuple_patterns_preserve_other_iterator_forms() {
+    for (setup, pattern, action, expected) in [
+        (
+            "xs.iter().enumerate()",
+            "(i, (u, n))",
+            "use(i)\nshow(u)\nuse(n)",
+            &NONE[..],
+        ),
+        (
+            "xs.iter().zip(users().intoIter())",
+            "((u, n), owned)",
+            "show(u)\nuse(n)\ntake(owned)",
+            &NONE[..],
+        ),
+        ("xs.intoIter()", "(u, n)", "take(u)\nuse(n)", &NONE[..]),
+        ("xs", "(u, n)", "take(u)\nuse(n)", &NONE[..]),
+    ] {
+        let source =
+            format!("fn f(xs: List<(User, i64)>) {{ for {pattern} in {setup} {{ {action} }} }}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    for branch in ["if", "while"] {
+        for iter in ["iter", "iterMut"] {
+            let source = format!(
+                "fn f(input: List<(User, i64)>) {{
+                    var xs = input
+                    let it = xs.{iter}()
+                    {branch} let Some((u, n)) = it.next() {{ show(u)\nuse(n) }}
+                }}"
+            );
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+}
+
+#[test]
 fn checked_local_patterns_list_iterator_tuple_slots() {
     for (slot, read, expected) in [
         ("i64", "use(p.0)", &NONE[..]),
@@ -6161,7 +6314,6 @@ fn checked_local_patterns_list_iterator_tuple_slots() {
                 format!("let (a, n) = xs.{iter}().next()!\nuse(n)"),
                 format!("let p = xs.{iter}().next()!\n{read}\nuse(p.1)"),
                 format!("for p in xs.{iter}() {{ {read}\nuse(p.1) }}"),
-                format!("for (a, n) in xs.{iter}() {{ use(n) }}"),
             ] {
                 let expected = if body.contains("(a, n)") || body.contains(read) {
                     expected

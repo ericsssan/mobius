@@ -418,6 +418,7 @@ pub(super) enum Storage {
     Unknown,
     Reference,
     IteratorReference(BorrowAccess),
+    IteratorView(BorrowAccess),
     Owned,
     OwnedCopy,
     Tuple(Box<[Self]>),
@@ -486,7 +487,14 @@ impl Storage {
     }
 
     pub(super) fn is_reference(&self) -> bool {
-        matches!(self, Self::Reference | Self::IteratorReference(_))
+        self == &Self::Reference || self.iterator_access().is_some()
+    }
+
+    fn iterator_access(&self) -> Option<BorrowAccess> {
+        match *self {
+            Self::IteratorReference(access) | Self::IteratorView(access) => Some(access),
+            _ => None,
+        }
     }
 
     pub(super) fn owned_iterator_item(&self) -> bool {
@@ -1340,7 +1348,7 @@ impl Mover<'_> {
     }
 
     fn establish_iterator_item_access(&mut self, id: usize) {
-        if let Storage::IteratorReference(access) = self.vars[id].storage {
+        if let Some(access) = self.vars[id].storage.iterator_access() {
             self.vars[id].borrow = true;
             self.set_borrow_value(
                 id,
@@ -2487,10 +2495,11 @@ impl Mover<'_> {
     /// Whether the value at `e` (a place) copies.
     fn place_copy(&self, e: &SyntaxNode, v: usize, fields: &[String]) -> Option<bool> {
         if fields.is_empty() {
-            match self.vars[v].storage {
-                Storage::IteratorReference(access) => return Some(access == BorrowAccess::Shared),
-                Storage::OwnedCopy => return Some(true),
-                _ => {}
+            if let Some(access) = self.vars[v].storage.iterator_access() {
+                return Some(access == BorrowAccess::Shared);
+            }
+            if self.vars[v].storage == Storage::OwnedCopy {
+                return Some(true);
             }
         } else if self.expression_storage(e) == Storage::OwnedCopy {
             return Some(true);
@@ -2537,7 +2546,17 @@ impl Mover<'_> {
     fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
         let returned = self.bw.ret_carry && self.bw.returned.contains(&span(e));
         // A place returned as a borrow is borrowed, not moved (§4.3).
-        self.expr_inner(e, if returned { Mode::Read } else { mode });
+        let moves_view = mode == Mode::Move
+            && self.facts.owned_value_uses.contains(&span(e))
+            && self.reject_iterator_view_move(e);
+        self.expr_inner(
+            e,
+            if returned || moves_view {
+                Mode::Read
+            } else {
+                mode
+            },
+        );
         if returned {
             self.check_return(e);
         }
@@ -2941,6 +2960,18 @@ impl Mover<'_> {
         }
     }
 
+    fn reject_iterator_view_move(&mut self, expr: &SyntaxNode) -> bool {
+        if !matches!(self.expression_storage(expr), Storage::IteratorView(_)) {
+            return false;
+        }
+        self.push(Diagnostic::error(
+            "E0702",
+            format!("cannot move `{}` out of a borrowed tuple", expr.text()),
+            span(expr),
+        ));
+        true
+    }
+
     fn call(&mut self, e: &SyntaxNode) {
         let callee = exprs(e).next();
         let mut storage_writes = None;
@@ -2997,7 +3028,21 @@ impl Mover<'_> {
                                 }
                             }
                         }
-                        self.expr(&recv, if consuming { Mode::Move } else { Mode::Read });
+                        let moves_view = consuming
+                            && method.as_deref().is_some_and(|method| {
+                                self.method_info(&recv, method)
+                                    .is_some_and(|info| info.mode == SelfMode::Value)
+                                    || (self.std_collection(&recv) && std_consuming(method))
+                            })
+                            && self.reject_iterator_view_move(&recv);
+                        self.expr(
+                            &recv,
+                            if consuming && !moves_view {
+                                Mode::Move
+                            } else {
+                                Mode::Read
+                            },
+                        );
                         self.bw.next_acc = None;
                     }
                 }
@@ -3104,7 +3149,7 @@ impl Mover<'_> {
                     self.check_checked_mut_arg(&x);
                 }
                 let reborrow = (r.is_some() || access.is_some())
-                    && matches!(self.expression_storage(&x), Storage::IteratorReference(_));
+                    && self.expression_storage(&x).iterator_access().is_some();
                 self.expr(&x, if reborrow { Mode::Read } else { Mode::Move });
                 self.bw.next_acc = None;
                 if requires_mut && self.place(&x).is_none() {
@@ -3444,7 +3489,13 @@ impl Mover<'_> {
             let c = self.binder_copy(&t);
             let id = self.declare(t.text(), false, c, None);
             let at = tspan(&t);
-            let storage = bindings.remove(&at).unwrap_or_default();
+            let storage = self
+                .facts
+                .for_tuple_slots
+                .get(&at)
+                .cloned()
+                .or_else(|| bindings.remove(&at))
+                .unwrap_or_default();
             let owned = self.owned_pattern_slot(&at, &storage);
             self.set_storage(id, storage);
             self.establish_iterator_item_access(id);
@@ -3779,6 +3830,13 @@ impl Mover<'_> {
             Storage::List(item) | Storage::Iter(item) => *item,
             _ => Storage::Unknown,
         };
+        if let Some(p) = &pat {
+            for sub in p.descendants().filter(|sub| sub.kind() == K::STRUCT_PAT) {
+                if let Some(storage) = self.facts.for_tuple_slots.get(&span(&sub)).cloned() {
+                    self.check_reference_destructure(&sub, &storage, false);
+                }
+            }
+        }
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
@@ -3814,9 +3872,6 @@ impl Mover<'_> {
                 }
             }
             if let Some(p) = &pat {
-                if p.kind() == K::TUPLE_PAT && item_storage.is_reference() {
-                    self.check_reference_destructure(p, &item_storage, false);
-                }
                 self.declare_binders(p, &item_srcs, item_storage.clone());
             }
             if let Some(b) = &body {
