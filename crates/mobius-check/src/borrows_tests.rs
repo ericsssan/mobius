@@ -8109,3 +8109,86 @@ fn checked_scalar_loop_assignment_preserves_reference_and_unresolved_destination
         ["E0701"]
     );
 }
+
+#[test]
+fn checked_flat_map_inner_iterator_rejects_owned_transfer() {
+    for (result, action, expected) in [
+        (
+            "borrowed.iter()",
+            "take(it.next().unwrap())",
+            &["E0702"][..],
+        ),
+        ("borrowed.iter()", "bump(it.next()!)", &["E0301"][..]),
+        (
+            "borrowed.iter()",
+            "for item in it { take(item) }",
+            &["E0702"][..],
+        ),
+        (
+            "borrowed.iter()",
+            "for item in it { show(item) }",
+            &NONE[..],
+        ),
+        (
+            "{ let alias = borrowed.iter()\n alias }",
+            "let item = it.next()!\ninner.clear()\nshow(item)",
+            &["E0709"][..],
+        ),
+        (
+            "{ let alias = borrowed.iter()\n alias }",
+            "let item = it.next().unwrap()\nouter.clear()\nshow(item)\ninner.clear()",
+            &NONE[..],
+        ),
+        (
+            "[mk()]",
+            "let item = it.next().unwrap()\nouter.clear()\ntake(item)",
+            &NONE[..],
+        ),
+        (
+            "[mk()]",
+            "let item = it.next().unwrap()\ntake(item)\ntake(item)",
+            &["E0701"][..],
+        ),
+        (
+            "[1]",
+            "let value = it.next()!\nouter.clear()\nuse(value)\nuse(value)",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "var outer = ints()
+             var inner = users()
+             let borrowed = &inner
+             let mapped = outer.iter().flatMap((n => {result}))
+             let it = mapped.rev()
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_flat_map_scope_rejects_inner_cursor_borrowing_a_callback_local() {
+    assert_eq!(
+        body(
+            "let outer = ints()\nlet it = outer.iter().flatMap(n => { let inner = users()\ninner.iter() })\nshow(it.next()!)"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn flat_map_list_with_reference_elements_keeps_the_existing_source_loan() {
+    for (action, expected) in [
+        ("xs.clear()\nshow(item)", &["E0709"][..]),
+        ("show(item)\nxs.clear()", &NONE[..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let alias = &xs
+             let item = alias.iter().flatMap(x => [x]).next()!
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
