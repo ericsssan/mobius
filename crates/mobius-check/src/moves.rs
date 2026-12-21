@@ -240,7 +240,7 @@ struct State {
     dead: bool,
     /// Per binding, the loans it holds (§7.4).
     holds: HashMap<usize, Vec<usize>>,
-    /// Loans retained by an outer holder after their iteration-local owner died.
+    /// Loans retained by an outer holder after their local owner died.
     expired_loans: HashMap<usize, usize>,
     /// Borrow accesses on paths that reach this point inside an owned while-let.
     condition_accesses: HashSet<usize>,
@@ -248,10 +248,19 @@ struct State {
 
 impl State {
     fn end_iteration(&mut self, first_local: usize, end: usize, loans: &[borrows::Loan]) {
-        self.slots.retain(|&id, _| id < first_local);
-        self.holds.retain(|&id, _| id < first_local);
+        self.end_local_scope(|id| id >= first_local, end, loans);
+    }
+
+    fn end_local_scope(
+        &mut self,
+        is_local: impl Fn(usize) -> bool,
+        end: usize,
+        loans: &[borrows::Loan],
+    ) {
+        self.slots.retain(|&id, _| !is_local(id));
+        self.holds.retain(|&id, _| !is_local(id));
         for &loan in self.holds.values().flatten() {
-            if loans[loan].owner.is_some_and(|id| id >= first_local) {
+            if loans[loan].owner.is_some_and(&is_local) {
                 self.expired_loans.entry(loan).or_insert(end);
             }
         }
@@ -1970,12 +1979,27 @@ impl Mover<'_> {
                 K::BLOCK => {
                     let before = self.state.clone();
                     if let Some((pat, srcs)) = success_binding.take() {
+                        let first_payload = self.vars.len();
+                        let (breaks, conts) = self
+                            .cx
+                            .loops
+                            .last()
+                            .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
                         self.scopes.push(Vec::new());
                         self.declare_binders(&pat, &srcs);
+                        let payloads = first_payload..self.vars.len();
                         self.block(&c);
-                        let scope = self.scopes.pop().expect("if let success scope");
-                        let inner: Vec<_> = scope.iter().map(|&(_, id)| id).collect();
-                        self.scope_end(&inner, span(&c).end);
+                        self.scopes.pop();
+                        let end = span(&c).end;
+                        let is_payload = |id| payloads.contains(&id);
+                        self.state.end_local_scope(is_payload, end, &self.bw.loans);
+                        // Break and continue save their states before the scope closes.
+                        if let Some(l) = self.cx.loops.last_mut() {
+                            for state in l.breaks[breaks..].iter_mut().chain(&mut l.conts[conts..])
+                            {
+                                state.end_local_scope(is_payload, end, &self.bw.loans);
+                            }
+                        }
                     } else {
                         self.block(&c);
                     }
