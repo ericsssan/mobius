@@ -5862,3 +5862,67 @@ fn checked_flat_map_consumers_use_resolved_inner_element_declarations() {
         }
     }
 }
+
+#[test]
+fn checked_borrowed_option_payload_uses_its_own_field_type() {
+    for (setup, scrutinee) in [
+        ("", "&value"),
+        ("let r: &Option<payloads.Payload> = &value", "r"),
+        (
+            "let r: &Option<payloads.Payload> = &value\nlet alias = r",
+            "alias",
+        ),
+    ] {
+        for (public, expected) in [("pub ", &NONE[..]), ("", &["E1505"][..])] {
+            let defs = format!(
+                "pub struct Payload {{ {public}n: i64 }}
+                 pub struct Unrelated {{ n: String }}"
+            );
+            for body in [
+                format!(
+                    "match {scrutinee} {{ Some(item) => {{ let alias = item\nlet n: i64 = alias.n }}, None => {{}} }}"
+                ),
+                format!("if let Some(item) = {scrutinee} {{ let n: i64 = item.n }}"),
+                format!("while let Some(item) = {scrutinee} {{ let n: i64 = item.n\nbreak }}"),
+            ] {
+                let main = format!(
+                    "import app.payloads
+                     fn f(value: Option<payloads.Payload>) {{
+                         {setup}
+                         {body}
+                     }}"
+                );
+                assert_eq!(
+                    all(&[("app", "main", &main), ("app", "payloads", &defs)]),
+                    expected,
+                    "{main}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_borrowed_option_requires_prelude_constructor_and_proven_holder() {
+    let defs = "pub struct Payload { pub n: i64 }
+                pub struct Unrelated { n: String }";
+    for (decl, setup, scrutinee) in [
+        ("enum Option<T> { Some(value: T)\n None }", "", "&value"),
+        ("", "let Some = 0", "&value"),
+        ("", "let r: &Option<payloads.Payload> = todo()", "r"),
+    ] {
+        let main = format!(
+            "import app.payloads
+             {decl}
+             fn f(value: Option<payloads.Payload>) {{
+                {setup}
+                match {scrutinee} {{ Some(item) => {{ let n: i64 = item.n }}, _ => {{}} }}
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "payloads", defs)]),
+            ["E1505"],
+            "{main}"
+        );
+    }
+}
