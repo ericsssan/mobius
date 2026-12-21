@@ -420,6 +420,78 @@ fn generic_values_cannot_satisfy_resolved_method_reference_parameters() {
 }
 
 #[test]
+fn generic_method_arguments_resolve_on_borrowed_receivers() {
+    let declarations = "
+        struct User { age: i64 }
+        struct Host { id: i64 }
+        struct Other { id: i64 }
+        type HostAlias = Host
+        fn me(h: &mut Host) &mut Host = h
+        impl Host {
+            fn take(self: &mut Self, u: &mut User) {}
+            fn set(self: &mut Self, u: &mut User) {}
+            fn with_default(self: &Self, u: &mut User, flag: bool = true) {}
+            fn optional(self: &Self, u: Option<&mut User>) {}
+            fn generic<V>(self: &mut Self, value: V, u: &mut User) {}
+            fn generic_ref<V>(self: &mut Self, u: &mut V) {}
+            fn again(self: &mut Self) &mut Self = self
+        }
+        impl Other { fn take<V>(self: &mut Self, u: V) {} }
+        trait Take { fn trait_take(self: &mut Self, u: &mut User) }
+        impl Take for Host { fn trait_take(self: &mut Self, u: &mut User) {} }
+    ";
+    for (receiver, body) in [
+        ("&mut Host", "h.take(VALUE)"),
+        ("&mut Host", "h.take(u: VALUE)"),
+        ("&Host", "h.with_default(VALUE)"),
+        ("&Host", "h.with_default(flag: false, u: VALUE)"),
+        ("&Host", "h.optional(Some(VALUE))"),
+        ("&mut Host", "h.generic(true, VALUE)"),
+        ("&mut Host", "h.generic(u: VALUE, value: true)"),
+        ("&mut Host", "h.generic_ref(VALUE)"),
+        ("&mut Host", "h.trait_take(u: VALUE)"),
+        ("&mut HostAlias", "h.take(VALUE)"),
+        ("&mut Host", "let alias = (h)\n alias.take(VALUE)"),
+        ("&Host", "let alias = h\n alias.with_default(VALUE)"),
+        ("&mut Host", "(me(h)).set(VALUE)"),
+        ("&mut Host", "let alias = me(h)\n alias.set(VALUE)"),
+        ("&mut Host", "h.again().set(VALUE)"),
+    ] {
+        for (value, expected) in [("u", &[][..]), ("x", &["E0401"][..])] {
+            let body = body.replace("VALUE", value);
+            let src = format!(
+                "{declarations}\nfn call<T>(h: {receiver}, u: &mut User, x: T) {{ {body} }}"
+            );
+            assert_eq!(codes(&src), expected, "{receiver} / {body}");
+        }
+    }
+    for (receiver, body) in [
+        ("&mut Other", "h.take(x)"),
+        ("T", "h.take(x)"),
+        ("&Host", "h.optional(None)"),
+    ] {
+        let src = format!("{declarations}\nfn call<T>(h: {receiver}, x: T) {{ {body} }}");
+        assert!(codes(&src).is_empty(), "{receiver} / {body}");
+    }
+}
+
+#[test]
+fn generic_method_arguments_do_not_select_ambiguous_trait_methods() {
+    for (first, second) in [("&mut User", "i64"), ("i64", "&mut User")] {
+        let src = format!(
+            "struct User {{ age: i64 }}
+             struct Host {{ id: i64 }}
+             trait First {{ fn take(self: &mut Self, u: {first}) }}
+             trait Second {{ fn take(self: &mut Self, u: {second}) }}
+             impl First for Host {{ fn take(self: &mut Self, u: {first}) {{}} }}
+             impl Second for Host {{ fn take(self: &mut Self, u: {second}) {{}} }}
+             fn call<T>(h: &mut Host, x: T) {{ h.take(x) }}"
+        );
+        assert!(codes(&src).is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn generic_bodies_can_return_generic_references() {
     assert!(
         codes(

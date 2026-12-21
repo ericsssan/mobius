@@ -665,6 +665,7 @@ struct FnSig {
     required: usize,
     ret: Ty,
     ret_access: Option<BorrowAccess>,
+    ret_pointee: Ty,
     /// The sole borrow parameter of a generic function with a concrete mutable result.
     exclusive_source: Option<usize>,
     returns_std_iter: bool,
@@ -696,6 +697,7 @@ struct MethodRefSignature {
 
 pub(crate) struct CallRefResult {
     pub(crate) access: BorrowAccess,
+    pointee: Ty,
     /// Argument whose access establishes the mutable result's access.
     pub(crate) exclusive_source: Option<Span>,
 }
@@ -2204,9 +2206,9 @@ impl Checker<'_> {
         Some(id)
     }
 
-    /// Follow plain aliases in their declaring modules, retaining the ID of
-    /// the distinct declaration at the end. Match native alias depth limits.
-    fn distinct_type(&mut self, n: &SyntaxNode) -> Option<Ty> {
+    /// Follow plain aliases in their declaring modules to a supported type.
+    /// Match native alias depth limits.
+    fn aliased_type(&mut self, n: &SyntaxNode) -> Option<Ty> {
         let mut node = n.clone();
         let mut scope = self.scope_mod();
         let mut imported = None;
@@ -2228,7 +2230,12 @@ impl Checker<'_> {
                 _ => return None,
             };
             let key = self.qualify(module, name.text());
-            if let Some(&ty) = self.distinct_types.get(&key) {
+            let ty = self.distinct_types.get(&key).copied().or_else(|| {
+                (depth > 0)
+                    .then(|| self.struct_ids.get(&key).copied().map(Ty::Struct))
+                    .flatten()
+            });
+            if let Some(ty) = ty {
                 if let Some((module, name)) = imported {
                     if self.cur.is_none() {
                         self.module_member(module, &name)?;
@@ -2279,7 +2286,7 @@ impl Checker<'_> {
                 if let Some(t) = self.type_param(n, text) {
                     return t;
                 }
-                if let Some(ty) = self.distinct_type(n) {
+                if let Some(ty) = self.aliased_type(n) {
                     return ty;
                 }
                 if let Some(t) = self.std_list(n, text) {
@@ -3166,6 +3173,10 @@ impl Checker<'_> {
                 .as_ref()
                 .filter(|t| t.kind() == K::REF_TYPE)
                 .and_then(ref_access),
+            ret_pointee: written_ret
+                .as_ref()
+                .filter(|t| t.kind() == K::REF_TYPE)
+                .map_or(Ty::Unknown, |t| self.concrete_ref_pointee(t, None)),
             exclusive_source,
             returns_std_iter: written_ret
                 .as_ref()
@@ -3475,7 +3486,7 @@ impl Checker<'_> {
                 if let Some(target) = first_token(item, K::IDENT)
                     .and_then(|name| self.transparent_aliases.get(name.text()).cloned())
                 {
-                    self.distinct_type(&target);
+                    self.aliased_type(&target);
                 }
             }
             K::IMPL_DECL | K::TRAIT_DECL => {
@@ -4216,17 +4227,21 @@ impl Checker<'_> {
             }
             (None, None) => found.defaulted(),
         };
-        if written.is_none()
-            && init
-                .as_ref()
-                .is_some_and(|e| self.reference_values.contains(&span(e)))
+        let mutable = s.kind() == K::VAR_STMT;
+        if let Some(init) = init
+            .as_ref()
+            .filter(|e| written.is_none() && self.reference_values.contains(&span(e)))
         {
             reference_expectation = Some(ReferenceExpectation::Direct {
                 written: "a reference".into(),
-                target: None,
+                target: if mutable {
+                    None
+                } else {
+                    self.borrowed_struct_receiver(init)
+                        .map(|(id, access)| (access, Ty::Struct(id)))
+                },
             });
         }
-        let mutable = s.kind() == K::VAR_STMT;
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
         let pats: Vec<_> = s
             .children()
@@ -6315,18 +6330,34 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
         };
         if let Some(call) = call {
+            // Additional borrow evidence supports reference signatures without
+            // enabling ordinary result inference on previously untyped receivers.
+            let borrowed_method_receiver = recv
+                .as_ref()
+                .filter(|_| rt == Ty::Unknown && reference_receiver.is_none())
+                .and_then(|r| self.borrowed_struct_receiver(r))
+                .filter(|&(id, _)| {
+                    self.user_method(id, tok.text())
+                        .is_some_and(|method| method.signature.is_some())
+                });
+            let (rt, through_shared) = borrowed_method_receiver
+                .map(|(id, access)| (Ty::Struct(id), access == BorrowAccess::Shared))
+                .unwrap_or((rt, through_shared));
             if let Ty::Struct(id) = rt {
                 if let Some(method) = self.user_method(id, tok.text()) {
                     if !self.member_visible(id, &tok, true) {
                         self.hidden_exprs.insert(span(e));
                     } else {
                         let result = method.inherent_result.filter(|&(mode, _)| {
-                            zero_args
+                            borrowed_method_receiver.is_none()
+                                && zero_args
                                 && (tok.text() == "clone"
                                     || !through_shared
                                     || mode == SelfMode::Shared)
                         });
-                        if tok.text() == "clone" || result.is_some() {
+                        if (tok.text() == "clone" && borrowed_method_receiver.is_none())
+                            || result.is_some()
+                        {
                             if let Some(recv) = &recv {
                                 self.expr_owner.insert(
                                     span(recv),
@@ -6772,6 +6803,44 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         self.method_vis
             .get(&(self.structs[id as usize].name.clone(), method.to_string()))
             .copied()
+    }
+
+    /// Use checked borrow types, never name hints, to select a method owner.
+    fn borrowed_struct_receiver(&self, e: &SyntaxNode) -> Option<(u32, BorrowAccess)> {
+        let e = Self::ungroup_expr(e);
+        let at = span(&e);
+        let (access, ty) = match e.kind() {
+            K::PATH_EXPR => {
+                let local = self.lookup(single_ident(&e)?.text())?;
+                match local.reference_expectation.as_ref()? {
+                    ReferenceExpectation::Direct {
+                        target: Some(target),
+                        ..
+                    } if !local.mutable => *target,
+                    _ => return None,
+                }
+            }
+            K::PREFIX_EXPR => {
+                if let Some(&ty) = self.exclusive_pointees.get(&at) {
+                    (BorrowAccess::Exclusive, ty)
+                } else {
+                    (BorrowAccess::Shared, *self.shared_pointees.get(&at)?)
+                }
+            }
+            K::CALL_EXPR => {
+                if let Some(result) = self.method_ref_results.get(&at) {
+                    (result.access, result.pointee)
+                } else {
+                    let result = self.call_ref_access.get(&at)?;
+                    (result.access, result.pointee)
+                }
+            }
+            _ => return None,
+        };
+        match ty {
+            Ty::Struct(id) => Some((id, access)),
+            _ => None,
+        }
     }
 
     fn written_reference(&mut self, t: Option<&SyntaxNode>) -> Option<AssignmentRef> {
@@ -10243,6 +10312,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .and_then(|n| self.fns.get(n));
         let direct_call = named_sig.is_some();
         let ret_access = named_sig.and_then(|s| s.ret_access);
+        let ret_pointee = named_sig.map_or(Ty::Unknown, |s| s.ret_pointee);
         let param_references = named_sig.map(|s| s.param_references.clone());
         let exclusive_source = named_sig.and_then(|s| s.exclusive_source);
         let shared_params = named_sig
@@ -10303,6 +10373,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.elem_lambdas(e, callee.as_ref());
         let spread =
             child(e, K::ARG_LIST).is_some_and(|l| l.children().any(|c| c.kind() == K::SPREAD));
+        let method = method.filter(|_| !spread).and_then(|index| {
+            Self::method_argument_slots(&self.method_signatures[index].args, &args)
+                .map(|slots| (index, slots))
+        });
         // A generic callee's type parameters (§13): open while the
         // arguments are checked, then fixed from the arguments passed for
         // a bare `T`. All of them must have one known type, or `T` stays
@@ -10337,6 +10411,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             };
             let mut fold_callback = None;
             if sig.is_none() {
+                if let Some((method, slots)) = &method {
+                    let sig = &self.method_signatures[*method].args;
+                    let slot = slots[index] + 1;
+                    if matches!(
+                        sig.param_references[slot],
+                        Some(ReferenceExpectation::Option(_))
+                    ) {
+                        want = sig.params[slot];
+                    }
+                }
                 if let Some(seed) = seed_want.filter(|_| index == 0) {
                     want = seed;
                 }
@@ -10423,24 +10507,21 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
         }
-        if let Some(index) = method.filter(|_| !spread) {
+        if let Some((index, slots)) = method {
             let signature = &self.method_signatures[index];
-            if let Some(slots) = Self::method_argument_slots(&signature.args, &args) {
-                let references = signature.args.param_references.clone();
-                for (&slot, value) in slots.iter().zip(&arg_tys) {
-                    if let Some((found, value)) = value {
-                        self.check_reference(references[slot + 1].as_ref(), *found, value);
-                    }
+            let references = signature.args.param_references.clone();
+            for (&slot, value) in slots.iter().zip(&arg_tys) {
+                if let Some((found, value)) = value {
+                    self.check_reference(references[slot + 1].as_ref(), *found, value);
                 }
-                if !self.diags[start_diags..]
-                    .iter()
-                    .any(|d| d.severity == Severity::Error)
-                {
-                    let signature = &self.method_signatures[index];
-                    if let Some(result) = self.checked_method_reference(signature, &slots, &arg_tys)
-                    {
-                        self.method_ref_results.insert(span(e), result);
-                    }
+            }
+            if !self.diags[start_diags..]
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+            {
+                let signature = &self.method_signatures[index];
+                if let Some(result) = self.checked_method_reference(signature, &slots, &arg_tys) {
+                    self.method_ref_results.insert(span(e), result);
                 }
             }
         }
@@ -10601,6 +10682,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     span(e),
                     CallRefResult {
                         access,
+                        pointee: ret_pointee,
                         exclusive_source,
                     },
                 );
