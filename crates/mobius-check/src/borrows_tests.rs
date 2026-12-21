@@ -7771,3 +7771,103 @@ fn unresolved_fold_slots_keep_result_type_without_retaining_input_loans() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_iterator_extraction_rejects_owned_referent_moves() {
+    for access in ["&", "&mut "] {
+        for extraction in [
+            "take(it.next().unwrap())",
+            "let x = it.next().unwrap()\ntake(x)",
+            "let x = it.next()!\ntake(x)",
+            "if let Some(x) = it.next() { take(x) }",
+            "let x = it.rev().next().unwrap()\ntake(x)",
+            "let option = it.next()\nlet alias = option\ntake(alias.unwrap())",
+        ] {
+            let source = format!("fn f(it: Iter<{access}User>) {{ {extraction} }}");
+            assert_eq!(codes(&source), ["E0702"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_iterator_extraction_preserves_access_and_last_use() {
+    for (binding, aliases) in [
+        ("let x = it.next()!", ""),
+        ("let x = it.next().unwrap()", ""),
+        (
+            "let x = option.unwrap()",
+            "let result = it.next()\nlet option = result",
+        ),
+        ("if let Some(x) = option", "let option = it.next()"),
+    ] {
+        for (iter, action, expected) in [
+            ("iter", "xs.push(mk())\nshow(x)", &["E0709"][..]),
+            ("iter", "show(x)\nxs.push(mk())", &NONE[..]),
+            ("iter", "x.age = 1", &["E0301"][..]),
+            ("iterMut", "xs.push(mk())\nbump(x)", &["E0708"][..]),
+            (
+                "iterMut",
+                "x.age = 1\nbump(x)\nbump(x)\nxs.push(mk())",
+                &NONE[..],
+            ),
+            (
+                "iterMut",
+                "let moved = x\nshow(x)\nshow(moved)",
+                &["E0701"][..],
+            ),
+        ] {
+            let rest = if binding.starts_with("if") {
+                format!("{binding} {{ {action} }}")
+            } else {
+                format!("{binding}\n{action}")
+            };
+            let source = format!("var xs = users()\nlet it = xs.{iter}()\n{aliases}\n{rest}");
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_iterator_extraction_distinguishes_owned_items_and_scalar_reads() {
+    for extraction in ["it.next()!", "it.next().unwrap()"] {
+        let source = format!(
+            "var xs = ints()
+             let it = xs.iterMut()
+             let item = {extraction}
+             let number: i64 = item
+             let second: i64 = item
+             xs.push(number + second)"
+        );
+        assert_eq!(body(&source), NONE, "{source}");
+        let source = format!(
+            "var xs = ints()
+             let it = xs.iterMut()
+             let number: i64 = {extraction}
+             xs.push(number)"
+        );
+        assert_eq!(body(&source), NONE, "{source}");
+        let source = format!("fn f(it: Iter<User>) {{ let x = {extraction}\ntake(x)\ntake(x) }}");
+        assert_eq!(codes(&source), ["E0701"], "{source}");
+        let source = format!("fn f(it: Iter<&i64>) {{ let wrong: bool = {extraction} }}");
+        assert_eq!(codes(&source), ["E0401"], "{source}");
+    }
+    assert_eq!(
+        codes("fn f(it: Iter<&mut User>) User = it.next().unwrap()"),
+        ["E0702"]
+    );
+    assert_eq!(
+        codes("fn f(it: Iter<&User>) { bump(it.next().unwrap()) }"),
+        ["E0301"]
+    );
+    assert_eq!(
+        codes("fn f(it: Iter<&mut User>) { bump(it.next().unwrap()) }"),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "impl User { fn consume(self: User) {} }
+             fn f(it: Iter<&mut User>) { it.next().unwrap().consume() }"
+        ),
+        ["E0702"]
+    );
+}

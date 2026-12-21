@@ -5660,3 +5660,51 @@ fn unresolved_fold_slots_do_not_supply_callback_parameter_evidence() {
         );
     }
 }
+
+#[test]
+fn checked_iterator_extraction_uses_the_resolved_item_declaration() {
+    let defs = "pub struct Public<T> { pub n: T }
+                pub struct Private<T> { n: T }
+                pub struct Decoy { n: i64 }";
+    for (setup, item, next, expected) in [
+        ("", "Public", "next()", NONE.as_slice()),
+        ("", "Private", "next()", &["E1505"][..]),
+        ("", "Public", "next(0)", &["E1505"][..]),
+        (
+            "struct Iter<T> { value: i64 }",
+            "Public",
+            "next()",
+            &["E1505"][..],
+        ),
+        (
+            "enum Option<T> { Other }",
+            "Public",
+            "next()",
+            &["E1505"][..],
+        ),
+    ] {
+        for access in ["&", "&mut "] {
+            for shape in [
+                "let value = cursor.CALL!\nlet n: i64 = value.n",
+                "let value = cursor.CALL.unwrap()\nlet n: i64 = value.n",
+                "let option = cursor.CALL\nlet copy = option\nif let Some(value) = copy { let n: i64 = value.n }",
+                "match cursor.CALL { Some(value) => { let n: i64 = value.n }, _ => {} }",
+            ] {
+                let body = shape.replace("CALL", next);
+                let main = format!(
+                    "import app.m
+                     {setup}
+                     fn f(it: Iter<{access}m.{item}<i64>>) {{
+                         let cursor = it
+                         {body}
+                     }}"
+                );
+                assert_eq!(
+                    all(&[("app", "main", &main), ("app", "m", defs)]),
+                    expected,
+                    "{main}"
+                );
+            }
+        }
+    }
+}
