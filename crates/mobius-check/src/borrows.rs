@@ -11,7 +11,7 @@
 //! `match`, or anywhere in an enclosing loop the holder was declared
 //! outside of). When the checker cannot tell, it reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode};
@@ -244,7 +244,7 @@ pub(crate) fn carrying(t: &SyntaxNode) -> bool {
     }
 }
 
-pub(super) fn fn_sig(f: &SyntaxNode) -> FnSig {
+pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>) -> FnSig {
     let params = child(f, K::PARAM_LIST)
         .map(|l| {
             l.children()
@@ -275,7 +275,7 @@ pub(super) fn fn_sig(f: &SyntaxNode) -> FnSig {
         ret_carry: ret_type(f).is_some_and(|t| carrying(&t)),
         result_storage: ret_type(f)
             .as_ref()
-            .map_or(Storage::Unknown, Storage::written),
+            .map_or(Storage::Unknown, |ty| Storage::written(ty, shadowed)),
     }
 }
 
@@ -815,6 +815,14 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
+                if self.extraction_storage(e, &callee, &recv, &m).is_some() {
+                    if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last" | "find") {
+                        return self.borrow_of(&recv, m == "iterMut");
+                    }
+                    let mut out = self.srcs(&recv);
+                    out.extend(self.args_srcs(e));
+                    return out;
+                }
                 let pass_through = self.facts.pass_through_calls.contains(&span(e));
                 if let Some(info) = self.method_info(&recv, &m).filter(|_| !pass_through) {
                     if !info.ret_carry {
@@ -1108,6 +1116,7 @@ impl Mover<'_> {
     /// of a binding declared in it.
     pub(super) fn scope_end(&mut self, inner: &[usize], end: usize) {
         for id in inner {
+            self.state.tuples.remove(id);
             self.state.borrow_values.remove(id);
             self.vars[*id].scope_end = Some(end);
         }

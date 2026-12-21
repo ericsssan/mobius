@@ -242,6 +242,8 @@ struct State {
     slots: HashMap<usize, Slot>,
     /// No path reaches here (after `return`, `break`, `continue`).
     dead: bool,
+    /// Current tuple storage, tracked through rebinding and control-flow joins.
+    tuples: HashMap<usize, Storage>,
     /// Per binding, the loans it holds (§7.4).
     holds: HashMap<usize, Vec<usize>>,
     /// The access mode of a reference value, independent of its source loans.
@@ -304,6 +306,7 @@ impl State {
         loans: &[borrows::Loan],
     ) {
         self.slots.retain(|&id, _| !is_local(id));
+        self.tuples.retain(|&id, _| !is_local(id));
         self.holds.retain(|&id, _| !is_local(id));
         self.borrow_values.retain(|&id, _| !is_local(id));
         for &loan in self.holds.values().flatten() {
@@ -341,6 +344,14 @@ fn join(a: State, mut b: State) -> State {
         return a;
     }
     let mut out = a;
+    out.tuples.retain(|id, storage| {
+        if let Some(other) = b.tuples.get(id) {
+            *storage = storage.common(other);
+            true
+        } else {
+            false
+        }
+    });
     out.expired_loans.extend(b.expired_loans);
     out.condition_accesses.extend(b.condition_accesses);
     out.borrow_values.retain(|v, value| {
@@ -404,29 +415,30 @@ pub(super) enum Storage {
     Tuple(Box<[Self]>),
     Option(Box<Self>),
     List(Box<Self>),
+    Iter(Box<Self>),
 }
 
 impl Storage {
-    pub(super) fn written(ty: &SyntaxNode) -> Self {
+    pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Self {
         match ty.kind() {
             K::REF_TYPE | K::SLICE_TYPE => Self::Reference,
             K::PATH_TYPE => {
                 let head = path_head(ty);
-                if head == "str" {
+                if std_named(ty, &["str"], shadowed).is_some() {
                     return Self::Reference;
                 }
                 if generic_in_scope(ty, &head) {
                     return Self::Unknown;
                 }
-                if matches!(head.as_str(), "Option" | "List") {
+                if std_named(ty, &["Option", "List", "Iter"], shadowed).is_some() {
                     if let Some(payload) = child(ty, K::GENERIC_ARGS)
                         .and_then(|args| args.children().find(|c| is_type(c.kind())))
                     {
-                        let payload = Box::new(Self::written(&payload));
-                        return if head == "Option" {
-                            Self::Option(payload)
-                        } else {
-                            Self::List(payload)
+                        let payload = Box::new(Self::written(&payload, shadowed));
+                        return match head.as_str() {
+                            "Option" => Self::Option(payload),
+                            "Iter" => Self::Iter(payload),
+                            _ => Self::List(payload),
                         };
                     }
                 }
@@ -435,14 +447,27 @@ impl Storage {
             K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::Tuple(
                 ty.children()
                     .filter(|c| is_type(c.kind()))
-                    .map(|c| Self::written(&c))
+                    .map(|c| Self::written(&c, shadowed))
                     .collect(),
             ),
             K::TUPLE_TYPE => ty
                 .children()
                 .find(|c| is_type(c.kind()))
-                .map_or(Self::Owned, |c| Self::written(&c)),
+                .map_or(Self::Owned, |c| Self::written(&c, shadowed)),
             _ => Self::Owned,
+        }
+    }
+
+    fn common(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
+                Self::Tuple(a.iter().zip(b).map(|(a, b)| a.common(b)).collect())
+            }
+            (Self::Option(a), Self::Option(b)) => Self::Option(Box::new(a.common(b))),
+            (Self::List(a), Self::List(b)) => Self::List(Box::new(a.common(b))),
+            (Self::Iter(a), Self::Iter(b)) => Self::Iter(Box::new(a.common(b))),
+            _ if self == other => self.clone(),
+            _ => Self::Unknown,
         }
     }
 
@@ -704,6 +729,8 @@ impl Mover<'_> {
                     }
                 }
             }
+        }
+        for item in root.children() {
             match item.kind() {
                 K::FN_DECL => {
                     let Some(name) = first_token(&item, K::IDENT) else {
@@ -727,8 +754,10 @@ impl Mover<'_> {
                         })
                         .unwrap_or_default();
                     self.fns.insert(self.key(name.text()), params);
-                    self.sigs
-                        .insert(self.key(name.text()), borrows::fn_sig(&item));
+                    self.sigs.insert(
+                        self.key(name.text()),
+                        borrows::fn_sig(&item, self.shadow(self.prefix.as_deref())),
+                    );
                 }
                 K::IMPL_DECL | K::TRAIT_DECL => {
                     for f in item.descendants().filter(|d| d.kind() == K::FN_DECL) {
@@ -745,7 +774,9 @@ impl Mover<'_> {
                                 ret_carry: ret_type(&f).is_some_and(|t| borrows::carrying(&t)),
                                 result_storage: ret_type(&f)
                                     .as_ref()
-                                    .map_or(Storage::Unknown, Storage::written),
+                                    .map_or(Storage::Unknown, |ty| {
+                                        Storage::written(ty, self.shadow(self.prefix.as_deref()))
+                                    }),
                             };
                             self.method_names
                                 .entry(n.text().to_string())
@@ -998,7 +1029,7 @@ impl Mover<'_> {
         let mut storage = HashMap::new();
         for p in &pats {
             if let Some(ty) = ty {
-                Storage::written(ty).project(p, &mut storage);
+                Storage::written(ty, self.shadow(None)).project(p, &mut storage);
             }
             for t in binders(p) {
                 let id = if single {
@@ -1184,12 +1215,23 @@ impl Mover<'_> {
         }
     }
 
+    fn set_storage(&mut self, id: usize, storage: Storage) {
+        if matches!(storage, Storage::Tuple(_)) {
+            self.state.tuples.insert(id, storage.clone());
+        }
+        self.vars[id].storage = storage;
+    }
+
     fn expression_storage(&self, e: &SyntaxNode) -> Storage {
         let e = strip_parens(e);
         match e.kind() {
-            K::PATH_EXPR => self
-                .place(&e)
-                .map_or(Storage::Unknown, |(id, _)| self.vars[id].storage.clone()),
+            K::PATH_EXPR => self.place(&e).map_or(Storage::Unknown, |(id, _)| {
+                self.state
+                    .tuples
+                    .get(&id)
+                    .unwrap_or(&self.vars[id].storage)
+                    .clone()
+            }),
             K::STRUCT_LIT | K::LAMBDA => Storage::Owned,
             K::PREFIX_EXPR if ref_access(&e).is_some() => Storage::Reference,
             K::LIST_EXPR => {
@@ -1220,22 +1262,24 @@ impl Mover<'_> {
                     if let Some(sig) = self.sigs.get(name.trim()) {
                         return sig.result_storage.clone();
                     }
-                    if name.trim() == "Some"
-                        && !self.shadow(None).contains("Option")
-                        && !self.cases.contains_key("Some")
-                    {
-                        let arg = child(&e, K::ARG_LIST)
-                            .and_then(|args| child(&args, K::ARG))
-                            .and_then(|arg| exprs(&arg).next());
-                        if let Some(arg) = arg {
-                            return Storage::Option(Box::new(self.expression_storage(&arg)));
-                        }
-                    }
+                }
+                if self.facts.prelude_some_calls.contains(&span(&e)) {
+                    let payload = child(&e, K::ARG_LIST)
+                        .and_then(|args| child(&args, K::ARG))
+                        .and_then(|arg| exprs(&arg).next());
+                    return Storage::Option(Box::new(
+                        payload.map_or(Storage::Unknown, |e| self.expression_storage(&e)),
+                    ));
                 }
                 if callee.kind() == K::FIELD_EXPR {
                     if let (Some(receiver), Some(method)) =
                         (exprs(&callee).next(), last_ident(&callee))
                     {
+                        if let Some(storage) =
+                            self.extraction_storage(&e, &callee, &receiver, &method)
+                        {
+                            return storage;
+                        }
                         if let Some(info) = self.method_info(&receiver, &method) {
                             return info.result_storage;
                         }
@@ -1256,6 +1300,75 @@ impl Mover<'_> {
                 _ => Storage::Unknown,
             },
             _ => Storage::Unknown,
+        }
+    }
+
+    // Results whose storage follows a resolved standard receiver. The
+    // Option and iterator shapes survive even when their payload type is
+    // unavailable to ordinary type inference.
+    pub(super) fn extraction_storage(
+        &self,
+        call: &SyntaxNode,
+        callee: &SyntaxNode,
+        receiver: &SyntaxNode,
+        method: &str,
+    ) -> Option<Storage> {
+        let arity = match method {
+            "iter" | "iterMut" | "next" | "first" | "last" | "unwrap" => 0,
+            "find" | "or" | "unwrapOr" | "filter" | "map" => 1,
+            _ => return None,
+        };
+        let args = child(call, K::ARG_LIST)?;
+        let mut args = args.children();
+        let argument = args.next();
+        if argument.is_some() != (arity == 1)
+            || args.next().is_some()
+            || argument
+                .as_ref()
+                .is_some_and(|arg| arg.kind() != K::ARG || first_token(arg, K::COLON).is_some())
+        {
+            return None;
+        }
+        let receiver_storage = self.expression_storage(receiver);
+        let list = self.facts.list_method_callees.contains(&span(callee))
+            || matches!(receiver_storage, Storage::List(_))
+            || self.written_ty(receiver).is_some_and(|(ty, module)| {
+                let list = if ty.kind() == K::REF_TYPE {
+                    ty.children().find(|c| is_type(c.kind()))
+                } else {
+                    Some(ty)
+                };
+                list.is_some_and(|ty| {
+                    std_named(&ty, &["List"], self.shadow(module.as_deref())).is_some()
+                })
+            });
+        if list {
+            match method {
+                "iter" | "iterMut" => return Some(Storage::Iter(Box::new(Storage::Reference))),
+                "first" | "last" => return Some(Storage::Option(Box::new(Storage::Reference))),
+                "find" if receiver_storage == Storage::Reference => {
+                    return Some(Storage::Option(Box::new(Storage::Reference)));
+                }
+                _ => {}
+            }
+        }
+        match (receiver_storage, method) {
+            (Storage::Iter(item), "next") => Some(Storage::Option(item)),
+            (Storage::Option(payload), "unwrap") => Some(*payload),
+            (Storage::Option(payload), "filter") => Some(Storage::Option(payload)),
+            (Storage::Option(payload), "or" | "unwrapOr" | "map") => {
+                let argument = strip_parens(&exprs(&argument?).next()?);
+                match method {
+                    "or" => {
+                        Some(Storage::Option(payload).common(&self.expression_storage(&argument)))
+                    }
+                    "unwrapOr" => Some(payload.common(&self.expression_storage(&argument))),
+                    // Only an identity lambda proves map returns its input.
+                    "map" if identity_lambda(&argument) => Some(Storage::Option(payload)),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1321,12 +1434,22 @@ impl Mover<'_> {
             .is_some_and(|t| first_token(t, K::AMP_MUT).is_some());
         if let Some(p) = &pat {
             let single = p.kind() == K::IDENT_PAT;
+            let init_storage = init
+                .as_ref()
+                .map_or(Storage::Unknown, |e| self.expression_storage(e));
             let storage = ty.as_ref().map_or_else(
-                || {
-                    init.as_ref()
-                        .map_or(Storage::Unknown, |e| self.expression_storage(e))
+                || init_storage.clone(),
+                |ty| {
+                    let written = Storage::written(ty, self.shadow(None));
+                    if matches!(
+                        (&written, &init_storage),
+                        (Storage::Tuple(_), Storage::Tuple(_))
+                    ) {
+                        written.common(&init_storage)
+                    } else {
+                        written
+                    }
                 },
-                Storage::written,
             );
             let mut bindings = HashMap::new();
             storage.project(p, &mut bindings);
@@ -1354,7 +1477,7 @@ impl Mover<'_> {
                     self.declare(t.text(), false, c, None)
                 };
                 let at = tspan(&t);
-                self.vars[id].storage = bindings.remove(&at).unwrap_or_default();
+                self.set_storage(id, bindings.remove(&at).unwrap_or_default());
                 self.vars[id].decl = at;
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
@@ -1706,6 +1829,14 @@ impl Mover<'_> {
             Some((v, fields)) if plain => {
                 if fields.is_empty() {
                     self.state.slots.remove(&v);
+                    if matches!(self.vars[v].storage, Storage::Tuple(_)) {
+                        let rhs = value
+                            .as_ref()
+                            .map_or(Storage::Unknown, |e| self.expression_storage(e));
+                        self.state
+                            .tuples
+                            .insert(v, self.vars[v].storage.common(&rhs));
+                    }
                     let checked = self.tracks_borrow_access(v);
                     let mut rhs = borrow_value.unwrap_or_default();
                     rhs.checked |= checked;
@@ -2562,6 +2693,7 @@ impl Mover<'_> {
         let first_access = self.bw.accesses.len();
         let outer = std::mem::take(&mut self.state);
         self.state.borrow_values = outer.borrow_values.clone();
+        self.state.tuples = outer.tuples.clone();
         let cx = std::mem::take(&mut self.cx);
         let strict = self.bw.escaping_lambdas.contains(&span(e));
         self.lambdas.push(LambdaCtx {
@@ -2733,7 +2865,7 @@ impl Mover<'_> {
             let c = self.binder_copy(&t);
             let id = self.declare(t.text(), false, c, None);
             let at = tspan(&t);
-            self.vars[id].storage = bindings.remove(&at).unwrap_or_default();
+            self.set_storage(id, bindings.remove(&at).unwrap_or_default());
             self.vars[id].decl = at.clone();
             if !self.facts.owned_loop_bindings.contains(&at) {
                 self.hold(id, srcs, at, false);
@@ -3171,6 +3303,27 @@ impl Mover<'_> {
 }
 
 /// The last identifier of a node (a method name in `x.m`).
+fn identity_lambda(e: &SyntaxNode) -> bool {
+    if e.kind() != K::LAMBDA {
+        return false;
+    }
+    let list = child(e, K::PARAM_LIST).unwrap_or_else(|| e.clone());
+    let mut params = list.children().filter(|p| p.kind() == K::LAMBDA_PARAM);
+    let Some(param) = params.next().and_then(|p| {
+        if p.children().any(|c| is_type(c.kind())) {
+            return None;
+        }
+        first_token(&child(&p, K::IDENT_PAT)?, K::IDENT)
+    }) else {
+        return false;
+    };
+    params.next().is_none()
+        && exprs(e).last().is_some_and(|body| {
+            let body = strip_parens(&body);
+            body.kind() == K::PATH_EXPR && body.text().to_string().trim() == param.text()
+        })
+}
+
 fn last_ident(n: &SyntaxNode) -> Option<String> {
     n.children_with_tokens()
         .filter_map(|x| x.into_token())

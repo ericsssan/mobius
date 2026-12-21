@@ -1113,6 +1113,7 @@ struct Checker<'a> {
     reference_values: HashSet<Span>,
     inferred_reference_bindings: HashSet<Span>,
     option_payload_values: HashMap<Span, SyntaxNode>,
+    prelude_some_calls: HashSet<Span>,
     param_values: HashMap<Span, (Ty, Option<BorrowAccess>)>,
     unions: Vec<UnionDef>,
     union_ids: HashMap<UnionDef, u32>,
@@ -1239,6 +1240,8 @@ pub struct Facts {
     /// Reference modes from resolved direct calls' written return types.
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
     pub(crate) option_call_results: HashMap<Span, OptionRefResult>,
+    pub(crate) prelude_some_calls: HashSet<Span>,
+    pub(crate) list_method_callees: HashSet<Span>,
     /// Reference payload modes from resolved prelude Option unwraps.
     pub(crate) option_unwrap_access: HashMap<Span, BorrowAccess>,
     pub(crate) mutable_method_args: HashSet<Span>,
@@ -1335,6 +1338,7 @@ pub(crate) fn check_module(
         reference_values: HashSet::new(),
         inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
+        prelude_some_calls: HashSet::new(),
         param_values: HashMap::new(),
         unions: Vec::new(),
         union_ids: HashMap::new(),
@@ -1402,6 +1406,12 @@ pub(crate) fn check_module(
         expr_owner: c.expr_owner,
         call_ref_access: c.call_ref_access,
         option_call_results: c.option_call_results,
+        prelude_some_calls: c.prelude_some_calls,
+        list_method_callees: c
+            .method_recv
+            .into_iter()
+            .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
+            .collect(),
         option_unwrap_access: c.option_unwrap_access,
         mutable_method_args: c.mutable_method_args,
         owned_call_results: c.owned_call_results,
@@ -9846,6 +9856,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .collect();
         if Some(g) == self.prelude_option_id() && tok.text() == "Some" {
             if let [Some(value)] = values.as_slice() {
+                self.prelude_some_calls.insert(span(e));
                 self.option_payload_values.insert(span(e), value.clone());
             }
         }
