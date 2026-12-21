@@ -1051,6 +1051,8 @@ struct Checker<'a> {
     /// Checked results of inline callbacks used by iterator adapters.
     callback_items: HashMap<Span, IteratorItem>,
     callback_option_items: HashMap<Span, IteratorItem>,
+    callback_iterable_items: HashMap<Span, IteratorItem>,
+    checked_inner_items: HashMap<Span, IteratorItem>,
     checked_expression_items: HashMap<Span, IteratorItem>,
     /// Storage for parameters checked against a callback signature.
     lambda_bindings: HashMap<Span, (Option<BorrowAccess>, bool)>,
@@ -1350,6 +1352,8 @@ pub(crate) fn check_module(
         hint_elems: vec![Hint::Std, Hint::Str],
         callback_items: HashMap::new(),
         callback_option_items: HashMap::new(),
+        callback_iterable_items: HashMap::new(),
+        checked_inner_items: HashMap::new(),
         checked_expression_items: HashMap::new(),
         lambda_bindings: HashMap::new(),
         borrowed_lambda_patterns: HashSet::new(),
@@ -4235,6 +4239,7 @@ impl Checker<'_> {
         let start_diags = self.diags.len();
         self.callback_items.remove(&span(e));
         self.callback_option_items.remove(&span(e));
+        self.callback_iterable_items.remove(&span(e));
         let expected = match want {
             Ty::Func(f) => Some(self.fn_tys[f as usize].clone()),
             _ => None,
@@ -4479,6 +4484,12 @@ impl Checker<'_> {
                 self.callback_items.insert(span(e), item);
             }
             if lambda_arity(e) == 1 {
+                if let Some(&item) = operand.as_ref().and_then(|operand| {
+                    self.checked_inner_items
+                        .get(&span(&Self::ungroup_expr(operand)))
+                }) {
+                    self.callback_iterable_items.insert(span(e), item);
+                }
                 if let Some(payload) = operand.as_ref().and_then(|operand| {
                     self.option_payload_values
                         .get(&span(&Self::ungroup_expr(operand)))
@@ -5748,6 +5759,19 @@ impl Checker<'_> {
             // Record the checked tail before a block can pop its bindings.
             // A merge with unknown storage cannot prove a callback's item.
             let inner = Self::ungroup_expr(e);
+            if inner.kind() != K::LIST_EXPR {
+                self.checked_inner_items.remove(&span(&inner));
+                // A callback may produce a fresh cursor over the same
+                // source repeatedly. Exclusive items need separate proof.
+                if let Some(IteratorValue::Cursor(
+                    item @ IteratorItem::Value(ty, Some(BorrowAccess::Shared)),
+                )) = self.iterator_value(&inner)
+                {
+                    if !matches!(ty, Ty::Unknown | Ty::Never | Ty::Param(_)) {
+                        self.checked_inner_items.insert(span(&inner), item);
+                    }
+                }
+            }
             let item = if matches!(inner.kind(), K::BLOCK | K::IF_EXPR | K::MATCH_EXPR) {
                 let mut results = Vec::new();
                 tails(&inner, &mut results);
@@ -6200,11 +6224,22 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 // An empty list retains an unknown element type.
                 let mut first = Ty::Unknown;
                 let mut late = Vec::new();
+                let mut owned_items = self.lambdas > 0;
+                if owned_items {
+                    self.checked_inner_items.remove(&span(e));
+                }
                 for c in e.children() {
                     if is_expr(c.kind()) && self.defers(&c) {
                         late.push(c);
                     } else if is_expr(c.kind()) {
                         let t = self.expr(&c);
+                        if owned_items {
+                            owned_items = matches!(
+                                self.expression_item(&c, t),
+                                Some(IteratorItem::Value(ty, None))
+                                    if Self::scalar_copies(ty) || matches!(ty, Ty::String | Ty::Struct(_))
+                            );
+                        }
                         if first == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
                             first = t;
                         } else {
@@ -6213,6 +6248,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     } else {
                         self.walk(&c);
                     }
+                }
+                if owned_items && late.is_empty() && first != Ty::Unknown {
+                    self.checked_inner_items
+                        .insert(span(e), IteratorItem::Value(first.defaulted(), None));
                 }
                 for c in late {
                     let t = self.deferred(&c, first);
@@ -12230,6 +12269,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 "filterMap" if one => {
                     let lambda = ungrouped_lambda(first_call_argument(call)?)?;
                     self.callback_option_items
+                        .get(&span(&lambda))
+                        .copied()
+                        .map(Cursor)
+                }
+                "flatMap" if one => {
+                    let lambda = ungrouped_lambda(first_call_argument(call)?)?;
+                    self.callback_iterable_items
                         .get(&span(&lambda))
                         .copied()
                         .map(Cursor)

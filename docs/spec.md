@@ -447,7 +447,7 @@ Direct `self.field` reads inside a concrete inherent struct impl use the impl's 
 
 On a resolved list of `T` or its typed iterator, `min()` and `max()` yield `Option<T>`. The payload retains `T` through a local binding and unwrap, including when the iterator came from a shared alias.
 
-On a list or typed iterator with a resolved element type `T`, `flatMap(f)` uses the result's element type when the single positional callback has type `fn(T) List<U>`. The checker represents the resulting iterator as a list of `U`. An unresolved receiver or callback keeps the existing fallback.
+On a list or typed iterator with a resolved element type `T`, `flatMap(f)` uses the result's element type when the single positional callback has type `fn(T) List<U>`. The checker can represent the resulting iterator as a list of `U`. A resolved standard iterator with a single positional inline callback keeps checked item evidence when its tail returns a resolved cursor yielding shared value items or a nonempty list literal of checked owned scalar, String, or struct values. A shared item retains its source loan through its last use, including when the inner cursor is named by an immutable callback-local alias. Owned items follow their copy or move rules. Exclusive inner cursors, unresolved callback results and unproved iterable shapes keep the existing fallback.
 
 On the same receivers, `filterMap(f)` produces an iterator of `U` when the single positional callback has type `fn(T) Option<U>` and `Option` resolves to the prelude enum. The checker uses this argument form to infer an inline lambda's parameter type from the receiver. The iterator carries the receiver's and callback's loans. Unresolved callbacks and other argument forms keep the existing fallback.
 

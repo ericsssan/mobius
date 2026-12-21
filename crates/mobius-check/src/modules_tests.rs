@@ -5800,3 +5800,65 @@ fn checked_filter_map_consumers_use_the_callback_payload_declaration() {
         }
     }
 }
+
+#[test]
+fn checked_flat_map_consumers_use_resolved_inner_element_declarations() {
+    let defs = "pub struct Public<T> { pub n: T }
+                pub struct Private<T> { n: T }
+                pub struct Decoy { n: i64 }";
+    for (setup, outer, item, callback, expected) in [
+        (
+            "",
+            "List<i64>",
+            "Public",
+            "x => inner.iter()",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "List<i64>",
+            "Private",
+            "x => inner.iter()",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "List<i64>",
+            "Public",
+            "callback: x => inner.iter()",
+            &["E1505"][..],
+        ),
+        ("", "List<i64>", "Public", "x => inner", &["E1505"][..]),
+        (
+            "struct Iter<T> { other: i64 }",
+            "Iter<i64>",
+            "Public",
+            "x => inner.iter()",
+            &["E1505"][..],
+        ),
+    ] {
+        let receiver = if outer.starts_with("Iter") {
+            "input"
+        } else {
+            "input.iter()"
+        };
+        for tail in [
+            "let value = view.next().unwrap()\nlet n: i64 = value.n",
+            "for value in view { let n: i64 = value.n }",
+        ] {
+            let main = format!(
+                "import app.m
+                 {setup}
+                 fn f(input: {outer}, inner: &List<m.{item}<i64>>) {{
+                     let view = {receiver}.flatMap({callback})
+                     {tail}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
