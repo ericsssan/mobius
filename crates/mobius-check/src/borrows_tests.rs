@@ -4388,6 +4388,22 @@ fn reference_holder_scope_checks_reassigned_tuple_elements() {
 fn reference_holder_scope_retains_local_standard_extraction_loans() {
     for (setup, init, owner) in [
         ("let a = &xs", "a.iter().next()!", "xs"),
+        ("let a = &xs", "a.iter().chain(a.iter()).next()!", "xs"),
+        ("let a = &xs", "a.iter().stepBy(2).next()!", "xs"),
+        ("let a = &xs", "a.iter().peekable().next()!", "xs"),
+        ("let a = &xs", "a.iter().nth(0)!", "xs"),
+        (
+            "let a = &xs",
+            "a.iter().takeWhile(x => true).skipWhile(x => false).nth(0)!",
+            "xs",
+        ),
+        (
+            "let a = &xs",
+            "a.iter().filterMap(x => Some(x)).next()!",
+            "xs",
+        ),
+        ("let a = &xs", "a.iter().flatMap(x => [x]).next()!", "xs"),
+        ("let a = &xs", "a.iter().map(x => idr(x)).next()!", "xs"),
         (
             "let a = &xs",
             "a.iter().filter(x => true).skip(1).rev().take(2).next()!",
@@ -4486,6 +4502,10 @@ fn reference_holder_scope_still_rejects_owned_extraction_results() {
         "a.first().map(x => { let x = mk()\n x })!",
         "a.iter().map(x => mk()).filter(x => true).next()!",
         "a.iter().cloned().find(x => true)!",
+        "a.iter().cloned().chain(a.iter().cloned()).next()!",
+        "a.iter().cloned().stepBy(2).next()!",
+        "a.iter().cloned().peekable().next()!",
+        "a.iter().cloned().nth(0)!",
         "Some(u).map(x => mk())!",
         "Some(mk()).map(x => x)!",
         "Some(mk()).filter(x => true)!",
@@ -4592,4 +4612,169 @@ fn reference_holder_scope_requires_standard_receiver_for_extraction() {
         ),
         NONE
     );
+}
+
+#[test]
+fn chained_reference_items_keep_both_source_loans() {
+    for (owner, other) in [("left", "right"), ("right", "left")] {
+        for (tail, expected) in [
+            (format!("{owner} = users()\n showS(r)"), &["E0709"][..]),
+            (format!("showS(r)\n {owner} = users()"), &NONE[..]),
+        ] {
+            let source = format!(
+                "fn showS(s: &String) {{}}
+                 fn f() {{
+                     var {owner} = users()
+                     var {other} = users()
+                     let r = {{ let t = left.iter().chain(right.iter()).next()!
+                         (&t.name) }}
+                     {tail}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn captured_tuple_writes_preserve_storage_and_loans() {
+    for (assignment, invalid) in [
+        (
+            "let write = () => { p = (if true { mk() } else { mk() }, mk()) }\n write()",
+            true,
+        ),
+        ("let write = () => { p.0 = id(mk()) }\n write()", true),
+        ("p.0 = id(other)", false),
+        ("let write = () => { p.0 = id(other) }\n write()", false),
+        (
+            "let write = () => { p = (if flag { o } else { other }, mk()) }\n write()",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "fn id<T>(x: T) T = x
+             fn showS(s: &String) {{}}
+             fn f(o: &User, other: &User, flag: bool) {{
+                 var p = (o, mk())
+                 {assignment}
+                 let r = {{ let (a, b) = p
+                     (&a.name) }}
+                 showS(r)
+             }}"
+        );
+        let found = codes(&source);
+        if invalid {
+            assert!(
+                found.contains(&"E0401") || found.contains(&"E0707"),
+                "{source}: {found:?}"
+            );
+        } else {
+            assert_eq!(found, NONE, "{source}");
+        }
+    }
+
+    for (owner, inner, tail, expected) in [
+        ("", "var owner = mk()", "showS(r)", &["E0707"][..]),
+        (
+            "var owner = mk()",
+            "",
+            "owner = mk()\n showS(r)",
+            &["E0709"][..],
+        ),
+        ("var owner = mk()", "", "showS(r)\n owner = mk()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(o: &User) {{
+                 {owner}
+                 var p = (o, mk())
+                 let r = {{
+                     {inner}
+                     let write = () => {{ p.0 = &owner }}
+                     write()
+                     let (a, b) = p
+                     (&a.name)
+                 }}
+                 {tail}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (call, expected) in [("write()", &["E0707"][..]), ("", &NONE[..])] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(o: &User, flag: bool) {{
+                 var p = (o, mk())
+                 {{
+                     let write = () => {{
+                         let owner = mk()
+                         if flag {{ p.0 = &owner }}
+                     }}
+                     {call}
+                 }}
+                 let r = {{ let (a, b) = p
+                     (&a.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn iterator_adapters_preserve_item_shape_and_ignore_shadowed_methods() {
+    for (init, pattern) in [
+        ("a.iter().enumerate().next()!", "(_, t)"),
+        ("a.iter().zip(a.iter()).next()!", "(t, _)"),
+    ] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f(a: &List<User>) {{
+                 let r = {{ let {pattern} = {init}
+                     (&t.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+    for (method, args, params) in [
+        ("chain", "it", ", other: &Iter<&User>"),
+        ("peekable", "", ""),
+        ("stepBy", "2", ", step: i64"),
+        ("nth", "0", ", index: i64"),
+    ] {
+        let source = format!(
+            "struct Iter<T> {{ value: T }}
+             impl Iter {{
+                 fn {method}(self: &Iter<&User>{params}) Option<User> = Some(mk())
+             }}
+             fn showS(s: &String) {{}}
+             fn f(it: &Iter<&User>) {{
+                 let r = {{ let t = it.{method}({args})!
+                     (&t.name) }}
+                 showS(r)
+             }}"
+        );
+        assert_eq!(codes(&source), ["E0707"], "{source}");
+    }
+}
+
+#[test]
+fn iterator_map_item_loans_follow_the_callback_result() {
+    for (owner, expected) in [("xs", &NONE[..]), ("user", &["E0709"][..])] {
+        let source = format!(
+            "fn showS(s: &String) {{}}
+             fn f() {{
+                 var xs = users()
+                 var user = mk()
+                 let v = &user
+                 let r = {{ let t = xs.iter().map(x => v).peekable().next()!
+                     (&t.name) }}
+                 {owner} = {}
+                 showS(r)
+             }}",
+            if owner == "xs" { "users()" } else { "mk()" }
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
 }

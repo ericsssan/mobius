@@ -166,8 +166,8 @@ pub(super) enum Src {
     Temp(Span),
     /// A borrow from outside the function (a borrow parameter).
     Ext,
-    /// Override a loan's role in the split result, independently of its owner.
-    SplitInput {
+    /// Mark whether a source is needed by the iterator, its items, or both.
+    IteratorInput {
         source: Box<Src>,
         iterator_only: bool,
     },
@@ -187,7 +187,29 @@ pub(super) struct FnSig {
     pub(super) params: Vec<(Option<String>, Option<bool>, bool)>,
     pub(super) ret_carry: bool,
     pub(super) shared_result: bool,
+    pub(super) generic_identity: bool,
     pub(super) result_storage: Storage,
+}
+
+impl FnSig {
+    pub(super) fn generic_result_source(&self, call: &SyntaxNode) -> Option<SyntaxNode> {
+        if !self.generic_identity {
+            return None;
+        }
+        let args = child(call, K::ARG_LIST)?;
+        let mut args = args.children();
+        let arg = args.next()?;
+        if arg.kind() != K::ARG || args.next().is_some() {
+            return None;
+        }
+        if first_token(&arg, K::COLON).is_some()
+            && !first_token(&arg, K::IDENT)
+                .is_some_and(|name| Some(name.text()) == self.params[0].0.as_deref())
+        {
+            return None;
+        }
+        exprs(&arg).next()
+    }
 }
 
 /// The per-function borrow records.
@@ -269,8 +291,27 @@ pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>) -> FnSig {
     let shared_result = ret_type(f).as_ref().is_some_and(|t| {
         t.kind() == K::REF_TYPE && super::ref_access(t) == Some(BorrowAccess::Shared)
     });
+    let generic_identity = ret_type(f).is_some_and(|ret| {
+        let head = super::path_head(&ret);
+        ret.kind() == K::PATH_TYPE
+            && child(&ret, K::GENERIC_ARGS).is_none()
+            && super::generic_in_scope(&ret, &head)
+            && child(f, K::PARAM_LIST).is_some_and(|list| {
+                let mut params = list.children().filter(|p| p.kind() == K::PARAM);
+                params
+                    .next()
+                    .and_then(|p| super::param_type(&p))
+                    .is_some_and(|ty| {
+                        ty.kind() == K::PATH_TYPE
+                            && child(&ty, K::GENERIC_ARGS).is_none()
+                            && super::path_head(&ty) == head
+                    })
+                    && params.next().is_none()
+            })
+    });
     FnSig {
         shared_result,
+        generic_identity,
         params,
         ret_carry: ret_type(f).is_some_and(|t| carrying(&t)),
         result_storage: ret_type(f)
@@ -373,7 +414,7 @@ fn reaches(a: &Access, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
 
 impl Src {
     pub(super) fn is_shared(&self, loans: &[Loan]) -> bool {
-        match self.split_role().0 {
+        match self.iterator_role().0 {
             Src::Loan(id) => loans[*id].is_shared(),
             Src::Place(_, _, mutable) | Src::Reborrow(_, _, mutable) => !mutable,
             _ => false,
@@ -382,10 +423,10 @@ impl Src {
 
     /// Strip all composed roles without losing the underlying loan.
     /// The outer operation decides whether its item needs this source.
-    fn split_role(&self) -> (&Src, Option<bool>) {
+    fn iterator_role(&self) -> (&Src, Option<bool>) {
         let mut src = self;
         let mut role = None;
-        while let Src::SplitInput {
+        while let Src::IteratorInput {
             source,
             iterator_only,
         } = src
@@ -397,7 +438,7 @@ impl Src {
     }
 
     fn iterator_only(self) -> Src {
-        Src::SplitInput {
+        Src::IteratorInput {
             source: Box::new(self),
             iterator_only: true,
         }
@@ -807,7 +848,7 @@ impl Mover<'_> {
                     let mut out = self
                         .borrow_of(&recv, false)
                         .into_iter()
-                        .map(|src| Src::SplitInput {
+                        .map(|src| Src::IteratorInput {
                             source: Box::new(src),
                             iterator_only: false,
                         })
@@ -817,25 +858,49 @@ impl Mover<'_> {
                 }
                 if let Some(storage) = self.extraction_storage(e, &callee, &recv, &m) {
                     let iterator = self.iterator_storage(&recv);
-                    if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last")
-                        || (m == "find" && !iterator)
-                    {
-                        return self.borrow_of(&recv, m == "iterMut");
-                    }
                     if !iterator {
+                        if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last" | "find") {
+                            return self.borrow_of(&recv, m == "iterMut");
+                        }
                         if let Some(result) = self.map_results.get(&span(e)) {
                             return result.sources.clone();
                         }
                     }
-                    if iterator
-                        && matches!(m.as_str(), "next" | "find")
-                        && matches!(storage, Storage::Option(payload) if *payload == Storage::Owned)
-                    {
-                        return Vec::new();
+                    if iterator && matches!(storage, Storage::Option(_)) {
+                        if matches!(storage, Storage::Option(payload) if *payload == Storage::Owned)
+                        {
+                            return Vec::new();
+                        }
+                        return self.iterator_item_srcs(&self.srcs(&recv));
                     }
                     let mut out = self.srcs(&recv);
-                    if m != "find" {
-                        out.extend(self.args_srcs(e));
+                    if iterator {
+                        if let Some(result) = self.map_results.get(&span(e)) {
+                            if !result.escaping
+                                && result
+                                    .storage
+                                    .as_ref()
+                                    .is_some_and(|storage| *storage != Storage::Unknown)
+                            {
+                                return out
+                                    .into_iter()
+                                    .chain(self.args_srcs(e))
+                                    .map(Src::iterator_only)
+                                    .chain(result.sources.iter().cloned())
+                                    .collect();
+                            }
+                        }
+                        if matches!(m.as_str(), "copied" | "cloned") {
+                            return out.into_iter().map(Src::iterator_only).collect();
+                        }
+                    }
+                    let args = self.args_srcs(e);
+                    if iterator
+                        && matches!(m.as_str(), "filter" | "takeWhile" | "skipWhile" | "inspect")
+                    {
+                        out.extend(args.into_iter().map(Src::iterator_only));
+                    } else {
+                        out.extend(args);
                     }
                     return out;
                 }
@@ -897,6 +962,9 @@ impl Mover<'_> {
         {
             {
                 match self.sigs.get(name) {
+                    Some(sig) if sig.generic_identity => sig
+                        .generic_result_source(e)
+                        .map_or_else(Vec::new, |arg| self.fn_call_arg_srcs(&arg, false)),
                     Some(sig) if !sig.ret_carry => Vec::new(),
                     // A function returning a borrow is tied to its borrow
                     // argument (§7.3); a constructor such as `Some(&x)`
@@ -1031,10 +1099,10 @@ impl Mover<'_> {
         }
     }
 
-    pub(super) fn string_view_item_srcs(&self, srcs: &[Src]) -> Vec<Src> {
+    pub(super) fn iterator_item_srcs(&self, srcs: &[Src]) -> Vec<Src> {
         srcs.iter()
             .filter(|src| {
-                let (source, role) = src.split_role();
+                let (source, role) = src.iterator_role();
                 !role.unwrap_or_else(|| match source {
                     Src::Loan(id) => self.bw.loans[*id].iterator_only,
                     _ => false,
@@ -1067,8 +1135,8 @@ impl Mover<'_> {
     pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
         let mut ids = Vec::new();
         for s in srcs {
-            let (s, split_role) = s.split_role();
-            let iterator_only = split_role.unwrap_or(false);
+            let (s, iterator_role) = s.iterator_role();
+            let iterator_only = iterator_role.unwrap_or(false);
             match s {
                 Src::Place(v, f, m) | Src::Reborrow(v, f, m) => {
                     ids.push(self.bw.loans.len());
@@ -1083,7 +1151,8 @@ impl Mover<'_> {
                 }
                 Src::Loan(l) => {
                     if temps || self.bw.loans[*l].kind != LoanKind::Temp {
-                        if split_role.is_some_and(|role| role != self.bw.loans[*l].iterator_only) {
+                        if iterator_role.is_some_and(|role| role != self.bw.loans[*l].iterator_only)
+                        {
                             let mut loan = self.bw.loans[*l].clone();
                             loan.iterator_only = iterator_only;
                             ids.push(self.bw.loans.len());
@@ -1106,7 +1175,7 @@ impl Mover<'_> {
                 }
                 Src::Temp(_) => {}
                 Src::Ext => self.vars[h].carry = true,
-                Src::SplitInput { .. } => unreachable!("split source already unwrapped"),
+                Src::IteratorInput { .. } => unreachable!("iterator source already unwrapped"),
             }
         }
         if !srcs.is_empty() {
@@ -1153,7 +1222,13 @@ impl Mover<'_> {
                 }
             }
         }
-        self.bw.escapes.extend(found);
+        for (holder, loan, end) in found {
+            if self.captured(holder) {
+                self.state.expired_loans.entry(loan).or_insert(end);
+            } else {
+                self.bw.escapes.push((holder, loan, end));
+            }
+        }
     }
 
     fn scope_escape(
@@ -1183,7 +1258,7 @@ impl Mover<'_> {
             return;
         }
         for s in self.srcs(e) {
-            let (s, _) = s.split_role();
+            let (s, _) = s.iterator_role();
             let (owner, at) = match s {
                 Src::Place(v, _, _) => (Some(*v), span(e)),
                 Src::Reborrow(..) => continue,
@@ -1196,7 +1271,7 @@ impl Mover<'_> {
                 }
                 Src::Temp(sp) => (None, sp.clone()),
                 Src::Ext => continue,
-                Src::SplitInput { .. } => unreachable!("split source already unwrapped"),
+                Src::IteratorInput { .. } => unreachable!("iterator source already unwrapped"),
             };
             let what = match owner {
                 Some(v) => format!(
