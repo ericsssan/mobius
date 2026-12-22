@@ -9399,7 +9399,11 @@ fn checked_map_views_cannot_return_a_loan_of_a_local_map_as_a_list() {
             format!("make().{method}()"),
             format!("if flag {{ m.{method}() }} else {{ [1] }}"),
             format!("Some(m.{method}()).unwrapOr([1])"),
+            format!("Some(m.{method}()).unwrapOrElse(() => [1])"),
+            format!("Some(m.{method}()).unwrap()"),
+            format!("Some(m.{method}())!"),
             format!("var view: List<i64> = [1]\nview = m.{method}()\nview"),
+            format!("var view = [1]\nwhile flag {{ view = m.{method}() }}\nview"),
         ] {
             let source = format!(
                 "fn id<T>(x: T) T = x
@@ -9452,12 +9456,27 @@ fn checked_map_view_derivations_retain_only_ordinary_loans() {
         ("i64", "Point", "view.map(x => Point { n: x })"),
         ("i64", "i64", "view.map(x => 1)"),
         ("Point", "i64", "view.map(p => p.n)"),
+        ("i64", "(i64, i64)", "view.map(x => (x, x))"),
+        ("i64", "Option<i64>", "view.map(x => Some(x))"),
+        ("i64", "Kind", "view.map(x => Kind.B(x))"),
+        ("i64", "List<i64>", "view.map(x => [x])"),
+        ("List<i64>", "i64", "view.map(x => x.len())"),
+        ("i64", "(i64, i64)", "view.flatMap(x => [(x, x)])"),
+        ("i64", "(i64, i64)", "view.filterMap(x => Some((x, x)))"),
+        ("i64", "List<i64>", "view.flatMap(x => [[x]])"),
         ("i64", "i64", "view.sorted()"),
         ("i64", "i64", "view.sortedBy((a, b) => a < b)"),
         ("i64", "i64", "view.reversed()"),
         ("i64", "i64", "view.dedup()"),
         ("i64", "i64", "view.filter(x => x > 0)"),
+        ("i64", "i64", "view.filter(pred: x => x > 0)"),
         ("i64", "i64", "view.take(1)"),
+        ("i64", "i64", "view.skip(1)"),
+        ("i64", "i64", "view.takeWhile(x => x > 0)"),
+        ("i64", "i64", "view.skipWhile(x => x > 0)"),
+        ("i64", "i64", "view.rev()"),
+        ("i64", "i64", "view.copied()"),
+        ("i64", "List<i64>", "view.chunks(1)"),
         ("i64", "i64", "view.concat([1])"),
         ("i64", "i64", "view.flatMap(x => [x])"),
         ("i64", "i64", "view.filterMap(x => Some(x))"),
@@ -9466,17 +9485,35 @@ fn checked_map_view_derivations_retain_only_ordinary_loans() {
         ("i64", "i64", "[view.last()!]"),
         ("i64", "i64", "[view.get(0)!]"),
         ("i64", "i64", "[view.max()!]"),
+        ("i64", "i64", "[view.min()!]"),
+        ("i64", "i64", "[view.min().unwrapOr(1)]"),
+        ("i64", "i64", "[view.find(x => x > 0)!]"),
+        ("i64", "i64", "[view.reduce((a, b) => a + b)!]"),
+        ("i64", "i64", "[view.iter().next()!]"),
         ("i64", "i64", "view.clone()"),
         ("i64", "i64", "view.collect()"),
         ("i64", "i64", "view.toList()"),
     ] {
         let prefix = format!(
             "struct Point {{ n: i64 }}
+             enum Kind {{ A, B(value: i64) }}
              fn f(input: Map<i64, {item}>) List<{result}> {{
                  var m = input
                  let view = m.values()"
         );
         let source = format!("{prefix}\n{expression}\n}}");
+        assert_eq!(codes(&source), NONE, "{source}");
+
+        let source = format!(
+            "struct Point {{ n: i64 }}
+             enum Kind {{ A, B(value: i64) }}
+             fn f(m: &mut Map<i64, {item}>) {{
+                 let view = m.values()
+                 let result: List<{result}> = {expression}
+                 m.clear()
+                 print(result.isEmpty())
+             }}"
+        );
         assert_eq!(codes(&source), NONE, "{source}");
 
         let source = format!(
@@ -9513,4 +9550,109 @@ fn checked_map_view_derivations_retain_only_ordinary_loans() {
         );
         assert_eq!(codes(&source), expected, "{source}");
     }
+}
+
+#[test]
+fn checked_map_view_values_survive_callback_and_list_item_flows() {
+    for (result, tail, expected) in [
+        (
+            "List<List<i64>>",
+            "[1].map(x => m.values())",
+            &["E0707"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[1].map(x => { let v = m.values()\nv }).skip(0)",
+            &["E0707"][..],
+        ),
+        (
+            "List<Option<List<i64>>>",
+            "[1].map(x => Some(m.values()))",
+            &["E0707"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[1].flatMap(x => [m.values()])",
+            &["E0707"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[1].filterMap(x => Some(m.values()))",
+            &["E0707"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[m.values()].map(x => x)",
+            &["E0707"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[[1]].concat([m.values()])",
+            &["E0707"][..],
+        ),
+        ("List<i64>", "[1].flatMap(x => m.values())", &NONE[..]),
+        (
+            "List<i64>",
+            "let v = m.values()\n[1].map(x => v.len())",
+            &NONE[..],
+        ),
+        (
+            "List<i64>",
+            "let empty: Option<List<i64>> = None\nempty.unwrapOrElse(() => m.values())",
+            &["E0707"][..],
+        ),
+        ("List<i64>", "let v = [1, 2]\nv.skip(1)", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(m: Map<i64, i64>) {result} {{
+                 let m = m
+                 {tail}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    for (before, after, expected) in [
+        ("m.clear()", "", &["E0709"][..]),
+        ("", "m.clear()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(m: &mut Map<i64, i64>) {{
+                 let result: List<List<i64>> = [1].map(x => m.values())
+                 {before}
+                 print(result.isEmpty())
+                 {after}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    assert_eq!(
+        codes(
+            "fn f(input: Map<i64, List<i64>>) List<i64> {
+                 let m = input
+                 m.values().first()!
+             }"
+        ),
+        ["E0707"]
+    );
+    assert_eq!(
+        codes(
+            "struct Bag { n: i64 }
+             impl Bag { fn skip(self: &Bag, n: i64) List<i64> = [self.n + n] }
+             fn f(bag: Bag) List<i64> = bag.skip(1)"
+        ),
+        NONE
+    );
+    assert_eq!(
+        codes(
+            "fn f() {
+                 var xs = [1]
+                 let cursor = xs.iter()
+                 xs.push(2)
+                 print(cursor.next())
+             }"
+        ),
+        ["E0709"]
+    );
 }

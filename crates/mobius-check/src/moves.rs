@@ -715,6 +715,7 @@ struct Mover<'a> {
     pub(super) branch_sources: HashMap<Span, Vec<borrows::Src>>,
     branch_storage: HashMap<Span, Storage>,
     map_results: HashMap<Span, CallbackResult>,
+    view_callback_sources: HashMap<Span, Vec<borrows::Src>>,
     cx: FnCtx,
     lambdas: Vec<LambdaCtx>,
     local_storage_writes: HashMap<usize, Vec<StorageWrite>>,
@@ -767,6 +768,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         branch_sources: HashMap::new(),
         branch_storage: HashMap::new(),
         map_results: HashMap::new(),
+        view_callback_sources: HashMap::new(),
         cx: FnCtx::default(),
         lambdas: Vec::new(),
         local_storage_writes: HashMap::new(),
@@ -1855,7 +1857,7 @@ impl Mover<'_> {
                 _ if e.kind() == K::LAMBDA => {
                     let track = s.kind() == K::LET_STMT
                         && pat.as_ref().is_some_and(|p| p.kind() == K::IDENT_PAT);
-                    (_, storage_writes) = self.lambda(&e, true, None, track);
+                    (_, storage_writes) = self.lambda(&e, true, None, track, None);
                 }
                 _ => {
                     if let Some((access, true)) = exclusive_view {
@@ -3061,7 +3063,7 @@ impl Mover<'_> {
                 }
             }
             K::LAMBDA => {
-                self.lambda(e, false, None, false);
+                self.lambda(e, false, None, false, None);
             }
             K::STRUCT_LIT => {
                 for c in e.children() {
@@ -3488,6 +3490,7 @@ impl Mover<'_> {
                 _ => self.expr(&c, Mode::Move),
             }
         }
+        self.view_callback_sources.remove(&span(e));
         let sig = fn_name.as_ref().and_then(|n| self.sigs.get(n).cloned());
         let params = fn_name.and_then(|n| self.fns.get(&n).cloned());
         let Some(args) = child(e, K::ARG_LIST) else {
@@ -3555,8 +3558,34 @@ impl Mover<'_> {
                     None
                 };
                 let eager = map_input.as_ref().is_some_and(|(_, _, eager)| *eager);
-                if let (Some(result), _) = self.lambda(&x, nonesc || eager, map_input, false) {
-                    self.map_results.insert(span(e), result);
+                let list_view_items = callee.as_ref().and_then(|callee| {
+                    let callee = strip_parens(callee);
+                    if !self.facts.list_method_callees.contains(&span(&callee))
+                        || !last_ident(&callee).is_some_and(|method| {
+                            matches!(method.as_str(), "map" | "flatMap" | "filterMap" | "reduce")
+                        })
+                    {
+                        return None;
+                    }
+                    Some(self.list_view_items(&exprs(&callee).next()?))
+                });
+                let view_items = list_view_items.as_deref().or_else(|| {
+                    self.facts
+                        .option_fallback_callbacks
+                        .contains(&span(e))
+                        .then_some(&[])
+                });
+                let track_iterator = map_input.is_some();
+                if let (Some(result), _) =
+                    self.lambda(&x, nonesc || eager, map_input, false, view_items)
+                {
+                    if view_items.is_some() && !track_iterator {
+                        let sources = self.view_callback_sources.entry(span(e)).or_default();
+                        sources.extend(result.sources.iter().cloned());
+                    }
+                    if track_iterator {
+                        self.map_results.insert(span(e), result);
+                    }
                 }
             } else {
                 let named = a.children_with_tokens().any(|y| y.kind() == K::COLON);
@@ -3705,6 +3734,7 @@ impl Mover<'_> {
         nonescaping: bool,
         map_input: Option<(Storage, Vec<borrows::Src>, bool)>,
         track_storage_writes: bool,
+        view_items: Option<&[borrows::Src]>,
     ) -> (Option<CallbackResult>, Vec<StorageWrite>) {
         let first_access = self.bw.accesses.len();
         let outer = std::mem::take(&mut self.state);
@@ -3719,7 +3749,7 @@ impl Mover<'_> {
             outer: outer.clone(),
             captures: Vec::new(),
             shared_return: false,
-            map_result: map_input.as_ref().map(|_| CallbackResult {
+            map_result: (map_input.is_some() || view_items.is_some()).then(|| CallbackResult {
                 escaping: strict,
                 ..CallbackResult::default()
             }),
@@ -3746,6 +3776,11 @@ impl Mover<'_> {
                     .as_ref()
                     .map_or(&Storage::Unknown, |(storage, _, _)| storage);
                 self.check_reference_destructure(&pat, storage, borrowed);
+            }
+            if let Some(sources) = view_items.filter(|sources| !sources.is_empty()) {
+                for id in first..self.vars.len() {
+                    self.hold(id, sources, self.vars[id].decl.clone(), true);
+                }
             }
             let Some((storage, sources, _)) = &map_input else {
                 continue;
@@ -3782,7 +3817,7 @@ impl Mover<'_> {
             tail = Some(b);
         }
         let tail_result = tail
-            .filter(|_| map_input.is_some() && !self.state.dead)
+            .filter(|_| (map_input.is_some() || view_items.is_some()) && !self.state.dead)
             .map(|tail| (self.expression_storage(&tail), self.srcs(&tail)));
         let mut l = self.lambdas.pop().expect("lambda context");
         if let Some(result) = &mut l.map_result {
