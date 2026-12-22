@@ -9147,3 +9147,63 @@ fn checked_string_compatible_opaque_replacements_preserve_call_and_old_alias_loa
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_string_alias_chains_reborrow_opaque_replacements_until_last_use() {
+    for init in ["s", "&mut own"] {
+        for holder in ["var h", "var h: &mut String"] {
+            for replace in ["t", "pick(t)"] {
+                for (actions, expected) in [
+                    ("b.push(\"x\")\na.push(\"y\")\nt.push(\"z\")", &NONE[..]),
+                    (
+                        "let c = b\nc.clear()\nb.clear()\na.clear()\nh.clear()\nt.clear()",
+                        &NONE[..],
+                    ),
+                    ("a.clear()\nb.clear()", &["E0708"][..]),
+                    ("print(a.len())\nb.clear()", &["E0708"][..]),
+                    ("t.clear()\nb.clear()", &["E0708"][..]),
+                    ("let moved = (a, 0)\na.clear()", &["E0701"][..]),
+                    ("let c = b\nlet moved = (c, 0)\nc.clear()", &["E0701"][..]),
+                ] {
+                    let source = format!(
+                        "fn pick(t: &mut String) &mut String = t
+                         fn f(s: &mut String, t: &mut String) {{
+                             var own = \"a\".toString()
+                             {holder} = {init}
+                             h = {replace}
+                             let a = h
+                             let b = a
+                             {actions}
+                         }}"
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_string_nested_old_aliases_keep_the_original_call_loan() {
+    for (before, after, expected) in [
+        ("", "t.clear()", &NONE[..]),
+        ("t.clear()", "", &["E0708"][..]),
+    ] {
+        let source = format!(
+            "fn pick(t: &mut String) &mut String = t
+             fn f(s: &mut String, t: &mut String) {{
+                 var h = s
+                 h = pick(t)
+                 let a = h
+                 let old = a
+                 h = s
+                 h.clear()
+                 {before}
+                 old.clear()
+                 a.clear()
+                 {after}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}

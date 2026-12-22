@@ -265,6 +265,8 @@ struct BorrowValue {
     /// A field or index read can supply a value or serve as a returned borrow.
     shared_projection: bool,
     string_reference: bool,
+    /// A compatible reference result whose source is tracked by the call rules.
+    opaque_string_reference: bool,
 }
 
 impl BorrowValue {
@@ -292,11 +294,16 @@ impl BorrowValue {
             a.is_some_and(|v| v.shared_projection) || b.is_some_and(|v| v.shared_projection);
         let string_reference =
             a.is_some_and(|v| v.string_reference) && b.is_some_and(|v| v.string_reference);
+        let opaque_string_reference = !string_reference
+            && [a, b].into_iter().all(|value| {
+                value.is_some_and(|v| v.string_reference || v.opaque_string_reference)
+            });
         (access.is_some() || checked || shared_projection).then_some(Self {
             access,
             checked,
             shared_projection,
             string_reference,
+            opaque_string_reference,
         })
     }
 }
@@ -658,6 +665,7 @@ struct LambdaCtx {
 struct StorageWrite {
     binding: usize,
     string_reference: bool,
+    opaque_string_reference: bool,
     storage: Storage,
     loans: Vec<usize>,
     replaces: bool,
@@ -1737,20 +1745,30 @@ impl Mover<'_> {
         let pat = s
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
-        let string_reborrow = self
-            .facts
-            .checked_string_reborrows
-            .get(&span(s))
-            .copied()
-            .filter(|_| {
-                init.as_ref().is_some_and(|e| {
-                    self.is_checked_string_reference(e)
-                        || self
-                            .facts
-                            .string_local_borrows
-                            .contains(&span(&strip_parens(e)))
+        let string_access = self.facts.checked_string_reborrows.get(&span(s)).copied();
+        let checked_string_reborrow = string_access.filter(|_| {
+            init.as_ref().is_some_and(|e| {
+                self.is_checked_string_reference(e)
+                    || self
+                        .facts
+                        .string_local_borrows
+                        .contains(&span(&strip_parens(e)))
+            })
+        });
+        let opaque_string_reborrow = string_access.filter(|&access| {
+            init.as_ref().is_some_and(|e| {
+                self.place(e).is_some_and(|(v, path)| {
+                    path.is_empty()
+                        && self.binding_borrow_value(v).is_some_and(|value| {
+                            value.opaque_string_reference
+                                && value.access.is_some_and(|source| {
+                                    access == BorrowAccess::Shared || source == access
+                                })
+                        })
                 })
-            });
+            })
+        });
+        let string_reborrow = checked_string_reborrow.or(opaque_string_reborrow);
         let exclusive_view = init.as_ref().and_then(|init| {
             if !pat.as_ref().is_some_and(|pat| pat.kind() == K::IDENT_PAT) {
                 return None;
@@ -1999,7 +2017,8 @@ impl Mover<'_> {
                 self.establish_iterator_item_access(id);
                 if string_reborrow.is_some() {
                     if let Some(value) = self.state.borrow_values.get_mut(&id) {
-                        value.string_reference = true;
+                        value.string_reference = checked_string_reborrow.is_some();
+                        value.opaque_string_reference = opaque_string_reborrow.is_some();
                     }
                 }
                 self.vars[id].decl = at;
@@ -2435,6 +2454,9 @@ impl Mover<'_> {
                             .insert(v, Storage::IteratorReference(access));
                     }
                     rhs.string_reference = reborrow.is_some();
+                    rhs.opaque_string_reference =
+                        self.facts.string_reference_replacements.contains(&span(s))
+                            && rhs.access.is_some();
                     rhs.checked |= checked;
                     self.set_borrow_value(v, rhs);
                     if !self.captured(v) || self.state.storage.contains_key(&v) {
@@ -3539,8 +3561,11 @@ impl Mover<'_> {
         for write in storage_writes.into_iter().flatten() {
             let v = write.binding;
             if let Some(value) = self.state.borrow_values.get_mut(&v) {
+                let compatible = (write.string_reference || write.opaque_string_reference)
+                    && (write.replaces || value.string_reference || value.opaque_string_reference);
                 value.string_reference =
                     write.string_reference && (write.replaces || value.string_reference);
+                value.opaque_string_reference = compatible && !value.string_reference;
             }
             if let Some(current) = self.state.storage.get_mut(&v) {
                 *current = current.common(&write.storage);
@@ -3750,6 +3775,10 @@ impl Mover<'_> {
                             .borrow_values
                             .get(&binding)
                             .is_some_and(|v| v.string_reference),
+                        opaque_string_reference: state
+                            .borrow_values
+                            .get(&binding)
+                            .is_some_and(|v| v.opaque_string_reference),
                         storage: state.storage.get(&binding)?.clone(),
                         loans: state.holds.get(&binding).cloned().unwrap_or_default(),
                         replaces: state.storage_replacements.contains(&binding),

@@ -6169,7 +6169,8 @@ fn opaque_string_holder_alias_keeps_unchecked_result_fallback() {
                     var h = &mut own
                     h = pick(t)
                     let a = h
-                    a.push(\"x\")
+                    let b = a
+                    b.push(\"x\")
                     a.push(\"y\")
                     a.len(0)
                 }";
