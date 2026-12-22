@@ -6376,6 +6376,71 @@ fn zip_item_loans_survive_incomplete_item_types() {
 }
 
 #[test]
+fn borrowed_parameters_cannot_supply_owned_non_copy_values() {
+    for (parameter, expected, diagnostic) in [
+        ("&User", "User", &["E0702"][..]),
+        ("&mut User", "User", &["E0702"][..]),
+        ("&User", "&User", &NONE[..]),
+        ("&mut User", "&mut User", &NONE[..]),
+        ("User", "User", &NONE[..]),
+        ("i64", "i64", &NONE[..]),
+    ] {
+        for expr in ["x", "(x)", "alias"] {
+            let setup = if expr == "alias" {
+                "let alias = x\n"
+            } else {
+                ""
+            };
+            for (ret, action) in [
+                ("", format!("accept({expr})")),
+                ("", format!("accept(value: {expr})")),
+                ("", format!("let item: {expected} = {expr}")),
+                (expected, format!("return {expr}")),
+                (expected, expr.to_owned()),
+            ] {
+                let source = format!(
+                    "fn accept(value: {expected}) {{}}\n fn f(x: {parameter}) {ret} {{ {setup}{action} }}"
+                );
+                assert_eq!(codes(&source), diagnostic, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn owned_use_checks_preserve_reference_parameters() {
+    assert_eq!(codes("fn f(var u: &User) { take(u) }"), ["E0702"]);
+    assert_eq!(
+        codes(
+            "fn read(xs: []i64) {}
+               fn f(xs: &List<i64>) {
+                   let call = read
+                   read(xs)
+                   call(xs)
+               }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn resolved_method_arguments_respect_owned_parameters() {
+    for (parameter, expected, diagnostic) in [
+        ("&User", "User", &["E0702"][..]),
+        ("&mut User", "User", &["E0702"][..]),
+        ("&User", "&User", &NONE[..]),
+        ("User", "User", &NONE[..]),
+    ] {
+        let source = format!(
+            "struct Acceptor {{}}\n
+             impl Acceptor {{ fn accept(self: &Acceptor, value: {expected}) {{}} }}\n
+             fn f(a: &Acceptor, u: {parameter}) {{ a.accept(value: u) }}"
+        );
+        assert_eq!(codes(&source), diagnostic, "{source}");
+    }
+}
+
+#[test]
 fn for_reference_items_keep_their_element_types() {
     let simple = [
         ("var xs = users()", "User"),
@@ -6388,7 +6453,9 @@ fn for_reference_items_keep_their_element_types() {
             ("xs.iter().enumerate()", "(_, x)"),
             ("xs.iter().filter(u => true)", "x"),
             ("xs.iterMut()", "x"),
+            ("xs.iterMut().enumerate()", "(_, x)"),
             ("&xs", "x"),
+            ("&mut xs", "x"),
         ]
         .map(|(iterable, pattern)| (setup, iterable, pattern, ty))
     });

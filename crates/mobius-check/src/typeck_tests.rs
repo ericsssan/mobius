@@ -643,7 +643,7 @@ fn e0308_unknown_type_name() {
     let src = "fn g(x: Strng) {}\n";
     assert_eq!(codes(src), ["E0308"]);
     assert_eq!(fixed(src), "fn g(x: String) {}\n");
-    let ok = "struct User { age: i32 }\nfn g<T>(u: &User, t: T, fs: Fs, xs: List<i32>) User = u\n";
+    let ok = "struct User { age: i32 }\nfn g<T>(u: &User, t: T, fs: Fs, xs: List<i32>) {}\n";
     assert!(codes(ok).is_empty(), "{:?}", codes(ok));
 }
 

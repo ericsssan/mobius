@@ -2862,9 +2862,11 @@ impl Mover<'_> {
                 || matches!(
                     self.expression_storage(e),
                     Storage::CheckedIteratorReference(_)
-                ));
+                )
+                || (self.facts.noncopy_reference_pointees.contains_key(&at)
+                    && self.expression_storage(e).is_reference()));
         if owned_use || (view && !returned && mode == Mode::Own) {
-            self.reject_iterator_view_move(e);
+            self.reject_iterator_view_move(&strip_parens(e));
         }
         self.expr_inner(
             e,
