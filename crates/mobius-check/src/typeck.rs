@@ -1171,6 +1171,7 @@ struct Checker<'a> {
     checked_collection_lookups: HashMap<Span, Storage>,
     checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
     checked_map_views: HashSet<Span>,
+    checked_std_receiver_modes: HashMap<Span, SelfMode>,
     checked_iterator_next: HashMap<Span, Storage>,
     checked_collection_aliases: HashSet<Span>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
@@ -1294,6 +1295,7 @@ pub struct Facts {
     /// Map views and lookups can carry a loan, while bool queries do not.
     pub(super) checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
     pub(super) checked_map_views: HashSet<Span>,
+    pub(super) checked_std_receiver_modes: HashMap<Span, SelfMode>,
     /// Item storage proved by a resolved standard iterator and its next call.
     pub(super) checked_iterator_next: HashMap<Span, Storage>,
     /// Stable local aliases of checked collection reference bindings.
@@ -1455,6 +1457,7 @@ pub(crate) fn check_module(
         checked_collection_lookups: HashMap::new(),
         checked_collection_receiver_access: HashMap::new(),
         checked_map_views: HashSet::new(),
+        checked_std_receiver_modes: HashMap::new(),
         checked_iterator_next: HashMap::new(),
         checked_collection_aliases: HashSet::new(),
         option_unwrap_access: HashMap::new(),
@@ -1532,6 +1535,7 @@ pub(crate) fn check_module(
         checked_collection_lookups: c.checked_collection_lookups,
         checked_collection_receiver_access: c.checked_collection_receiver_access,
         checked_map_views: c.checked_map_views,
+        checked_std_receiver_modes: c.checked_std_receiver_modes,
         checked_iterator_next: c.checked_iterator_next,
         checked_collection_aliases: c.checked_collection_aliases,
         option_unwrap_access: c.option_unwrap_access,
@@ -4002,6 +4006,15 @@ impl Checker<'_> {
                     }
                     let method_receiver = match &reference_expectation {
                         Some(ReferenceExpectation::Direct {
+                            target: Some((access, ty)),
+                            ..
+                        }) if self.is_prelude_option(*ty)
+                            && child(&p, K::IDENT_PAT).is_some()
+                            && (!mutable || Self::binding_is_unrebound(&p, t.text())) =>
+                        {
+                            Some((*ty, *access))
+                        }
+                        Some(ReferenceExpectation::Direct {
                             target: Some((BorrowAccess::Exclusive, Ty::String)),
                             ..
                         }) if self.checked_reference_parameters.contains_key(&tspan(&t))
@@ -4862,11 +4875,13 @@ impl Checker<'_> {
                 match (&reference_expectation, source) {
                     (
                         Some(ReferenceExpectation::Direct {
-                            target: Some((access, ty @ Ty::Map(_))),
+                            target: Some((access, ty)),
                             ..
                         }),
                         Some((pointee, source_access)),
-                    ) if *ty == pointee
+                    ) if (matches!(ty, Ty::Map(_) | Ty::List(_))
+                        || self.is_prelude_option(*ty))
+                        && *ty == pointee
                         && (*access == BorrowAccess::Shared || *access == source_access) =>
                     {
                         Some((*ty, *access))
@@ -7716,13 +7731,32 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
             let rt = if rt == Ty::Unknown
                 && (matches!(tok.text(), "contains" | "containsKey")
-                    || (zero_args && matches!(tok.text(), "isEmpty" | "keys" | "values")))
+                    || (zero_args
+                        && matches!(
+                            tok.text(),
+                            "isEmpty" | "keys" | "values" | "clone" | "isSome" | "isNone"
+                        )))
             {
                 recv.as_ref()
-                    .and_then(|r| self.method_argument_receiver(r))
+                    .and_then(|r| {
+                        self.method_argument_receiver(r).or_else(|| {
+                            if !matches!(tok.text(), "isSome" | "isNone") {
+                                return None;
+                            }
+                            let r = Self::ungroup_expr(r);
+                            self.option_borrow(&r).or_else(|| {
+                                let local = self.lookup(single_ident(&r)?.text())?;
+                                let (ty, access, _) = local.option_reference?;
+                                Some((ty, access))
+                            })
+                        })
+                    })
                     .map_or(rt, |(pointee, _)| match (pointee, tok.text()) {
-                        (Ty::List(_), "contains" | "isEmpty")
-                        | (Ty::Map(_), "containsKey" | "isEmpty" | "keys" | "values") => pointee,
+                        (Ty::List(_), "contains" | "isEmpty" | "clone")
+                        | (Ty::Map(_), "containsKey" | "isEmpty" | "keys" | "values" | "clone") => {
+                            pointee
+                        }
+                        (ty, "isSome" | "isNone") if self.is_prelude_option(ty) => ty,
                         _ => rt,
                     })
             } else {
@@ -7774,6 +7808,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 if zero_arg_clone {
                     if projected.is_some() && self.is_prelude_option(rt) {
                         self.option_clone_calls.insert(span(&call));
+                    }
+                    if matches!(rt, Ty::List(_) | Ty::Map(_)) {
+                        self.checked_std_receiver_modes
+                            .insert(span(&call), SelfMode::Shared);
                     }
                     self.cap_rets.insert(span(e), rt);
                 } else {
@@ -9617,6 +9655,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         } else {
             BorrowAccess::Shared
         };
+        self.checked_collection_receiver_access
+            .insert(span(call), access);
         self.iterator_values.insert(
             span(call),
             IteratorValue::Payload(IteratorItem::Tuple(id, Some(access))),
@@ -9666,6 +9706,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     }
 
     fn record_collection_lookup(&mut self, call: &SyntaxNode, item: Ty, access: BorrowAccess) {
+        self.checked_collection_receiver_access
+            .insert(span(call), access);
         let (storage, access) = if access == BorrowAccess::Shared && Self::scalar_copies(item) {
             (Storage::OwnedCopy, None)
         } else {
@@ -9716,10 +9758,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         self.record_collection_lookup(call, value, access);
                         option
                     };
-                    if access == BorrowAccess::Exclusive {
-                        self.checked_collection_receiver_access
-                            .insert(span(call), access);
-                    }
                     Some(option)
                 }
                 _ => None,
@@ -9730,6 +9768,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             && matches!(method, "isSome" | "isNone")
             && has_positional_args(call, 0)
         {
+            self.option_predicate_calls.insert(span(call));
             return Some(Ty::Bool);
         }
         let payload = self.prelude_option_payload(rt)?;
@@ -12467,6 +12506,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.checked_collection_lookups.remove(&span(e));
         self.checked_collection_receiver_access.remove(&span(e));
         self.checked_map_views.remove(&span(e));
+        self.checked_std_receiver_modes.remove(&span(e));
+        self.option_predicate_calls.remove(&span(e));
         self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         self.checked_string_results.remove(&span(e));
@@ -12492,6 +12533,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
             if let Some(reference) = self.iterator_call_reference(e, &c) {
+                if let Some(mode) = self.checked_iterator_receiver_mode(e, &c) {
+                    self.checked_std_receiver_modes.insert(span(e), mode);
+                }
                 self.iterator_values.insert(span(e), reference);
                 if let IteratorValue::Payload(IteratorItem::Value(ty, access)) = reference {
                     if ty != Ty::Unknown
@@ -12529,6 +12573,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             },
         };
         if let Some(access) = item_access {
+            if self.split_calls.contains(&span(e)) || self.string_iterator_item(e).is_some() {
+                self.checked_std_receiver_modes
+                    .insert(span(e), SelfMode::Shared);
+            }
             self.iterator_producers.insert(span(e), access);
             self.expr_owner.insert(span(e), Owner::StdIter);
         }
@@ -12619,6 +12667,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         .then(|| self.checked_list_lookup(e, &c, list, &method))
                         .flatten()
                         .unwrap_or(Ty::Unknown);
+                    if ret != Ty::Unknown {
+                        let access = if method == "getMut" {
+                            BorrowAccess::Exclusive
+                        } else {
+                            BorrowAccess::Shared
+                        };
+                        self.checked_collection_receiver_access
+                            .insert(span(e), access);
+                    }
                     self.checked_method_results.insert(span(e), ret);
                     return ret;
                 }
@@ -12689,6 +12746,49 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             item = Some(candidate);
         }
         Some((item?, empty))
+    }
+
+    /// Receiver mode for a successful checked iterator call. Item storage
+    /// alone cannot identify a method on an unresolved cursor alias.
+    fn checked_iterator_receiver_mode(
+        &self,
+        call: &SyntaxNode,
+        callee: &SyntaxNode,
+    ) -> Option<SelfMode> {
+        let receiver = callee.children().find(|n| is_expr(n.kind()))?;
+        let token = first_token(callee, K::IDENT)?;
+        let method = token.text();
+        let integer_arg = matches!(
+            self.call_args.get(&span(call)).map(Vec::as_slice),
+            Some([index]) if index.is_int()
+        );
+        if self.iterable_item(&receiver).is_some() {
+            if !self.has_std_iter_receiver(callee) {
+                return None;
+            }
+            return match method {
+                "next" => Some(SelfMode::Mut),
+                "filter" | "map" | "last" => Some(SelfMode::Shared),
+                "skip" | "take" | "stepBy" | "nth" if !integer_arg => None,
+                "takeWhile" | "skipWhile" if !self.iterator_filter_callback(call) => None,
+                "inspect" | "find" if !self.iterator_callback(call, false) => None,
+                // zip can fall back to an unresolved second item.
+                "zip"
+                    if first_call_argument(call)
+                        .is_none_or(|arg| self.iterable_item(&arg).is_none()) =>
+                {
+                    None
+                }
+                _ => Some(SelfMode::Value),
+            };
+        }
+        match method {
+            "iterMut" => Some(SelfMode::Mut),
+            "intoIter" => Some(SelfMode::Value),
+            "windows" | "chunks" if !integer_arg => None,
+            "find" if !self.iterator_filter_callback(call) => None,
+            _ => Some(SelfMode::Shared),
+        }
     }
 
     fn iterator_call_reference(

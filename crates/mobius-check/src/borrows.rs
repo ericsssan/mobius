@@ -929,13 +929,17 @@ impl Mover<'_> {
                     return out;
                 }
                 let checked_access = self.facts.checked_collection_receiver_access.get(&span(e));
-                if checked_access == Some(&BorrowAccess::Shared)
-                    && !self.facts.checked_map_views.contains(&span(e))
+                if (checked_access == Some(&BorrowAccess::Shared)
+                    && self.facts.owned_call_results.contains(&span(e)))
+                    || self.facts.option_predicate_calls.contains(&span(e))
                 {
                     // A checked collection query returns an owned bool.
                     return Vec::new();
                 }
                 let lookup = self.facts.checked_collection_lookups.get(&span(e));
+                if lookup == Some(&Storage::OwnedCopy) {
+                    return Vec::new();
+                }
                 if let Some(access) = checked_access.or(match lookup {
                     Some(Storage::IteratorView(access)) => Some(access),
                     _ => None,

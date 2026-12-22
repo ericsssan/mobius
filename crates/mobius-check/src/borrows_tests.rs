@@ -9351,3 +9351,39 @@ fn checked_map_views_keep_the_live_source_through_last_use() {
         }
     }
 }
+
+#[test]
+fn checked_option_predicates_read_owned_values_and_preserve_payload_moves() {
+    for (parameter, binding) in [("x: Option<String>", ""), ("s: String", "let x = Some(s)")] {
+        let prefix = format!(
+            "fn f({parameter}) {{
+                 {binding}
+                 let some = x.isSome()
+                 let none = x.isNone()
+                 let payload = x.unwrap()
+                 print(some)
+                 print(none)
+                 print(payload)"
+        );
+        assert_eq!(codes(&format!("{prefix}\n}}")), NONE);
+        assert_eq!(
+            codes(&format!("{prefix}\nprint(x.isSome())\n}}")),
+            ["E0701"]
+        );
+    }
+    for (inside, after, expected) in [
+        ("print(x.isSome())", "", &["E0708"][..]),
+        ("", "print(x.isSome())", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(x: &mut Option<User>) {{
+                 if let Some(item) = x {{
+                     {inside}
+                     bump(item)
+                 }}
+                 {after}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}

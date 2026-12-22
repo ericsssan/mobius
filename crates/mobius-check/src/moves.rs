@@ -3386,19 +3386,32 @@ impl Mover<'_> {
                             .checked_collection_receiver_access
                             .get(&span(e))
                             .copied();
+                        let checked_std = self.facts.checked_std_receiver_modes.get(&span(e));
                         let consuming = !advances_iterator
                             && !checked_string
                             && checked_collection.is_none()
                             && !self.facts.option_predicate_calls.contains(&span(e))
                             && !self.facts.option_clone_calls.contains(&span(e))
                             && resolved.is_none()
-                            && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
+                            && checked_std.map_or_else(
+                                || method.as_ref().is_none_or(|m| self.consumes(&recv, m)),
+                                |mode| *mode == SelfMode::Value,
+                            );
                         let mutates = !checked_string
                             && checked_collection.map_or_else(
                                 || {
-                                    resolved.map_or_else(
-                                        || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
-                                        |result| result.mode == SelfMode::Mut,
+                                    checked_std.map_or_else(
+                                        || {
+                                            resolved.map_or_else(
+                                                || {
+                                                    method
+                                                        .as_ref()
+                                                        .is_some_and(|m| self.mutates(&recv, m))
+                                                },
+                                                |result| result.mode == SelfMode::Mut,
+                                            )
+                                        },
+                                        |mode| *mode == SelfMode::Mut,
                                     )
                                 },
                                 |access| access == BorrowAccess::Exclusive,
@@ -3415,6 +3428,7 @@ impl Mover<'_> {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
                                 }
                                 if checked_collection == Some(BorrowAccess::Exclusive)
+                                    || checked_std == Some(&SelfMode::Mut)
                                     || self.tracks_borrow_access(v)
                                     || owned
                                     || self.binding_borrow_value(v).is_some_and(|value| {
@@ -3424,7 +3438,9 @@ impl Mover<'_> {
                                     self.bw.next_acc = Some(Acc::Write);
                                 }
                             }
-                        } else if checked_collection == Some(BorrowAccess::Shared)
+                        } else if (checked_collection == Some(BorrowAccess::Shared)
+                            || checked_std == Some(&SelfMode::Shared)
+                            || self.facts.option_predicate_calls.contains(&span(e)))
                             && self.place(&recv).is_some()
                         {
                             self.bw.next_acc = Some(Acc::Shared);
@@ -3433,7 +3449,11 @@ impl Mover<'_> {
                             && method.as_deref().is_some_and(|method| {
                                 self.method_info(&recv, method)
                                     .is_some_and(|info| info.mode == SelfMode::Value)
-                                    || (self.std_collection(&recv) && std_consuming(method))
+                                    || (self.std_collection(&recv)
+                                        && checked_std.map_or_else(
+                                            || std_consuming(method),
+                                            |mode| *mode == SelfMode::Value,
+                                        ))
                             });
                         let moves_referent = owns_receiver
                             && matches!(
