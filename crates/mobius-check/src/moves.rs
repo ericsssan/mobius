@@ -1897,15 +1897,16 @@ impl Mover<'_> {
         {
             srcs.extend(self.fallback_result_srcs(e));
         }
-        // What the new bindings borrow: nothing when the written type
-        // carries no borrow.
+        // A non-borrow-carrying written type suppresses ordinary inference.
+        // A written standard List can still hold actual checked Map views.
         let srcs = match (&init, &ty) {
-            (_, Some(t))
-                if !borrows::carrying(t)
-                    && !(std_named(t, &["List"], self.shadow(None)).is_some()
-                        && self.has_map_view_source(&srcs)) =>
-            {
-                Vec::new()
+            (_, Some(t)) if !borrows::carrying(t) => {
+                if std_named(t, &["List"], self.shadow(None)).is_some() {
+                    srcs.retain(|source| self.is_map_view_source(source));
+                } else {
+                    srcs.clear();
+                }
+                srcs
             }
             (Some(_), _) => srcs,
             _ => Vec::new(),

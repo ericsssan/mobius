@@ -9656,3 +9656,116 @@ fn checked_map_view_values_survive_callback_and_list_item_flows() {
         ["E0709"]
     );
 }
+
+#[test]
+fn checked_map_view_escapes_are_reported_at_the_enclosing_list_return() {
+    for (result, tail, expected) in [
+        (
+            "List<i64>",
+            "[1].flatMap(x => { return m.values() })",
+            &NONE[..],
+        ),
+        ("List<i64>", "[1].flatMap(x => m.values())", &NONE[..]),
+        (
+            "List<i64>",
+            "let g = () => { return m.values() }\n[g().len()]",
+            &NONE[..],
+        ),
+        (
+            "List<List<i64>>",
+            "[1].map(x => { return [1].flatMap(y => { return m.values() }) })",
+            &NONE[..],
+        ),
+        (
+            "List<List<i64>>",
+            "[1].map(x => { return m.values() })",
+            &["E0707"][..],
+        ),
+        (
+            "List<List<i64>>",
+            "[1].map(x => m.values())",
+            &["E0707"][..],
+        ),
+        (
+            "List<List<List<i64>>>",
+            "[1].map(x => { return [1].map(y => { return m.values() }) })",
+            &["E0707"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn f(input: Map<i64, i64>) {result} {{
+                 let m = input
+                 {tail}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_map_view_written_lists_keep_only_view_loans() {
+    for (ty, setup, init, unrelated_write) in [
+        ("List<List<i64>>", "", "[[1]].concat([m.values()])", ""),
+        (
+            "List<i64>",
+            "let source = &m",
+            "Some([1]).unwrapOrElse(() => source.values())",
+            "",
+        ),
+        (
+            "List<i64>",
+            "var xs = [[1]]",
+            "if flag { m.values() } else { xs.first()! }",
+            "xs.push([2])",
+        ),
+    ] {
+        for (before, after, expected) in [
+            ("", "", &NONE[..]),
+            ("m.clear()", "", &["E0709"][..]),
+            ("", "m.clear()", &NONE[..]),
+        ] {
+            let source = format!(
+                "fn f(input: Map<i64, i64>, flag: bool) {{
+                     var m = input
+                     {setup}
+                     let result: {ty} = {init}
+                     {unrelated_write}
+                     {before}
+                     print(result.isEmpty())
+                     {after}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn f(m: Map<i64, i64>) {
+                 let result: List<i64> = Some([1]).unwrapOrElse(() => m.values())
+                 print(result.isEmpty())
+             }"
+        ),
+        NONE
+    );
+    for (setup, init, write, expected) in [
+        ("", "m.values().map(x => x + 1)", "m.clear()", "E0709"),
+        ("", "[[1]].concat([m.values()])", "", "E0713"),
+        (
+            "var xs = [[1]]",
+            "if flag { m.values() } else { xs.first()! }",
+            "xs.push([2])",
+            "E0709",
+        ),
+    ] {
+        let source = format!(
+            "fn f(input: Map<i64, i64>, flag: bool) {{
+                 var m = input
+                 {setup}
+                 let result = {init}
+                 {write}
+                 print(result.isEmpty())
+             }}"
+        );
+        assert_eq!(codes(&source), [expected], "{source}");
+    }
+}

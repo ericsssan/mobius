@@ -1588,10 +1588,6 @@ impl Mover<'_> {
         .with_note("a borrow cannot outlive its owner (spec §7.5); declare the owner in the outer scope"))
     }
 
-    pub(super) fn has_map_view_source(&self, sources: &[Src]) -> bool {
-        sources.iter().any(|source| self.is_map_view_source(source))
-    }
-
     fn view_role(&self, source: &Src) -> ViewRole {
         let (source, _, role) = source.source_roles();
         role.unwrap_or_else(|| match source {
@@ -1600,13 +1596,14 @@ impl Mover<'_> {
         })
     }
 
-    fn is_map_view_source(&self, source: &Src) -> bool {
+    pub(super) fn is_map_view_source(&self, source: &Src) -> bool {
         self.view_role(source) != ViewRole::Derived
     }
 
     /// A returned value must not borrow a local or a temporary (E0707).
     pub(super) fn check_return(&mut self, e: &SyntaxNode) {
-        if self.state.dead || (!self.bw.ret_carry && !self.bw.ret_list) {
+        let returns_list = self.bw.ret_list && self.lambdas.is_empty();
+        if self.state.dead || (!self.bw.ret_carry && !returns_list) {
             return;
         }
         for source in self.srcs(e) {
