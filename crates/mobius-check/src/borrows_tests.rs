@@ -9387,3 +9387,34 @@ fn checked_option_predicates_read_owned_values_and_preserve_payload_moves() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_map_views_cannot_return_a_loan_of_a_local_map_as_a_list() {
+    for method in ["keys", "values"] {
+        for tail in [
+            format!("m.{method}()"),
+            format!("return m.{method}()"),
+            format!("let view = m.{method}()\nlet alias: List<i64> = view\nalias"),
+            format!("id(m.{method}())"),
+        ] {
+            let source = format!(
+                "fn id<T>(x: T) T = x
+                 fn f() List<i64> {{
+                     let m: Map<i64, i64> = todo()
+                     {tail}
+                 }}"
+            );
+            assert_eq!(codes(&source), ["E0707"], "{source}");
+        }
+        let source = format!(
+            "fn consume(xs: List<i64>) {{}}
+             fn f(input: Map<i64, i64>) {{
+                 var m = input
+                 let alias: List<i64> = m.{method}()
+                 consume(alias)
+                 m.clear()
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}

@@ -469,7 +469,7 @@ On a list or typed iterator with a resolved element type `T`, `any(f)` and `all(
 
 Under the same receiver and callback conditions, `position(f)` produces an owned prelude `Option<usize>` with the zero-based index of the first matching element, or `None` when no element matches. A shadowed prelude `Option` keeps the existing fallback.
 
-On a resolved standard `Map<K, V>`, zero-argument `keys()` and `values()` produce `List<K>` and `List<V>`, respectively, when the element type is known. They read the receiver and keep its source borrowed through the result’s last use, including through checked exclusive parameters and proved aliases or written rebindings. Unsupported argument forms and unresolved receivers or element types retain the existing checks.
+On a resolved standard `Map<K, V>`, zero-argument `keys()` and `values()` produce `List<K>` and `List<V>`, respectively, when the element type is known. They read the receiver and keep its source borrowed through the result’s last use, including through checked exclusive parameters and proved aliases or written rebindings. Unsupported argument forms and unresolved receivers or element types retain the existing checks. Returning one of these views of a function-local Map as a `List`, including through a written list alias, reports E0707.
 
 On a resolved standard `Map<K, V>`, `containsKey(k)` produces an owned `bool` when the single positional argument has type `K` after defaulting integer literals. A checked call reads the receiver and its result carries no receiver loan. Other argument forms and unresolved key types keep the existing checks. Map methods remain outside native lowering (§19).
 

@@ -1898,7 +1898,13 @@ impl Mover<'_> {
         // What the new bindings borrow: nothing when the written type
         // carries no borrow.
         let srcs = match (&init, &ty) {
-            (_, Some(t)) if !borrows::carrying(t) => Vec::new(),
+            (_, Some(t))
+                if !borrows::carrying(t)
+                    && !(std_named(t, &["List"], self.shadow(None)).is_some()
+                        && self.has_map_view_source(&srcs)) =>
+            {
+                Vec::new()
+            }
             (Some(_), _) => srcs,
             _ => Vec::new(),
         };
@@ -2825,7 +2831,8 @@ impl Mover<'_> {
     }
 
     fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
-        let returned = self.bw.ret_carry && self.bw.returned.contains(&span(e));
+        let is_return = self.bw.returned.contains(&span(e));
+        let returned = self.bw.ret_carry && is_return;
         // A place returned as a borrow is borrowed, not moved (§4.3).
         let at = span(&strip_parens(e));
         if let Some(access) = self.string_assignment_access(&strip_parens(e)) {
@@ -2864,7 +2871,7 @@ impl Mover<'_> {
                 mode
             },
         );
-        if returned {
+        if is_return {
             self.check_return(e);
         }
     }

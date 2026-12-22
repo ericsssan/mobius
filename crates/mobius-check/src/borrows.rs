@@ -120,6 +120,7 @@ pub(super) struct Loan {
     path: Vec<String>,
     kind: LoanKind,
     iterator_only: bool,
+    map_view: bool,
     at: Span,
 }
 
@@ -134,6 +135,7 @@ struct LoopLoanOrigin {
     kind: LoanKind,
     holder_only: bool,
     iterator_only: bool,
+    map_view: bool,
     at: Span,
 }
 
@@ -181,6 +183,8 @@ pub(super) enum Src {
     Temp(Span),
     /// A borrow from outside the function (a borrow parameter).
     Ext,
+    /// A list-shaped Map projection borrows its source.
+    MapView(Box<Src>),
     /// Mark whether a source is needed by the iterator, its items, or both.
     IteratorInput {
         source: Box<Src>,
@@ -244,6 +248,7 @@ pub(super) struct Borrows {
     pub(super) next_acc: Option<Acc>,
     /// Expressions whose value the function returns.
     pub(super) returned: Vec<Span>,
+    pub(super) ret_list: bool,
     /// The function returns a borrow-carrying type.
     pub(super) ret_carry: bool,
     /// The function returns a direct `&mut T`.
@@ -442,17 +447,30 @@ impl Src {
     /// Strip all composed roles without losing the underlying loan.
     /// The outer operation decides whether its item needs this source.
     fn iterator_role(&self) -> (&Src, Option<bool>) {
+        let (source, role, _) = self.source_roles();
+        (source, role)
+    }
+
+    fn source_roles(&self) -> (&Src, Option<bool>, bool) {
         let mut src = self;
         let mut role = None;
-        while let Src::IteratorInput {
-            source,
-            iterator_only,
-        } = src
-        {
-            role.get_or_insert(*iterator_only);
-            src = source;
+        let mut map_view = false;
+        loop {
+            match src {
+                Src::IteratorInput {
+                    source,
+                    iterator_only,
+                } => {
+                    role.get_or_insert(*iterator_only);
+                    src = source;
+                }
+                Src::MapView(source) => {
+                    map_view = true;
+                    src = source;
+                }
+                _ => return (src, role, map_view),
+            }
         }
-        (src, role)
     }
 
     fn iterator_only(self) -> Src {
@@ -955,6 +973,12 @@ impl Mover<'_> {
                             ));
                         }
                     }
+                    if self.facts.checked_map_views.contains(&span(e)) {
+                        return sources
+                            .into_iter()
+                            .map(|source| Src::MapView(Box::new(source)))
+                            .collect();
+                    }
                     return sources;
                 }
                 if lookup.is_some() {
@@ -1241,6 +1265,7 @@ impl Mover<'_> {
                 LoanKind::Shared
             },
             iterator_only: false,
+            map_view: false,
             at: at.clone(),
         });
         self.hold(h, &[Src::Loan(id)], at, false);
@@ -1275,6 +1300,7 @@ impl Mover<'_> {
                     kind: loan.kind,
                     holder_only: loan.holder_only,
                     iterator_only: loan.iterator_only,
+                    map_view: loan.map_view,
                     at: loan.at.clone(),
                 });
             }
@@ -1286,7 +1312,7 @@ impl Mover<'_> {
     pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
         let mut ids = Vec::new();
         for s in srcs {
-            let (s, iterator_role) = s.iterator_role();
+            let (s, iterator_role, map_view) = s.source_roles();
             let iterator_only = iterator_role.unwrap_or(false);
             match s {
                 Src::Place(v, f, m) | Src::Reborrow(v, f, m) => {
@@ -1306,15 +1332,20 @@ impl Mover<'_> {
                         path: f.clone(),
                         kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
                         iterator_only,
+                        map_view,
                         at: at.clone(),
                     });
                 }
                 Src::Loan(l) => {
                     if temps || self.bw.loans[*l].kind != LoanKind::Temp {
                         if iterator_role.is_some_and(|role| role != self.bw.loans[*l].iterator_only)
+                            || (map_view && !self.bw.loans[*l].map_view)
                         {
                             let mut loan = self.bw.loans[*l].clone();
-                            loan.iterator_only = iterator_only;
+                            if let Some(role) = iterator_role {
+                                loan.iterator_only = role;
+                            }
+                            loan.map_view |= map_view;
                             ids.push(self.bw.loans.len());
                             self.bw.loans.push(loan);
                         } else {
@@ -1330,12 +1361,15 @@ impl Mover<'_> {
                         path: Vec::new(),
                         kind: LoanKind::Temp,
                         iterator_only,
+                        map_view,
                         at: sp.clone(),
                     });
                 }
                 Src::Temp(_) => {}
                 Src::Ext => self.vars[h].carry = true,
-                Src::IteratorInput { .. } => unreachable!("iterator source already unwrapped"),
+                Src::IteratorInput { .. } | Src::MapView(_) => {
+                    unreachable!("source roles already unwrapped")
+                }
             }
         }
         if !srcs.is_empty() {
@@ -1412,13 +1446,27 @@ impl Mover<'_> {
         .with_note("a borrow cannot outlive its owner (spec §7.5); declare the owner in the outer scope"))
     }
 
+    pub(super) fn has_map_view_source(&self, sources: &[Src]) -> bool {
+        sources.iter().any(|source| self.is_map_view_source(source))
+    }
+
+    fn is_map_view_source(&self, source: &Src) -> bool {
+        let (source, _, map_view) = source.source_roles();
+        map_view || matches!(source, Src::Loan(id) if self.bw.loans[*id].map_view)
+    }
+
     /// A returned value must not borrow a local or a temporary (E0707).
     pub(super) fn check_return(&mut self, e: &SyntaxNode) {
-        if !self.bw.ret_carry || self.state.dead {
+        if self.state.dead || (!self.bw.ret_carry && !self.bw.ret_list) {
             return;
         }
-        for s in self.srcs(e) {
-            let (s, _) = s.iterator_role();
+        for source in self.srcs(e) {
+            // A plain List result can carry a loan from a checked Map
+            // projection even though its written element type is owned.
+            if !self.bw.ret_carry && !self.is_map_view_source(&source) {
+                continue;
+            }
+            let (s, _, _) = source.source_roles();
             let (owner, at) = match s {
                 Src::Place(v, _, _) => (Some(*v), span(e)),
                 Src::Reborrow(..) => continue,
@@ -1431,8 +1479,15 @@ impl Mover<'_> {
                 }
                 Src::Temp(sp) => (None, sp.clone()),
                 Src::Ext => continue,
-                Src::IteratorInput { .. } => unreachable!("iterator source already unwrapped"),
+                Src::IteratorInput { .. } | Src::MapView(_) => {
+                    unreachable!("source roles already unwrapped")
+                }
             };
+            // Preserve existing List returns originating directly from a
+            // parameter. This check addresses a local Map or temporary.
+            if !self.bw.ret_carry && owner.is_some_and(|v| self.vars[v].param) {
+                continue;
+            }
             let what = match owner {
                 Some(v) => format!(
                     "borrow of local `{}` escapes the function",
@@ -1676,6 +1731,9 @@ impl Mover<'_> {
     pub(super) fn begin_returns(&mut self, f: &SyntaxNode) {
         let ret = ret_type(f);
         self.bw.ret_carry = ret.as_ref().is_some_and(carrying);
+        self.bw.ret_list = ret
+            .as_ref()
+            .is_some_and(|ty| super::std_named(ty, &["List"], self.shadow(None)).is_some());
         self.bw.ret_exclusive = ret.as_ref().is_some_and(|t| {
             t.kind() == K::REF_TYPE && super::ref_access(t) == Some(BorrowAccess::Exclusive)
         });
@@ -1859,6 +1917,7 @@ mod iteration_tests {
             path: Vec::new(),
             kind: LoanKind::Shared,
             iterator_only: false,
+            map_view: false,
             at: 2..3,
         };
         let mut state = State {
