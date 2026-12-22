@@ -5707,9 +5707,23 @@ impl Checker<'_> {
         self.type_mismatch(expected, found, at);
     }
 
+    fn written_type_copies(&mut self, written: &SyntaxNode) -> bool {
+        match written.kind() {
+            K::ARRAY_TYPE | K::TUPLE_TYPE => written
+                .children()
+                .filter(|element| is_type(element.kind()))
+                .all(|element| self.written_type_copies(&element)),
+            K::PATH_TYPE => {
+                let (ty, _) = self.with_discarded_diagnostics(|checker| checker.lower(written));
+                ty == Ty::Unknown || self.copy_of(ty) == Some(true)
+            }
+            _ => syn_copy(written) == Some(true),
+        }
+    }
+
     fn reference_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
         if matches!(written.kind(), K::REF_TYPE | K::SLICE_TYPE)
-            || (written.kind() == K::ARRAY_TYPE && syn_copy(written) == Some(true))
+            || (written.kind() == K::ARRAY_TYPE && self.written_type_copies(written))
         {
             return Some(ReferenceExpectation::Direct {
                 written: written.text().to_string().trim().into(),
@@ -7816,10 +7830,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 rt
             };
             let (rt, through_shared) = if rt == Ty::Unknown
-                && matches!(
-                    tok.text(),
-                    "first" | "last" | "get" | "getMut" | "iter" | "iterMut"
-                ) {
+                && matches!(tok.text(), "first" | "last" | "get" | "getMut")
+            {
                 match recv.as_ref().and_then(|r| self.expression_item(r, rt)) {
                     Some(IteratorItem::Value(ty, Some(access)))
                         if (matches!(ty, Ty::Map(_)) && matches!(tok.text(), "get" | "getMut"))
@@ -13239,6 +13251,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let ret_access = named_sig.and_then(|s| s.ret_access);
         let ret_pointee = named_sig.map_or(Ty::Unknown, |s| s.ret_pointee);
         let param_references = named_sig.map(|s| s.param_references.clone());
+        let bare_generic_params = named_sig.map(|s| {
+            s.params
+                .iter()
+                .map(|ty| matches!(ty, Ty::Param(_)))
+                .collect::<Vec<_>>()
+        });
         let exclusive_source = named_sig.and_then(|s| s.exclusive_source);
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
@@ -13648,8 +13666,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 let reference = param_references
                     .as_ref()
                     .and_then(|refs| refs[slot].as_ref());
-                // A function value's lowered List parameter can also be a slice.
-                if !is_value || !matches!(params[slot], Ty::List(_)) {
+                // A lowered List can also be an array inferred for a type parameter
+                // or a slice in a function value's signature.
+                let erased_sequence = matches!(params[slot], Ty::List(_))
+                    && (is_value || bare_generic_params.as_ref().is_some_and(|p| p[slot]));
+                if !erased_sequence {
                     self.record_owned_use(reference, params[slot], t, &v);
                 }
                 self.expect_reference(params[slot], reference, t, &v);

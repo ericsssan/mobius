@@ -6443,6 +6443,113 @@ accept(r) }",
 }
 
 #[test]
+fn fixed_arrays_resolve_named_element_copy_types() {
+    for (element, declaration, diagnostic) in [
+        ("Uid", "distinct Uid = i64", &NONE[..]),
+        ("Alias", "type Alias = i64", &NONE[..]),
+        ("Duration", "", &NONE[..]),
+        ("[3]Uid", "distinct Uid = i64", &NONE[..]),
+        ("(Uid, i64)", "distinct Uid = i64", &NONE[..]),
+        ("time.Instant", "import std.time", &NONE[..]),
+        ("User", "", &["E0702"][..]),
+        ("[3]User", "", &["E0702"][..]),
+        ("(User, i64)", "", &["E0702"][..]),
+        ("String", "", &["E0702"][..]),
+        ("List<i64>", "", &["E0702"][..]),
+    ] {
+        let ty = format!("[2]{element}");
+        for access in ["&", "&mut "] {
+            for source in [
+                format!("fn f(x: {access}{ty}) {{ accept(x) }}"),
+                format!("fn f(x: {access}{ty}) {{ let y: {ty} = x }}"),
+                format!("fn f(x: {access}{ty}) {ty} = x"),
+                format!(
+                    "struct Receiver {{}}
+                     impl Receiver {{ fn accept(self: &Receiver, x: {ty}) {{}} }}
+                     fn f(r: &Receiver, x: {access}{ty}) {{ r.accept(x) }}"
+                ),
+                format!("fn f(xs: {access}List<{ty}>) {{ for x in xs.iter() {{ accept(x) }} }}"),
+            ] {
+                // Iterator items of an exclusive list parameter retain the fallback.
+                let expected = if access == "&mut " && source.contains("xs.iter()") {
+                    &NONE[..]
+                } else {
+                    diagnostic
+                };
+                let source = format!("{declaration}\nfn accept(x: {ty}) {{}}\n{source}");
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+    for element in ["Fs", "Clock"] {
+        let source = format!(
+            "fn accept(x: [3]{element}) {{}}
+             fn f(xs: List<[3]{element}>) {{ for x in xs.iter() {{ accept(x) }} }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn generic_value_parameters_accept_array_items() {
+    for receiver in ["List<[3]i64>", "&List<[3]i64>", "&mut List<[3]i64>"] {
+        for (pattern, iterable) in [
+            ("x", "xs"),
+            ("x", "xs.iter()"),
+            ("(_, x)", "xs.iter().enumerate()"),
+        ] {
+            for action in ["let z = gen(x)", "let y = x\nlet z = gen(y)"] {
+                let source = format!(
+                    "fn gen<T>(x: T) T {{ return x }}
+                     fn f(xs: {receiver}) {{ for {pattern} in {iterable} {{ {action} }} }}"
+                );
+                assert_eq!(codes(&source), NONE, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn exclusive_list_parameter_iterators_preserve_existing_valid_uses() {
+    for method in ["iter", "iterMut"] {
+        for action in ["gr(t)", "let u: &T = t"] {
+            let source = format!(
+                "fn gr<T>(x: &T) {{}}
+                 fn f<T>(xs: &mut List<T>) {{ for t in xs.{method}() {{ {action} }} }}"
+            );
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+        for source in [
+            format!(
+                "fn gr<T>(x: &T) {{}}
+                 fn f(xs: &mut List<i64>) {{ for t in xs.{method}() {{ gr(t) }} }}"
+            ),
+            format!(
+                "fn f(xs: &mut List<String>) {{ for y in xs.{method}() {{ let z: &str = y }} }}"
+            ),
+        ] {
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+    for source in [
+        "fn f(xs: &mut List<User>) Option<&User> = xs.iter().find(x => true)",
+        "fn f(xs: &mut List<User>) Option<&User> = xs.iter().last()",
+        "fn f(xs: &mut List<Option<User>>) {
+             for x in xs.iterMut() { if let Some(u) = x { u.name = \"a\".toString() } }
+         }",
+        "fn accept(x: []i64) {}
+         fn f(xs: &mut List<(List<i64>, i64)>) {
+             for (x, _) in xs.iter() { accept(x) }
+         }",
+        "struct Row { pos: [3]i64 }
+         fn accept(x: [3]i64) {}
+         fn f(xs: &mut List<Row>) { xs.iter().forEach(x => accept(x.pos)) }",
+    ] {
+        assert_eq!(codes(source), NONE, "{source}");
+    }
+}
+
+#[test]
 fn inherent_borrowed_self_cannot_supply_owned_values() {
     for (receiver, diagnostic) in [
         ("&User", &["E0702"][..]),
@@ -6473,6 +6580,11 @@ fn borrowed_list_parameter_iterators_preserve_item_access() {
             ("User", "return x", "panic(\"empty\")", &["E0702"][..]),
             ("", reborrow, "", &NONE[..]),
         ] {
+            let diagnostic = if receiver.starts_with("&mut") {
+                &NONE[..]
+            } else {
+                diagnostic
+            };
             for (pattern, adapter) in [("x", ""), ("(_, x)", ".enumerate()")] {
                 let source = format!(
                     "fn f(xs: {receiver}) {ret} {{
