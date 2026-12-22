@@ -6298,3 +6298,48 @@ fn checked_collection_receiver_access_does_not_override_shadowed_declarations() 
     assert!(facts.checked_collection_receiver_access.is_empty());
     assert_eq!(all(&[("app", "main", source)]), NONE);
 }
+
+#[test]
+fn checked_map_views_resolve_chained_members_without_name_hints() {
+    let defs = "pub struct Hidden { n: i64 }
+                impl Hidden { fn isEmpty(self: &Hidden) bool = false }";
+    for receiver in ["Map<i64, i64>", "&Map<i64, i64>", "&mut Map<i64, i64>"] {
+        for method in ["keys", "values"] {
+            for alias in ["", "let alias = map\n"] {
+                let name = if alias.is_empty() { "map" } else { "alias" };
+                let main = format!(
+                    "import app.m
+                     fn f(map: {receiver}) bool {{
+                         {alias}
+                         {name}.{method}().isEmpty()
+                     }}"
+                );
+                assert_eq!(
+                    all(&[("app", "main", &main), ("app", "m", defs)]),
+                    NONE,
+                    "{main}"
+                );
+                let main = format!(
+                    "fn f(map: {receiver}) bool {{
+                         {alias}
+                         {name}.{method}()
+                     }}"
+                );
+                assert_eq!(all(&[("app", "main", &main)]), ["E0401"], "{main}");
+            }
+        }
+    }
+    for method in ["keys", "values"] {
+        for args in ["1", "...[]", "ignored: 1"] {
+            let main = format!("fn f(map: &mut Map<i64, i64>) bool = map.{method}({args})");
+            assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+        }
+    }
+    let custom = "struct Map<K, V> { n: bool }
+                  impl<K, V> Map<K, V> {
+                      fn keys(self: &Map<K, V>) bool = self.n
+                      fn values(self: &Map<K, V>) bool = self.n
+                  }
+                  fn f(map: Map<i64, i64>) bool = map.keys() && map.values()";
+    assert_eq!(all(&[("app", "main", custom)]), NONE);
+}

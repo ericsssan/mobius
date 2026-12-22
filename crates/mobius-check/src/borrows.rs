@@ -861,7 +861,9 @@ impl Mover<'_> {
         if let Some(&access) = self.facts.checked_string_results.get(&span(call)) {
             return access == Some(BorrowAccess::Shared);
         }
-        if self.facts.split_calls.contains(&span(call)) {
+        if self.facts.split_calls.contains(&span(call))
+            || self.facts.checked_map_views.contains(&span(call))
+        {
             return true;
         }
         if let Some(info) = self.method_info(recv, method) {
@@ -927,8 +929,10 @@ impl Mover<'_> {
                     return out;
                 }
                 let checked_access = self.facts.checked_collection_receiver_access.get(&span(e));
-                if checked_access == Some(&BorrowAccess::Shared) {
-                    // A checked membership query returns an owned bool.
+                if checked_access == Some(&BorrowAccess::Shared)
+                    && !self.facts.checked_map_views.contains(&span(e))
+                {
+                    // A checked collection query returns an owned bool.
                     return Vec::new();
                 }
                 let lookup = self.facts.checked_collection_lookups.get(&span(e));
