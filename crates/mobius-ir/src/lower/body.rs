@@ -23,6 +23,15 @@ fn error_sets_fit(from: &Sets, to: &Sets) -> bool {
     }
 }
 
+/// A success expression gets its payload context while error expressions
+/// retain the surrounding union context for resolving their error set.
+fn success_hint(want: Option<&Ty>) -> Option<&Ty> {
+    match want {
+        Some(Ty::Union(ok, _)) => Some(ok),
+        want => want,
+    }
+}
+
 impl Lower {
     pub(super) fn ensure_body(&mut self, f: FnId) {
         if self.bodies[f as usize].is_some() || self.lowering.contains(&f) {
@@ -257,8 +266,7 @@ impl Lower {
             })
             .map(|t| t.kind())
             .ok_or(())?;
-        let value = self.expr(fx, rhs, Some(&ty))?;
-        let value = self.coerce(value, &ty)?;
+        let value = self.typed_expr(fx, rhs, &ty)?;
         let value = match op {
             K::EQ => value,
             _ => {
@@ -325,12 +333,17 @@ impl Lower {
 
     // ---- expressions -------------------------------------------------------
 
+    fn typed_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: &Ty) -> R<Expr> {
+        let value = self.expr(fx, n, Some(want))?;
+        self.coerce(value, want)
+    }
+
     fn expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
         let sp = span(n);
         match n.kind() {
-            K::LITERAL => self.literal(n, want),
+            K::LITERAL => self.literal(n, success_hint(want)),
             K::TEMPLATE => self.template(fx, n),
-            K::PATH_EXPR => self.path(fx, n, want),
+            K::PATH_EXPR => self.path(fx, n, success_hint(want)),
             K::PAREN_EXPR => {
                 let inner = exprs(n).into_iter().next().ok_or(())?;
                 self.expr(fx, &inner, want)
@@ -356,15 +369,12 @@ impl Lower {
             K::RETURN_EXPR => {
                 let ret = fx.ret.clone();
                 let v = match exprs(n).into_iter().next() {
-                    Some(e) => {
-                        let v = self.expr(fx, &e, Some(&ret))?;
-                        Some(Box::new(self.coerce(v, &ret)?))
-                    }
-                    None if matches!(ret, Ty::Union(..)) => {
+                    Some(e) => Some(Box::new(self.typed_expr(fx, &e, &ret)?)),
+                    None if ret == Ty::Void => None,
+                    None => {
                         let u = unit(sp.clone());
                         Some(Box::new(self.coerce(u, &ret)?))
                     }
-                    None => None,
                 };
                 Ok(mk(ExprKind::Return(v), Ty::Never, sp))
             }
@@ -777,8 +787,8 @@ impl Lower {
         };
         match bop {
             BinOp::And | BinOp::Or => {
-                let le = self.expr(fx, l, Some(&Ty::Bool))?;
-                let re = self.expr(fx, r, Some(&Ty::Bool))?;
+                let le = self.typed_expr(fx, l, &Ty::Bool)?;
+                let re = self.typed_expr(fx, r, &Ty::Bool)?;
                 Ok(mk(
                     ExprKind::Binary(bop, Box::new(le), Box::new(re)),
                     Ty::Bool,
@@ -803,7 +813,7 @@ impl Lower {
                 ))
             }
             _ => {
-                let hint = match want {
+                let hint = match success_hint(want) {
                     Some(t @ Ty::Int(_)) => Some(t),
                     _ => None,
                 };
@@ -839,13 +849,20 @@ impl Lower {
             K::MINUS => {
                 if inner.kind() == K::LITERAL && token(&inner, K::INT).is_some() {
                     let v = parse_int(&inner.text().to_string()).ok_or(())?;
-                    let ty = match want {
+                    let ty = match success_hint(want) {
                         Some(Ty::Int(i)) => *i,
                         _ => IntTy::I64,
                     };
+                    if !(ty.min()..=ty.max()).contains(&-v) {
+                        self.unsupported(n, "this integer literal");
+                        return Err(());
+                    }
                     return Ok(mk(ExprKind::Int(-v), Ty::Int(ty), sp));
                 }
                 let e = self.expr(fx, &inner, want)?;
+                if e.ty.is_never() {
+                    return Ok(e);
+                }
                 if !matches!(e.ty, Ty::Int(_)) {
                     self.unsupported(n, "negation of this type");
                     return Err(());
@@ -854,11 +871,21 @@ impl Lower {
                 Ok(mk(ExprKind::Unary(UnOp::Neg, Box::new(e)), ty, sp))
             }
             K::BANG => {
-                let e = self.expr(fx, &inner, Some(&Ty::Bool))?;
+                let e = self.typed_expr(fx, &inner, &Ty::Bool)?;
+                if e.ty.is_never() {
+                    return Ok(e);
+                }
                 Ok(mk(ExprKind::Unary(UnOp::Not, Box::new(e)), Ty::Bool, sp))
             }
             K::TILDE => {
                 let e = self.expr(fx, &inner, want)?;
+                if e.ty.is_never() {
+                    return Ok(e);
+                }
+                if !matches!(e.ty, Ty::Int(_)) {
+                    self.unsupported(n, "bitwise complement of this type");
+                    return Err(());
+                }
                 let ty = e.ty.clone();
                 Ok(mk(ExprKind::Unary(UnOp::BitNot, Box::new(e)), ty, sp))
             }
@@ -1008,8 +1035,7 @@ impl Lower {
                 }
             };
             let slot = slots.get(i).ok_or(())?;
-            let v = self.expr(fx, node, Some(&slot.1))?;
-            let v = self.coerce(v, &slot.1)?;
+            let v = self.typed_expr(fx, node, &slot.1)?;
             filled[i] = Some(v);
             order.push(i);
         }
@@ -1036,7 +1062,7 @@ impl Lower {
                     };
                     let saved_mod = std::mem::replace(&mut self.module, m);
                     let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
-                    let v = self.expr(fx, &d, Some(ty)).and_then(|v| self.coerce(v, ty));
+                    let v = self.typed_expr(fx, &d, ty);
                     fx.scopes = saved;
                     self.module = saved_mod;
                     out.push(v?);
@@ -1073,16 +1099,16 @@ impl Lower {
                 }
                 match name {
                     "print" | "eprint" => {
-                        let vals = self.plain_args(fx, &args, piped, &[Ty::Str], n)?;
+                        let vals = self.plain_args(fx, &args, piped, &[Some(&Ty::Str)], n)?;
                         let i = if name == "print" {
                             Intrinsic::Print
                         } else {
                             Intrinsic::Eprint
                         };
-                        return Ok(mk(ExprKind::Intrinsic(i, vals), Ty::Void, sp));
+                        return Ok(intrinsic(i, vals, Ty::Void, sp));
                     }
                     "panic" => {
-                        let mut vals = self.plain_args(fx, &args, piped, &[Ty::Str], n)?;
+                        let mut vals = self.plain_args(fx, &args, piped, &[Some(&Ty::Str)], n)?;
                         let msg = vals.pop().ok_or(())?;
                         return Ok(mk(ExprKind::Panic(Box::new(msg)), Ty::Never, sp));
                     }
@@ -1096,7 +1122,7 @@ impl Lower {
                         return Ok(mk(ExprKind::Panic(Box::new(msg)), Ty::Never, sp));
                     }
                     "skip" => {
-                        let mut vals = self.plain_args(fx, &args, piped, &[Ty::Str], n)?;
+                        let mut vals = self.plain_args(fx, &args, piped, &[Some(&Ty::Str)], n)?;
                         let msg = vals.pop().ok_or(())?;
                         return Ok(mk(ExprKind::Skip(Box::new(msg)), Ty::Never, sp));
                     }
@@ -1104,7 +1130,10 @@ impl Lower {
                         return self.assert_eq(fx, &args[0].1, &args[1].1, n);
                     }
                     "assert" if args.len() == 1 && piped.is_none() => {
-                        let c = self.expr(fx, &args[0].1, Some(&Ty::Bool))?;
+                        let c = self.typed_expr(fx, &args[0].1, &Ty::Bool)?;
+                        if c.ty.is_never() {
+                            return Ok(c);
+                        }
                         let not = mk(
                             ExprKind::Unary(UnOp::Not, Box::new(c)),
                             Ty::Bool,
@@ -1125,21 +1154,17 @@ impl Lower {
                     _ => {}
                 }
                 if name == "Some" {
-                    let payload = want.and_then(|w| self.option_payload(w));
-                    let mut vals = self.plain_args(
-                        fx,
-                        &args,
-                        piped,
-                        &[payload.clone().unwrap_or(Ty::Never)],
-                        n,
-                    )?;
+                    let payload = success_hint(want).and_then(|w| self.option_payload(w));
+                    let mut vals = self.plain_args(fx, &args, piped, &[payload.as_ref()], n)?;
                     let v = vals.pop().ok_or(())?;
+                    if v.ty.is_never() {
+                        return Ok(v);
+                    }
                     let t = payload.unwrap_or_else(|| v.ty.clone());
                     let e = self.option(t.clone());
-                    let v = self.coerce(v, &t)?;
                     return Ok(mk(ExprKind::EnumLit(0, vec![v]), Ty::Enum(e), sp));
                 }
-                if let Some(Ty::Enum(e)) = want {
+                if let Some(Ty::Enum(e)) = success_hint(want) {
                     let e = *e;
                     if let Some(i) = self.enums[e as usize]
                         .cases
@@ -1219,7 +1244,7 @@ impl Lower {
         fx: &mut Fx,
         args: &[ArgSrc],
         piped: Option<&SyntaxNode>,
-        tys: &[Ty],
+        tys: &[Option<&Ty>],
         at: &SyntaxNode,
     ) -> R<Vec<Expr>> {
         let mut all: Vec<SyntaxNode> = piped.into_iter().cloned().collect();
@@ -1236,8 +1261,11 @@ impl Lower {
         }
         let mut out = Vec::new();
         for (a, t) in all.iter().zip(tys) {
-            let hint = if t.is_never() { None } else { Some(t) };
-            out.push(self.expr(fx, a, hint)?);
+            let value = match t {
+                Some(t) => self.typed_expr(fx, a, t)?,
+                None => self.expr(fx, a, None)?,
+            };
+            out.push(value);
         }
         Ok(out)
     }
@@ -1262,7 +1290,7 @@ impl Lower {
                 }
             }
             Ty::Str => {
-                let none: &[Ty] = &[];
+                let none = &[];
                 match m {
                     "len" => {
                         self.plain_args(fx, args, piped, none, n)?;
@@ -1306,7 +1334,7 @@ impl Lower {
                 ));
             }
             Ty::Cap => {
-                let (i, tys, ret): (Intrinsic, Vec<Ty>, Ty) = match m {
+                let (i, tys, ret): (Intrinsic, Vec<Option<&Ty>>, Ty) = match m {
                     "stdout" => (Intrinsic::Stdout, vec![], Ty::Writer),
                     "stderr" => (Intrinsic::Stderr, vec![], Ty::Writer),
                     "readToString" | "writeString" | "remove" => {
@@ -1318,7 +1346,7 @@ impl Lower {
                     }
                     "get" => {
                         let o = self.option(Ty::Str);
-                        (Intrinsic::EnvGet, vec![Ty::Str], Ty::Enum(o))
+                        (Intrinsic::EnvGet, vec![Some(&Ty::Str)], Ty::Enum(o))
                     }
                     _ => {
                         self.unsupported(n, &format!("the capability method `{m}`"));
@@ -1326,17 +1354,17 @@ impl Lower {
                     }
                 };
                 let vals = self.plain_args(fx, args, piped, &tys, n)?;
-                return Ok(mk(ExprKind::Intrinsic(i, vals), ret, sp));
+                return Ok(intrinsic(i, vals, ret, sp));
             }
             Ty::Writer if m == "write" || m == "print" => {
                 let mut vals = vec![recv];
-                vals.extend(self.plain_args(fx, args, piped, &[Ty::Str], n)?);
+                vals.extend(self.plain_args(fx, args, piped, &[Some(&Ty::Str)], n)?);
                 let i = if m == "write" {
                     Intrinsic::WriterWrite
                 } else {
                     Intrinsic::WriterPrint
                 };
-                return Ok(mk(ExprKind::Intrinsic(i, vals), Ty::Void, sp));
+                return Ok(intrinsic(i, vals, Ty::Void, sp));
             }
             _ => {}
         }
@@ -1538,9 +1566,7 @@ impl Lower {
                     let d = exprs(&fnode).into_iter().last().ok_or(())?;
                     let saved_mod = std::mem::replace(&mut self.module, decl.0);
                     let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
-                    let v = self
-                        .expr(fx, &d, Some(&fty))
-                        .and_then(|v| self.coerce(v, &fty));
+                    let v = self.typed_expr(fx, &d, &fty);
                     fx.scopes = saved;
                     self.module = saved_mod;
                     vals.push(v?);
@@ -1621,7 +1647,7 @@ impl Lower {
             return Ok(mk(ExprKind::Match(Box::new(scrut), arms), ty, sp));
         }
         let cond_n = exprs(n).into_iter().next().ok_or(())?;
-        let cond = self.expr(fx, &cond_n, Some(&Ty::Bool))?;
+        let cond = self.typed_expr(fx, &cond_n, &Ty::Bool)?;
         let then = self.block(fx, &then_b, if has_else { want } else { Some(&Ty::Void) })?;
         let hint = if has_else {
             want.or(Some(&then.ty)).cloned()
@@ -1656,7 +1682,7 @@ impl Lower {
                 let guard = match child(&a, K::MATCH_GUARD) {
                     Some(g) => {
                         let ge = exprs(&g).into_iter().next().ok_or(())?;
-                        Some(self.expr(fx, &ge, Some(&Ty::Bool))?)
+                        Some(self.typed_expr(fx, &ge, &Ty::Bool)?)
                     }
                     None => None,
                 };
@@ -1720,7 +1746,7 @@ impl Lower {
             return Ok(mk(ExprKind::Loop(Box::new(m)), Ty::Void, sp));
         }
         let cond_n = exprs(n).into_iter().next().ok_or(())?;
-        let cond = self.expr(fx, &cond_n, Some(&Ty::Bool))?;
+        let cond = self.typed_expr(fx, &cond_n, &Ty::Bool)?;
         fx.loops.push((false, None));
         let body = self.block(fx, &body_b, Some(&Ty::Void));
         fx.loops.pop();
@@ -1754,6 +1780,7 @@ impl Lower {
             self.unsupported(&iter, "`for` over this range");
             return Err(());
         }
+        let hi = self.coerce(hi, &t)?;
         let body_b = child(n, K::BLOCK).ok_or(())?;
         let pn = n.children().find(|c| is_pat(c.kind())).ok_or(())?;
         fx.scopes.push(Vec::new());
@@ -1854,12 +1881,7 @@ impl Lower {
                         return Ok(Pat::Case(i as u32, Vec::new()));
                     }
                 }
-                if let Some(&id) = binds.get(&name) {
-                    return Ok(Pat::Bind(id));
-                }
-                let id = fx.local(&name, ty.clone());
-                binds.insert(name, id);
-                Ok(Pat::Bind(id))
+                self.pattern_binding(fx, n, &name, ty, binds)
             }
             K::LITERAL_PAT => {
                 let neg = n.descendants_with_tokens().any(|e| e.kind() == K::MINUS);
@@ -1870,11 +1892,20 @@ impl Lower {
                 match tok.map(|t| (t.kind(), t.text().to_string())) {
                     Some((K::INT, s)) => {
                         let v = parse_int(&s).ok_or(())?;
-                        Ok(Pat::Int(if neg { -v } else { v }))
+                        let v = if neg { -v } else { v };
+                        if matches!(ty, Ty::Int(i) if (i.min()..=i.max()).contains(&v)) {
+                            Ok(Pat::Int(v))
+                        } else {
+                            self.unsupported(
+                                n,
+                                "this integer literal pattern for the matched type",
+                            );
+                            Err(())
+                        }
                     }
-                    Some((K::TRUE_KW, _)) => Ok(Pat::Bool(true)),
-                    Some((K::FALSE_KW, _)) => Ok(Pat::Bool(false)),
-                    Some((K::STRING, s)) => {
+                    Some((K::TRUE_KW, _)) if *ty == Ty::Bool => Ok(Pat::Bool(true)),
+                    Some((K::FALSE_KW, _)) if *ty == Ty::Bool => Ok(Pat::Bool(false)),
+                    Some((K::STRING, s)) if *ty == Ty::Str => {
                         let inner = s.get(1..s.len().saturating_sub(1)).unwrap_or("");
                         Ok(Pat::Str(unescape(inner)))
                     }
@@ -1956,11 +1987,7 @@ impl Lower {
                     let i = fields.iter().position(|f| f.0 == fname).ok_or(())?;
                     let p = match fp.children().find(|c| is_pat(c.kind())) {
                         Some(sub) => self.pattern(fx, &sub, &fields[i].1, binds)?,
-                        None => {
-                            let id = fx.local(&fname, fields[i].1.clone());
-                            binds.insert(fname, id);
-                            Pat::Bind(id)
-                        }
+                        None => self.pattern_binding(fx, &fp, &fname, &fields[i].1, binds)?,
                     };
                     out.push((i, p));
                 }
@@ -1977,7 +2004,10 @@ impl Lower {
             K::ERROR_CASE_PAT => {
                 let sets = match ty {
                     Ty::Union(_, s) | Ty::Err(s) => s.clone(),
-                    _ => None,
+                    _ => {
+                        self.unsupported(n, "an error pattern on a non-error type");
+                        return Err(());
+                    }
                 };
                 let path = child(n, K::PATH).ok_or(())?;
                 let name = idents(&path)
@@ -1992,22 +2022,29 @@ impl Lower {
             K::ERROR_BIND_PAT => {
                 let sets = match ty {
                     Ty::Union(_, s) | Ty::Err(s) => s.clone(),
-                    _ => None,
+                    _ => {
+                        self.unsupported(n, "an error pattern on a non-error type");
+                        return Err(());
+                    }
                 };
                 let inner = match token(n, K::IDENT) {
-                    Some(t) => {
-                        let id = fx.local(t.text(), Ty::Err(sets));
-                        binds.insert(t.text().to_string(), id);
-                        Pat::Bind(id)
-                    }
+                    Some(t) => self.pattern_binding(fx, n, t.text(), &Ty::Err(sets), binds)?,
                     None => Pat::Wild,
                 };
                 Ok(Pat::ErrAny(Box::new(inner)))
             }
             K::OR_PAT => {
-                let mut alts = Vec::new();
-                for a in n.children().filter(|c| is_pat(c.kind())) {
-                    alts.push(self.pattern(fx, &a, ty, binds)?);
+                let mut nodes = n.children().filter(|c| is_pat(c.kind()));
+                let first = self.pattern(fx, &nodes.next().ok_or(())?, ty, binds)?;
+                let expected = pattern_bindings(&first);
+                let mut alts = vec![first];
+                for a in nodes {
+                    let alt = self.pattern(fx, &a, ty, binds)?;
+                    if pattern_bindings(&alt) != expected {
+                        self.unsupported(&a, "different bindings across or-pattern alternatives");
+                        return Err(());
+                    }
+                    alts.push(alt);
                 }
                 Ok(Pat::Or(alts))
             }
@@ -2016,6 +2053,26 @@ impl Lower {
                 Err(())
             }
         }
+    }
+
+    fn pattern_binding(
+        &mut self,
+        fx: &mut Fx,
+        n: &SyntaxNode,
+        name: &str,
+        ty: &Ty,
+        binds: &mut HashMap<String, LocalId>,
+    ) -> R<Pat> {
+        if let Some(&id) = binds.get(name) {
+            if fx.locals[id as usize] != *ty {
+                self.unsupported(n, "a pattern binding with incompatible types");
+                return Err(());
+            }
+            return Ok(Pat::Bind(id));
+        }
+        let id = fx.local(name, ty.clone());
+        binds.insert(name.to_owned(), id);
+        Ok(Pat::Bind(id))
     }
 
     fn sub_patterns(
@@ -2035,6 +2092,41 @@ impl Lower {
         }
         Ok(out)
     }
+}
+
+fn pattern_bindings(pat: &Pat) -> HashSet<LocalId> {
+    fn collect(pat: &Pat, ids: &mut HashSet<LocalId>) {
+        match pat {
+            Pat::Bind(id) => {
+                ids.insert(*id);
+            }
+            Pat::Case(_, parts) | Pat::ErrCase(_, parts) | Pat::Or(parts) => {
+                for part in parts {
+                    collect(part, ids);
+                }
+            }
+            Pat::Struct(fields) => {
+                for (_, part) in fields {
+                    collect(part, ids);
+                }
+            }
+            Pat::Ok(part) | Pat::ErrAny(part) => collect(part, ids),
+            Pat::Wild | Pat::Int(_) | Pat::Bool(_) | Pat::Str(_) | Pat::Range(..) => {}
+        }
+    }
+    let mut ids = HashSet::new();
+    collect(pat, &mut ids);
+    ids
+}
+
+/// A diverging argument ends evaluation before a built-in consumes its arguments.
+fn intrinsic(op: Intrinsic, mut args: Vec<Expr>, ty: Ty, sp: Span) -> Expr {
+    if let Some(i) = args.iter().position(|arg| arg.ty.is_never()) {
+        args.truncate(i + 1);
+        let never = args.pop().expect("diverging argument");
+        return wrap_pre(args.into_iter().map(Stmt::Expr).collect(), never);
+    }
+    mk(ExprKind::Intrinsic(op, args), ty, sp)
 }
 
 /// Evaluate `pre` (argument temporaries) before `e`.
@@ -2089,6 +2181,71 @@ mod tests {
             assert_eq!(diags[0].1.code, "E1805");
             assert_eq!(diags[0].1.span, 0..1);
         }
+    }
+
+    #[test]
+    fn rejects_expressions_with_incompatible_type_facts() {
+        for (expression, fact, ret) in [
+            ("print(value)", Ty::Bool, Ty::Void),
+            ("assert(value)", Ty::Str, Ty::Void),
+            ("if value {}", Ty::Str, Ty::Void),
+            ("while value {}", Ty::Str, Ty::Void),
+            ("!value", Ty::Str, Ty::Void),
+            ("true && value", Ty::Str, Ty::Void),
+            ("~value", Ty::Bool, Ty::Void),
+            ("for _ in 0..value {}", Ty::Bool, Ty::Void),
+            ("match value { true => 1, _ => 0 }", Ty::Str, Ty::Void),
+            ("match 1 { _ if value => 1, _ => 0 }", Ty::Str, Ty::Void),
+            ("return", Ty::Void, Ty::Bool),
+        ] {
+            let mut lower = lowerer();
+            let root = mobius_syntax::parse(&format!("fn f() {{ {expression} }}")).syntax();
+            let body = root.descendants().find(|n| n.kind() == K::BLOCK).unwrap();
+            let node = exprs(&body.first_child().unwrap()).remove(0);
+            let mut fx = Fx {
+                locals: vec![],
+                scopes: vec![vec![]],
+                ret,
+                loops: vec![],
+            };
+            fx.local("value", fact);
+            assert!(lower.expr(&mut fx, &node, None).is_err(), "{expression}");
+            assert_eq!(lower.diags.len(), 1, "{expression}");
+            assert_eq!(lower.diags[0].1.code, "E1805");
+        }
+    }
+
+    #[test]
+    fn rejects_incompatible_or_pattern_binding_types() {
+        let mut lower = lowerer();
+        // Supply synthetic enum layouts and lower the pattern in isolation.
+        lower.enums.push(EnumDef {
+            name: "Pair".into(),
+            cases: vec![
+                CaseDef {
+                    name: "Left".into(),
+                    fields: vec![("x".into(), Ty::Bool)],
+                },
+                CaseDef {
+                    name: "Right".into(),
+                    fields: vec![("x".into(), Ty::Int(IntTy::I64))],
+                },
+            ],
+        });
+        let root = mobius_syntax::parse("fn f() { match x { Left(x) | Right(x) => x } }").syntax();
+        let node = root.descendants().find(|n| n.kind() == K::OR_PAT).unwrap();
+        let mut fx = Fx {
+            locals: vec![],
+            scopes: vec![vec![]],
+            ret: Ty::Void,
+            loops: vec![],
+        };
+        assert!(
+            lower
+                .pattern(&mut fx, &node, &Ty::Enum(0), &mut HashMap::new())
+                .is_err()
+        );
+        assert_eq!(lower.diags[0].1.code, "E1805");
     }
 
     #[test]

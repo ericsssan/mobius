@@ -278,6 +278,42 @@ pub fn main() !void {
 }
 
 #[test]
+fn error_union_success_values_use_the_payload_type() {
+    let r = run(
+        "union_success_context",
+        r#"
+error Problem { Missing }
+error Other { Invalid }
+
+fn literal() Problem!i32 = 1
+fn explicit() Problem!i32 { return 2 }
+fn arithmetic() Problem!i32 = 3 + 4
+fn branch(b: bool) Problem!i32 = if b { (-5) } else { error.Missing }
+fn option(b: bool) Problem!Option<i32> {
+    if b { return Some(6) }
+    None
+}
+fn widen(b: bool) Problem | Other!i32 = branch(b)
+
+pub fn main() {
+    print("${literal()!} ${explicit()!} ${arithmetic()!} ${widen(true)!}")
+    print("${widen(false) catch 8}")
+    match option(true)! { Some(x) => print("${x}"), None => print("none") }
+    match option(false)! { Some(x) => print("${x}"), None => print("none") }
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "1 2 7 -5
+8
+6
+none
+",
+    );
+}
+
+#[test]
 fn panics_exit_101_with_a_location() {
     let cases = [
         (

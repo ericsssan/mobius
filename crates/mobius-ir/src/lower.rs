@@ -851,7 +851,15 @@ impl Lower {
                 format!("{}.{}.{name}", module.package, module.name)
             }
             Ty::Enum(i) => self.enums[*i as usize].name.clone(),
-            other => format!("{other:?}"),
+            Ty::Int(i) => format!("{}{}", if i.signed { "i" } else { "u" }, i.bits),
+            Ty::Bool => "bool".into(),
+            Ty::Str => "string".into(),
+            Ty::Void => "void".into(),
+            Ty::Never => "never".into(),
+            Ty::Err(_) => "an error value".into(),
+            Ty::Union(ok, _) => format!("an error union with success type {}", self.ty_name(ok)),
+            Ty::Cap => "a capability".into(),
+            Ty::Writer => "Writer".into(),
         }
     }
 
