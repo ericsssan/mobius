@@ -6017,3 +6017,49 @@ fn checked_option_reference_parameter_uses_its_payload_declaration() {
         );
     }
 }
+
+#[test]
+fn checked_filter_map_option_join_uses_only_proven_payload_declarations() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (item, callback, expected) in [
+        (
+            "Public",
+            "x => if true { Some(x) } else { None }",
+            NONE.as_slice(),
+        ),
+        (
+            "Private",
+            "x => if true { None } else { Some(x) }",
+            &["E1505"][..],
+        ),
+        (
+            "Public",
+            "x => { let None = Some(x)\n if true { Some(x) } else { None } }",
+            &["E1505"][..],
+        ),
+        (
+            "Public",
+            "x => if true { Some(x) } else { let x: m.Public = todo()\n Some(x) }",
+            &["E1505"][..],
+        ),
+        (
+            "Public",
+            "callback: x => if true { Some(x) } else { None }",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+             fn f(xs: List<m.{item}>) {{
+                 let cursor = xs.iter().filterMap({callback})
+                 let n: i64 = cursor.next().unwrap().n
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}

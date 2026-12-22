@@ -1051,7 +1051,9 @@ struct Checker<'a> {
     hint_elems: Vec<Hint>,
     /// Checked results of inline callbacks used by iterator adapters.
     callback_items: HashMap<Span, IteratorItem>,
-    callback_option_items: HashMap<Span, IteratorItem>,
+    callback_option_items: HashMap<Span, (IteratorItem, Vec<Span>)>,
+    prelude_none_values: HashSet<Span>,
+    checked_filter_map_empty_tails: HashSet<Span>,
     callback_iterable_items: HashMap<Span, IteratorItem>,
     checked_inner_items: HashMap<Span, IteratorItem>,
     checked_expression_items: HashMap<Span, IteratorItem>,
@@ -1270,6 +1272,7 @@ pub struct Facts {
     pub(crate) call_ref_access: HashMap<Span, CallRefResult>,
     pub(crate) option_call_results: HashMap<Span, OptionRefResult>,
     pub(crate) prelude_some_calls: HashSet<Span>,
+    pub(crate) checked_filter_map_empty_tails: HashSet<Span>,
     pub(crate) option_predicate_calls: HashSet<Span>,
     pub(crate) iterator_producers: HashMap<Span, Option<BorrowAccess>>,
     pub(crate) list_method_callees: HashSet<Span>,
@@ -1356,6 +1359,8 @@ pub(crate) fn check_module(
         hint_elems: vec![Hint::Std, Hint::Str],
         callback_items: HashMap::new(),
         callback_option_items: HashMap::new(),
+        prelude_none_values: HashSet::new(),
+        checked_filter_map_empty_tails: HashSet::new(),
         callback_iterable_items: HashMap::new(),
         checked_inner_items: HashMap::new(),
         checked_expression_items: HashMap::new(),
@@ -1488,6 +1493,7 @@ pub(crate) fn check_module(
         call_ref_access: c.call_ref_access,
         option_call_results: c.option_call_results,
         prelude_some_calls: c.prelude_some_calls,
+        checked_filter_map_empty_tails: c.checked_filter_map_empty_tails,
         option_predicate_calls: c.option_predicate_calls,
         iterator_producers: c.iterator_producers,
         list_method_callees: c
@@ -4510,17 +4516,11 @@ impl Checker<'_> {
                 }) {
                     self.callback_iterable_items.insert(span(e), item);
                 }
-                if let Some(payload) = operand.as_ref().and_then(|operand| {
-                    self.option_payload_values
-                        .get(&span(&Self::ungroup_expr(operand)))
-                }) {
-                    if let Some(&item @ IteratorItem::Value(ty, _)) =
-                        self.checked_expression_items.get(&span(payload))
-                    {
-                        if !matches!(ty, Ty::Unknown | Ty::Never | Ty::Param(_)) {
-                            self.callback_option_items.insert(span(e), item);
-                        }
-                    }
+                if let Some(result) = operand
+                    .as_ref()
+                    .and_then(|operand| self.checked_option_callback_result(operand, &lparams[0]))
+                {
+                    self.callback_option_items.insert(span(e), result);
                 }
             }
         }
@@ -11330,6 +11330,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 // A payload case named without a call: not typed here.
                 return Some(Ty::Unknown);
             }
+            if self.lambdas > 0 && Some(g) == self.prelude_option_id() && tok.text() == "None" {
+                self.prelude_none_values.insert(span(e));
+            }
             if want.is_none() && !self.generics[g as usize].params.is_empty() {
                 self.cannot_infer(e, &tok, g);
             }
@@ -12343,6 +12346,55 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t)
     }
 
+    fn checked_option_callback_result(
+        &self,
+        operand: &SyntaxNode,
+        parameter: &SyntaxNode,
+    ) -> Option<(IteratorItem, Vec<Span>)> {
+        let mut branches = Vec::new();
+        if !option_callback_tails(operand, &mut branches) {
+            return None;
+        }
+        let joined = branches.len() > 1;
+        let mut item = None;
+        let mut empty = Vec::new();
+        for branch in branches {
+            let at = span(&branch);
+            if self.prelude_none_values.contains(&at) {
+                empty.push(at);
+                continue;
+            }
+            let payload = self.option_payload_values.get(&at)?;
+            let &candidate @ IteratorItem::Value(ty, access) =
+                self.checked_expression_items.get(&span(payload))?
+            else {
+                return None;
+            };
+            if matches!(ty, Ty::Unknown | Ty::Never | Ty::Param(_))
+                || item.is_some_and(|previous| !self.same_iterator_item(previous, candidate))
+            {
+                return None;
+            }
+            // Joining exclusive results requires a fresh item on each
+            // invocation. A checked callback parameter can prove that.
+            if joined && access == Some(BorrowAccess::Exclusive) {
+                let pat = child(parameter, K::IDENT_PAT)?;
+                let param = single_ident(&pat)?;
+                let name = single_ident(&Self::ungroup_expr(payload))?;
+                if name.text() != param.text()
+                    || first_token(parameter, K::VAR_KW).is_some()
+                    || binders(operand)
+                        .iter()
+                        .any(|name| name.text() == param.text())
+                {
+                    return None;
+                }
+            }
+            item = Some(candidate);
+        }
+        Some((item?, empty))
+    }
+
     fn iterator_call_reference(
         &mut self,
         call: &SyntaxNode,
@@ -12366,10 +12418,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 "filterMap" if one => {
                     let lambda = ungrouped_lambda(first_call_argument(call)?)?;
-                    self.callback_option_items
-                        .get(&span(&lambda))
-                        .copied()
-                        .map(Cursor)
+                    let (item, empty) = self.callback_option_items.get(&span(&lambda))?;
+                    self.checked_filter_map_empty_tails
+                        .extend(empty.iter().cloned());
+                    Some(Cursor(*item))
                 }
                 "flatMap" if one => {
                     let lambda = ungrouped_lambda(first_call_argument(call)?)?;
@@ -13278,6 +13330,38 @@ fn plural(n: usize) -> String {
         "1 argument".into()
     } else {
         format!("{n} arguments")
+    }
+}
+
+/// Collect every value-producing tail of a complete inline if expression.
+/// Unsupported joins keep the callback result fallback.
+fn option_callback_tails(expr: &SyntaxNode, out: &mut Vec<SyntaxNode>) -> bool {
+    let expr = Checker::ungroup_expr(expr);
+    match expr.kind() {
+        K::BLOCK => expr.last_child().is_some_and(|tail| {
+            if tail.kind() == K::EXPR_STMT {
+                tail.children()
+                    .find(|node| is_expr(node.kind()))
+                    .is_some_and(|value| option_callback_tails(&value, out))
+            } else {
+                is_expr(tail.kind()) && option_callback_tails(&tail, out)
+            }
+        }),
+        K::IF_EXPR if child(&expr, K::LET_COND).is_none() => {
+            let parts: Vec<_> = expr
+                .children()
+                .filter(|node| is_expr(node.kind()))
+                .collect();
+            let [_, yes, no] = parts.as_slice() else {
+                return false;
+            };
+            option_callback_tails(yes, out) && option_callback_tails(no, out)
+        }
+        K::IF_EXPR | K::MATCH_EXPR => false,
+        _ => {
+            out.push(expr);
+            true
+        }
     }
 }
 

@@ -8462,3 +8462,125 @@ fn checked_option_reference_parameter_anchors_payload_last_use_to_the_holder() {
         assert_eq!(codes(&source), [conflict], "{source}");
     }
 }
+
+#[test]
+fn checked_filter_map_option_join_cannot_supply_owned_payload() {
+    for (producer, yes, no, action, expected) in [
+        (
+            "iter",
+            "Some(x)",
+            "None",
+            "take(it.next().unwrap())",
+            &["E0702"][..],
+        ),
+        (
+            "iter",
+            "None",
+            "Some(x)",
+            "for item in it { take(item) }",
+            &["E0702"][..],
+        ),
+        (
+            "iter",
+            "Some(x)",
+            "Some(x)",
+            "bump(it.next()!)",
+            &["E0301"][..],
+        ),
+        (
+            "iterMut",
+            "Some(x)",
+            "None",
+            "let item = it.next()!\nbump(item)\nbump(item)",
+            &NONE[..],
+        ),
+        (
+            "iterMut",
+            "None",
+            "Some(x)",
+            "take(it.next()!)",
+            &["E0702"][..],
+        ),
+        (
+            "iterMut",
+            "Some(x)",
+            "Some(x)",
+            "for item in it { bump(item) }",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "Some(x)",
+            "None",
+            "let item = it.next().unwrap()\nxs.clear()\nshow(item)",
+            &["E0709"][..],
+        ),
+        (
+            "iterMut",
+            "None",
+            "Some(x)",
+            "let item = it.next().unwrap()\nxs.clear()\nbump(item)",
+            &["E0708"][..],
+        ),
+        (
+            "iterMut",
+            "Some(x)",
+            "None",
+            "let item = it.next().unwrap()\nbump(item)\nxs.clear()",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "Some(x.age)",
+            "None",
+            "let item = it.next().unwrap()\nxs.clear()\nuse(item)\nuse(item)",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "None",
+            "Some(mk())",
+            "let item = it.next().unwrap()\nxs.clear()\ntake(item)",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "Some(mk())",
+            "None",
+            "let item = it.next().unwrap()\ntake(item)\ntake(item)",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.{producer}().filterMap(x => if x.age == 0 {{ {yes} }} else {{ {no} }})
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_filter_map_option_join_retains_branch_sources() {
+    for (actions, expected) in [
+        ("xs.clear()\nshow(item)", &["E0709"][..]),
+        ("owner.age = 2\nshow(item)", &["E0709"][..]),
+        ("show(item)\nxs.clear()\nowner.age = 2", &NONE[..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             var owner = mk()
+             let captured = &owner
+             let it = xs.iter().filterMap(x => if x.age == 0 {{ Some(x) }} else {{ Some(captured) }})
+             let item = it.next().unwrap()
+             {actions}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+    assert_eq!(
+        body(
+            "let xs = ints()\nlet it = xs.iter().filterMap(x => if true { let local = mk()\nSome(&local) } else { None })\nshow(it.next()!)"
+        ),
+        ["E0707"]
+    );
+}
