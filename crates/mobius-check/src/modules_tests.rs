@@ -6063,3 +6063,38 @@ fn checked_filter_map_option_join_uses_only_proven_payload_declarations() {
         );
     }
 }
+
+#[test]
+fn checked_for_struct_patterns_use_visible_field_declarations() {
+    let defs = "pub struct Public<T> { pub value: T }
+                pub struct Private<T> { value: T }";
+    for (setup, item, field, iterable, expected) in [
+        ("", "Public", "i64", "xs.iter()", NONE.as_slice()),
+        ("", "Public", "String", "xs.iter()", &["E0702"][..]),
+        ("", "Public", "String", "xs.intoIter()", NONE.as_slice()),
+        ("", "Private", "String", "xs.iter()", &["E1505"][..]),
+        ("", "Private", "i64", "xs.iterMut()", &["E1505"][..]),
+        (
+            "struct List<T> { unrelated: i64 }",
+            "Public",
+            "String",
+            "xs.iter()",
+            NONE.as_slice(),
+        ),
+        ("", "Public", "String", "xs.iter(0)", NONE.as_slice()),
+    ] {
+        let main = format!(
+            "import app.m
+             {setup}
+             fn f(input: List<m.{item}<{field}>>) {{
+                 var xs = input
+                 for {{value: bound, ..}} in {iterable} {{}}
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
