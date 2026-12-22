@@ -120,6 +120,7 @@ pub(super) struct Loan {
     path: Vec<String>,
     kind: LoanKind,
     iterator_only: bool,
+    view_role: ViewRole,
     at: Span,
 }
 
@@ -134,6 +135,7 @@ struct LoopLoanOrigin {
     kind: LoanKind,
     holder_only: bool,
     iterator_only: bool,
+    view_role: ViewRole,
     at: Span,
 }
 
@@ -181,11 +183,21 @@ pub(super) enum Src {
     Temp(Span),
     /// A borrow from outside the function (a borrow parameter).
     Ext,
+    /// The outer result decides whether a source is a loan of the same
+    /// Map view or an ordinary loan held by a derived value.
+    ViewResult(Box<Src>, ViewRole),
     /// Mark whether a source is needed by the iterator, its items, or both.
     IteratorInput {
         source: Box<Src>,
         iterator_only: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ViewRole {
+    // The depth counts List layers around the original Map view.
+    MapView(usize),
+    Derived,
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +256,7 @@ pub(super) struct Borrows {
     pub(super) next_acc: Option<Acc>,
     /// Expressions whose value the function returns.
     pub(super) returned: Vec<Span>,
+    pub(super) ret_list: bool,
     /// The function returns a borrow-carrying type.
     pub(super) ret_carry: bool,
     /// The function returns a direct `&mut T`.
@@ -442,17 +455,30 @@ impl Src {
     /// Strip all composed roles without losing the underlying loan.
     /// The outer operation decides whether its item needs this source.
     fn iterator_role(&self) -> (&Src, Option<bool>) {
+        let (source, role, _) = self.source_roles();
+        (source, role)
+    }
+
+    fn source_roles(&self) -> (&Src, Option<bool>, Option<ViewRole>) {
         let mut src = self;
         let mut role = None;
-        while let Src::IteratorInput {
-            source,
-            iterator_only,
-        } = src
-        {
-            role.get_or_insert(*iterator_only);
-            src = source;
+        let mut view_role = None;
+        loop {
+            match src {
+                Src::IteratorInput {
+                    source,
+                    iterator_only,
+                } => {
+                    role.get_or_insert(*iterator_only);
+                    src = source;
+                }
+                Src::ViewResult(source, result_role) => {
+                    view_role.get_or_insert(*result_role);
+                    src = source;
+                }
+                _ => return (src, role, view_role),
+            }
         }
-        (src, role)
     }
 
     fn iterator_only(self) -> Src {
@@ -774,7 +800,26 @@ impl Mover<'_> {
                 }
                 Vec::new()
             }
-            K::CALL_EXPR => self.call_srcs(&e),
+            K::CALL_EXPR => {
+                let mut sources = self.call_srcs(&e);
+                if let Some(returned) = self.view_callback_sources.get(&span(&e)) {
+                    let method = exprs(&e)
+                        .next()
+                        .and_then(|callee| super::last_ident(&callee));
+                    sources.extend(returned.iter().filter_map(|source| {
+                        match (method.as_deref(), self.view_role(source)) {
+                            (_, ViewRole::Derived) | (Some("flatMap"), ViewRole::MapView(0)) => {
+                                None
+                            }
+                            (Some("reduce" | "unwrapOrElse" | "flatMap"), _) => {
+                                Some(source.clone())
+                            }
+                            _ => Some(self.contained_view(source.clone())),
+                        }
+                    }));
+                }
+                sources
+            }
             K::UNWRAP_EXPR | K::CAST_EXPR | K::TUPLE_EXPR | K::STRUCT_LIT | K::LIST_EXPR => {
                 let mut out = Vec::new();
                 for c in e.descendants().filter(|d| {
@@ -785,7 +830,16 @@ impl Mover<'_> {
                         })
                 }) {
                     if is_expr(c.kind()) {
-                        out.extend(self.srcs(&c));
+                        let sources = self.srcs(&c);
+                        if e.kind() == K::LIST_EXPR {
+                            out.extend(
+                                sources
+                                    .into_iter()
+                                    .map(|source| self.contained_view(source)),
+                            );
+                        } else {
+                            out.extend(sources);
+                        }
                     }
                 }
                 out
@@ -872,6 +926,80 @@ impl Mover<'_> {
         BORROW_RESULT.contains(&method) && !matches!(method, "iterMut" | "getMut")
     }
 
+    /// A List method can borrow inputs without returning the same Map view.
+    /// Keep the regular loans, and keep any view that is itself a stored item.
+    fn list_input_sources(&self, sources: Vec<Src>) -> Vec<Src> {
+        sources
+            .into_iter()
+            .map(|source| {
+                if self.view_role(&source) == ViewRole::MapView(0) {
+                    Src::ViewResult(Box::new(source), ViewRole::Derived)
+                } else {
+                    source
+                }
+            })
+            .collect()
+    }
+
+    fn ordinary_sources(&self, mut sources: Vec<Src>) -> Vec<Src> {
+        for source in &mut sources {
+            if self.is_map_view_source(source) {
+                *source = Src::ViewResult(Box::new(source.clone()), ViewRole::Derived);
+            }
+        }
+        sources
+    }
+
+    fn list_argument_sources(&self, call: &SyntaxNode) -> Vec<Src> {
+        child(call, K::ARG_LIST)
+            .into_iter()
+            .flat_map(|args| args.children().filter(|arg| arg.kind() == K::ARG))
+            .filter_map(|arg| exprs(&arg).next())
+            .flat_map(|arg| {
+                let sources = self.srcs(&arg);
+                if strip_parens(&arg).kind() == K::LAMBDA {
+                    // Captures are loans of inputs, independent of the values returned.
+                    self.ordinary_sources(sources)
+                } else {
+                    self.list_input_sources(sources)
+                }
+            })
+            .collect()
+    }
+
+    fn contained_view(&self, source: Src) -> Src {
+        if let ViewRole::MapView(depth) = self.view_role(&source) {
+            Src::ViewResult(Box::new(source), ViewRole::MapView(depth + 1))
+        } else {
+            source
+        }
+    }
+
+    pub(super) fn list_view_items(&self, receiver: &SyntaxNode) -> Vec<Src> {
+        self.srcs(receiver)
+            .into_iter()
+            .filter_map(|source| match self.view_role(&source) {
+                ViewRole::MapView(depth) if depth > 0 => Some(Src::ViewResult(
+                    Box::new(source),
+                    ViewRole::MapView(depth - 1),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn list_payload_sources(&self, sources: Vec<Src>) -> Vec<Src> {
+        sources
+            .into_iter()
+            .map(|source| match self.view_role(&source) {
+                ViewRole::MapView(depth) if depth > 0 => {
+                    Src::ViewResult(Box::new(source), ViewRole::MapView(depth - 1))
+                }
+                _ => source,
+            })
+            .collect()
+    }
+
     fn call_srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         if let Some(recv) = self.option_unwrap_receiver(e) {
             return self.srcs(&recv);
@@ -914,6 +1042,28 @@ impl Mover<'_> {
                 let Some(m) = super::last_ident(&callee) else {
                     return Vec::new();
                 };
+                let list = self.facts.list_method_callees.contains(&span(&callee));
+                let maps_items =
+                    list && matches!(m.as_str(), "map" | "flatMap" | "filterMap" | "reduce");
+                let retains_payload = self.facts.list_payload_views.contains(&span(e));
+                let receiver_sources = |sources| {
+                    if maps_items {
+                        self.ordinary_sources(sources)
+                    } else if retains_payload {
+                        self.list_payload_sources(sources)
+                    } else if list {
+                        self.list_input_sources(sources)
+                    } else {
+                        sources
+                    }
+                };
+                let argument_sources = || {
+                    if list {
+                        self.list_argument_sources(e)
+                    } else {
+                        self.args_srcs(e)
+                    }
+                };
                 // Exact standard resolution takes precedence over the
                 // method-name fallback when a shared receiver has no owner fact.
                 if self.facts.split_calls.contains(&span(e)) {
@@ -929,13 +1079,17 @@ impl Mover<'_> {
                     return out;
                 }
                 let checked_access = self.facts.checked_collection_receiver_access.get(&span(e));
-                if checked_access == Some(&BorrowAccess::Shared)
-                    && !self.facts.checked_map_views.contains(&span(e))
+                if (checked_access == Some(&BorrowAccess::Shared)
+                    && self.facts.owned_call_results.contains(&span(e)))
+                    || self.facts.option_predicate_calls.contains(&span(e))
                 {
                     // A checked collection query returns an owned bool.
                     return Vec::new();
                 }
                 let lookup = self.facts.checked_collection_lookups.get(&span(e));
+                if lookup == Some(&Storage::OwnedCopy) {
+                    return Vec::new();
+                }
                 if let Some(access) = checked_access.or(match lookup {
                     Some(Storage::IteratorView(access)) => Some(access),
                     _ => None,
@@ -951,20 +1105,26 @@ impl Mover<'_> {
                             ));
                         }
                     }
-                    return sources;
+                    if self.facts.checked_map_views.contains(&span(e)) {
+                        return sources
+                            .into_iter()
+                            .map(|source| Src::ViewResult(Box::new(source), ViewRole::MapView(0)))
+                            .collect();
+                    }
+                    return receiver_sources(sources);
                 }
                 if lookup.is_some() {
                     return Vec::new();
                 }
                 if self.facts.iterator_producers.contains_key(&span(e)) {
-                    return self.borrow_of(&recv, false);
+                    return receiver_sources(self.borrow_of(&recv, false));
                 }
                 if let Some(storage) = self.extraction_storage(e, &callee, &recv, &m) {
                     let iterator = self.facts.checked_iterator_next.contains_key(&span(e))
                         || self.iterator_storage(&recv);
                     if !iterator {
                         if matches!(m.as_str(), "iter" | "iterMut" | "first" | "last" | "find") {
-                            return self.borrow_of(&recv, m == "iterMut");
+                            return receiver_sources(self.borrow_of(&recv, m == "iterMut"));
                         }
                         if let Some(result) = self.map_results.get(&span(e)) {
                             return result.sources.clone();
@@ -977,7 +1137,7 @@ impl Mover<'_> {
                         }
                         return self.iterator_item_srcs(&self.srcs(&recv));
                     }
-                    let mut out = self.srcs(&recv);
+                    let mut out = receiver_sources(self.srcs(&recv));
                     if iterator {
                         if let Some(result) = self.map_results.get(&span(e)) {
                             if !result.escaping
@@ -988,7 +1148,7 @@ impl Mover<'_> {
                             {
                                 return out
                                     .into_iter()
-                                    .chain(self.args_srcs(e))
+                                    .chain(argument_sources())
                                     .map(Src::iterator_only)
                                     .chain(result.sources.iter().cloned())
                                     .collect();
@@ -998,7 +1158,7 @@ impl Mover<'_> {
                             return out.into_iter().map(Src::iterator_only).collect();
                         }
                     }
-                    let args = self.args_srcs(e);
+                    let args = argument_sources();
                     if iterator
                         && matches!(m.as_str(), "filter" | "takeWhile" | "skipWhile" | "inspect")
                     {
@@ -1018,21 +1178,21 @@ impl Mover<'_> {
                     } else {
                         self.borrow_of(&recv, info.mode == SelfMode::Mut)
                     };
-                    out.extend(self.args_srcs(e));
+                    out.extend(argument_sources());
                     return out;
                 }
                 if self.facts.string_view_filters.contains(&span(e)) {
-                    let mut out = self.srcs(&recv);
-                    out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
+                    let mut out = receiver_sources(self.srcs(&recv));
+                    out.extend(argument_sources().into_iter().map(Src::iterator_only));
                     return out;
                 }
                 if BORROW_RESULT.contains(&m.as_str()) {
                     let mutable = matches!(m.as_str(), "iterMut" | "getMut");
-                    return self.borrow_of(&recv, mutable);
+                    return receiver_sources(self.borrow_of(&recv, mutable));
                 }
                 if pass_through || PASS_THROUGH.contains(&m.as_str()) {
-                    let mut out = self.srcs(&recv);
-                    out.extend(self.args_srcs(e));
+                    let mut out = receiver_sources(self.srcs(&recv));
+                    out.extend(argument_sources());
                     return out;
                 }
                 if OWNED_RESULT.contains(&m.as_str()) {
@@ -1040,7 +1200,15 @@ impl Mover<'_> {
                 }
                 // A method the checker does not know may return a borrow
                 // of its receiver: assume it does.
-                self.borrow_of(&recv, false)
+                let mut sources = receiver_sources(self.borrow_of(&recv, false));
+                if list && m == "concat" {
+                    sources.extend(
+                        argument_sources().into_iter().filter(|source| {
+                            matches!(self.view_role(source), ViewRole::MapView(1..))
+                        }),
+                    );
+                }
+                sources
             }
             K::PATH_EXPR if self.place(&callee).is_none() => {
                 let name = callee.text().to_string().trim().to_string();
@@ -1237,6 +1405,7 @@ impl Mover<'_> {
                 LoanKind::Shared
             },
             iterator_only: false,
+            view_role: ViewRole::Derived,
             at: at.clone(),
         });
         self.hold(h, &[Src::Loan(id)], at, false);
@@ -1271,6 +1440,7 @@ impl Mover<'_> {
                     kind: loan.kind,
                     holder_only: loan.holder_only,
                     iterator_only: loan.iterator_only,
+                    view_role: loan.view_role,
                     at: loan.at.clone(),
                 });
             }
@@ -1282,7 +1452,7 @@ impl Mover<'_> {
     pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
         let mut ids = Vec::new();
         for s in srcs {
-            let (s, iterator_role) = s.iterator_role();
+            let (s, iterator_role, view_role) = s.source_roles();
             let iterator_only = iterator_role.unwrap_or(false);
             match s {
                 Src::Place(v, f, m) | Src::Reborrow(v, f, m) => {
@@ -1302,15 +1472,22 @@ impl Mover<'_> {
                         path: f.clone(),
                         kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
                         iterator_only,
+                        view_role: view_role.unwrap_or(ViewRole::Derived),
                         at: at.clone(),
                     });
                 }
                 Src::Loan(l) => {
                     if temps || self.bw.loans[*l].kind != LoanKind::Temp {
                         if iterator_role.is_some_and(|role| role != self.bw.loans[*l].iterator_only)
+                            || view_role.is_some_and(|role| role != self.bw.loans[*l].view_role)
                         {
                             let mut loan = self.bw.loans[*l].clone();
-                            loan.iterator_only = iterator_only;
+                            if let Some(role) = iterator_role {
+                                loan.iterator_only = role;
+                            }
+                            if let Some(role) = view_role {
+                                loan.view_role = role;
+                            }
                             ids.push(self.bw.loans.len());
                             self.bw.loans.push(loan);
                         } else {
@@ -1326,12 +1503,15 @@ impl Mover<'_> {
                         path: Vec::new(),
                         kind: LoanKind::Temp,
                         iterator_only,
+                        view_role: view_role.unwrap_or(ViewRole::Derived),
                         at: sp.clone(),
                     });
                 }
                 Src::Temp(_) => {}
                 Src::Ext => self.vars[h].carry = true,
-                Src::IteratorInput { .. } => unreachable!("iterator source already unwrapped"),
+                Src::IteratorInput { .. } | Src::ViewResult(..) => {
+                    unreachable!("source roles already unwrapped")
+                }
             }
         }
         if !srcs.is_empty() {
@@ -1408,13 +1588,31 @@ impl Mover<'_> {
         .with_note("a borrow cannot outlive its owner (spec §7.5); declare the owner in the outer scope"))
     }
 
+    fn view_role(&self, source: &Src) -> ViewRole {
+        let (source, _, role) = source.source_roles();
+        role.unwrap_or_else(|| match source {
+            Src::Loan(id) => self.bw.loans[*id].view_role,
+            _ => ViewRole::Derived,
+        })
+    }
+
+    pub(super) fn is_map_view_source(&self, source: &Src) -> bool {
+        self.view_role(source) != ViewRole::Derived
+    }
+
     /// A returned value must not borrow a local or a temporary (E0707).
     pub(super) fn check_return(&mut self, e: &SyntaxNode) {
-        if !self.bw.ret_carry || self.state.dead {
+        let returns_list = self.bw.ret_list && self.lambdas.is_empty();
+        if self.state.dead || (!self.bw.ret_carry && !returns_list) {
             return;
         }
-        for s in self.srcs(e) {
-            let (s, _) = s.iterator_role();
+        for source in self.srcs(e) {
+            // A plain List result can carry a loan from a checked Map
+            // projection even though its written element type is owned.
+            if !self.bw.ret_carry && !self.is_map_view_source(&source) {
+                continue;
+            }
+            let (s, _, _) = source.source_roles();
             let (owner, at) = match s {
                 Src::Place(v, _, _) => (Some(*v), span(e)),
                 Src::Reborrow(..) => continue,
@@ -1427,8 +1625,15 @@ impl Mover<'_> {
                 }
                 Src::Temp(sp) => (None, sp.clone()),
                 Src::Ext => continue,
-                Src::IteratorInput { .. } => unreachable!("iterator source already unwrapped"),
+                Src::IteratorInput { .. } | Src::ViewResult(..) => {
+                    unreachable!("source roles already unwrapped")
+                }
             };
+            // Preserve existing List returns originating directly from a
+            // parameter. This check addresses a local Map or temporary.
+            if !self.bw.ret_carry && owner.is_some_and(|v| self.vars[v].param) {
+                continue;
+            }
             let what = match owner {
                 Some(v) => format!(
                     "borrow of local `{}` escapes the function",
@@ -1672,6 +1877,9 @@ impl Mover<'_> {
     pub(super) fn begin_returns(&mut self, f: &SyntaxNode) {
         let ret = ret_type(f);
         self.bw.ret_carry = ret.as_ref().is_some_and(carrying);
+        self.bw.ret_list = ret
+            .as_ref()
+            .is_some_and(|ty| super::std_named(ty, &["List"], self.shadow(None)).is_some());
         self.bw.ret_exclusive = ret.as_ref().is_some_and(|t| {
             t.kind() == K::REF_TYPE && super::ref_access(t) == Some(BorrowAccess::Exclusive)
         });
@@ -1855,6 +2063,7 @@ mod iteration_tests {
             path: Vec::new(),
             kind: LoanKind::Shared,
             iterator_only: false,
+            view_role: ViewRole::Derived,
             at: 2..3,
         };
         let mut state = State {

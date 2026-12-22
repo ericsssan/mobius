@@ -6343,3 +6343,21 @@ fn checked_map_views_resolve_chained_members_without_name_hints() {
                   fn f(map: Map<i64, i64>) bool = map.keys() && map.values()";
     assert_eq!(all(&[("app", "main", custom)]), NONE);
 }
+
+#[test]
+fn checked_option_predicates_and_collection_clone_use_proved_pointees() {
+    for method in ["isSome", "isNone"] {
+        for ty in ["Option<String>", "&Option<String>", "&mut Option<String>"] {
+            let source = format!("fn f(x: {ty}) i64 {{ let alias = x\nalias.{method}() }}");
+            assert_eq!(all(&[("app", "main", &source)]), ["E0401"], "{source}");
+        }
+    }
+    for ty in ["List<i64>", "Map<i64, i64>"] {
+        for alias in ["let alias = x", &format!("let alias: &mut {ty} = x")] {
+            let source = format!("fn f(x: &mut {ty}) bool {{ {alias}\nalias.clone() }}");
+            assert_eq!(all(&[("app", "main", &source)]), ["E0401"], "{source}");
+        }
+        let source = format!("fn f(x: &mut {ty}) bool = x.clone(0)");
+        assert_eq!(all(&[("app", "main", &source)]), NONE, "{source}");
+    }
+}
