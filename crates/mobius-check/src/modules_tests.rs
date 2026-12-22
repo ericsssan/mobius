@@ -3165,15 +3165,28 @@ fn list_position_requires_a_resolved_standard_predicate_call() {
 
 #[test]
 fn collection_is_empty_infers_bool_only_for_resolved_zero_argument_calls() {
-    for receiver in ["List<i64>", "Map<String, i64>", "&Map<String, i64>"] {
+    for receiver in [
+        "List<i64>",
+        "&List<i64>",
+        "&mut List<i64>",
+        "Map<String, i64>",
+        "&Map<String, i64>",
+        "&mut Map<String, i64>",
+    ] {
         for (args, ret, expected) in [
             ("", "bool", NONE.as_slice()),
             ("", "i64", &["E0401"][..]),
             ("1", "i64", NONE.as_slice()),
             ("...[]", "i64", NONE.as_slice()),
+            ("value: 1", "i64", NONE.as_slice()),
         ] {
-            let main = format!("fn f(xs: {receiver}) {ret} = xs.isEmpty({args})\n");
-            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+            for body in [
+                format!("= xs.isEmpty({args})"),
+                format!("{{ let alias = xs\nalias.isEmpty({args}) }}"),
+            ] {
+                let main = format!("fn f(xs: {receiver}) {ret} {body}\n");
+                assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
+            }
         }
     }
     let unknown = "fn f(xs: Set<i64>) i64 = xs.isEmpty()\n";
@@ -6234,7 +6247,15 @@ fn checked_collection_receiver_access_requires_resolved_supported_calls() {
             None,
         ),
         ("fn f(xs: List<i64>) bool = xs.contains(...[0])", None),
-        ("fn f(m: Map<i64, i64>) bool = m.isEmpty()", None),
+        ("fn f(m: Map<i64, i64>) bool = m.isEmpty()", Some(Shared)),
+        ("fn f(xs: &mut List<i64>) bool = xs.isEmpty()", Some(Shared)),
+        (
+            "fn f(m: &mut Map<i64, i64>) bool { let a = m\na.isEmpty() }",
+            Some(Shared),
+        ),
+        ("fn f(xs: &mut List<i64>) i64 = xs.isEmpty(0)", None),
+        ("fn f(m: &mut Map<i64, i64>) i64 = m.isEmpty(...[])", None),
+        ("fn f(xs: Set<i64>) i64 = xs.isEmpty()", None),
     ] {
         let parsed = mobius_syntax::parse(source);
         assert!(parsed.diagnostics.is_empty(), "{source}");
@@ -6259,11 +6280,15 @@ fn checked_collection_receiver_access_does_not_override_shadowed_declarations() 
         impl<T, U> Map<T, U> {
             fn getMut(self: &Map<T, U>, key: i64) i64 = self.value
             fn containsKey(self: &Map<T, U>, key: i64) i64 = self.value
+            fn isEmpty(self: &Map<T, U>) i64 = self.value
         }
         struct List<T> { value: i64 }
-        impl<T> List<T> { fn contains(self: &List<T>, key: i64) i64 = self.value }
+        impl<T> List<T> {
+            fn contains(self: &List<T>, key: i64) i64 = self.value
+            fn isEmpty(self: &List<T>) i64 = self.value
+        }
         fn f(m: Map<i64, i64>, xs: List<i64>) i64 {
-            m.getMut(0) + m.containsKey(0) + xs.contains(0)
+            m.getMut(0) + m.containsKey(0) + xs.contains(0) + m.isEmpty() + xs.isEmpty()
         }";
     let files = pkg(&[("app", "main", source)]);
     let parsed = mobius_syntax::parse(source);

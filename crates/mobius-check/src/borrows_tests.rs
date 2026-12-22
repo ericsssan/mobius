@@ -9279,3 +9279,31 @@ fn checked_collection_receiver_access_keeps_tuple_lookup_and_query_loans_distinc
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_collection_is_empty_reads_without_extending_exclusive_loans() {
+    for param in ["Map<i64, User>", "List<User>"] {
+        for (body, expected) in [
+            (
+                "let empty = alias.isEmpty()\nxs.clear()\nprint(empty)",
+                &NONE[..],
+            ),
+            (
+                "let item = alias.getMut(0)!\nlet empty = xs.isEmpty()\nshow(item)\nprint(empty)",
+                &["E0708"][..],
+            ),
+            (
+                "let item = alias.getMut(0)!\nshow(item)\nlet empty = xs.isEmpty()\nxs.clear()\nprint(empty)",
+                &NONE[..],
+            ),
+        ] {
+            let source = format!(
+                "fn f(xs: &mut {param}) {{
+                     let alias = xs
+                     {body}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
