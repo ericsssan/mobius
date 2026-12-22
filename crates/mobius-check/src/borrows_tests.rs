@@ -8636,8 +8636,8 @@ fn checked_string_owned_and_scalar_results_release_source_loans() {
 }
 
 #[test]
-fn checked_string_inferred_exclusive_aliases_reborrow_until_last_use() {
-    for binding in ["let", "var"] {
+fn checked_string_exclusive_aliases_reborrow_until_last_use() {
+    for binding in ["let a", "var a", "let a: &mut String", "var a: &mut String"] {
         for (action, expected) in [
             ("a.push(\"x\")\na.push(\"y\")", &NONE[..]),
             ("a.clear()\na.clear()", &NONE[..]),
@@ -8667,24 +8667,71 @@ fn checked_string_inferred_exclusive_aliases_reborrow_until_last_use() {
                 &["E0708"][..],
             ),
         ] {
-            let source = format!("fn f(s: &mut String) {{\n {binding} a = s\n {action}\n}}");
+            let source = format!("fn f(s: &mut String) {{\n {binding} = s\n {action}\n}}");
             assert_eq!(codes(&source), expected, "{source}");
         }
     }
 }
 
 #[test]
-fn checked_string_explicit_reference_transfer_still_moves() {
-    assert_eq!(
-        codes(
-            "fn f(s: &mut String) {\n let moved: &mut String = s\n moved.push(\"x\")\n moved.clear()\n print(s.len())\n}"
+fn checked_string_typed_exclusive_aliases_compose() {
+    for (action, expected) in [
+        ("a.clear()\nlet b = s\nb.clear()\ns.clear()", &NONE[..]),
+        ("let b = s\nb.clear()\na.clear()", &["E0708"][..]),
+        ("write(s)\nwrite(s)\ns.clear()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn write(s: &mut String) {{ s.clear() }}\nfn f(s: &mut String) {{\n let a: &mut String = s\n {action}\n}}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (action, expected) in [
+        ("b.push(\"x\")\na.clear()\ns.clear()", &NONE[..]),
+        ("a.clear()\nb.push(\"x\")", &["E0708"][..]),
+        ("s.clear()\nb.push(\"x\")", &["E0708"][..]),
+    ] {
+        for (parent, child) in [("a", "b: &mut String"), ("a: &mut String", "b")] {
+            let source = format!(
+                "fn f(s: &mut String) {{\n let {parent} = s\n let {child} = a\n {action}\n}}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_string_by_value_transfer_still_moves() {
+    for binding in ["", "let a: &mut String = s\n"] {
+        let value = if binding.is_empty() { "s" } else { "a" };
+        let source = format!(
+            "fn f(s: &mut String) {{\n {binding}let pair = ({value}, 0)\n {value}.clear()\n}}"
+        );
+        assert_eq!(codes(&source), ["E0701"], "{source}");
+    }
+}
+
+#[test]
+fn checked_string_typed_alias_requires_matching_access_type_and_stability() {
+    for (params, body, expected) in [
+        ("s: &String", "let a: &mut String = &mut s", &["E0301"][..]),
+        ("s: &mut i64", "let a: &mut String = s", &["E0401"][..]),
+        (
+            "s: &mut String",
+            "let a: &mut i64 = s\ns.clear()",
+            &["E0701"][..],
         ),
-        ["E0701"]
-    );
-    assert_eq!(
-        codes(
-            "fn f(s: &mut String) {\n let alias = s\n let moved: &mut String = alias\n moved.clear()\n print(alias.len())\n}"
+        (
+            "s: &mut String, t: &mut String",
+            "var a: &mut String = s\na = t\na.clear()\ns.clear()",
+            &["E0701"][..],
         ),
-        ["E0701"]
-    );
+        (
+            "s: &mut String, t: &mut String",
+            "var a: &mut String = s\na = t\na.clear()",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!("fn f({params}) {{\n{body}\n}}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
 }

@@ -4784,19 +4784,6 @@ impl Checker<'_> {
         } else {
             None
         };
-        let string_reborrow = single
-            && written.is_none()
-            && (!mutable
-                || first_token(&pats[0], K::IDENT)
-                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())))
-            && init.as_ref().is_some_and(|init| {
-                single_ident(&Self::ungroup_expr(init)).is_some()
-                    && self.method_argument_receiver(init)
-                        == Some((Ty::String, BorrowAccess::Exclusive))
-            });
-        if string_reborrow {
-            self.checked_string_reborrow_aliases.insert(span(s));
-        }
         let method_receiver = if rebound_map.is_some() {
             rebound_map
         } else if single
@@ -4808,7 +4795,22 @@ impl Checker<'_> {
                     .is_some_and(|name| Self::binding_is_unrebound(s, name.text())))
         {
             let source = init.as_ref().and_then(|e| self.method_argument_receiver(e));
-            if declared.is_none() {
+            let string_reborrow = source == Some((Ty::String, BorrowAccess::Exclusive))
+                && init
+                    .as_ref()
+                    .is_some_and(|init| single_ident(&Self::ungroup_expr(init)).is_some())
+                && (written.is_none()
+                    || matches!(
+                        reference_expectation,
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((BorrowAccess::Exclusive, Ty::String)),
+                            ..
+                        })
+                    ));
+            if string_reborrow {
+                self.checked_string_reborrow_aliases.insert(span(s));
+            }
+            if declared.is_none() || string_reborrow {
                 source
             } else {
                 match (&reference_expectation, source) {
