@@ -389,6 +389,90 @@ none
 }
 
 #[test]
+fn sibling_error_union_context_survives_nested_values() {
+    let r = run(
+        "sibling_union_context",
+        r#"
+error E { A, Shared }
+error Other { Shared }
+error Extra { B }
+
+fn f(n: i64) E!i64 = if n > 0 { n } else { error.A }
+fn g(n: i64) Extra!i64 = if n > 0 { n } else { error.B }
+fn plain(b: bool) E!i64 {
+    let r = if b { f(4) } else { ok(5) }
+    return r
+}
+fn nested(b: bool, n: i64) E!i64 {
+    let r = if b { f(4) } else if n == 0 { f(7) } else {
+        match n {
+            1 => loop { break f(8) },
+            2 => if let Some(x) = Some(3) { f(x) } else { ok(4) },
+            3 => if let Some(x) = empty() { f(x) } else { ok(9) },
+            _ => ok(10),
+        }
+    }
+    return r
+}
+fn calls(n: i64) E!i64 {
+    let r = if n == 0 { f(14) } else if n == 1 { f(15) } else { f(16) }
+    return r
+}
+fn matchFirst(b: bool) E!i64 {
+    let r = if b { f(4) } else { match b { true => ok(17), false => ok(18) } }
+    return r
+}
+fn empty() Option<i64> = None
+fn optional(o: Option<i64>) E!i64 {
+    let r = if let Some(x) = o { f(x) } else { ok(6) }
+    return r
+}
+fn sharedIf(b: bool) E!i64 {
+    let r = if b { f(4) } else { error.Shared }
+    return r
+}
+fn sharedMatch(b: bool) E!i64 {
+    let r = match b { true => f(4), false => error.Shared }
+    return r
+}
+fn sharedValue(b: bool) E!i64 {
+    let r = if b { E.A } else { error.Shared }
+    return r
+}
+fn explicit(b: bool) E!i64 = if b { ok(11) } else { error.Shared }
+fn branches(b: bool) E | Extra!i64 {
+    let r = if b { f(4) } else if !b { error.B } else { f(7) }
+    return r
+}
+fn loopErrors(b: bool) E | Extra!i64 {
+    let r = loop {
+        if b { break error.B }
+        break E.Shared
+    }
+    return r
+}
+fn loopUnions(b: bool, n: i64) E | Extra!i64 = loop {
+    if b { break f(n) }
+    break g(n)
+}
+pub fn main() {
+    print("${plain(true)!} ${plain(false)!} ${optional(Some(2))!} ${optional(empty())!}")
+    print("${nested(true, 1)!} ${nested(false, 0)!} ${nested(false, 1)!} ${nested(false, 2)!} ${nested(false, 3)!} ${nested(false, 4)!}")
+    print("${sharedIf(true)!} ${sharedMatch(true)!} ${explicit(true)!}")
+    print("${sharedIf(false) catch 20} ${sharedMatch(false) catch 21} ${sharedValue(false) catch 22} ${explicit(false) catch 23}")
+    print("${branches(true)!} ${branches(false) catch 24} ${loopErrors(true) catch 25} ${loopErrors(false) catch 26}")
+    print("${calls(0)!} ${calls(1)!} ${calls(2)!} ${matchFirst(false)!}")
+    print("${loopUnions(true, 12)!} ${loopUnions(false, 13)!} ${loopUnions(true, 0) catch 27} ${loopUnions(false, 0) catch 28}")
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "4 5 2 6\n4 7 8 3 9 10\n4 4 11\n20 21 22 23\n4 24 25 26\n14 15 16 18\n12 13 27 28\n",
+    );
+}
+
+#[test]
 fn panics_exit_101_with_a_location() {
     let cases = [
         (

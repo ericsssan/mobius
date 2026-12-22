@@ -215,9 +215,15 @@ struct Fx {
     locals: Vec<Ty>,
     scopes: Vec<Vec<(String, LocalId)>>,
     ret: Ty,
-    /// Per enclosing loop: whether a reachable `break` was seen and
-    /// the expected or inferred type of its result.
-    loops: Vec<(bool, Option<Ty>)>,
+    loops: Vec<LoopResult>,
+}
+
+#[derive(Default)]
+struct LoopResult {
+    context: Option<Ty>,
+    sibling: bool,
+    /// Joined type of reachable breaks. Earlier breaks share its layout.
+    result: Option<Ty>,
 }
 
 impl Fx {

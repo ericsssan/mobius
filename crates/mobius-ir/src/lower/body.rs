@@ -40,12 +40,27 @@ fn join_error_sets(a: &Sets, b: &Sets) -> Sets {
     Some(sets)
 }
 
-/// A sibling supplies payload context, without restricting another arm to its errors.
-fn branch_hint(ty: &Ty) -> Option<Ty> {
-    match ty {
-        Ty::Err(_) | Ty::Never => None,
-        Ty::Union(ok, _) => Some(Ty::Union(ok.clone(), None)),
-        ty => Some(ty.clone()),
+/// A sibling guides elaboration without requiring its error sets.
+#[derive(Clone, Copy)]
+struct ValueContext<'a> {
+    ty: Option<&'a Ty>,
+    sibling: bool,
+}
+
+impl<'a> ValueContext<'a> {
+    fn required(ty: Option<&'a Ty>) -> Self {
+        Self { ty, sibling: false }
+    }
+
+    fn or_sibling(self, ty: Option<&'a Ty>) -> Self {
+        if self.ty.is_some() {
+            self
+        } else {
+            Self {
+                ty: ty.filter(|ty| !ty.is_never()),
+                sibling: true,
+            }
+        }
     }
 }
 
@@ -162,13 +177,17 @@ impl Lower {
     // ---- statements --------------------------------------------------------
 
     fn block(&mut self, fx: &mut Fx, b: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        self.block_context(fx, b, ValueContext::required(want))
+    }
+
+    fn block_context(&mut self, fx: &mut Fx, b: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         fx.scopes.push(Vec::new());
-        let r = self.block_inner(fx, b, want);
+        let r = self.block_inner(fx, b, context);
         fx.scopes.pop();
         r
     }
 
-    fn block_inner(&mut self, fx: &mut Fx, b: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+    fn block_inner(&mut self, fx: &mut Fx, b: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         let kids: Vec<SyntaxNode> = b.children().collect();
         let mut stmts = Vec::new();
         let mut value = None;
@@ -179,7 +198,7 @@ impl Lower {
                 K::EXPR_STMT => {
                     let e = exprs(s).into_iter().next().ok_or(())?;
                     if last {
-                        value = Some(self.expr(fx, &e, want)?);
+                        value = Some(self.expr_context(fx, &e, context)?);
                     } else {
                         let x = self.expr(fx, &e, None)?;
                         stmts.push(Stmt::Expr(x));
@@ -360,30 +379,35 @@ impl Lower {
     }
 
     fn expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+        self.expr_context(fx, n, ValueContext::required(want))
+    }
+
+    fn expr_context(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         let sp = span(n);
+        let want = context.ty;
         match n.kind() {
             K::LITERAL => self.literal(n, success_hint(want)),
             K::TEMPLATE => self.template(fx, n),
-            K::PATH_EXPR => self.path(fx, n, want),
+            K::PATH_EXPR => self.path(fx, n, context),
             K::PAREN_EXPR => {
                 let inner = exprs(n).into_iter().next().ok_or(())?;
-                self.expr(fx, &inner, want)
+                self.expr_context(fx, &inner, context)
             }
-            K::BLOCK => self.block(fx, n, want),
-            K::IF_EXPR => self.if_expr(fx, n, want),
-            K::MATCH_EXPR => self.match_expr(fx, n, want),
+            K::BLOCK => self.block_context(fx, n, context),
+            K::IF_EXPR => self.if_expr(fx, n, context),
+            K::MATCH_EXPR => self.match_expr(fx, n, context),
             K::WHILE_EXPR => self.while_expr(fx, n),
             K::LOOP_EXPR => {
                 let b = child(n, K::BLOCK).ok_or(())?;
-                fx.loops.push((false, want.cloned()));
+                fx.loops.push(LoopResult {
+                    context: want.cloned(),
+                    sibling: context.sibling,
+                    result: None,
+                });
                 let body = self.block(fx, &b, Some(&Ty::Void));
-                let (broke, vt) = fx.loops.pop().expect("loop");
+                let result = fx.loops.pop().expect("loop").result;
                 let body = self.coerce(body?, &Ty::Void)?;
-                let ty = match (broke, vt) {
-                    (false, _) => Ty::Never,
-                    (true, Some(t)) => t,
-                    (true, None) => Ty::Void,
-                };
+                let ty = result.unwrap_or(Ty::Never);
                 Ok(mk(ExprKind::Loop(Box::new(body)), ty, sp))
             }
             K::FOR_EXPR => self.for_expr(fx, n),
@@ -399,28 +423,10 @@ impl Lower {
                 };
                 Ok(mk(ExprKind::Return(v), Ty::Never, sp))
             }
-            K::BREAK_EXPR => {
-                let hint = fx.loops.last().and_then(|l| l.1.clone());
-                let value = match exprs(n).into_iter().next() {
-                    Some(e) => self.expr(fx, &e, hint.as_ref())?,
-                    None => unit(sp.clone()),
-                };
-                if value.ty.is_never() {
-                    return Ok(value);
-                }
-                let value = match &hint {
-                    Some(ty) => self.coerce(value, ty)?,
-                    None => value,
-                };
-                if let Some((broke, ty)) = fx.loops.last_mut() {
-                    *broke = true;
-                    ty.get_or_insert_with(|| value.ty.clone());
-                }
-                Ok(mk(ExprKind::Break(Some(Box::new(value))), Ty::Never, sp))
-            }
+            K::BREAK_EXPR => self.break_expr(fx, n),
             K::CONTINUE_EXPR => Ok(mk(ExprKind::Continue, Ty::Never, sp)),
             K::BIN_EXPR => self.binary(fx, n, want),
-            K::PREFIX_EXPR => self.prefix(fx, n, want),
+            K::PREFIX_EXPR => self.prefix(fx, n, context),
             K::CAST_EXPR => {
                 let inner = exprs(n).into_iter().next().ok_or(())?;
                 let t = n.children().find(|c| is_type(c.kind())).ok_or(())?;
@@ -476,7 +482,7 @@ impl Lower {
                 Ok(mk(ExprKind::Unwrap(Box::new(e)), *t, sp))
             }
             K::CATCH_EXPR => self.catch(fx, n),
-            K::ERROR_EXPR => self.error_value(fx, n, want),
+            K::ERROR_EXPR => self.error_value(fx, n, context),
             K::OK_EXPR => {
                 let Some(w @ Ty::Union(t, _)) = want else {
                     self.unsupported(n, "`ok(...)` without a known error union type");
@@ -490,7 +496,12 @@ impl Lower {
                     .ok_or(())?;
                 let v = self.expr(fx, &arg, Some(t))?;
                 let v = self.coerce(v, t)?;
-                Ok(mk(ExprKind::WrapOk(Box::new(v)), w.clone(), sp))
+                let ty = if context.sibling {
+                    Ty::Union(t.clone(), Some(Vec::new()))
+                } else {
+                    w.clone()
+                };
+                Ok(mk(ExprKind::WrapOk(Box::new(v)), ty, sp))
             }
             K::STRUCT_LIT => self.struct_lit(fx, n),
             other => {
@@ -508,6 +519,41 @@ impl Lower {
                 Err(())
             }
         }
+    }
+
+    fn break_expr(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+        let sp = span(n);
+        let Some(active) = fx.loops.last() else {
+            self.unsupported(n, "a break outside a loop");
+            return Err(());
+        };
+        let supplied = active.context.clone();
+        let previous = active.result.clone();
+        let expected = supplied.as_ref().filter(|_| !active.sibling);
+        let context =
+            ValueContext::required(expected).or_sibling(previous.as_ref().or(supplied.as_ref()));
+        let value = match exprs(n).into_iter().next() {
+            Some(e) => self.expr_context(fx, &e, context)?,
+            None => unit(sp.clone()),
+        };
+        if value.ty.is_never() {
+            return Ok(value);
+        }
+        let ty = if let Some(expected) = expected {
+            expected.clone()
+        } else if let Some(Ty::Union(ok, _)) = context.ty {
+            Self::union_result(ok, previous.iter().chain([&value.ty]))
+        } else if let Some(previous) = &previous {
+            match (previous, &value.ty) {
+                (Ty::Err(a), Ty::Err(b)) => Ty::Err(join_error_sets(a, b)),
+                _ => previous.clone(),
+            }
+        } else {
+            value.ty.clone()
+        };
+        let value = self.coerce(value, &ty)?;
+        fx.loops.last_mut().expect("loop").result = Some(ty);
+        Ok(mk(ExprKind::Break(Some(Box::new(value))), Ty::Never, sp))
     }
 
     fn literal(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
@@ -681,14 +727,14 @@ impl Lower {
         }
     }
 
-    fn path(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+    fn path(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         let sp = span(n);
         let name = n.text().to_string();
         let name = name.trim();
         if let Some(id) = fx.lookup(name) {
             return Ok(mk(ExprKind::Local(id), fx.locals[id as usize].clone(), sp));
         }
-        if let Some(Ty::Enum(e)) = success_hint(want) {
+        if let Some(Ty::Enum(e)) = success_hint(context.ty) {
             if let Some(i) = self.enums[*e as usize]
                 .cases
                 .iter()
@@ -714,7 +760,7 @@ impl Lower {
             let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
             let v = match ann.as_ref() {
                 Some(ty) => self.typed_expr(fx, &e, ty),
-                None => self.expr(fx, &e, want),
+                None => self.expr_context(fx, &e, context),
             };
             fx.scopes = saved;
             let mut v = v?;
@@ -853,7 +899,8 @@ impl Lower {
         }
     }
 
-    fn prefix(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+    fn prefix(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
+        let want = context.ty;
         let sp = span(n);
         let inner = exprs(n).into_iter().next().ok_or(())?;
         let op = n
@@ -908,7 +955,7 @@ impl Lower {
             }
             // A shared borrow reads the value; nothing can change it while
             // the borrow lives (§7.4), so a copy is the same value.
-            K::AMP => self.expr(fx, &inner, want),
+            K::AMP => self.expr_context(fx, &inner, context),
             K::TRY_KW => {
                 let e = self.expr(fx, &inner, None)?;
                 let Ty::Union(t, _) = e.ty.clone() else {
@@ -991,9 +1038,9 @@ impl Lower {
         }
     }
 
-    fn error_value(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+    fn error_value(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         let sp = span(n);
-        let sets = match want {
+        let mut sets = match context.ty {
             Some(Ty::Union(_, s)) | Some(Ty::Err(s)) => s.clone(),
             _ => None,
         };
@@ -1001,6 +1048,13 @@ impl Lower {
             .last()
             .map(|t| t.text().to_string())
             .unwrap_or_default();
+        if context.sibling {
+            sets = sets.filter(|sets| {
+                sets.iter()
+                    .flat_map(|&s| &self.error_sets[s as usize].cases)
+                    .any(|&g| self.error_cases[g as usize - 1].name == name)
+            });
+        }
         let (set, g) = self.err_case(n, &name, &sets)?;
         let fields = self.error_cases[g as usize - 1].fields.clone();
         let args = self.args_of(n);
@@ -1628,7 +1682,25 @@ impl Lower {
             })
     }
 
-    fn if_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+    fn union_result<'a>(ok: &Ty, types: impl IntoIterator<Item = &'a Ty>) -> Ty {
+        let sets = types.into_iter().try_fold(Vec::new(), |sets, ty| match ty {
+            Ty::Err(more) | Ty::Union(_, more) => join_error_sets(&Some(sets), more),
+            _ => Some(sets),
+        });
+        Ty::Union(Box::new(ok.clone()), sets)
+    }
+
+    fn branch_result(context: ValueContext<'_>, types: &[&Ty]) -> Ty {
+        if context.sibling {
+            if let Some(Ty::Union(ok, _)) = context.ty {
+                return Self::union_result(ok, types.iter().copied());
+            }
+            return Self::join(None, types);
+        }
+        Self::join(context.ty, types)
+    }
+
+    fn if_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         let sp = span(n);
         let then_b = child(n, K::BLOCK).ok_or(())?;
         let else_n = n
@@ -1636,11 +1708,16 @@ impl Lower {
             .filter(|c| matches!(c.kind(), K::BLOCK | K::IF_EXPR))
             .nth(1);
         let has_else = token(n, K::ELSE_KW).is_some() && else_n.is_some();
-        let lower_else = |l: &mut Self, fx: &mut Fx, hint: Option<&Ty>| -> R<Option<Expr>> {
+        let lower_else = |l: &mut Self, fx: &mut Fx, hint: ValueContext<'_>| -> R<Option<Expr>> {
             match (&else_n, has_else) {
-                (Some(e), true) => Ok(Some(l.expr(fx, e, hint)?)),
+                (Some(e), true) => Ok(Some(l.expr_context(fx, e, hint)?)),
                 _ => Ok(None),
             }
+        };
+        let tail_context = if has_else {
+            context
+        } else {
+            ValueContext::required(Some(&Ty::Void))
         };
         if let Some(lc) = child(n, K::LET_COND) {
             let scrut_n = exprs(&lc).into_iter().last().ok_or(())?;
@@ -1649,20 +1726,14 @@ impl Lower {
             let r = (|| {
                 let pn = lc.children().find(|c| is_pat(c.kind())).ok_or(())?;
                 let pat = self.pattern(fx, &pn, &scrut.ty, &mut HashMap::new())?;
-                let then =
-                    self.block(fx, &then_b, if has_else { want } else { Some(&Ty::Void) })?;
+                let then = self.block_context(fx, &then_b, tail_context)?;
                 Ok((pat, then))
             })();
             fx.scopes.pop();
             let (pat, then) = r?;
-            let hint = if has_else {
-                want.cloned().or_else(|| branch_hint(&then.ty))
-            } else {
-                None
-            };
-            let els = lower_else(self, fx, hint.as_ref())?;
+            let els = lower_else(self, fx, context.or_sibling(Some(&then.ty)))?;
             let ty = match &els {
-                Some(e) => Self::join(want, &[&then.ty, &e.ty]),
+                Some(e) => Self::branch_result(context, &[&then.ty, &e.ty]),
                 None => Ty::Void,
             };
             let then = self.coerce(then, &ty)?;
@@ -1686,15 +1757,10 @@ impl Lower {
         }
         let cond_n = exprs(n).into_iter().next().ok_or(())?;
         let cond = self.typed_expr(fx, &cond_n, &Ty::Bool)?;
-        let then = self.block(fx, &then_b, if has_else { want } else { Some(&Ty::Void) })?;
-        let hint = if has_else {
-            want.cloned().or_else(|| branch_hint(&then.ty))
-        } else {
-            None
-        };
-        let els = lower_else(self, fx, hint.as_ref())?;
+        let then = self.block_context(fx, &then_b, tail_context)?;
+        let els = lower_else(self, fx, context.or_sibling(Some(&then.ty)))?;
         let ty = match &els {
-            Some(e) => Self::join(want, &[&then.ty, &e.ty]),
+            Some(e) => Self::branch_result(context, &[&then.ty, &e.ty]),
             None => Ty::Void,
         };
         let then = self.coerce(then, &ty)?;
@@ -1706,12 +1772,12 @@ impl Lower {
         ))
     }
 
-    fn match_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
+    fn match_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         let sp = span(n);
         let scrut_n = exprs(n).into_iter().next().ok_or(())?;
         let scrut = self.expr(fx, &scrut_n, None)?;
         let mut arms = Vec::new();
-        let mut hint = want.cloned();
+        let mut first = None;
         for a in n.children().filter(|c| c.kind() == K::MATCH_ARM) {
             fx.scopes.push(Vec::new());
             let r = (|| {
@@ -1725,18 +1791,18 @@ impl Lower {
                     None => None,
                 };
                 let body_n = exprs(&a).into_iter().last().ok_or(())?;
-                let body = self.expr(fx, &body_n, hint.as_ref())?;
+                let body = self.expr_context(fx, &body_n, context.or_sibling(first.as_ref()))?;
                 Ok(Arm { pat, guard, body })
             })();
             fx.scopes.pop();
             let arm = r?;
-            if hint.is_none() && !arm.body.ty.is_never() {
-                hint = branch_hint(&arm.body.ty);
+            if first.is_none() && !arm.body.ty.is_never() {
+                first = Some(arm.body.ty.clone());
             }
             arms.push(arm);
         }
         let tys: Vec<&Ty> = arms.iter().map(|a| &a.body.ty).collect();
-        let ty = Self::join(want, &tys);
+        let ty = Self::branch_result(context, &tys);
         let arms = arms
             .into_iter()
             .map(|a| {
@@ -1754,7 +1820,7 @@ impl Lower {
         let body_b = child(n, K::BLOCK).ok_or(())?;
         if let Some(lc) = child(n, K::LET_COND) {
             let scrut_n = exprs(&lc).into_iter().last().ok_or(())?;
-            fx.loops.push((false, None));
+            fx.loops.push(LoopResult::default());
             fx.scopes.push(Vec::new());
             let r = (|| {
                 let scrut = self.expr(fx, &scrut_n, None)?;
@@ -1785,7 +1851,7 @@ impl Lower {
         }
         let cond_n = exprs(n).into_iter().next().ok_or(())?;
         let cond = self.typed_expr(fx, &cond_n, &Ty::Bool)?;
-        fx.loops.push((false, None));
+        fx.loops.push(LoopResult::default());
         let body = self.block(fx, &body_b, Some(&Ty::Void));
         fx.loops.pop();
         let body = self.coerce(body?, &Ty::Void)?;
@@ -1822,7 +1888,7 @@ impl Lower {
         let body_b = child(n, K::BLOCK).ok_or(())?;
         let pn = n.children().find(|c| is_pat(c.kind())).ok_or(())?;
         fx.scopes.push(Vec::new());
-        fx.loops.push((false, None));
+        fx.loops.push(LoopResult::default());
         let r = (|| {
             let pat = self.pattern(fx, &pn, &t, &mut HashMap::new())?;
             let body = self.block(fx, &body_b, Some(&Ty::Void))?;
@@ -2301,6 +2367,66 @@ mod tests {
         assert!(lower.coerce(value(merged), &left).is_err());
         assert_eq!(Lower::join(None, &[&left, &unknown]), unknown);
         assert!(lower.coerce(value(unknown), &left).is_err());
+    }
+
+    #[test]
+    fn contextual_joins_keep_the_actual_sets_in_ir() {
+        let modules = [(
+            "main.mob".into(),
+            "test".into(),
+            "main".into(),
+            "error A { X }\nerror B { Y }\nfn one() A!i64 = 1\n\
+             fn branch(b: bool) = if b { one() } else { if b { ok(2) } else { error.Y } }\n\
+             fn exits(b: bool) = loop { if b { break error.X }\n break error.Y }\n\
+             fn two() B!i64 = 2\n\
+             fn unions(b: bool) = loop { if b { break one() }\n break two() }\n\
+             pub fn main() {}"
+                .into(),
+        )];
+        let ir = lower_package(&modules, BuildOptions::default()).unwrap();
+        let branch = ir
+            .funcs
+            .iter()
+            .find(|f| f.name.ends_with("branch"))
+            .unwrap();
+        let exits = ir.funcs.iter().find(|f| f.name.ends_with("exits")).unwrap();
+        let sets = ["A", "B"].map(|name| {
+            ir.error_sets
+                .iter()
+                .position(|set| set.name == name)
+                .unwrap() as u32
+        });
+        assert_eq!(branch.ret, union(Ty::Int(IntTy::I64), Some(sets.to_vec())));
+        assert_eq!(exits.ret, Ty::Err(Some(sets.to_vec())));
+        let unions = ir
+            .funcs
+            .iter()
+            .find(|f| f.name.ends_with("unions"))
+            .unwrap();
+        assert_eq!(unions.ret, union(Ty::Int(IntTy::I64), Some(sets.to_vec())));
+    }
+
+    #[test]
+    fn rejects_wrong_error_sets_in_branch_and_loop_results() {
+        for body in [
+            "let r = if b { one() } else { if b { ok(2) } else { error.Y } }\n return r",
+            "let r = loop { if b { break error.X }\n break error.Y }\n return r",
+            "loop { if b { break error.X }\n break B.Y }",
+        ] {
+            let modules = [(
+                "main.mob".into(),
+                "test".into(),
+                "main".into(),
+                format!(
+                    "error A {{ X }}\nerror B {{ Y }}\nfn one() A!i64 = 1\n\
+                     fn reject(b: bool) A!i64 {{ {body} }}\npub fn main() {{}}"
+                ),
+            )];
+            let errors = lower_package(&modules, BuildOptions::default())
+                .expect_err("lowering should reject the wrong set");
+            assert_eq!(errors.len(), 1, "{body}");
+            assert_eq!(errors[0].1.code, "E1805");
+        }
     }
 
     #[test]
