@@ -8967,13 +8967,24 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 }
             }
             (K::STRUCT_PAT, _) => {
-                if let (Some(_), IteratorItem::Value(Ty::Struct(_), Some(access))) =
-                    (tuple_access, item)
-                {
+                self.declare_local_pattern(pat, item, false, None);
+                if let IteratorItem::Value(Ty::Struct(_), Some(access)) = item {
+                    if tuple_access.is_none() && projection != IteratorProjection::Loop {
+                        return;
+                    }
                     self.borrowed_pattern_slots
                         .insert(span(pat), Storage::IteratorReference(access));
+                    if projection == IteratorProjection::Loop {
+                        for name in binders(pat) {
+                            let at = tspan(&name);
+                            if self.owned_pattern_bindings.contains(&at)
+                                && self.bind_copy.get(&at) == Some(&Some(true))
+                            {
+                                self.borrowed_pattern_slots.insert(at, Storage::OwnedCopy);
+                            }
+                        }
+                    }
                 }
-                self.declare_local_pattern(pat, item, false, None);
             }
             _ => {}
         }

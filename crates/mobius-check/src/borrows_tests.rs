@@ -6393,22 +6393,22 @@ fn for_reference_items_keep_their_element_types() {
         .map(|(iterable, pattern)| (setup, iterable, pattern, ty))
     });
     let structs = [
-        ("let xs = users()", "xs.iter()", "{name: x, ..}", "String"),
+        ("let xs = users()", "xs.iter()", "{age: x, ..}", "i64"),
         (
             "let xs = users()",
             "xs.iter().enumerate()",
-            "(_, {name: x, ..})",
-            "String",
+            "(_, {age: x, ..})",
+            "i64",
         ),
-        ("let xs = users()", "&xs", "{name: x, ..}", "String"),
+        ("let xs = users()", "&xs", "{age: x, ..}", "i64"),
     ];
     for (setup, iterable, pattern, ty) in simple.chain(structs) {
-        let owned_transfer = if pattern.contains('{') {
-            &NONE[..]
+        let (wrong, owned_transfer) = if pattern.contains('{') {
+            ("bool", &NONE[..])
         } else {
-            &["E0702"][..]
+            ("i64", &["E0702"][..])
         };
-        for (expected_ty, expected) in [("i64", &["E0401"][..]), (ty, owned_transfer)] {
+        for (expected_ty, expected) in [(wrong, &["E0401"][..]), (ty, owned_transfer)] {
             for (action, tail) in [
                 ("accept(x)".to_owned(), ""),
                 (format!("let item: {expected_ty} = x"), ""),
@@ -8583,6 +8583,115 @@ fn checked_filter_map_option_join_retains_branch_sources() {
         ),
         ["E0707"]
     );
+}
+
+#[test]
+fn checked_for_struct_patterns_require_copyable_borrowed_fields() {
+    for (pattern, iterable, action, expected) in [
+        ("{name: x, ..}", "xs.iter()", "print(x)", &["E0702"][..]),
+        ("{name: x, ..}", "xs.iterMut()", "", &["E0702"][..]),
+        ("{name: x, ..}", "&xs", "", &["E0702"][..]),
+        ("{name: x, ..}", "&mut xs", "", &["E0702"][..]),
+        (
+            "(_, {name: x, ..})",
+            "xs.iter().enumerate()",
+            "",
+            &["E0702"][..],
+        ),
+        ("{age: x, ..}", "xs.iter()", "use(x)\nuse(x)", &NONE[..]),
+        ("{age: x, ..}", "xs.iterMut()", "use(x)", &NONE[..]),
+        ("{name: x, ..}", "xs.intoIter()", "takeName(x)", &NONE[..]),
+        (
+            "{name: x, ..}",
+            "xs",
+            "takeName(x)\ntakeName(x)",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn takeName(name: String) {{}}
+             fn f() {{
+                 var xs = users()
+                 for {pattern} in {iterable} {{ {action} }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_for_struct_copies_keep_loop_scope_and_cursor_loans() {
+    for (iterable, inside, expected) in [
+        ("xs.iter()", "", &NONE[..]),
+        ("xs.iterMut()", "", &NONE[..]),
+        ("xs.iter()", "xs.clear()", &["E0709"][..]),
+        ("xs.iterMut()", "xs.clear()", &["E0708"][..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let x = 0
+             var saved = x
+             for {{age: x, ..}} in {iterable} {{ saved = x
+                 {inside}
+             }}
+             xs.clear()
+             use(x)
+             use(saved)"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_loop_struct_fields_can_be_explicitly_borrowed_from_the_item() {
+    for (iterable, body, expected) in [
+        (
+            "xs.iter()",
+            "let name = &user.name\nshowName(name)",
+            &NONE[..],
+        ),
+        (
+            "xs.iterMut()",
+            "let name = &user.name\nshowName(name)",
+            &NONE[..],
+        ),
+        (
+            "xs.iter()",
+            "let name = &user.name\nxs.clear()\nshowName(name)",
+            &["E0709"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn showName(name: &String) {{}}
+             fn f() {{
+                 var xs = users()
+                 for user in {iterable} {{ {body} }}
+                 xs.clear()
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_loop_nested_struct_field_patterns_bind_values() {
+    for (pattern, action, expected) in [
+        (
+            "{person: {name: name, ..}, ..}",
+            "print(name)",
+            &["E0702"][..],
+        ),
+        ("{person: {age: age, ..}, ..}", "use(age)", &NONE[..]),
+        ("{person: {name: _, ..}, ..}", "", &NONE[..]),
+    ] {
+        let source = format!(
+            "struct Entry {{ person: User }}
+             fn f(entries: List<Entry>) {{
+                 for {pattern} in entries.iter() {{ {action} }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
 }
 
 #[test]
