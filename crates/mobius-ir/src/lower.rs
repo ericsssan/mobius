@@ -215,8 +215,8 @@ struct Fx {
     locals: Vec<Ty>,
     scopes: Vec<Vec<(String, LocalId)>>,
     ret: Ty,
-    /// Per enclosing loop: whether a `break` was seen and the type of its
-    /// value.
+    /// Per enclosing loop: whether a reachable `break` was seen and
+    /// the expected or inferred type of its result.
     loops: Vec<(bool, Option<Ty>)>,
 }
 

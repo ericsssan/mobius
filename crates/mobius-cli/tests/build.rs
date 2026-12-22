@@ -314,6 +314,81 @@ none
 }
 
 #[test]
+fn error_values_keep_set_identity_across_contexts() {
+    let r = run(
+        "error_value_contexts",
+        r#"
+error Problem { Missing, Bad(n: i32) }
+error Other { Invalid }
+
+const FALLBACK: Problem!i32 = 11
+const PRESET = ok(12)
+
+fn preset() Problem!i32 = PRESET
+fn inferred() = error.Missing
+fn direct() Problem!i32 = Problem.Bad(n: 4)
+fn consume(value: Problem!i32) i32 = value catch 3
+fn consumeEither(value: Problem | Other!i32) i32 = value catch 8
+
+fn joins(b: bool) i32 {
+    let first = if b { error.Missing } else { error.Invalid }
+    let second = match b { true => Problem.Missing, false => Other.Invalid }
+    consumeEither(first) + consumeEither(second)
+}
+
+pub fn main() {
+    let local = error.Bad(n: 2)
+    print("${consume(value: local)} ${consume(value: inferred())} ${consume(value: direct())}")
+    print("${joins(true)} ${joins(false)} ${FALLBACK!} ${preset()!}")
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "3 3 3
+16 16 11 12
+",
+    );
+}
+
+#[test]
+fn value_loops_and_distinct_patterns_keep_declared_types() {
+    let r = run(
+        "loop_and_distinct_contexts",
+        r#"
+error Problem { Missing }
+distinct Code = i32
+
+fn code(n: Code) i32 = match n { 7 => 4, _ => 0 }
+fn number() i32 = loop { break 7 }
+fn result(b: bool) Problem!i32 = loop {
+    if b { break ok(9) }
+    break error.Missing
+}
+fn choice(b: bool) Problem!Option<i32> = loop {
+    let some: Option<i32> = Some(6)
+    let none: Option<i32> = None
+    if b { break some }
+    break none
+}
+
+pub fn main() {
+    print("${number()} ${code(7 as Code)} ${result(true)!} ${result(false) catch 0}")
+    match choice(true)! { Some(x) => print("${x}"), None => print("none") }
+    match choice(false)! { Some(x) => print("${x}"), None => print("none") }
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "7 4 9 0
+6
+none
+",
+    );
+}
+
+#[test]
 fn panics_exit_101_with_a_location() {
     let cases = [
         (

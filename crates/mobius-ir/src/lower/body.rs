@@ -32,6 +32,23 @@ fn success_hint(want: Option<&Ty>) -> Option<&Ty> {
     }
 }
 
+fn join_error_sets(a: &Sets, b: &Sets) -> Sets {
+    let mut sets = a.clone()?;
+    sets.extend(b.as_ref()?);
+    sets.sort_unstable();
+    sets.dedup();
+    Some(sets)
+}
+
+/// A sibling supplies payload context, without restricting another arm to its errors.
+fn branch_hint(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Err(_) | Ty::Never => None,
+        Ty::Union(ok, _) => Some(Ty::Union(ok.clone(), None)),
+        ty => Some(ty.clone()),
+    }
+}
+
 impl Lower {
     pub(super) fn ensure_body(&mut self, f: FnId) {
         if self.bodies[f as usize].is_some() || self.lowering.contains(&f) {
@@ -112,6 +129,10 @@ impl Lower {
         }
         let sp = e.span.clone();
         match (want, &e.ty) {
+            (Ty::Err(to), Ty::Err(from)) if error_sets_fit(from, to) => {
+                e.ty = want.clone();
+                Ok(e)
+            }
             (Ty::Void, _) => Ok(mk(ExprKind::Block(vec![Stmt::Expr(e)], None), Ty::Void, sp)),
             (Ty::Union(ok, to), Ty::Union(from_ok, from))
                 if from_ok == ok && error_sets_fit(from, to) =>
@@ -343,7 +364,7 @@ impl Lower {
         match n.kind() {
             K::LITERAL => self.literal(n, success_hint(want)),
             K::TEMPLATE => self.template(fx, n),
-            K::PATH_EXPR => self.path(fx, n, success_hint(want)),
+            K::PATH_EXPR => self.path(fx, n, want),
             K::PAREN_EXPR => {
                 let inner = exprs(n).into_iter().next().ok_or(())?;
                 self.expr(fx, &inner, want)
@@ -354,7 +375,7 @@ impl Lower {
             K::WHILE_EXPR => self.while_expr(fx, n),
             K::LOOP_EXPR => {
                 let b = child(n, K::BLOCK).ok_or(())?;
-                fx.loops.push((false, None));
+                fx.loops.push((false, want.cloned()));
                 let body = self.block(fx, &b, Some(&Ty::Void));
                 let (broke, vt) = fx.loops.pop().expect("loop");
                 let body = self.coerce(body?, &Ty::Void)?;
@@ -380,29 +401,22 @@ impl Lower {
             }
             K::BREAK_EXPR => {
                 let hint = fx.loops.last().and_then(|l| l.1.clone());
-                let v = match exprs(n).into_iter().next() {
-                    Some(e) => {
-                        let v = self.expr(fx, &e, hint.as_ref())?;
-                        let v = match &hint {
-                            Some(h) => self.coerce(v, h)?,
-                            None => v,
-                        };
-                        if let Some(l) = fx.loops.last_mut() {
-                            l.0 = true;
-                            if l.1.is_none() && !v.ty.is_never() {
-                                l.1 = Some(v.ty.clone());
-                            }
-                        }
-                        Some(Box::new(v))
-                    }
-                    None => {
-                        if let Some(l) = fx.loops.last_mut() {
-                            l.0 = true;
-                        }
-                        None
-                    }
+                let value = match exprs(n).into_iter().next() {
+                    Some(e) => self.expr(fx, &e, hint.as_ref())?,
+                    None => unit(sp.clone()),
                 };
-                Ok(mk(ExprKind::Break(v), Ty::Never, sp))
+                if value.ty.is_never() {
+                    return Ok(value);
+                }
+                let value = match &hint {
+                    Some(ty) => self.coerce(value, ty)?,
+                    None => value,
+                };
+                if let Some((broke, ty)) = fx.loops.last_mut() {
+                    *broke = true;
+                    ty.get_or_insert_with(|| value.ty.clone());
+                }
+                Ok(mk(ExprKind::Break(Some(Box::new(value))), Ty::Never, sp))
             }
             K::CONTINUE_EXPR => Ok(mk(ExprKind::Continue, Ty::Never, sp)),
             K::BIN_EXPR => self.binary(fx, n, want),
@@ -674,7 +688,7 @@ impl Lower {
         if let Some(id) = fx.lookup(name) {
             return Ok(mk(ExprKind::Local(id), fx.locals[id as usize].clone(), sp));
         }
-        if let Some(Ty::Enum(e)) = want {
+        if let Some(Ty::Enum(e)) = success_hint(want) {
             if let Some(i) = self.enums[*e as usize]
                 .cases
                 .iter()
@@ -698,7 +712,10 @@ impl Lower {
             };
             let e = exprs(&c).into_iter().last().ok_or(())?;
             let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
-            let v = self.expr(fx, &e, ann.as_ref().or(want));
+            let v = match ann.as_ref() {
+                Some(ty) => self.typed_expr(fx, &e, ty),
+                None => self.expr(fx, &e, want),
+            };
             fx.scopes = saved;
             let mut v = v?;
             v.span = sp;
@@ -936,7 +953,7 @@ impl Lower {
     }
 
     /// The case id of `error.Name`, from the sets the context allows.
-    fn err_case(&mut self, at: &SyntaxNode, name: &str, sets: &Sets) -> R<u32> {
+    fn err_case(&mut self, at: &SyntaxNode, name: &str, sets: &Sets) -> R<(u32, u32)> {
         let candidates: Vec<u32> = match sets {
             Some(s) => s.clone(),
             None => {
@@ -953,13 +970,20 @@ impl Lower {
                 mine
             }
         };
-        let found: Vec<u32> = candidates
+        let mut found: Vec<(u32, u32)> = candidates
             .iter()
-            .flat_map(|s| self.error_sets[*s as usize].cases.clone())
-            .filter(|g| self.error_cases[*g as usize - 1].name == name)
+            .flat_map(|&s| {
+                self.error_sets[s as usize]
+                    .cases
+                    .iter()
+                    .map(move |&g| (s, g))
+            })
+            .filter(|&(_, g)| self.error_cases[g as usize - 1].name == name)
             .collect();
+        found.sort_unstable();
+        found.dedup();
         match found.as_slice() {
-            [g] => Ok(*g),
+            [case] => Ok(*case),
             _ => {
                 self.unsupported(at, &format!("`error.{name}` without a known error set"));
                 Err(())
@@ -977,12 +1001,12 @@ impl Lower {
             .last()
             .map(|t| t.text().to_string())
             .unwrap_or_default();
-        let g = self.err_case(n, &name, &sets)?;
+        let (set, g) = self.err_case(n, &name, &sets)?;
         let fields = self.error_cases[g as usize - 1].fields.clone();
         let args = self.args_of(n);
         let slots: Vec<Slot> = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
         let (pre, vals) = self.match_args(fx, &slots, &args, None, n)?;
-        let e = mk(ExprKind::ErrLit(g, vals), Ty::Err(sets), sp);
+        let e = mk(ExprKind::ErrLit(g, vals), Ty::Err(Some(vec![set])), sp);
         Ok(wrap_pre(pre, e))
     }
 
@@ -1214,7 +1238,7 @@ impl Lower {
                                 return Err(());
                             }
                             Some(TypeRef::ErrSet(s)) => {
-                                let g = self.err_case(n, &mname, &Some(vec![s]))?;
+                                let (_, g) = self.err_case(n, &mname, &Some(vec![s]))?;
                                 let fields = self.error_cases[g as usize - 1].fields.clone();
                                 let slots: Vec<Slot> =
                                     fields.into_iter().map(|(n, t)| (n, t, None)).collect();
@@ -1450,7 +1474,11 @@ impl Lower {
                         }
                     }
                     Some(TypeRef::ErrSet(s)) => {
-                        let g = self.err_case(n, &name, &Some(vec![s]))?;
+                        let (_, g) = self.err_case(n, &name, &Some(vec![s]))?;
+                        if !self.error_cases[g as usize - 1].fields.is_empty() {
+                            self.unsupported(n, "an error case without its payload");
+                            return Err(());
+                        }
                         return Ok(mk(
                             ExprKind::ErrLit(g, Vec::new()),
                             Ty::Err(Some(vec![s])),
@@ -1579,15 +1607,25 @@ impl Lower {
         ))
     }
 
-    /// The type both branches of an `if` or the arms of a `match` share.
+    /// Infer a common branch type, preserving all known error-set alternatives.
     fn join(want: Option<&Ty>, tys: &[&Ty]) -> Ty {
         if let Some(w) = want {
             return w.clone();
         }
         tys.iter()
-            .find(|t| !t.is_never())
-            .map(|t| (*t).clone())
-            .unwrap_or(Ty::Never)
+            .filter(|t| !t.is_never())
+            .fold(Ty::Never, |joined, ty| match (&joined, *ty) {
+                (Ty::Never, ty) => ty.clone(),
+                (Ty::Err(a), Ty::Err(b)) => Ty::Err(join_error_sets(a, b)),
+                (Ty::Union(ok, a), Ty::Err(b)) | (Ty::Err(b), Ty::Union(ok, a)) => {
+                    Ty::Union(ok.clone(), join_error_sets(a, b))
+                }
+                (Ty::Union(ok, a), Ty::Union(other, b)) if ok == other => {
+                    Ty::Union(ok.clone(), join_error_sets(a, b))
+                }
+                (plain, Ty::Union(ok, _)) if plain == ok.as_ref() => (*ty).clone(),
+                _ => joined,
+            })
     }
 
     fn if_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
@@ -1618,7 +1656,7 @@ impl Lower {
             fx.scopes.pop();
             let (pat, then) = r?;
             let hint = if has_else {
-                want.or(Some(&then.ty)).cloned()
+                want.cloned().or_else(|| branch_hint(&then.ty))
             } else {
                 None
             };
@@ -1650,7 +1688,7 @@ impl Lower {
         let cond = self.typed_expr(fx, &cond_n, &Ty::Bool)?;
         let then = self.block(fx, &then_b, if has_else { want } else { Some(&Ty::Void) })?;
         let hint = if has_else {
-            want.or(Some(&then.ty)).cloned()
+            want.cloned().or_else(|| branch_hint(&then.ty))
         } else {
             None
         };
@@ -1693,7 +1731,7 @@ impl Lower {
             fx.scopes.pop();
             let arm = r?;
             if hint.is_none() && !arm.body.ty.is_never() {
-                hint = Some(arm.body.ty.clone());
+                hint = branch_hint(&arm.body.ty);
             }
             arms.push(arm);
         }
@@ -1893,7 +1931,8 @@ impl Lower {
                     Some((K::INT, s)) => {
                         let v = parse_int(&s).ok_or(())?;
                         let v = if neg { -v } else { v };
-                        if matches!(ty, Ty::Int(i) if (i.min()..=i.max()).contains(&v)) {
+                        if matches!(ty, Ty::Int(i) | Ty::Distinct(_, _, i) if (i.min()..=i.max()).contains(&v))
+                        {
                             Ok(Pat::Int(v))
                         } else {
                             self.unsupported(
@@ -2014,7 +2053,7 @@ impl Lower {
                     .last()
                     .map(|t| t.text().to_string())
                     .unwrap_or_default();
-                let g = self.err_case(n, &name, &sets)?;
+                let (_, g) = self.err_case(n, &name, &sets)?;
                 let fields = self.error_cases[g as usize - 1].fields.clone();
                 let subs = self.sub_patterns(fx, n, &fields, binds)?;
                 Ok(Pat::ErrCase(g, subs))
@@ -2170,6 +2209,9 @@ mod tests {
             (Ty::Bool, Ty::Str),
             (Ty::Str, named.clone()),
             (Ty::Err(Some(vec![1])), named.clone()),
+            (Ty::Err(None), named.clone()),
+            (Ty::Err(Some(vec![1])), Ty::Err(Some(vec![0]))),
+            (Ty::Err(None), Ty::Err(Some(vec![0]))),
             (union(Ty::Str, Some(vec![0])), named.clone()),
             (union(Ty::Bool, Some(vec![0, 1])), named.clone()),
             (union(Ty::Bool, None), named),
@@ -2246,6 +2288,19 @@ mod tests {
                 .is_err()
         );
         assert_eq!(lower.diags[0].1.code, "E1805");
+    }
+
+    #[test]
+    fn joins_retain_error_set_evidence() {
+        let mut lower = lowerer();
+        let left = union(Ty::Bool, Some(vec![0]));
+        let right = union(Ty::Bool, Some(vec![1]));
+        let merged = union(Ty::Bool, Some(vec![0, 1]));
+        let unknown = union(Ty::Bool, None);
+        assert_eq!(Lower::join(None, &[&left, &right]), merged);
+        assert!(lower.coerce(value(merged), &left).is_err());
+        assert_eq!(Lower::join(None, &[&left, &unknown]), unknown);
+        assert!(lower.coerce(value(unknown), &left).is_err());
     }
 
     #[test]
