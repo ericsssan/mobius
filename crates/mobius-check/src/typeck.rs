@@ -7710,11 +7710,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             {
                 return Ty::Unknown;
             }
-            let rt = if rt == Ty::Unknown && matches!(tok.text(), "contains" | "containsKey") {
+            let rt = if rt == Ty::Unknown
+                && (matches!(tok.text(), "contains" | "containsKey")
+                    || (tok.text() == "isEmpty" && zero_args))
+            {
                 recv.as_ref()
                     .and_then(|r| self.method_argument_receiver(r))
                     .map_or(rt, |(pointee, _)| match (pointee, tok.text()) {
-                        (Ty::List(_), "contains") | (Ty::Map(_), "containsKey") => pointee,
+                        (Ty::List(_), "contains" | "isEmpty")
+                        | (Ty::Map(_), "containsKey" | "isEmpty") => pointee,
                         _ => rt,
                     })
             } else {
@@ -7822,7 +7826,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 return Ty::Unknown;
             }
             let zero_arg_ret = match (tok.text(), rt) {
-                ("isEmpty", Ty::List(_)) => Some(Ty::Bool),
                 ("toString", Ty::Int(_) | Ty::IntLit | Ty::Bool) => Some(Ty::String),
                 _ => None,
             };
@@ -9677,7 +9680,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if let Ty::Map(i) = rt {
             let (key, value) = self.maps[i as usize];
             return match method {
-                "isEmpty" if has_positional_args(call, 0) => Some(Ty::Bool),
                 "keys" if key != Ty::Unknown && has_positional_args(call, 0) => {
                     Some(self.list_of(key))
                 }
@@ -12585,6 +12587,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.checked_method_results.insert(span(e), ret);
                     return ret;
                 }
+            }
+            if matches!(rt, Ty::Map(_) | Ty::List(_))
+                && method == "isEmpty"
+                && checked_args
+                && has_positional_args(e, 0)
+            {
+                self.checked_collection_receiver_access
+                    .insert(span(e), BorrowAccess::Shared);
+                self.checked_method_results.insert(span(e), Ty::Bool);
+                return Ty::Bool;
             }
             if let Ty::List(list) = rt {
                 if matches!(method.as_str(), "iter" | "iterMut" | "intoIter")
