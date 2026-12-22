@@ -846,6 +846,7 @@ struct Local {
     iterator_value: Option<IteratorValue>,
     /// Receiver evidence for argument checks through simple reference aliases.
     method_receiver: Option<(Ty, BorrowAccess)>,
+    string_reference: Option<(Ty, BorrowAccess)>,
     projected_param: Option<(Ty, Option<BorrowAccess>)>,
     generic_self: Option<(u32, SelfMode)>,
     reference_expectation: Option<ReferenceExpectation>,
@@ -1033,7 +1034,8 @@ struct Checker<'a> {
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     reference_option_holders: HashSet<Span>,
     checked_reference_parameters: HashMap<Span, BorrowAccess>,
-    checked_string_reborrow_aliases: HashSet<Span>,
+    checked_string_reborrows: HashMap<Span, BorrowAccess>,
+    string_assignment_tails: HashMap<Span, BorrowAccess>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1259,7 +1261,8 @@ pub struct Facts {
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     pub(crate) reference_option_holders: HashSet<Span>,
     pub(crate) checked_reference_parameters: HashMap<Span, BorrowAccess>,
-    pub(crate) checked_string_reborrow_aliases: HashSet<Span>,
+    pub(crate) checked_string_reborrows: HashMap<Span, BorrowAccess>,
+    pub(crate) string_assignment_tails: HashMap<Span, BorrowAccess>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
@@ -1351,7 +1354,8 @@ pub(crate) fn check_module(
         borrowed_option_bindings: HashMap::new(),
         reference_option_holders: HashSet::new(),
         checked_reference_parameters: HashMap::new(),
-        checked_string_reborrow_aliases: HashSet::new(),
+        checked_string_reborrows: HashMap::new(),
+        string_assignment_tails: HashMap::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1488,7 +1492,8 @@ pub(crate) fn check_module(
         borrowed_option_bindings: c.borrowed_option_bindings,
         reference_option_holders: c.reference_option_holders,
         checked_reference_parameters: c.checked_reference_parameters,
-        checked_string_reborrow_aliases: c.checked_string_reborrow_aliases,
+        checked_string_reborrows: c.checked_string_reborrows,
+        string_assignment_tails: c.string_assignment_tails,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
@@ -3963,8 +3968,7 @@ impl Checker<'_> {
                     if let Some((_, access, _)) = option_reference {
                         self.checked_reference_parameters.insert(tspan(&t), access);
                     }
-                    if !mutable
-                        && child(&p, K::IDENT_PAT).is_some()
+                    if child(&p, K::IDENT_PAT).is_some()
                         && matches!(
                             reference_expectation,
                             Some(ReferenceExpectation::Direct {
@@ -3975,12 +3979,16 @@ impl Checker<'_> {
                     {
                         self.checked_reference_parameters
                             .insert(tspan(&t), BorrowAccess::Exclusive);
+                        self.checked_string_reborrows
+                            .insert(tspan(&t), BorrowAccess::Exclusive);
                     }
                     let method_receiver = match &reference_expectation {
                         Some(ReferenceExpectation::Direct {
                             target: Some((BorrowAccess::Exclusive, Ty::String)),
                             ..
-                        }) if self.checked_reference_parameters.contains_key(&tspan(&t)) => {
+                        }) if self.checked_reference_parameters.contains_key(&tspan(&t))
+                            && (!mutable || Self::binding_is_unrebound(&p, t.text())) =>
+                        {
                             Some((Ty::String, BorrowAccess::Exclusive))
                         }
                         Some(ReferenceExpectation::Direct {
@@ -4004,6 +4012,14 @@ impl Checker<'_> {
                         Local {
                             iterator_value,
                             method_receiver,
+                            string_reference: Self::string_reference_target(
+                                reference_expectation.as_ref(),
+                            )
+                            .filter(|&(ty, access)| {
+                                ty == Ty::String
+                                    && access == BorrowAccess::Exclusive
+                                    && child(&p, K::IDENT_PAT).is_some()
+                            }),
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: reference_expectation.clone(),
@@ -4203,6 +4219,7 @@ impl Checker<'_> {
                     Local {
                         iterator_value: None,
                         method_receiver: None,
+                        string_reference: None,
                         projected_param: None,
                         generic_self: None,
                         reference_expectation: None,
@@ -4784,33 +4801,37 @@ impl Checker<'_> {
         } else {
             None
         };
-        let method_receiver = if rebound_map.is_some() {
-            rebound_map
-        } else if single
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
+        let stable = single
             && (!mutable
                 || first_token(&pats[0], K::IDENT)
-                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())))
-        {
+                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())));
+        let valid = !self.diags[start_diags..]
+            .iter()
+            .any(|d| d.severity == Severity::Error);
+        let string_reference = if single && valid {
+            init.as_ref()
+                .and_then(|e| self.string_reference_source(e))
+                .and_then(|source| {
+                    if written.is_none() {
+                        Some(source)
+                    } else {
+                        let target = Self::string_reference_target(reference_expectation.as_ref())?;
+                        Self::string_reborrow_compatible(target, source).then_some(target)
+                    }
+                })
+        } else {
+            None
+        };
+        if let Some((_, access)) = string_reference {
+            self.checked_string_reborrows.insert(span(s), access);
+        }
+        let method_receiver = if rebound_map.is_some() {
+            rebound_map
+        } else if stable && valid {
             let source = init.as_ref().and_then(|e| self.method_argument_receiver(e));
-            let string_reborrow = source == Some((Ty::String, BorrowAccess::Exclusive))
-                && init
-                    .as_ref()
-                    .is_some_and(|init| single_ident(&Self::ungroup_expr(init)).is_some())
-                && (written.is_none()
-                    || matches!(
-                        reference_expectation,
-                        Some(ReferenceExpectation::Direct {
-                            target: Some((BorrowAccess::Exclusive, Ty::String)),
-                            ..
-                        })
-                    ));
-            if string_reborrow {
-                self.checked_string_reborrow_aliases.insert(span(s));
-            }
-            if declared.is_none() || string_reborrow {
+            if string_reference.is_some() && source.is_some() {
+                string_reference
+            } else if declared.is_none() {
                 source
             } else {
                 match (&reference_expectation, source) {
@@ -5078,6 +5099,7 @@ impl Checker<'_> {
                     Local {
                         iterator_value,
                         method_receiver,
+                        string_reference,
                         projected_param,
                         generic_self,
                         reference_expectation: reference_expectation.clone(),
@@ -5240,7 +5262,38 @@ impl Checker<'_> {
         }
     }
 
+    fn string_reference_source(&self, expr: &SyntaxNode) -> Option<(Ty, BorrowAccess)> {
+        let expr = Self::ungroup_expr(expr);
+        let local = self.lookup(single_ident(&expr)?.text())?;
+        local
+            .string_reference
+            .or_else(|| Self::string_reference_target(local.reference_expectation.as_ref()))
+    }
+
+    fn string_reference_target(
+        expectation: Option<&ReferenceExpectation>,
+    ) -> Option<(Ty, BorrowAccess)> {
+        match expectation? {
+            ReferenceExpectation::Direct {
+                target: Some((access, ty @ (Ty::String | Ty::Str))),
+                ..
+            } => Some((*ty, *access)),
+            _ => None,
+        }
+    }
+
+    fn string_reborrow_compatible(
+        (target, access): (Ty, BorrowAccess),
+        (source, source_access): (Ty, BorrowAccess),
+    ) -> bool {
+        match access {
+            BorrowAccess::Exclusive => target == source && source_access == access,
+            BorrowAccess::Shared => target == source || (target == Ty::Str && source == Ty::String),
+        }
+    }
+
     fn assign(&mut self, s: &SyntaxNode) {
+        let start_diags = self.diags.len();
         let mut exprs = s.children().filter(|c| is_expr(c.kind()));
         let (Some(target), value) = (exprs.next(), exprs.next()) else {
             return;
@@ -5273,6 +5326,7 @@ impl Checker<'_> {
         let mut shared_list = None;
         let mut owned_scalar = false;
         let mut reference_expectation = None;
+        let mut string_target = None;
         if root.kind() == K::PATH_EXPR {
             if let Some(name) = single_ident(&root) {
                 if let Some(local) = self.lookup(name.text()) {
@@ -5283,6 +5337,9 @@ impl Checker<'_> {
                         && !through_field
                         && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
                     {
+                        string_target = local.string_reference.or_else(|| {
+                            Self::string_reference_target(local.reference_expectation.as_ref())
+                        });
                         owned_scalar = local.reference_expectation.is_none()
                             && local.assignment_ref.is_none()
                             && Self::scalar_copies(target_ty);
@@ -5351,6 +5408,31 @@ impl Checker<'_> {
                     self.expect_shared_list_assignment(expected, &shape, value_ty, &v);
                 } else {
                     self.expect(target_ty, value_ty, &v);
+                }
+            }
+            if let Some((ty, access)) = string_target {
+                let mut values = Vec::new();
+                tails(&v, &mut values);
+                if !self.diags[start_diags..]
+                    .iter()
+                    .any(|d| d.severity == Severity::Error)
+                {
+                    let mut complete = !values.is_empty();
+                    for value in values {
+                        if self.string_reference_source(&value).is_some_and(|source| {
+                            Self::string_reborrow_compatible((ty, access), source)
+                        }) && single_ident(&value)
+                            .zip(single_ident(&root))
+                            .is_some_and(|(source, target)| source.text() != target.text())
+                        {
+                            self.string_assignment_tails.insert(span(&value), access);
+                        } else {
+                            complete = false;
+                        }
+                    }
+                    if complete {
+                        self.checked_string_reborrows.insert(span(s), access);
+                    }
                 }
             }
         }
@@ -6468,6 +6550,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         Local {
                             iterator_value: None,
                             method_receiver: None,
+                            string_reference: None,
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: None,
@@ -6500,6 +6583,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             Local {
                                 iterator_value: None,
                                 method_receiver: None,
+                                string_reference: None,
                                 projected_param: None,
                                 generic_self: None,
                                 reference_expectation: None,
@@ -11283,6 +11367,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Local {
                 iterator_value: None,
                 method_receiver: None,
+                string_reference: None,
                 projected_param: None,
                 generic_self: None,
                 reference_expectation: None,
