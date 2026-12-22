@@ -130,6 +130,7 @@ fn is_type(k: K) -> bool {
             | K::ARRAY_TYPE
             | K::TUPLE_TYPE
             | K::FN_TYPE
+            | K::DYN_TYPE
             | K::ERROR_UNION_TYPE
     )
 }

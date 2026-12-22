@@ -5707,15 +5707,57 @@ impl Checker<'_> {
         self.type_mismatch(expected, found, at);
     }
 
-    fn written_type_copies(&mut self, written: &SyntaxNode) -> bool {
+    fn written_type_copies(&mut self, written: &SyntaxNode, alias_depth: usize) -> bool {
         match written.kind() {
             K::ARRAY_TYPE | K::TUPLE_TYPE => written
                 .children()
                 .filter(|element| is_type(element.kind()))
-                .all(|element| self.written_type_copies(&element)),
+                .all(|element| self.written_type_copies(&element, alias_depth)),
             K::PATH_TYPE => {
                 let (ty, _) = self.with_discarded_diagnostics(|checker| checker.lower(written));
-                ty == Ty::Unknown || self.copy_of(ty) == Some(true)
+                if ty != Ty::Unknown {
+                    return self.copy_of(ty) == Some(true);
+                }
+                let parts = path_idents(written);
+                let scope = self.scope_mod();
+                let (module, name, std_module) = match parts.as_slice() {
+                    [name] => (Some(scope), name.text(), None),
+                    [qualifier, name] => {
+                        let imports = &self.pkg.mods[scope];
+                        let module = imports.aliases.get(qualifier.text()).copied();
+                        let std_module = imports
+                            .std_aliases
+                            .iter()
+                            .find(|(alias, _)| alias == qualifier.text())
+                            .map(|(_, module)| module.as_str());
+                        (module, name.text(), std_module)
+                    }
+                    _ => return false,
+                };
+                let generic = child(written, K::GENERIC_ARGS).is_some();
+                if !generic {
+                    if let Some((module, target)) = module.and_then(|module| {
+                        let key = self.qualify(module, name);
+                        Some((module, self.transparent_aliases.get(&key)?.clone()))
+                    }) {
+                        if alias_depth >= 33 {
+                            return false;
+                        }
+                        let saved =
+                            std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
+                        let copy = self.written_type_copies(&target, alias_depth + 1);
+                        self.cur = saved;
+                        return copy;
+                    }
+                }
+                let std_type = match (name, generic) {
+                    ("Duration" | "Instant", false) => "time",
+                    ("Id", true) => "arena",
+                    ("Pid", true) => "process",
+                    _ => return false,
+                };
+                std_module == Some(std_type)
+                    || (parts.len() == 1 && self.prelude_name_unshadowed(name))
             }
             _ => syn_copy(written) == Some(true),
         }
@@ -5723,7 +5765,7 @@ impl Checker<'_> {
 
     fn reference_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
         if matches!(written.kind(), K::REF_TYPE | K::SLICE_TYPE)
-            || (written.kind() == K::ARRAY_TYPE && self.written_type_copies(written))
+            || (written.kind() == K::ARRAY_TYPE && self.written_type_copies(written, 0))
         {
             return Some(ReferenceExpectation::Direct {
                 written: written.text().to_string().trim().into(),

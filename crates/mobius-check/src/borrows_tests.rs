@@ -6491,6 +6491,63 @@ fn fixed_arrays_resolve_named_element_copy_types() {
 }
 
 #[test]
+fn unresolved_array_elements_do_not_suppress_borrowed_item_moves() {
+    for (element, declaration) in [
+        ("Names", "type Names = [2]String"),
+        ("Pair", "type Pair = (User, i64)"),
+        ("Values", "type Values = List<String>"),
+        ("Choice", "type Choice = Option<(User, i64)>"),
+        ("Mapping", "type Mapping = Map<i64, String>"),
+        ("Labels", "type Labels = Set<String>"),
+        ("Set<String>", ""),
+        ("Option<(User, i64)>", ""),
+        ("Option<Set<String>>", ""),
+        ("Arena<User>", ""),
+        ("Inbox<User>", ""),
+        ("Secret<String>", ""),
+        ("[3]Secret<String>", ""),
+        ("(Secret<String>, i64)", ""),
+    ] {
+        for body in [
+            "xs.first()!",
+            "xs.last()!",
+            "xs.get(0)!",
+            "for x in xs { return x }\ntodo()",
+            "if let Some(x) = xs.first() { return x }\ntodo()",
+        ] {
+            let source =
+                format!("{declaration}\nfn f(xs: &List<[2]{element}>) [2]{element} {{ {body} }}");
+            assert_eq!(codes(&source), ["E0702"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn copy_handle_arrays_preserve_owned_uses() {
+    for element in ["Id<User>", "arena.Id<User>", "Pid<User>", "Duration"] {
+        let source = format!(
+            "import std.arena
+             fn accept(x: [2]{element}) {{}}
+             fn f(x: &[2]{element}) {{ accept(x) }}
+             fn g(xs: &List<[2]{element}>) [2]{element} = xs.first()!"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn dyn_array_tuple_fields_cannot_move_through_a_borrow() {
+    for body in ["accept(t.0)", "let owned: [2]dyn Tr = t.0"] {
+        let source = format!(
+            "trait Tr {{ fn f(self) }}
+             fn accept(x: [2]dyn Tr) {{}}
+             fn f(t: &([2]dyn Tr, i64)) {{ {body} }}"
+        );
+        assert_eq!(codes(&source), ["E0702"], "{source}");
+    }
+}
+
+#[test]
 fn generic_value_parameters_accept_array_items() {
     for receiver in ["List<[3]i64>", "&List<[3]i64>", "&mut List<[3]i64>"] {
         for (pattern, iterable) in [

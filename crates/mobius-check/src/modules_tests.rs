@@ -677,6 +677,28 @@ fn same_type_through_another_module() {
 }
 
 #[test]
+fn array_copy_checks_resolve_imported_aliases_in_their_declaring_module() {
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.types as ty
+             fn f(xs: &List<[2]ty.Names>) [2]ty.Names = xs.first()!
+             fn g(xs: &List<[2]ty.Ids>) [2]ty.Ids = xs.first()!",
+        ),
+        (
+            "app",
+            "types",
+            "pub type Name = String
+             pub type Names = [2]Name
+             pub type Id = i64
+             pub type Ids = [2]Id",
+        ),
+    ];
+    assert_eq!(all(&files), ["E0702"]);
+}
+
+#[test]
 fn foreign_call_arguments_are_checked() {
     let ret = "users.LoadError!i64";
     assert_eq!(
