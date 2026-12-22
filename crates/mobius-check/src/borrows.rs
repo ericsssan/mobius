@@ -632,6 +632,7 @@ impl Mover<'_> {
         sources: &[Src],
         mutable: bool,
         reborrow: bool,
+        external: bool,
     ) -> bool {
         let live = |v| !self.captured(v) && !self.state.slots.contains_key(&v);
         match sources {
@@ -646,14 +647,21 @@ impl Mover<'_> {
                     && !self.state.expired_loans.contains_key(id)
                     && loan.path.is_empty()
                     && !loan.iterator_only
-                    && loan.owner.is_some_and(|v| {
+                    && (loan.owner.is_some_and(|v| {
                         live(v)
                             && match loan.kind {
                                 LoanKind::Mut => self.vars[v].mutable,
                                 LoanKind::Shared => !mutable,
                                 LoanKind::Temp => false,
                             }
-                    })
+                    }) || (external
+                        && loan.owner.is_none()
+                        && !loan.holder_only
+                        && match loan.kind {
+                            LoanKind::Mut => true,
+                            LoanKind::Shared => !mutable,
+                            LoanKind::Temp => false,
+                        }))
             }
             _ => false,
         }
@@ -1173,7 +1181,7 @@ impl Mover<'_> {
 
     /// Keep the external referent through aliases and create ordinary local
     /// holder loans when the view is reborrowed.
-    pub(super) fn hold_external_option_payload(&mut self, h: usize, mutable: bool, at: Span) {
+    pub(super) fn hold_external_option_reference(&mut self, h: usize, mutable: bool, at: Span) {
         let id = self.bw.loans.len();
         self.bw.loans.push(Loan {
             owner: None,

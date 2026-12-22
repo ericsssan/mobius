@@ -8373,3 +8373,92 @@ fn checked_map_stable_borrow_still_keeps_its_original_source() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_option_reference_parameter_rejects_owned_transfer() {
+    for access in ["&", "&mut "] {
+        for (start, end) in [
+            ("match opt { Some(item) => {", "}, _ => {} }"),
+            ("if let Some(item) = opt {", "}"),
+            ("while let Some(item) = opt {", "\nbreak }"),
+        ] {
+            for (action, expected) in [
+                ("take(item)", &["E0702"][..]),
+                ("let alias = item\ntake(alias)", &["E0702"][..]),
+                (
+                    "let alias = item\nlet n: i64 = alias.age\nuse(n)",
+                    &NONE[..],
+                ),
+                (
+                    "bump(item)",
+                    if access == "&" {
+                        &["E0301"][..]
+                    } else {
+                        &NONE[..]
+                    },
+                ),
+            ] {
+                let source = format!(
+                    "fn f(opt: {access}Option<User>) {{
+                        let item = 1
+                        {start} {action} {end}
+                        use(item)
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_option_reference_parameter_anchors_payload_last_use_to_the_holder() {
+    for (scrutinee, conflict, use_payload) in [
+        ("opt", "E0708", "bump(item)"),
+        ("&opt", "E0709", "show(item)"),
+        ("&mut opt", "E0708", "bump(item)"),
+    ] {
+        for (before, after, expected) in [
+            ("write(opt)", "", &[conflict][..]),
+            ("", "write(opt)", &NONE[..]),
+        ] {
+            let source = format!(
+                "fn write(opt: &mut Option<User>) {{}}
+                 fn f(opt: &mut Option<User>) {{
+                     if let Some(item) = {scrutinee} {{
+                         {before}
+                         {use_payload}
+                         {after}
+                     }}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn read(opt: &Option<User>) {}\nfn f(opt: &mut Option<User>) { let moved = opt\n read(opt)\nread(moved) }"
+        ),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(opt: &Option<User>) { let alias = opt\nif let Some(item) = alias { take(item) } }"
+        ),
+        ["E0702"]
+    );
+    for (first, conflict, use_first) in [
+        ("opt", "E0708", "bump(first)"),
+        ("&opt", "E0709", "show(first)"),
+    ] {
+        let source = format!(
+            "fn f(opt: &mut Option<User>) {{
+                 if let Some(first) = {first} {{
+                     if let Some(second) = opt {{ bump(second) }}
+                     {use_first}
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&source), [conflict], "{source}");
+    }
+}

@@ -853,7 +853,7 @@ struct Local {
     // Field-read evidence for a simple Some binding, separate from its value type.
     borrowed_option_payload: Option<(u32, Span, OptionBindingSource)>,
     option_payload_reference: Option<(u32, BorrowAccess, OptionBindingSource)>,
-    option_reference: Option<(Ty, BorrowAccess)>,
+    option_reference: Option<(Ty, BorrowAccess, OptionBindingSource)>,
     mutable: bool,
     ty: Ty,
     /// The `let` keyword, for the E0301 fix.
@@ -1032,6 +1032,7 @@ struct Checker<'a> {
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     reference_option_holders: HashSet<Span>,
+    borrowed_option_parameters: HashMap<Span, BorrowAccess>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1222,6 +1223,7 @@ pub(crate) fn ref_access(node: &SyntaxNode) -> Option<BorrowAccess> {
 pub(crate) enum OptionBindingSource {
     DirectBorrow,
     Reborrow,
+    ParameterReborrow,
     WrittenPayload,
     InferredPayload,
     ParameterPayload,
@@ -1252,6 +1254,7 @@ pub struct Facts {
     pub borrowed_option_reads: HashMap<Span, Span>,
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     pub(crate) reference_option_holders: HashSet<Span>,
+    pub(crate) borrowed_option_parameters: HashMap<Span, BorrowAccess>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
@@ -1340,6 +1343,7 @@ pub(crate) fn check_module(
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
         reference_option_holders: HashSet::new(),
+        borrowed_option_parameters: HashMap::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1472,6 +1476,7 @@ pub(crate) fn check_module(
         borrowed_option_reads: c.borrowed_option_reads,
         borrowed_option_bindings: c.borrowed_option_bindings,
         reference_option_holders: c.reference_option_holders,
+        borrowed_option_parameters: c.borrowed_option_parameters,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
@@ -3899,6 +3904,18 @@ impl Checker<'_> {
                     }
                     _ => Hint::None,
                 };
+                let option_reference = match reference_expectation.as_ref() {
+                    Some(ReferenceExpectation::Direct {
+                        target: Some((access, pointee)),
+                        ..
+                    }) if !mutable
+                        && child(&p, K::IDENT_PAT).is_some()
+                        && matches!(self.prelude_option_payload(*pointee), Some(Ty::Struct(_))) =>
+                    {
+                        Some((*pointee, *access, OptionBindingSource::ParameterReborrow))
+                    }
+                    _ => None,
+                };
                 let option_payload_reference = if !mutable && child(&p, K::IDENT_PAT).is_some() {
                     self.written_option_payload(*ty, reference_expectation.as_ref())
                         .map(|(id, access)| (id, access, OptionBindingSource::ParameterPayload))
@@ -3929,6 +3946,9 @@ impl Checker<'_> {
                     if option_payload_reference.is_some() {
                         self.reference_option_holders.insert(tspan(&t));
                     }
+                    if let Some((_, access, _)) = option_reference {
+                        self.borrowed_option_parameters.insert(tspan(&t), access);
+                    }
                     let method_receiver = match &reference_expectation {
                         Some(ReferenceExpectation::Direct {
                             target: Some((BorrowAccess::Exclusive, ty @ Ty::List(_))),
@@ -3957,7 +3977,7 @@ impl Checker<'_> {
                             tuple_references: tuple_references.clone(),
                             borrowed_option_payload: None,
                             option_payload_reference,
-                            option_reference: None,
+                            option_reference,
                             mutable,
                             ty: *ty,
                             let_kw: None,
@@ -4844,13 +4864,15 @@ impl Checker<'_> {
         let option_reference = if single && !mutable {
             init.as_ref()
                 .and_then(|e| {
-                    self.option_borrow(e).or_else(|| {
-                        self.lookup(single_ident(&Self::ungroup_expr(e))?.text())?
-                            .option_reference
-                            .filter(|(_, access)| *access == BorrowAccess::Shared)
-                    })
+                    self.option_borrow(e)
+                        .map(|(ty, access)| (ty, access, OptionBindingSource::Reborrow))
+                        .or_else(|| {
+                            self.lookup(single_ident(&Self::ungroup_expr(e))?.text())?
+                                .option_reference
+                                .filter(|(_, access, _)| *access == BorrowAccess::Shared)
+                        })
                 })
-                .filter(|(ty, access)| {
+                .filter(|(ty, access, _)| {
                     written.as_ref().is_none_or(|t| {
                         t.kind() == K::REF_TYPE
                             && ref_access(t) == Some(*access)
@@ -10826,32 +10848,27 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         e: &SyntaxNode,
     ) -> Option<(u32, BorrowAccess, OptionBindingSource)> {
         let scrutinee = Self::ungroup_expr(&e.children().find(|c| is_expr(c.kind()))?);
-        let (ty, access, reborrow) = if scrutinee.kind() == K::PREFIX_EXPR {
+        let (ty, access, source) = if scrutinee.kind() == K::PREFIX_EXPR {
             let access = ref_access(&scrutinee)?;
             let operand = Self::ungroup_expr(&scrutinee.children().find(|c| is_expr(c.kind()))?);
             let local = self.lookup(single_ident(&operand)?.text())?;
-            if let Some((ty, source_access)) = local.option_reference {
+            if let Some((ty, source_access, source)) = local.option_reference {
                 if access == BorrowAccess::Exclusive && source_access == BorrowAccess::Shared {
                     return None;
                 }
-                (ty, access, true)
+                (ty, access, source)
             } else {
                 let (ty, access) = self.option_borrow(&scrutinee)?;
-                (ty, access, false)
+                (ty, access, OptionBindingSource::DirectBorrow)
             }
         } else {
-            let (ty, access) = self
+            let (ty, access, source) = self
                 .lookup(single_ident(&scrutinee)?.text())?
                 .option_reference?;
-            (ty, access, true)
+            (ty, access, source)
         };
         let Ty::Struct(id) = self.prelude_option_payload(ty)? else {
             return None;
-        };
-        let source = if reborrow {
-            OptionBindingSource::Reborrow
-        } else {
-            OptionBindingSource::DirectBorrow
         };
         Some((id, access, source))
     }
