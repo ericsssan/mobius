@@ -1036,6 +1036,7 @@ struct Checker<'a> {
     checked_reference_parameters: HashMap<Span, BorrowAccess>,
     checked_string_reborrows: HashMap<Span, BorrowAccess>,
     string_assignment_tails: HashMap<Span, BorrowAccess>,
+    string_local_borrows: HashSet<Span>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1263,6 +1264,7 @@ pub struct Facts {
     pub(crate) checked_reference_parameters: HashMap<Span, BorrowAccess>,
     pub(crate) checked_string_reborrows: HashMap<Span, BorrowAccess>,
     pub(crate) string_assignment_tails: HashMap<Span, BorrowAccess>,
+    pub(crate) string_local_borrows: HashSet<Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
@@ -1356,6 +1358,7 @@ pub(crate) fn check_module(
         checked_reference_parameters: HashMap::new(),
         checked_string_reborrows: HashMap::new(),
         string_assignment_tails: HashMap::new(),
+        string_local_borrows: HashSet::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1494,6 +1497,7 @@ pub(crate) fn check_module(
         checked_reference_parameters: c.checked_reference_parameters,
         checked_string_reborrows: c.checked_string_reborrows,
         string_assignment_tails: c.string_assignment_tails,
+        string_local_borrows: c.string_local_borrows,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
@@ -4824,6 +4828,13 @@ impl Checker<'_> {
         };
         if let Some((_, access)) = string_reference {
             self.checked_string_reborrows.insert(span(s), access);
+            if let Some(init) = init
+                .as_ref()
+                .filter(|e| self.string_local_borrow(e).is_some())
+            {
+                self.string_local_borrows
+                    .insert(span(&Self::ungroup_expr(init)));
+            }
         }
         let method_receiver = if rebound_map.is_some() {
             rebound_map
@@ -5262,8 +5273,27 @@ impl Checker<'_> {
         }
     }
 
+    fn string_local_borrow(&self, expr: &SyntaxNode) -> Option<(Ty, BorrowAccess)> {
+        let expr = Self::ungroup_expr(expr);
+        if expr.kind() != K::PREFIX_EXPR {
+            return None;
+        }
+        let access = ref_access(&expr)?;
+        let target = Self::ungroup_expr(&expr.children().find(|c| is_expr(c.kind()))?);
+        let local = self.lookup(single_ident(&target)?.text())?;
+        (local.ty == Ty::String
+            && local.string_reference.is_none()
+            && local.reference_expectation.is_none()
+            && local.assignment_ref.is_none()
+            && (access == BorrowAccess::Shared || local.mutable))
+            .then_some((Ty::String, access))
+    }
+
     fn string_reference_source(&self, expr: &SyntaxNode) -> Option<(Ty, BorrowAccess)> {
         let expr = Self::ungroup_expr(expr);
+        if expr.kind() == K::PREFIX_EXPR {
+            return self.string_local_borrow(&expr);
+        }
         let local = self.lookup(single_ident(&expr)?.text())?;
         local
             .string_reference
@@ -5426,6 +5456,10 @@ impl Checker<'_> {
                             .is_some_and(|(source, target)| source.text() != target.text())
                         {
                             self.string_assignment_tails.insert(span(&value), access);
+                        } else if self.string_local_borrow(&value).is_some_and(|source| {
+                            Self::string_reborrow_compatible((ty, access), source)
+                        }) {
+                            self.string_local_borrows.insert(span(&value));
                         } else {
                             complete = false;
                         }

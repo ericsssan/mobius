@@ -1743,8 +1743,13 @@ impl Mover<'_> {
             .get(&span(s))
             .copied()
             .filter(|_| {
-                init.as_ref()
-                    .is_some_and(|e| self.is_checked_string_reference(e))
+                init.as_ref().is_some_and(|e| {
+                    self.is_checked_string_reference(e)
+                        || self
+                            .facts
+                            .string_local_borrows
+                            .contains(&span(&strip_parens(e)))
+                })
             });
         let exclusive_view = init.as_ref().and_then(|init| {
             if !pat.as_ref().is_some_and(|pat| pat.kind() == K::IDENT_PAT) {
@@ -1761,7 +1766,7 @@ impl Mover<'_> {
             };
             let storage = self.expression_storage(&source);
             if let Some(access) = string_reborrow {
-                return Some((access, true));
+                return Some((access, explicit_access.is_none()));
             }
             if storage != Storage::IteratorView(BorrowAccess::Exclusive) {
                 return None;
@@ -1954,6 +1959,8 @@ impl Mover<'_> {
                                         self.facts.expr_owner.get(&span(e)),
                                         Some(Owner::Std)
                                     )
+                                    || (self.facts.checked_string_reborrows.contains_key(&span(s))
+                                        && self.recv_owner(e) == Some(Owner::Std))
                             });
                     }
                     id
@@ -2153,6 +2160,7 @@ impl Mover<'_> {
                             .then_some(BorrowAccess::Exclusive)
                     },
                     checked: source.is_some_and(|v| v.checked),
+                    string_reference: self.facts.string_local_borrows.contains(&span(&expr)),
                     ..BorrowValue::default()
                 });
             }
