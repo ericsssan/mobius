@@ -424,6 +424,7 @@ pub(super) enum Storage {
     Owned,
     OwnedCopy,
     Tuple(Box<[Self]>),
+    EmptyOption,
     Option(Box<Self>),
     List(Box<Self>),
     Iter(Box<Self>),
@@ -523,6 +524,8 @@ impl Storage {
                 Self::Tuple(a.iter().zip(b).map(|(a, b)| a.common(b)).collect())
             }
             (Self::Option(a), Self::Option(b)) => Self::Option(Box::new(a.common(b))),
+            (Self::EmptyOption, option @ Self::Option(_))
+            | (option @ Self::Option(_), Self::EmptyOption) => option.clone(),
             (Self::List(a), Self::List(b)) => Self::List(Box::new(a.common(b))),
             (Self::Iter(a), Self::Iter(b)) => Self::Iter(Box::new(a.common(b))),
             _ if self == other => self.clone(),
@@ -1419,6 +1422,13 @@ impl Mover<'_> {
 
     pub(super) fn expression_storage(&self, e: &SyntaxNode) -> Storage {
         let e = strip_parens(e);
+        if self
+            .facts
+            .checked_filter_map_empty_tails
+            .contains(&span(&e))
+        {
+            return Storage::EmptyOption;
+        }
         if self.facts.scalar_reference_reads.contains(&span(&e)) {
             return Storage::OwnedCopy;
         }
