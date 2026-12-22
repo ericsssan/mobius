@@ -1032,7 +1032,7 @@ struct Checker<'a> {
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     reference_option_holders: HashSet<Span>,
-    borrowed_option_parameters: HashMap<Span, BorrowAccess>,
+    checked_reference_parameters: HashMap<Span, BorrowAccess>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1171,6 +1171,7 @@ struct Checker<'a> {
     tuple_field_storage: HashMap<Span, Storage>,
     reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
+    checked_string_results: HashMap<Span, Option<BorrowAccess>>,
     method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
@@ -1256,7 +1257,7 @@ pub struct Facts {
     pub borrowed_option_reads: HashMap<Span, Span>,
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     pub(crate) reference_option_holders: HashSet<Span>,
-    pub(crate) borrowed_option_parameters: HashMap<Span, BorrowAccess>,
+    pub(crate) checked_reference_parameters: HashMap<Span, BorrowAccess>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
@@ -1290,6 +1291,7 @@ pub struct Facts {
     pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
     pub(crate) option_clone_calls: HashSet<Span>,
     pub(crate) owned_call_results: HashSet<Span>,
+    pub(crate) checked_string_results: HashMap<Span, Option<BorrowAccess>>,
     /// Written modes of resolved reference-returning calls with checked arguments.
     pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
     /// Actual parameter slots for arguments in checked direct calls with names.
@@ -1346,7 +1348,7 @@ pub(crate) fn check_module(
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
         reference_option_holders: HashSet::new(),
-        borrowed_option_parameters: HashMap::new(),
+        checked_reference_parameters: HashMap::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1439,6 +1441,7 @@ pub(crate) fn check_module(
         tuple_field_storage: HashMap::new(),
         reference_method_args: HashMap::new(),
         owned_call_results: HashSet::new(),
+        checked_string_results: HashMap::new(),
         method_ref_results: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
@@ -1481,7 +1484,7 @@ pub(crate) fn check_module(
         borrowed_option_reads: c.borrowed_option_reads,
         borrowed_option_bindings: c.borrowed_option_bindings,
         reference_option_holders: c.reference_option_holders,
-        borrowed_option_parameters: c.borrowed_option_parameters,
+        checked_reference_parameters: c.checked_reference_parameters,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
@@ -1510,6 +1513,7 @@ pub(crate) fn check_module(
         reference_method_args: c.reference_method_args,
         option_clone_calls: c.option_clone_calls,
         owned_call_results: c.owned_call_results,
+        checked_string_results: c.checked_string_results,
         method_ref_results: c.method_ref_results,
         named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
@@ -3953,7 +3957,20 @@ impl Checker<'_> {
                         self.reference_option_holders.insert(tspan(&t));
                     }
                     if let Some((_, access, _)) = option_reference {
-                        self.borrowed_option_parameters.insert(tspan(&t), access);
+                        self.checked_reference_parameters.insert(tspan(&t), access);
+                    }
+                    if !mutable
+                        && child(&p, K::IDENT_PAT).is_some()
+                        && matches!(
+                            reference_expectation,
+                            Some(ReferenceExpectation::Direct {
+                                target: Some((BorrowAccess::Exclusive, Ty::String)),
+                                ..
+                            })
+                        )
+                    {
+                        self.checked_reference_parameters
+                            .insert(tspan(&t), BorrowAccess::Exclusive);
                     }
                     let method_receiver = match &reference_expectation {
                         Some(ReferenceExpectation::Direct {
@@ -4703,7 +4720,7 @@ impl Checker<'_> {
                             else {
                                 return None;
                             };
-                            Self::scalar_copies(ty).then_some((access, ty))
+                            (Self::scalar_copies(ty) || ty == Ty::String).then_some((access, ty))
                         })
                 },
             });
@@ -7604,15 +7621,27 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::List(_)) {
                 self.method_recv.insert(span(e), rt);
             }
+            let string_receiver = if rt == Ty::Unknown {
+                recv.as_ref().and_then(|receiver| {
+                    let receiver = Self::ungroup_expr(receiver);
+                    single_ident(&receiver)?;
+                    match self.expression_item(&receiver, rt) {
+                        Some(IteratorItem::Value(ty @ (Ty::String | Ty::Str), Some(_))) => Some(ty),
+                        _ => None,
+                    }
+                })
+            } else {
+                Some(rt)
+            };
+            if let Some(ty) =
+                string_receiver.filter(|&ty| Self::string_result(ty, tok.text()).is_some())
+            {
+                self.method_recv.insert(span(e), ty);
+                return Ty::Unknown;
+            }
             let zero_arg_ret = match (tok.text(), rt) {
-                ("isEmpty", Ty::List(_) | Ty::String | Ty::Str) => Some(Ty::Bool),
-                ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
-                ("trim", Ty::String | Ty::Str) => Some(Ty::Str),
-                ("asStr", Ty::String) => Some(Ty::Str),
-                ("toUpper" | "toLower", Ty::String | Ty::Str) => Some(Ty::String),
-                ("toString", Ty::String | Ty::Str | Ty::Int(_) | Ty::IntLit | Ty::Bool) => {
-                    Some(Ty::String)
-                }
+                ("isEmpty", Ty::List(_)) => Some(Ty::Bool),
+                ("toString", Ty::Int(_) | Ty::IntLit | Ty::Bool) => Some(Ty::String),
                 _ => None,
             };
             let ret = zero_arg_ret
@@ -8544,6 +8573,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
         matches!(expected, Ty::Int(_) | Ty::Bool | Ty::Char)
             && (expected == found || matches!((expected, found), (Ty::Int(_), Ty::IntLit)))
+    }
+
+    /// The existing standard zero-argument string signatures.
+    fn string_result(receiver: Ty, method: &str) -> Option<Ty> {
+        match (method, receiver) {
+            ("isEmpty", Ty::String | Ty::Str) => Some(Ty::Bool),
+            ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
+            ("trim", Ty::String | Ty::Str) | ("asStr", Ty::String) => Some(Ty::Str),
+            ("toUpper" | "toLower" | "toString", Ty::String | Ty::Str) => Some(Ty::String),
+            _ => None,
+        }
     }
 
     /// The receiver type and method name of a std method callee.
@@ -12209,6 +12249,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.checked_collection_lookups.remove(&span(e));
         self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
+        self.checked_string_results.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
@@ -12315,6 +12356,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return ret;
         }
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
+            if checked_args && has_positional_args(e, 0) {
+                if let Some(ret) = Self::string_result(rt, &method) {
+                    let access = (ret == Ty::Str).then_some(BorrowAccess::Shared);
+                    self.checked_string_results.insert(span(e), access);
+                    self.checked_method_results.insert(span(e), ret);
+                    return ret;
+                }
+            }
             if let Ty::List(list) = rt {
                 if matches!(method.as_str(), "iter" | "iterMut" | "intoIter")
                     && !has_positional_args(e, 0)

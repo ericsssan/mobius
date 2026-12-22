@@ -837,6 +837,9 @@ impl Mover<'_> {
         method: &str,
         call: &SyntaxNode,
     ) -> bool {
+        if let Some(&access) = self.facts.checked_string_results.get(&span(call)) {
+            return access == Some(BorrowAccess::Shared);
+        }
         if self.facts.split_calls.contains(&span(call)) {
             return true;
         }
@@ -873,6 +876,13 @@ impl Mover<'_> {
                 let Some(recv) = exprs(&callee).next() else {
                     return Vec::new();
                 };
+                if let Some(&access) = self.facts.checked_string_results.get(&span(e)) {
+                    return if access == Some(BorrowAccess::Shared) {
+                        self.borrow_of(&recv, false)
+                    } else {
+                        Vec::new()
+                    };
+                }
                 if let Some(result) = self.facts.method_ref_results.get(&span(e)) {
                     let mut out = self.borrow_of(&recv, result.mode == SelfMode::Mut);
                     out.extend(self.args_srcs(e));
@@ -1181,7 +1191,7 @@ impl Mover<'_> {
 
     /// Keep the external referent through aliases and create ordinary local
     /// holder loans when the view is reborrowed.
-    pub(super) fn hold_external_option_reference(&mut self, h: usize, mutable: bool, at: Span) {
+    pub(super) fn hold_external_reference(&mut self, h: usize, mutable: bool, at: Span) {
         let id = self.bw.loans.len();
         self.bw.loans.push(Loan {
             owner: None,

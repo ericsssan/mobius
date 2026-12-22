@@ -8584,3 +8584,53 @@ fn checked_filter_map_option_join_retains_branch_sources() {
         ["E0707"]
     );
 }
+
+#[test]
+fn checked_string_view_keeps_exclusive_parameter_borrowed() {
+    for method in ["asStr", "trim"] {
+        for (setup, receiver) in [("", "s"), ("let alias = s", "alias")] {
+            for (first, second, expected) in [
+                ("{receiver}.push(\"x\")", "print(view)", &["E0709"][..]),
+                ("print(view)", "{receiver}.push(\"x\")", &NONE[..]),
+            ] {
+                let first = first.replace("{receiver}", receiver);
+                let second = second.replace("{receiver}", receiver);
+                let source = format!(
+                    "fn f(s: &mut String) {{
+                         {setup}
+                         let view = {receiver}.{method}()
+                         {first}
+                         {second}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn f(input: String) { var s = input\nlet alias = &mut s\nlet v = alias.asStr()\ns.push(\"x\")\nprint(v) }"
+        ),
+        ["E0708"]
+    );
+}
+
+#[test]
+fn checked_string_owned_and_scalar_results_release_source_loans() {
+    for method in ["toUpper", "toLower", "toString", "len", "isEmpty"] {
+        let source = format!(
+            "fn f(s: &mut String) {{
+                let output = s.trim().{method}()
+                s.push(\"x\")
+                print(output)
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+    assert_eq!(
+        codes(
+            "fn consumeText(s: String) {}\nfn f(s: &mut String) { let text = s.toUpper()\nconsumeText(text)\nconsumeText(text) }"
+        ),
+        ["E0701"]
+    );
+}

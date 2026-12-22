@@ -1063,14 +1063,10 @@ impl Mover<'_> {
                 }
                 for id in first..self.vars.len() {
                     let at = self.vars[id].decl.clone();
-                    if let Some(&access) = self.facts.borrowed_option_parameters.get(&at) {
+                    if let Some(&access) = self.facts.checked_reference_parameters.get(&at) {
                         self.set_storage(id, Storage::IteratorReference(access));
                         self.establish_iterator_item_access(id);
-                        self.hold_external_option_reference(
-                            id,
-                            access == BorrowAccess::Exclusive,
-                            at,
-                        );
+                        self.hold_external_reference(id, access == BorrowAccess::Exclusive, at);
                     }
                 }
             }
@@ -3264,15 +3260,19 @@ impl Mover<'_> {
                         let advances_iterator = method.as_deref() == Some("next")
                             && self.extraction_storage(e, &c, &recv, "next").is_some();
                         let resolved = self.facts.method_ref_results.get(&span(e));
+                        let checked_string =
+                            self.facts.checked_string_results.contains_key(&span(e));
                         let consuming = !advances_iterator
+                            && !checked_string
                             && !self.facts.option_predicate_calls.contains(&span(e))
                             && !self.facts.option_clone_calls.contains(&span(e))
                             && resolved.is_none()
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
-                        let mutates = resolved.map_or_else(
-                            || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
-                            |result| result.mode == SelfMode::Mut,
-                        );
+                        let mutates = !checked_string
+                            && resolved.map_or_else(
+                                || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
+                                |result| result.mode == SelfMode::Mut,
+                            );
                         if advances_iterator {
                             // Advancing changes the cursor, even in a let binding.
                             if self.place(&recv).is_some() {
@@ -4119,7 +4119,7 @@ impl Mover<'_> {
                     || (binding.source == OptionBindingSource::CallPayload
                         && matches!(sources, [borrows::Src::Ext]))
                 {
-                    self.hold_external_option_reference(id, mutable, at);
+                    self.hold_external_reference(id, mutable, at);
                 } else {
                     self.hold(id, sources, at, false);
                 }
