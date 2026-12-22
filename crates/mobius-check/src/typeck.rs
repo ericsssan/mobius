@@ -1170,6 +1170,7 @@ struct Checker<'a> {
     option_call_results: HashMap<Span, OptionRefResult>,
     checked_collection_lookups: HashMap<Span, Storage>,
     checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
+    checked_map_views: HashSet<Span>,
     checked_iterator_next: HashMap<Span, Storage>,
     checked_collection_aliases: HashSet<Span>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
@@ -1289,9 +1290,10 @@ pub struct Facts {
     pub(crate) list_method_callees: HashSet<Span>,
     /// Copy or view storage for checked collection lookup payloads.
     pub(super) checked_collection_lookups: HashMap<Span, Storage>,
-    /// Membership queries read and return an owned bool. Checked Map getMut
-    /// calls borrow exclusively and carry that loan in the returned Option.
+    /// The checked access on a standard collection receiver.
+    /// Map views and lookups can carry a loan, while bool queries do not.
     pub(super) checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
+    pub(super) checked_map_views: HashSet<Span>,
     /// Item storage proved by a resolved standard iterator and its next call.
     pub(super) checked_iterator_next: HashMap<Span, Storage>,
     /// Stable local aliases of checked collection reference bindings.
@@ -1452,6 +1454,7 @@ pub(crate) fn check_module(
         option_call_results: HashMap::new(),
         checked_collection_lookups: HashMap::new(),
         checked_collection_receiver_access: HashMap::new(),
+        checked_map_views: HashSet::new(),
         checked_iterator_next: HashMap::new(),
         checked_collection_aliases: HashSet::new(),
         option_unwrap_access: HashMap::new(),
@@ -1528,6 +1531,7 @@ pub(crate) fn check_module(
             .collect(),
         checked_collection_lookups: c.checked_collection_lookups,
         checked_collection_receiver_access: c.checked_collection_receiver_access,
+        checked_map_views: c.checked_map_views,
         checked_iterator_next: c.checked_iterator_next,
         checked_collection_aliases: c.checked_collection_aliases,
         option_unwrap_access: c.option_unwrap_access,
@@ -7712,13 +7716,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
             let rt = if rt == Ty::Unknown
                 && (matches!(tok.text(), "contains" | "containsKey")
-                    || (tok.text() == "isEmpty" && zero_args))
+                    || (zero_args && matches!(tok.text(), "isEmpty" | "keys" | "values")))
             {
                 recv.as_ref()
                     .and_then(|r| self.method_argument_receiver(r))
                     .map_or(rt, |(pointee, _)| match (pointee, tok.text()) {
                         (Ty::List(_), "contains" | "isEmpty")
-                        | (Ty::Map(_), "containsKey" | "isEmpty") => pointee,
+                        | (Ty::Map(_), "containsKey" | "isEmpty" | "keys" | "values") => pointee,
                         _ => rt,
                     })
             } else {
@@ -9680,11 +9684,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if let Ty::Map(i) = rt {
             let (key, value) = self.maps[i as usize];
             return match method {
-                "keys" if key != Ty::Unknown && has_positional_args(call, 0) => {
-                    Some(self.list_of(key))
-                }
-                "values" if value != Ty::Unknown && has_positional_args(call, 0) => {
-                    Some(self.list_of(value))
+                "keys" | "values" if has_positional_args(call, 0) => {
+                    let element = if method == "keys" { key } else { value };
+                    if element == Ty::Unknown {
+                        return None;
+                    }
+                    self.checked_collection_receiver_access
+                        .insert(span(call), BorrowAccess::Shared);
+                    self.checked_map_views.insert(span(call));
+                    Some(self.list_of(element))
                 }
                 "containsKey" if has_matching_positional_arg(call, args, key) => {
                     self.checked_collection_receiver_access
@@ -12458,6 +12466,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.option_unwrap_views.remove(&span(e));
         self.checked_collection_lookups.remove(&span(e));
         self.checked_collection_receiver_access.remove(&span(e));
+        self.checked_map_views.remove(&span(e));
         self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         self.checked_string_results.remove(&span(e));

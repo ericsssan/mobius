@@ -9307,3 +9307,47 @@ fn checked_collection_is_empty_reads_without_extending_exclusive_loans() {
         }
     }
 }
+
+#[test]
+fn checked_map_views_keep_the_live_source_through_last_use() {
+    for method in ["keys", "values"] {
+        for (before, after, expected) in [
+            ("xs.clear()", "", &["E0709"][..]),
+            ("", "xs.clear()", &NONE[..]),
+        ] {
+            let source = format!(
+                "fn f(xs: &mut Map<i64, i64>) {{
+                     let alias = xs
+                     let result = alias.{method}()
+                     {before}
+                     let empty = result.isEmpty()
+                     {after}
+                     print(empty)
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+
+        for (reference, conflict) in [("&", "E0709"), ("&mut ", "E0708")] {
+            for (before, after, expected) in [
+                ("old.clear()", "", &NONE[..]),
+                ("current.clear()", "", &[conflict][..]),
+                ("", "current.clear()", &NONE[..]),
+            ] {
+                let source = format!(
+                    "fn f(x: Map<i64, i64>, y: Map<i64, i64>) {{
+                         var old = x
+                         var current = y
+                         var holder: {reference}Map<i64, i64> = {reference}old
+                         holder = {reference}current
+                         let result = holder.{method}()
+                         {before}
+                         print(result.isEmpty())
+                         {after}
+                     }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
