@@ -99,6 +99,10 @@ pub type Lowered = Result<Program, Vec<(usize, Diagnostic)>>;
 /// `modules` is `(path, package, module name, source)` per module, in the
 /// order the diagnostics refer to.
 pub fn lower_package(modules: &[(String, String, String, String)], opts: BuildOptions) -> Lowered {
+    package_lowerer(modules, opts.release).run(opts.test)
+}
+
+fn package_lowerer(modules: &[(String, String, String, String)], release: bool) -> Lower {
     let parsed: Vec<SyntaxNode> = modules
         .iter()
         .map(|(_, _, _, src)| mobius_syntax::parse(src).syntax())
@@ -147,7 +151,7 @@ pub fn lower_package(modules: &[(String, String, String, String)], opts: BuildOp
             }
         }
     }
-    let l = Lower {
+    Lower {
         files,
         mods,
         structs: Vec::new(),
@@ -168,10 +172,9 @@ pub fn lower_package(modules: &[(String, String, String, String)], opts: BuildOp
         diags: Vec::new(),
         module: 0,
         alias_depth: 0,
-        release: opts.release,
+        release,
         self_ty_hint: None,
-    };
-    l.run(opts.test)
+    }
 }
 
 struct Lower {
@@ -212,9 +215,15 @@ struct Fx {
     locals: Vec<Ty>,
     scopes: Vec<Vec<(String, LocalId)>>,
     ret: Ty,
-    /// Per enclosing loop: whether a `break` was seen and the type of its
-    /// value.
-    loops: Vec<(bool, Option<Ty>)>,
+    loops: Vec<LoopResult>,
+}
+
+#[derive(Default)]
+struct LoopResult {
+    context: Option<Ty>,
+    sibling: bool,
+    /// Joined type of reachable breaks. Earlier breaks share its layout.
+    result: Option<Ty>,
 }
 
 impl Fx {
@@ -409,10 +418,14 @@ fn int_ty(name: &str) -> Option<IntTy> {
 
 impl Lower {
     fn unsupported(&mut self, at: &SyntaxNode, what: &str) {
+        self.unsupported_span(span(at), what);
+    }
+
+    fn unsupported_span(&mut self, at: Span, what: &str) {
         let d = Diagnostic::error(
             "E1805",
             format!("{what} is not supported by the code generator yet"),
-            span(at),
+            at,
         )
         .with_note("this is a known gap of the M1 code generator (spec §19); `mobius check` accepts it, but `mobius build` cannot compile it yet");
         self.diags.push((self.module, d));
@@ -844,7 +857,15 @@ impl Lower {
                 format!("{}.{}.{name}", module.package, module.name)
             }
             Ty::Enum(i) => self.enums[*i as usize].name.clone(),
-            other => format!("{other:?}"),
+            Ty::Int(i) => format!("{}{}", if i.signed { "i" } else { "u" }, i.bits),
+            Ty::Bool => "bool".into(),
+            Ty::Str => "string".into(),
+            Ty::Void => "void".into(),
+            Ty::Never => "never".into(),
+            Ty::Err(_) => "an error value".into(),
+            Ty::Union(ok, _) => format!("an error union with success type {}", self.ty_name(ok)),
+            Ty::Cap => "a capability".into(),
+            Ty::Writer => "Writer".into(),
         }
     }
 

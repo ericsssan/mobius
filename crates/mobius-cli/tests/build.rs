@@ -278,6 +278,268 @@ pub fn main() !void {
 }
 
 #[test]
+fn error_union_success_values_use_the_payload_type() {
+    let r = run(
+        "union_success_context",
+        r#"
+error Problem { Missing }
+error Other { Invalid }
+
+fn literal() Problem!i32 = 1
+fn explicit() Problem!i32 { return 2 }
+fn arithmetic() Problem!i32 = 3 + 4
+fn branch(b: bool) Problem!i32 = if b { (-5) } else { error.Missing }
+fn option(b: bool) Problem!Option<i32> {
+    if b { return Some(6) }
+    None
+}
+fn widen(b: bool) Problem | Other!i32 = branch(b)
+
+pub fn main() {
+    print("${literal()!} ${explicit()!} ${arithmetic()!} ${widen(true)!}")
+    print("${widen(false) catch 8}")
+    match option(true)! { Some(x) => print("${x}"), None => print("none") }
+    match option(false)! { Some(x) => print("${x}"), None => print("none") }
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "1 2 7 -5
+8
+6
+none
+",
+    );
+}
+
+#[test]
+fn error_values_keep_set_identity_across_contexts() {
+    let r = run(
+        "error_value_contexts",
+        r#"
+error Problem { Missing, Bad(n: i32) }
+error Other { Invalid }
+
+const FALLBACK: Problem!i32 = 11
+const PRESET = ok(12)
+
+fn preset() Problem!i32 = PRESET
+fn inferred() = error.Missing
+fn direct() Problem!i32 = Problem.Bad(n: 4)
+fn consume(value: Problem!i32) i32 = value catch 3
+fn consumeEither(value: Problem | Other!i32) i32 = value catch 8
+
+fn joins(b: bool) i32 {
+    let first = if b { error.Missing } else { error.Invalid }
+    let second = match b { true => Problem.Missing, false => Other.Invalid }
+    consumeEither(first) + consumeEither(second)
+}
+
+pub fn main() {
+    let local = error.Bad(n: 2)
+    print("${consume(value: local)} ${consume(value: inferred())} ${consume(value: direct())}")
+    print("${joins(true)} ${joins(false)} ${FALLBACK!} ${preset()!}")
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "3 3 3
+16 16 11 12
+",
+    );
+}
+
+#[test]
+fn value_loops_and_distinct_patterns_keep_declared_types() {
+    let r = run(
+        "loop_and_distinct_contexts",
+        r#"
+error Problem { Missing }
+distinct Code = i32
+
+fn code(n: Code) i32 = match n { 7 => 4, _ => 0 }
+fn number() i32 = loop { break 7 }
+fn result(b: bool) Problem!i32 = loop {
+    if b { break ok(9) }
+    break error.Missing
+}
+fn choice(b: bool) Problem!Option<i32> = loop {
+    let some: Option<i32> = Some(6)
+    let none: Option<i32> = None
+    if b { break some }
+    break none
+}
+
+pub fn main() {
+    print("${number()} ${code(7 as Code)} ${result(true)!} ${result(false) catch 0}")
+    match choice(true)! { Some(x) => print("${x}"), None => print("none") }
+    match choice(false)! { Some(x) => print("${x}"), None => print("none") }
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "7 4 9 0
+6
+none
+",
+    );
+}
+
+#[test]
+fn sibling_error_union_context_survives_nested_values() {
+    let r = run(
+        "sibling_union_context",
+        r#"
+error E { A, Shared }
+error Other { Shared }
+error Extra { B }
+
+fn f(n: i64) E!i64 = if n > 0 { n } else { error.A }
+fn g(n: i64) Extra!i64 = if n > 0 { n } else { error.B }
+fn plain(b: bool) E!i64 {
+    let r = if b { f(4) } else { ok(5) }
+    return r
+}
+fn nested(b: bool, n: i64) E!i64 {
+    let r = if b { f(4) } else if n == 0 { f(7) } else {
+        match n {
+            1 => loop { break f(8) },
+            2 => if let Some(x) = Some(3) { f(x) } else { ok(4) },
+            3 => if let Some(x) = empty() { f(x) } else { ok(9) },
+            _ => ok(10),
+        }
+    }
+    return r
+}
+fn calls(n: i64) E!i64 {
+    let r = if n == 0 { f(14) } else if n == 1 { f(15) } else { f(16) }
+    return r
+}
+fn matchFirst(b: bool) E!i64 {
+    let r = if b { f(4) } else { match b { true => ok(17), false => ok(18) } }
+    return r
+}
+fn empty() Option<i64> = None
+fn optional(o: Option<i64>) E!i64 {
+    let r = if let Some(x) = o { f(x) } else { ok(6) }
+    return r
+}
+fn sharedIf(b: bool) E!i64 {
+    let r = if b { f(4) } else { error.Shared }
+    return r
+}
+fn sharedMatch(b: bool) E!i64 {
+    let r = match b { true => f(4), false => error.Shared }
+    return r
+}
+fn sharedValue(b: bool) E!i64 {
+    let r = if b { E.A } else { error.Shared }
+    return r
+}
+fn explicit(b: bool) E!i64 = if b { ok(11) } else { error.Shared }
+fn branches(b: bool) E | Extra!i64 {
+    let r = if b { f(4) } else if !b { error.B } else { f(7) }
+    return r
+}
+fn loopErrors(b: bool) E | Extra!i64 {
+    let r = loop {
+        if b { break error.B }
+        break E.Shared
+    }
+    return r
+}
+fn loopUnions(b: bool, n: i64) E | Extra!i64 = loop {
+    if b { break f(n) }
+    break g(n)
+}
+pub fn main() {
+    print("${plain(true)!} ${plain(false)!} ${optional(Some(2))!} ${optional(empty())!}")
+    print("${nested(true, 1)!} ${nested(false, 0)!} ${nested(false, 1)!} ${nested(false, 2)!} ${nested(false, 3)!} ${nested(false, 4)!}")
+    print("${sharedIf(true)!} ${sharedMatch(true)!} ${explicit(true)!}")
+    print("${sharedIf(false) catch 20} ${sharedMatch(false) catch 21} ${sharedValue(false) catch 22} ${explicit(false) catch 23}")
+    print("${branches(true)!} ${branches(false) catch 24} ${loopErrors(true) catch 25} ${loopErrors(false) catch 26}")
+    print("${calls(0)!} ${calls(1)!} ${calls(2)!} ${matchFirst(false)!}")
+    print("${loopUnions(true, 12)!} ${loopUnions(false, 13)!} ${loopUnions(true, 0) catch 27} ${loopUnions(false, 0) catch 28}")
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "4 5 2 6\n4 7 8 3 9 10\n4 4 11\n20 21 22 23\n4 24 25 26\n14 15 16 18\n12 13 27 28\n",
+    );
+}
+
+#[test]
+fn nested_statement_branches_keep_void_context() {
+    let r = run(
+        "nested_statement_context",
+        r#"
+error E { Failed }
+
+fn value() i64 {
+    print("value")
+    3
+}
+
+fn result() E!i64 {
+    print("result")
+    4
+}
+
+fn chain(n: i64) {
+    if n == 0 { print("first") } else if n == 1 { value() } else { print("last") }
+    print("chain")
+}
+
+fn nestedIf(n: i64) {
+    if n == 0 { print("first") } else { if n == 1 { value() } else { print("last") } }
+    print("if")
+}
+
+fn nestedMatch(n: i64) {
+    if n == 0 { print("first") } else { match n { 1 => value(), _ => print("last") } }
+    print("match")
+}
+
+fn matchIf(n: i64) {
+    match n {
+        0 => print("first"),
+        _ => if n == 1 { value() } else { print("last") },
+    }
+    print("match-if")
+}
+
+fn caught(n: i64) {
+    if n == 0 { print("first") } else if n == 1 { result() catch 1 } else { print("last") }
+    print("catch")
+}
+
+pub fn main() {
+    for n in 0..=2 {
+        chain(n)
+        nestedIf(n)
+        nestedMatch(n)
+        matchIf(n)
+        caught(n)
+        if n == 0 { print("tail-first") } else if n == 1 { value() } else { print("tail-last") }
+    }
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        concat!(
+            "first\nchain\nfirst\nif\nfirst\nmatch\nfirst\nmatch-if\nfirst\ncatch\ntail-first\n",
+            "value\nchain\nvalue\nif\nvalue\nmatch\nvalue\nmatch-if\nresult\ncatch\nvalue\n",
+            "last\nchain\nlast\nif\nlast\nmatch\nlast\nmatch-if\nlast\ncatch\ntail-last\n",
+        ),
+    );
+}
+
+#[test]
 fn panics_exit_101_with_a_location() {
     let cases = [
         (
