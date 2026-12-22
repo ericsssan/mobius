@@ -7776,13 +7776,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::String | Ty::Str)
                 && matches!(
                     tok.text(),
-                    "startsWith"
-                        | "endsWith"
-                        | "bytes"
-                        | "chars"
-                        | "lines"
-                        | "splitWhitespace"
-                        | "split"
+                    "bytes" | "chars" | "lines" | "splitWhitespace" | "split"
                 )
             {
                 self.method_recv.insert(span(e), rt);
@@ -7803,9 +7797,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             } else {
                 Some(rt)
             };
-            if let Some(ty) =
-                string_receiver.filter(|&ty| Self::string_result(ty, tok.text()).is_some())
-            {
+            if let Some(ty) = string_receiver.filter(|&ty| {
+                Self::string_result(ty, tok.text()).is_some()
+                    || (matches!(ty, Ty::String | Ty::Str)
+                        && matches!(tok.text(), "startsWith" | "endsWith"))
+            }) {
                 self.method_recv.insert(span(e), ty);
                 return Ty::Unknown;
             }
@@ -12538,6 +12534,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return ret;
         }
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
+            if matches!(rt, Ty::String | Ty::Str)
+                && matches!(method.as_str(), "startsWith" | "endsWith")
+            {
+                let result = checked_args
+                    .then(|| self.lambda_method_ret(e, &c))
+                    .flatten();
+                if let Some(ret) = result {
+                    self.checked_string_results.insert(span(e), None);
+                    self.checked_method_results.insert(span(e), ret);
+                    return ret;
+                }
+                return t;
+            }
             if checked_args && has_positional_args(e, 0) {
                 if let Some(ret) = Self::string_result(rt, &method) {
                     let access = (ret == Ty::Str).then_some(BorrowAccess::Shared);

@@ -9207,3 +9207,29 @@ fn checked_string_nested_old_aliases_keep_the_original_call_loan() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_string_boundary_predicates_read_exclusive_receivers_and_release_inputs() {
+    for method in ["startsWith", "endsWith"] {
+        let source = format!(
+            "fn requireBool(v: bool) {{}}
+             fn f(text: &mut String) {{
+                 var pattern = \"abc\".toString()
+                 let view = &pattern
+                 let result = text.{method}(view)
+                 pattern.clear()
+                 text.clear()
+                 requireBool(result)
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+
+        let source = format!(
+            "fn f(text: &mut String) i64 {{
+                 let alias = text
+                 alias.{method}(\"abc\")
+             }}"
+        );
+        assert_eq!(codes(&source), ["E0401"], "{source}");
+    }
+}
