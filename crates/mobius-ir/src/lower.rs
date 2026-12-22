@@ -99,6 +99,10 @@ pub type Lowered = Result<Program, Vec<(usize, Diagnostic)>>;
 /// `modules` is `(path, package, module name, source)` per module, in the
 /// order the diagnostics refer to.
 pub fn lower_package(modules: &[(String, String, String, String)], opts: BuildOptions) -> Lowered {
+    package_lowerer(modules, opts.release).run(opts.test)
+}
+
+fn package_lowerer(modules: &[(String, String, String, String)], release: bool) -> Lower {
     let parsed: Vec<SyntaxNode> = modules
         .iter()
         .map(|(_, _, _, src)| mobius_syntax::parse(src).syntax())
@@ -147,7 +151,7 @@ pub fn lower_package(modules: &[(String, String, String, String)], opts: BuildOp
             }
         }
     }
-    let l = Lower {
+    Lower {
         files,
         mods,
         structs: Vec::new(),
@@ -168,10 +172,9 @@ pub fn lower_package(modules: &[(String, String, String, String)], opts: BuildOp
         diags: Vec::new(),
         module: 0,
         alias_depth: 0,
-        release: opts.release,
+        release,
         self_ty_hint: None,
-    };
-    l.run(opts.test)
+    }
 }
 
 struct Lower {
@@ -409,10 +412,14 @@ fn int_ty(name: &str) -> Option<IntTy> {
 
 impl Lower {
     fn unsupported(&mut self, at: &SyntaxNode, what: &str) {
+        self.unsupported_span(span(at), what);
+    }
+
+    fn unsupported_span(&mut self, at: Span, what: &str) {
         let d = Diagnostic::error(
             "E1805",
             format!("{what} is not supported by the code generator yet"),
-            span(at),
+            at,
         )
         .with_note("this is a known gap of the M1 code generator (spec §19); `mobius check` accepts it, but `mobius build` cannot compile it yet");
         self.diags.push((self.module, d));
