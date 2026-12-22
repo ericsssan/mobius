@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "mobius-check"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "mobius-diagnostics",
  "mobius-syntax",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "mobius-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "mobius-check",
  "mobius-codegen",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "mobius-codegen"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -394,14 +394,14 @@ dependencies = [
 
 [[package]]
 name = "mobius-diagnostics"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ariadne",
 ]
 
 [[package]]
 name = "mobius-ir"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "mobius-diagnostics",
  "mobius-syntax",
@@ -410,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "mobius-syntax"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "logos",
  "mobius-diagnostics",

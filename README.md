@@ -14,28 +14,9 @@ Mobius is an experimental programming language designed primarily for AI agents 
 - **Erlang-style processes.** Typed mailboxes, links, monitors, and supervisors. Panics kill only the current process.
 - **Machine-readable tooling.** `mobius check --json` reports stable error codes, exact spans, and ready-to-apply fixes.
 
-## Example
+## M1 release
 
-```
-pub fn main(caps: Caps) !void {
-    let users = try loadUsers(caps.fs, "users.json")      // List<User>, defined elsewhere
-    for { name, email, .. } in users.iter().filter(u => u.age >= 18) {
-        match email {                                     // email: &Option<String> (borrowed)
-            Some(e) => print("Hello ${name} <${e}>"),
-            None => print("Hello ${name}"),
-        }
-    }
-}
-
-enum Shape { Circle(r: f64), Rect(w: f64, h: f64) }
-
-const PI: f64 = 3.141592653589793
-
-fn area(s: Shape) f64 = match s {
-    Circle(r) => PI * r * r,
-    Rect(w, h) => w * h,
-}
-```
+See the [v0.1.0 release notes](docs/releases/v0.1.0.md) for a runnable example, supported targets, compiler limits, and the borrowed loop binding migration.
 
 ## Roadmap
 
@@ -47,11 +28,12 @@ fn area(s: Shape) f64 = match s {
 
 ## Building
 
-The Mobius runtime ships prebuilt with the `mobius` toolchain. Compiling and running Mobius code needs no C compiler, and Mobius code never passes through one (native packages need the Rust toolchain, not C). Linking programs still needs a system linker: on Linux it is typically reached through the `cc` driver, and on macOS it comes from the Xcode command line tools. A C compiler is needed only to build Mobius itself, because the runtime uses `aws-lc-rs`.
+Build from source with Rust 1.85 or newer and the platform toolchain. For native Mobius programs, install Xcode command line tools on macOS or a linker driver such as `cc` on Linux. Cranelift generates the object code directly and uses that driver to link the executable against the platform C library.
 
-```
-cargo build
-cargo run -- --version
+```sh
+cargo build --workspace --locked
+cargo run --locked -p mobius-cli -- --version
+# mobius 0.1.0
 ```
 
 ## Naming
