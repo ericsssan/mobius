@@ -9233,3 +9233,49 @@ fn checked_string_boundary_predicates_read_exclusive_receivers_and_release_input
         assert_eq!(codes(&source), ["E0401"], "{source}");
     }
 }
+
+#[test]
+fn checked_collection_receiver_access_keeps_tuple_lookup_and_query_loans_distinct() {
+    for (view, before, after, expected) in [
+        (
+            "let present = alias.containsKey(0)",
+            "",
+            "m.clear()\nprint(present)",
+            &NONE[..],
+        ),
+        (
+            "let present = alias.containsKey(0)",
+            "m.clear()",
+            "print(present)",
+            &NONE[..],
+        ),
+        (
+            "let (item, _) = alias.getMut(0)!",
+            "",
+            "show(item)\nm.clear()",
+            &NONE[..],
+        ),
+        (
+            "let (item, _) = alias.getMut(0)!",
+            "",
+            "m.clear()\nshow(item)",
+            &["E0708"][..],
+        ),
+        (
+            "let (item, _) = alias.getMut(0)!",
+            "",
+            "print(m.containsKey(0))\nshow(item)",
+            &["E0708"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn f(m: &mut Map<i64, (User, i64)>) {{
+                 let alias = m
+                 {before}
+                 {view}
+                 {after}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
