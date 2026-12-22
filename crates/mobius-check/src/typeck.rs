@@ -1037,6 +1037,7 @@ struct Checker<'a> {
     checked_string_reborrows: HashMap<Span, BorrowAccess>,
     string_assignment_tails: HashMap<Span, BorrowAccess>,
     string_local_borrows: HashSet<Span>,
+    string_reference_replacements: HashSet<Span>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1265,6 +1266,7 @@ pub struct Facts {
     pub(crate) checked_string_reborrows: HashMap<Span, BorrowAccess>,
     pub(crate) string_assignment_tails: HashMap<Span, BorrowAccess>,
     pub(crate) string_local_borrows: HashSet<Span>,
+    pub(crate) string_reference_replacements: HashSet<Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
@@ -1359,6 +1361,7 @@ pub(crate) fn check_module(
         checked_string_reborrows: HashMap::new(),
         string_assignment_tails: HashMap::new(),
         string_local_borrows: HashSet::new(),
+        string_reference_replacements: HashSet::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1498,6 +1501,7 @@ pub(crate) fn check_module(
         checked_string_reborrows: c.checked_string_reborrows,
         string_assignment_tails: c.string_assignment_tails,
         string_local_borrows: c.string_local_borrows,
+        string_reference_replacements: c.string_reference_replacements,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
@@ -5448,6 +5452,7 @@ impl Checker<'_> {
                     .any(|d| d.severity == Severity::Error)
                 {
                     let mut complete = !values.is_empty();
+                    let mut compatible = complete;
                     for value in values {
                         if self.string_reference_source(&value).is_some_and(|source| {
                             Self::string_reborrow_compatible((ty, access), source)
@@ -5462,10 +5467,23 @@ impl Checker<'_> {
                             self.string_local_borrows.insert(span(&value));
                         } else {
                             complete = false;
+                            compatible &=
+                                self.call_ref_access
+                                    .get(&span(&value))
+                                    .is_some_and(|result| {
+                                        Self::string_reborrow_compatible(
+                                            (ty, access),
+                                            (result.pointee, result.access),
+                                        )
+                                    });
                         }
                     }
                     if complete {
                         self.checked_string_reborrows.insert(span(s), access);
+                    } else if compatible {
+                        // The call's signature establishes the replacement type,
+                        // while the ordinary call analysis supplies its loans.
+                        self.string_reference_replacements.insert(span(s));
                     }
                 }
             }

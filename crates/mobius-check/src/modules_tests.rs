@@ -6160,3 +6160,18 @@ fn checked_string_results_from_exclusive_references_ignore_unrelated_members() {
         );
     }
 }
+
+#[test]
+fn opaque_string_holder_alias_keeps_unchecked_result_fallback() {
+    let main = "fn pick(t: &mut String) &mut String = t
+                fn f(t: &mut String) bool {
+                    var own = \"a\".toString()
+                    var h = &mut own
+                    h = pick(t)
+                    let a = h
+                    a.push(\"x\")
+                    a.push(\"y\")
+                    a.len(0)
+                }";
+    assert_eq!(all(&[("app", "main", main)]), NONE);
+}

@@ -9072,3 +9072,78 @@ fn checked_string_opaque_replacements_keep_ordinary_alias_method_access() {
         }
     }
 }
+
+#[test]
+fn checked_string_holder_methods_survive_opaque_local_and_parameter_replacements() {
+    for init in ["&mut own", "s"] {
+        for binding in ["var h", "var h: &mut String"] {
+            for replace in ["t", "pick(t)"] {
+                for (alias, recv) in [
+                    ("", "h"),
+                    ("let a = h\n", "a"),
+                    ("let a: &mut String = h\nlet b = a\n", "b"),
+                ] {
+                    let source = format!(
+                        "fn pick(t: &mut String) &mut String = t
+                         fn f(s: &mut String, t: &mut String) {{
+                             var own = \"a\".toString()
+                             {binding} = {init}
+                             h = {replace}
+                             {alias}{recv}.push(\"x\")
+                             {recv}.push(\"y\")
+                             print({recv}.len())
+                             own.push(\"z\")
+                             s.push(\"z\")
+                             t.push(\"z\")
+                         }}"
+                    );
+                    assert_eq!(codes(&source), NONE, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_string_compatible_opaque_replacements_preserve_call_and_old_alias_loans() {
+    for (body, expected) in [
+        (
+            "h = pick(t)\nlet a = h\nt.clear()\na.push(\"x\")",
+            &["E0708"][..],
+        ),
+        (
+            "h = pick(t)\nlet a = h\na.push(\"x\")\nt.clear()",
+            &NONE[..],
+        ),
+        (
+            "own.clear()\nh.push(\"x\")\nh = pick(t)\nh.push(\"y\")",
+            &["E0708"][..],
+        ),
+        (
+            "h = pick(t)\nown.clear()\nlet a = h\na.push(\"x\")",
+            &NONE[..],
+        ),
+        (
+            "let old = h\nh = pick(t)\nh.push(\"x\")\nold.push(\"y\")\nown.clear()",
+            &NONE[..],
+        ),
+        (
+            "let old = h\nh = pick(t)\nown.clear()\nold.push(\"y\")",
+            &["E0708"][..],
+        ),
+        (
+            "h = pick(t)\nlet a = h\nlet moved = (a, 0)\na.push(\"x\")",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn pick(t: &mut String) &mut String = t
+             fn f(t: &mut String) {{
+                 var own = \"a\".toString()
+                 var h = &mut own
+                 {body}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}

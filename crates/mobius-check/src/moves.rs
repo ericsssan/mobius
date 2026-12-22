@@ -1959,6 +1959,10 @@ impl Mover<'_> {
                                         self.facts.expr_owner.get(&span(e)),
                                         Some(Owner::Std)
                                     )
+                                    || self
+                                        .facts
+                                        .string_local_borrows
+                                        .contains(&span(&strip_parens(e)))
                                     || (self.facts.checked_string_reborrows.contains_key(&span(s))
                                         && self.recv_owner(e) == Some(Owner::Std))
                             });
@@ -2403,7 +2407,10 @@ impl Mover<'_> {
             if !fields.is_empty() && self.checked_access(v).is_some() {
                 self.check_mut_borrow(v, &target);
             }
-            let access = if fields.is_empty() && reborrow.is_some() {
+            let access = if fields.is_empty()
+                && (reborrow.is_some()
+                    || self.facts.string_reference_replacements.contains(&span(s)))
+            {
                 Acc::Rebind
             } else {
                 Acc::Write
