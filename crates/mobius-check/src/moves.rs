@@ -177,7 +177,7 @@ fn exprs(n: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
 /// Whether a written type is copy (§4.9), when that can be told from the
 /// syntax alone: primitives, borrows and slices copy; a fixed array copies
 /// if its element does; a named type that is not primitive moves.
-fn syn_copy(t: &SyntaxNode) -> Option<bool> {
+pub(super) fn syn_copy(t: &SyntaxNode) -> Option<bool> {
     match t.kind() {
         K::REF_TYPE | K::SLICE_TYPE => Some(true),
         K::FN_TYPE => Some(first_token(t, K::ESCAPING_KW).is_none()),
@@ -1041,6 +1041,7 @@ impl Mover<'_> {
                         self.vars[id].mutable =
                             mode == Some(SelfMode::Mut) || first_token(&p, K::VAR_KW).is_some();
                         if borrow {
+                            self.set_storage(id, Storage::Reference);
                             let access = if mode == Some(SelfMode::Mut) {
                                 BorrowAccess::Exclusive
                             } else {
@@ -2848,10 +2849,14 @@ impl Mover<'_> {
             self.bw.next_acc = None;
             return;
         }
-        let scalar_read = self.facts.scalar_reference_reads.contains(&at)
-            || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
-        let view = !scalar_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
-        let owned_use = !scalar_read
+        let copy_read = self.facts.scalar_reference_reads.contains(&at)
+            || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at))
+            || (self.iterator_view_access(e).is_some()
+                && self.written_ty(e).is_some_and(|(ty, _)| {
+                    ty.kind() == K::ARRAY_TYPE && syn_copy(&ty) == Some(true)
+                }));
+        let view = !copy_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
+        let owned_use = !copy_read
             && !returned
             && self.facts.owned_value_uses.contains(&at)
             && (view
@@ -2870,7 +2875,7 @@ impl Mover<'_> {
         }
         self.expr_inner(
             e,
-            if returned || owned_use || view || scalar_read {
+            if returned || owned_use || view || copy_read {
                 Mode::Read
             } else {
                 mode
@@ -3191,6 +3196,25 @@ impl Mover<'_> {
             }
             K::FIELD_EXPR => {
                 let (base, prefix) = self.written_ty(&exprs(&e).next()?)?;
+                if let Some(index) = e
+                    .children_with_tokens()
+                    .filter_map(|c| c.into_token())
+                    .find(|t| t.kind() == K::INT)
+                {
+                    let tuple = if base.kind() == K::REF_TYPE {
+                        base.children().find(|c| is_type(c.kind()))?
+                    } else {
+                        base
+                    };
+                    if tuple.kind() != K::TUPLE_TYPE || first_token(&tuple, K::COMMA).is_none() {
+                        return None;
+                    }
+                    let index = index.text().parse().ok()?;
+                    return Some((
+                        tuple.children().filter(|c| is_type(c.kind())).nth(index)?,
+                        prefix,
+                    ));
+                }
                 let sname = self.struct_of(&base, prefix.as_deref())?;
                 let fname = e
                     .children_with_tokens()

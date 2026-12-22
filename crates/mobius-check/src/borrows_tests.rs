@@ -6377,14 +6377,27 @@ fn zip_item_loans_survive_incomplete_item_types() {
 
 #[test]
 fn borrowed_parameters_cannot_supply_owned_non_copy_values() {
-    for (parameter, expected, diagnostic) in [
+    let arrays = [
+        ("[3]i64", &NONE[..]),
+        ("[3][3]i64", &NONE[..]),
+        ("[3]User", &["E0702"][..]),
+        ("[3]String", &["E0702"][..]),
+        ("[3]List<i64>", &["E0702"][..]),
+    ]
+    .into_iter()
+    .flat_map(|(ty, diagnostic)| {
+        [format!("&{ty}"), format!("&mut {ty}")].map(|parameter| (parameter, ty, diagnostic))
+    });
+    let controls = [
         ("&User", "User", &["E0702"][..]),
         ("&mut User", "User", &["E0702"][..]),
         ("&User", "&User", &NONE[..]),
         ("&mut User", "&mut User", &NONE[..]),
         ("User", "User", &NONE[..]),
         ("i64", "i64", &NONE[..]),
-    ] {
+    ]
+    .map(|(parameter, ty, diagnostic)| (parameter.to_owned(), ty, diagnostic));
+    for (parameter, expected, diagnostic) in controls.into_iter().chain(arrays) {
         for expr in ["x", "(x)", "alias"] {
             let setup = if expr == "alias" {
                 "let alias = x\n"
@@ -6395,6 +6408,7 @@ fn borrowed_parameters_cannot_supply_owned_non_copy_values() {
                 ("", format!("accept({expr})")),
                 ("", format!("accept(value: {expr})")),
                 ("", format!("let item: {expected} = {expr}")),
+                ("", format!("var item: {expected} = {expr}")),
                 (expected, format!("return {expr}")),
                 (expected, expr.to_owned()),
             ] {
@@ -6403,6 +6417,79 @@ fn borrowed_parameters_cannot_supply_owned_non_copy_values() {
                 );
                 assert_eq!(codes(&source), diagnostic, "{source}");
             }
+        }
+    }
+}
+
+#[test]
+fn copy_arrays_can_be_read_through_borrows() {
+    for source in [
+        "fn f(x: [3]i64) { let r = &x
+accept(r) }",
+        "fn f(p: &([3]i64, User)) { accept(p.0) }",
+        "struct Acceptor {}
+         impl Acceptor { fn accept(self: &Acceptor, x: [3]i64) {} }
+         fn f(a: &Acceptor, x: &[3]i64) { a.accept(x) }",
+        "fn f(xs: List<[3]i64>) { for x in &xs { accept(x) } }",
+        "fn f(xs: List<[3]i64>) { for x in xs.iter() { accept(x) } }",
+        "fn f(xs: List<[3]i64>) { for (_, x) in xs.iter().enumerate() { accept(x) } }",
+    ] {
+        assert_eq!(
+            codes(&format!("fn accept(x: [3]i64) {{}}\n{source}")),
+            NONE,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn inherent_borrowed_self_cannot_supply_owned_values() {
+    for (receiver, diagnostic) in [
+        ("&User", &["E0702"][..]),
+        ("&mut User", &["E0702"][..]),
+        ("User", &NONE[..]),
+    ] {
+        for (ret, action) in [
+            ("", "take(self)"),
+            ("", "let value: User = self"),
+            ("User", "self"),
+        ] {
+            let source = format!("impl User {{ fn f(self: {receiver}) {ret} {{ {action} }} }}");
+            assert_eq!(codes(&source), diagnostic, "{source}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_list_parameter_iterators_preserve_item_access() {
+    for (receiver, method, reborrow) in [
+        ("&List<User>", "iter", "show(x)"),
+        ("&mut List<User>", "iter", "show(x)"),
+        ("&mut List<User>", "iterMut", "bump(x)"),
+    ] {
+        for (ret, action, tail, diagnostic) in [
+            ("", "take(x)", "", &["E0702"][..]),
+            ("", "let value: User = x", "", &["E0702"][..]),
+            ("User", "return x", "panic(\"empty\")", &["E0702"][..]),
+            ("", reborrow, "", &NONE[..]),
+        ] {
+            for (pattern, adapter) in [("x", ""), ("(_, x)", ".enumerate()")] {
+                let source = format!(
+                    "fn f(xs: {receiver}) {ret} {{
+                        for {pattern} in xs.{method}(){adapter} {{ {action} }}
+                        {tail}
+                    }}"
+                );
+                assert_eq!(codes(&source), diagnostic, "{source}");
+            }
+            let source = format!(
+                "fn f(xs: {receiver}) {ret} {{
+                    let it = xs.{method}()
+                    let x = it.next()!
+                    {action}
+                }}"
+            );
+            assert_eq!(codes(&source), diagnostic, "{source}");
         }
     }
 }

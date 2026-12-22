@@ -17,7 +17,9 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::{Pkg, Vis, vis_of};
-use crate::moves::{SelfMode, Storage, binders, check_signature, ret_type, self_mode, tails};
+use crate::moves::{
+    SelfMode, Storage, binders, check_signature, ret_type, self_mode, syn_copy, tails,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
@@ -4796,7 +4798,8 @@ impl Checker<'_> {
                             else {
                                 return None;
                             };
-                            (Self::scalar_copies(ty) || ty == Ty::String).then_some((access, ty))
+                            (Self::scalar_copies(ty) || matches!(ty, Ty::String | Ty::List(_)))
+                                .then_some((access, ty))
                         })
                 },
             });
@@ -5705,7 +5708,9 @@ impl Checker<'_> {
     }
 
     fn reference_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
-        if matches!(written.kind(), K::REF_TYPE | K::SLICE_TYPE) {
+        if matches!(written.kind(), K::REF_TYPE | K::SLICE_TYPE)
+            || (written.kind() == K::ARRAY_TYPE && syn_copy(written) == Some(true))
+        {
             return Some(ReferenceExpectation::Direct {
                 written: written.text().to_string().trim().into(),
                 target: ref_access(written).map(|access| (access, self.ref_pointee(written, None))),
@@ -6099,6 +6104,10 @@ impl Checker<'_> {
                 })
                 .or_else(|| match self.expression_item(e, ty) {
                     Some(IteratorItem::Value(pointee, Some(_))) => Some(pointee),
+                    _ => None,
+                })
+                .or_else(|| match self.self_field_receiver(e) {
+                    Some((id, SelfMode::Shared | SelfMode::Mut)) => Some(Ty::Struct(id)),
                     _ => None,
                 });
             if let Some(pointee) = pointee.filter(|&ty| self.is_noncopy_value_type(ty)) {
@@ -7807,8 +7816,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 rt
             };
             let (rt, through_shared) = if rt == Ty::Unknown
-                && matches!(tok.text(), "first" | "last" | "get" | "getMut")
-            {
+                && matches!(
+                    tok.text(),
+                    "first" | "last" | "get" | "getMut" | "iter" | "iterMut"
+                ) {
                 match recv.as_ref().and_then(|r| self.expression_item(r, rt)) {
                     Some(IteratorItem::Value(ty, Some(access)))
                         if (matches!(ty, Ty::Map(_)) && matches!(tok.text(), "get" | "getMut"))
