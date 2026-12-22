@@ -7944,6 +7944,648 @@ fn checked_for_item_loans_and_scope() {
 }
 
 #[test]
+fn checked_filter_map_reference_results_reject_owned_transfer() {
+    for (producer, action, expected) in [
+        ("iter", "take(it.next().unwrap())", &["E0702"][..]),
+        ("iterMut", "take(it.next()!)", &["E0702"][..]),
+        ("iter", "bump(it.next().unwrap())", &["E0301"][..]),
+        (
+            "iterMut",
+            "let v = it.next().unwrap()\nbump(v)\nbump(v)",
+            &NONE[..],
+        ),
+        (
+            "iterMut",
+            "let v = it.next()!\nlet alias = v\nshow(v)\nshow(alias)",
+            &["E0701"][..],
+        ),
+        ("iter", "for v in it { take(v) }", &["E0702"][..]),
+        ("iterMut", "for v in it { bump(v) }", &NONE[..]),
+        (
+            "iter",
+            "let v = it.next()!\nxs.clear()\nshow(v)",
+            &["E0709"][..],
+        ),
+        (
+            "iterMut",
+            "let v = it.next().unwrap()\nxs.clear()\nbump(v)",
+            &["E0708"][..],
+        ),
+        (
+            "iterMut",
+            "let v = it.next().unwrap()\nbump(v)\nxs.clear()",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let cursor = xs.{producer}()
+             let mapped = cursor.filterMap((x => {{ let alias = x
+                 Some(alias) }}))
+             let it = mapped.rev()
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_filter_map_owned_results_do_not_keep_item_loans() {
+    for (result, action, expected) in [
+        ("mk()", "xs.clear()\ntake(v)", &NONE[..]),
+        ("mk()", "take(v)\ntake(v)", &["E0701"][..]),
+        ("x.age", "xs.clear()\nuse(v)\nuse(v)", &NONE[..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.iter().filterMap(x => Some({result}))
+             let v = it.next().unwrap()
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_filter_map_payload_retains_the_callback_source() {
+    for (actions, expected) in [
+        ("xs.clear()\nshow(v)\nowner.age = 1", &NONE[..]),
+        ("owner.age = 1\nshow(v)", &["E0709"][..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             var owner = mk()
+             let captured = &owner
+             let it = xs.iter().filterMap(x => Some(captured))
+             let v = it.next().unwrap()
+             {actions}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_scalar_loop_assignment_copies_into_owned_binding() {
+    let results = ["iter", "iterMut"].map(|iter| {
+        let source = format!(
+            "var xs = [1]
+             var saved = 0
+             for n in xs.{iter}() {{ saved = n }}
+             xs.push(2)
+             use(saved)"
+        );
+        body(&source)
+    });
+    assert_eq!(results, [Vec::<&str>::new(), Vec::new()]);
+}
+
+#[test]
+fn checked_scalar_loop_assignment_alias_and_active_cursor() {
+    for (iter, conflict) in [("iter", "E0709"), ("iterMut", "E0708")] {
+        for (inside, expected) in [("", &NONE[..]), ("xs.push(2)", &[conflict][..])] {
+            let source = format!(
+                "var xs = [1]
+                 var saved: i64 = 0
+                 let n = 3
+                 for n in xs.{iter}() {{
+                     let alias = n
+                     saved = (alias)
+                     use(alias)
+                     {inside}
+                 }}
+                 xs.push(3)
+                 use(saved)
+                 use(n)"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        body(
+            "var xs = users()\nvar saved = 0\nfor row in xs.iterMut() { saved = row.age }\nxs.clear()\nuse(saved)"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn checked_scalar_loop_assignment_preserves_reference_and_unresolved_destinations() {
+    for (iter, reference, conflict) in [
+        ("iter", "&seed", "E0709"),
+        ("iterMut", "&mut seed", "E0708"),
+    ] {
+        for (use_first, expected) in [(true, &NONE[..]), (false, &[conflict][..])] {
+            let tail = if use_first {
+                "useRef(saved)\nxs.push(2)"
+            } else {
+                "xs.push(2)\nuseRef(saved)"
+            };
+            let source = format!(
+                "var xs = [1]
+                 var seed = 0
+                 var saved = {reference}
+                 for n in xs.{iter}() {{ saved = n }}
+                 {tail}"
+            );
+            assert_eq!(body(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        body(
+            "var xs = [1]\nvar saved = 0.opaque()\nfor n in xs.iter() { saved = n }\nxs.push(2)\nuse(saved)"
+        ),
+        ["E0709", "E0713"]
+    );
+    assert_eq!(
+        body(
+            "var xs = users()\nlet seed = mk()\nvar saved = &seed\nfor item in xs.iter() { saved = item }\nxs.clear()\nshow(saved)"
+        ),
+        ["E0709"]
+    );
+    assert_eq!(
+        body(
+            "var xs = users()\nvar saved = mk()\nfor item in xs.intoIter() { saved = item\ntake(item) }\ntake(saved)"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn checked_flat_map_inner_iterator_rejects_owned_transfer() {
+    for (result, action, expected) in [
+        (
+            "borrowed.iter()",
+            "take(it.next().unwrap())",
+            &["E0702"][..],
+        ),
+        ("borrowed.iter()", "bump(it.next()!)", &["E0301"][..]),
+        (
+            "borrowed.iter()",
+            "for item in it { take(item) }",
+            &["E0702"][..],
+        ),
+        (
+            "borrowed.iter()",
+            "for item in it { show(item) }",
+            &NONE[..],
+        ),
+        (
+            "{ let alias = borrowed.iter()\n alias }",
+            "let item = it.next()!\ninner.clear()\nshow(item)",
+            &["E0709"][..],
+        ),
+        (
+            "{ let alias = borrowed.iter()\n alias }",
+            "let item = it.next().unwrap()\nouter.clear()\nshow(item)\ninner.clear()",
+            &NONE[..],
+        ),
+        (
+            "[mk()]",
+            "let item = it.next().unwrap()\nouter.clear()\ntake(item)",
+            &NONE[..],
+        ),
+        (
+            "[mk()]",
+            "let item = it.next().unwrap()\ntake(item)\ntake(item)",
+            &["E0701"][..],
+        ),
+        (
+            "[1]",
+            "let value = it.next()!\nouter.clear()\nuse(value)\nuse(value)",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!(
+            "var outer = ints()
+             var inner = users()
+             let borrowed = &inner
+             let mapped = outer.iter().flatMap((n => {result}))
+             let it = mapped.rev()
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_flat_map_scope_rejects_inner_cursor_borrowing_a_callback_local() {
+    assert_eq!(
+        body(
+            "let outer = ints()\nlet it = outer.iter().flatMap(n => { let inner = users()\ninner.iter() })\nshow(it.next()!)"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
+fn flat_map_list_with_reference_elements_keeps_the_existing_source_loan() {
+    for (action, expected) in [
+        ("xs.clear()\nshow(item)", &["E0709"][..]),
+        ("show(item)\nxs.clear()", &NONE[..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let alias = &xs
+             let item = alias.iter().flatMap(x => [x]).next()!
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_borrowed_option_cannot_supply_an_owned_payload() {
+    for (setup, scrutinee, conflict) in [
+        ("", "&value", "E0709"),
+        (
+            "let reference: &Option<User> = &value\nlet option_alias = reference",
+            "option_alias",
+            "E0709",
+        ),
+        ("", "&mut value", "E0708"),
+        (
+            "let reference: &mut Option<User> = &mut value",
+            "reference",
+            "E0708",
+        ),
+    ] {
+        for (form, close) in [
+            (
+                format!("match {scrutinee} {{ Some(item) => {{"),
+                "}, None => {} }",
+            ),
+            (format!("if let Some(item) = {scrutinee} {{"), "}"),
+            (
+                format!("while let Some(item) = {scrutinee} {{"),
+                "\nbreak }",
+            ),
+        ] {
+            for (action, expected) in [
+                ("take(item)", &["E0702"][..]),
+                ("let alias = item\ntake(alias)", &["E0702"][..]),
+                ("let alias = item\nshow(alias)", &NONE[..]),
+                (
+                    "value = None\nlet alias = item\nshow(alias)",
+                    &[conflict][..],
+                ),
+                ("let alias = item\nshow(alias)\nvalue = None", &NONE[..]),
+            ] {
+                let source = format!(
+                    "var value: Option<User> = Some(mk())
+                     let item = 0
+                     {setup}
+                     {form} {action} {close}
+                     use(item)"
+                );
+                assert_eq!(body(&source), expected, "{source}");
+            }
+        }
+    }
+    assert_eq!(
+        body(
+            "let value: Option<User> = Some(mk())\nmatch value { Some(item) => take(item), None => {} }"
+        ),
+        NONE
+    );
+    assert_eq!(
+        body(
+            "let owner = mk()\nlet value: Option<&User> = Some(&owner)\nmatch value { Some(item) => show(item), None => {} }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn checked_rebound_map_payload_loans_use_the_current_source() {
+    for (reference, method, conflict) in [("&", "get", "E0709"), ("&mut ", "getMut", "E0708")] {
+        for (extract, before, after, expected) in [
+            (
+                format!("let item = chosen.{method}(0)!"),
+                "old.clear()",
+                "current.clear()",
+                &NONE[..],
+            ),
+            (
+                format!("let item = chosen.{method}(0).unwrap()"),
+                "current.clear()",
+                "",
+                &[conflict][..],
+            ),
+            (
+                format!("let item = chosen.{method}(0).unwrap()"),
+                "",
+                "current.clear()",
+                &NONE[..],
+            ),
+        ] {
+            let source = format!(
+                "fn f(a: Map<i64, User>, b: Map<i64, User>) {{
+                     var old = a
+                     var current = b
+                     var chosen: {reference}Map<i64, User> = {reference}old
+                     chosen = {reference}current
+                     {extract}
+                     {before}
+                     show(item)
+                     {after}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+        let source = format!(
+            "fn f(a: Map<i64, User>, b: Map<i64, User>) {{
+                 var old = a
+                 var current = b
+                 var chosen: {reference}Map<i64, User> = {reference}old
+                 chosen = {reference}current
+                 if let Some(item) = chosen.{method}(0) {{
+                     current.clear()
+                     show(item)
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&source), [conflict], "{source}");
+    }
+}
+
+#[test]
+fn checked_rebound_map_copy_and_exclusive_access() {
+    let source = "fn f(a: Map<i8, i64>, b: Map<i8, i64>) {
+        var old = a
+        var current = b
+        var chosen: &mut Map<i8, i64> = &mut old
+        chosen = &mut current
+        let n = chosen.get(127)!
+        current.clear()
+        use(n)
+    }";
+    assert_eq!(codes(source), NONE);
+    let source = "fn f(a: Map<i8, User>, b: Map<i8, User>) {
+        var old = a
+        var current = b
+        var chosen: &mut Map<i8, User> = &mut old
+        chosen = &mut current
+        let item = chosen.getMut(127).unwrap()
+        item.age = 1
+        bump(item)
+        current.clear()
+    }";
+    assert_eq!(codes(source), NONE);
+}
+
+#[test]
+fn checked_rebound_map_tuple_keeps_the_current_source_loan() {
+    let source = |before: &str, after: &str| {
+        format!(
+            "fn f(a: Map<i8, (User, i64)>, b: Map<i8, (User, i64)>) {{
+             var old = a
+             var current = b
+             var chosen: &mut Map<i8, (User, i64)> = &mut old
+             chosen = &mut current
+             if let Some((item, count)) = chosen.getMut(127) {{
+                 {before}
+                 bump(item)
+                 use(count)
+                 {after}
+             }}
+         }}"
+        )
+    };
+    assert_eq!(codes(&source("old.clear()", "current.clear()")), NONE);
+    assert_eq!(codes(&source("current.clear()", "")), ["E0708"]);
+}
+
+#[test]
+fn checked_map_stable_borrow_still_keeps_its_original_source() {
+    for (inside, expected) in [
+        ("original.clear()\nshow(item)", &["E0709"][..]),
+        ("show(item)\noriginal.clear()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(input: Map<i64, User>) {{
+                 var original = input
+                 let stable = &original
+                 let alias = stable
+                 let item = alias.get(0).unwrap()
+                 {inside}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_option_reference_parameter_rejects_owned_transfer() {
+    for access in ["&", "&mut "] {
+        for (start, end) in [
+            ("match opt { Some(item) => {", "}, _ => {} }"),
+            ("if let Some(item) = opt {", "}"),
+            ("while let Some(item) = opt {", "\nbreak }"),
+        ] {
+            for (action, expected) in [
+                ("take(item)", &["E0702"][..]),
+                ("let alias = item\ntake(alias)", &["E0702"][..]),
+                (
+                    "let alias = item\nlet n: i64 = alias.age\nuse(n)",
+                    &NONE[..],
+                ),
+                (
+                    "bump(item)",
+                    if access == "&" {
+                        &["E0301"][..]
+                    } else {
+                        &NONE[..]
+                    },
+                ),
+            ] {
+                let source = format!(
+                    "fn f(opt: {access}Option<User>) {{
+                        let item = 1
+                        {start} {action} {end}
+                        use(item)
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_option_reference_parameter_anchors_payload_last_use_to_the_holder() {
+    for (scrutinee, conflict, use_payload) in [
+        ("opt", "E0708", "bump(item)"),
+        ("&opt", "E0709", "show(item)"),
+        ("&mut opt", "E0708", "bump(item)"),
+    ] {
+        for (before, after, expected) in [
+            ("write(opt)", "", &[conflict][..]),
+            ("", "write(opt)", &NONE[..]),
+        ] {
+            let source = format!(
+                "fn write(opt: &mut Option<User>) {{}}
+                 fn f(opt: &mut Option<User>) {{
+                     if let Some(item) = {scrutinee} {{
+                         {before}
+                         {use_payload}
+                         {after}
+                     }}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn read(opt: &Option<User>) {}\nfn f(opt: &mut Option<User>) { let moved = opt\n read(opt)\nread(moved) }"
+        ),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(opt: &Option<User>) { let alias = opt\nif let Some(item) = alias { take(item) } }"
+        ),
+        ["E0702"]
+    );
+    for (first, conflict, use_first) in [
+        ("opt", "E0708", "bump(first)"),
+        ("&opt", "E0709", "show(first)"),
+    ] {
+        let source = format!(
+            "fn f(opt: &mut Option<User>) {{
+                 if let Some(first) = {first} {{
+                     if let Some(second) = opt {{ bump(second) }}
+                     {use_first}
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&source), [conflict], "{source}");
+    }
+}
+
+#[test]
+fn checked_filter_map_option_join_cannot_supply_owned_payload() {
+    for (producer, yes, no, action, expected) in [
+        (
+            "iter",
+            "Some(x)",
+            "None",
+            "take(it.next().unwrap())",
+            &["E0702"][..],
+        ),
+        (
+            "iter",
+            "None",
+            "Some(x)",
+            "for item in it { take(item) }",
+            &["E0702"][..],
+        ),
+        (
+            "iter",
+            "Some(x)",
+            "Some(x)",
+            "bump(it.next()!)",
+            &["E0301"][..],
+        ),
+        (
+            "iterMut",
+            "Some(x)",
+            "None",
+            "let item = it.next()!\nbump(item)\nbump(item)",
+            &NONE[..],
+        ),
+        (
+            "iterMut",
+            "None",
+            "Some(x)",
+            "take(it.next()!)",
+            &["E0702"][..],
+        ),
+        (
+            "iterMut",
+            "Some(x)",
+            "Some(x)",
+            "for item in it { bump(item) }",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "Some(x)",
+            "None",
+            "let item = it.next().unwrap()\nxs.clear()\nshow(item)",
+            &["E0709"][..],
+        ),
+        (
+            "iterMut",
+            "None",
+            "Some(x)",
+            "let item = it.next().unwrap()\nxs.clear()\nbump(item)",
+            &["E0708"][..],
+        ),
+        (
+            "iterMut",
+            "Some(x)",
+            "None",
+            "let item = it.next().unwrap()\nbump(item)\nxs.clear()",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "Some(x.age)",
+            "None",
+            "let item = it.next().unwrap()\nxs.clear()\nuse(item)\nuse(item)",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "None",
+            "Some(mk())",
+            "let item = it.next().unwrap()\nxs.clear()\ntake(item)",
+            &NONE[..],
+        ),
+        (
+            "iter",
+            "Some(mk())",
+            "None",
+            "let item = it.next().unwrap()\ntake(item)\ntake(item)",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "var xs = users()
+             let it = xs.{producer}().filterMap(x => if x.age == 0 {{ {yes} }} else {{ {no} }})
+             {action}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_filter_map_option_join_retains_branch_sources() {
+    for (actions, expected) in [
+        ("xs.clear()\nshow(item)", &["E0709"][..]),
+        ("owner.age = 2\nshow(item)", &["E0709"][..]),
+        ("show(item)\nxs.clear()\nowner.age = 2", &NONE[..]),
+    ] {
+        let source = format!(
+            "var xs = users()
+             var owner = mk()
+             let captured = &owner
+             let it = xs.iter().filterMap(x => if x.age == 0 {{ Some(x) }} else {{ Some(captured) }})
+             let item = it.next().unwrap()
+             {actions}"
+        );
+        assert_eq!(body(&source), expected, "{source}");
+    }
+    assert_eq!(
+        body(
+            "let xs = ints()\nlet it = xs.iter().filterMap(x => if true { let local = mk()\nSome(&local) } else { None })\nshow(it.next()!)"
+        ),
+        ["E0707"]
+    );
+}
+
+#[test]
 fn checked_for_struct_patterns_require_copyable_borrowed_fields() {
     for (pattern, iterable, action, expected) in [
         ("{name: x, ..}", "xs.iter()", "print(x)", &["E0702"][..]),
@@ -7997,5 +8639,57 @@ fn checked_for_struct_copies_keep_loop_scope_and_cursor_loans() {
              use(saved)"
         );
         assert_eq!(body(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_loop_struct_fields_can_be_explicitly_borrowed_from_the_item() {
+    for (iterable, body, expected) in [
+        (
+            "xs.iter()",
+            "let name = &user.name\nshowName(name)",
+            &NONE[..],
+        ),
+        (
+            "xs.iterMut()",
+            "let name = &user.name\nshowName(name)",
+            &NONE[..],
+        ),
+        (
+            "xs.iter()",
+            "let name = &user.name\nxs.clear()\nshowName(name)",
+            &["E0709"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn showName(name: &String) {{}}
+             fn f() {{
+                 var xs = users()
+                 for user in {iterable} {{ {body} }}
+                 xs.clear()
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_loop_nested_struct_field_patterns_bind_values() {
+    for (pattern, action, expected) in [
+        (
+            "{person: {name: name, ..}, ..}",
+            "print(name)",
+            &["E0702"][..],
+        ),
+        ("{person: {age: age, ..}, ..}", "use(age)", &NONE[..]),
+        ("{person: {name: _, ..}, ..}", "", &NONE[..]),
+    ] {
+        let source = format!(
+            "struct Entry {{ person: User }}
+             fn f(entries: List<Entry>) {{
+                 for {pattern} in entries.iter() {{ {action} }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
     }
 }

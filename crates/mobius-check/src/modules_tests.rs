@@ -5750,6 +5750,321 @@ fn checked_for_elements_use_resolved_declarations() {
 }
 
 #[test]
+fn checked_filter_map_consumers_use_the_callback_payload_declaration() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (setup, params, callback, expected) in [
+        ("", "xs: List<m.Public>", "x => Some(x)", NONE.as_slice()),
+        ("", "xs: List<m.Private>", "x => Some(x)", &["E1505"][..]),
+        (
+            "",
+            "xs: List<m.Public>",
+            "callback: x => Some(x)",
+            &["E1505"][..],
+        ),
+        (
+            "struct Iter<T> { other: i64 }",
+            "xs: Iter<m.Public>",
+            "x => Some(x)",
+            &["E1505"][..],
+        ),
+        (
+            "fn Some(n: i64) m.Public = todo()",
+            "xs: List<i64>",
+            "x => Some(1)",
+            &["E1505"][..],
+        ),
+    ] {
+        let iterator = if params.starts_with("xs: Iter") {
+            "xs"
+        } else {
+            "xs.iter()"
+        };
+        for tail in [
+            "let value = view.next().unwrap()\nlet n: i64 = value.n",
+            "for value in view { let n: i64 = value.n }",
+        ] {
+            let main = format!(
+                "import app.m
+                 {setup}
+                 fn f({params}) {{
+                     let view = {iterator}.filterMap({callback})
+                     {tail}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_flat_map_consumers_use_resolved_inner_element_declarations() {
+    let defs = "pub struct Public<T> { pub n: T }
+                pub struct Private<T> { n: T }
+                pub struct Decoy { n: i64 }";
+    for (setup, outer, item, callback, expected) in [
+        (
+            "",
+            "List<i64>",
+            "Public",
+            "x => inner.iter()",
+            NONE.as_slice(),
+        ),
+        (
+            "",
+            "List<i64>",
+            "Private",
+            "x => inner.iter()",
+            &["E1505"][..],
+        ),
+        (
+            "",
+            "List<i64>",
+            "Public",
+            "callback: x => inner.iter()",
+            &["E1505"][..],
+        ),
+        ("", "List<i64>", "Public", "x => inner", &["E1505"][..]),
+        (
+            "struct Iter<T> { other: i64 }",
+            "Iter<i64>",
+            "Public",
+            "x => inner.iter()",
+            &["E1505"][..],
+        ),
+    ] {
+        let receiver = if outer.starts_with("Iter") {
+            "input"
+        } else {
+            "input.iter()"
+        };
+        for tail in [
+            "let value = view.next().unwrap()\nlet n: i64 = value.n",
+            "for value in view { let n: i64 = value.n }",
+        ] {
+            let main = format!(
+                "import app.m
+                 {setup}
+                 fn f(input: {outer}, inner: &List<m.{item}<i64>>) {{
+                     let view = {receiver}.flatMap({callback})
+                     {tail}
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_borrowed_option_payload_uses_its_own_field_type() {
+    for (setup, scrutinee) in [
+        ("", "&value"),
+        ("let r: &Option<payloads.Payload> = &value", "r"),
+        (
+            "let r: &Option<payloads.Payload> = &value\nlet alias = r",
+            "alias",
+        ),
+    ] {
+        for (public, expected) in [("pub ", &NONE[..]), ("", &["E1505"][..])] {
+            let defs = format!(
+                "pub struct Payload {{ {public}n: i64 }}
+                 pub struct Unrelated {{ n: String }}"
+            );
+            for body in [
+                format!(
+                    "match {scrutinee} {{ Some(item) => {{ let alias = item\nlet n: i64 = alias.n }}, None => {{}} }}"
+                ),
+                format!("if let Some(item) = {scrutinee} {{ let n: i64 = item.n }}"),
+                format!("while let Some(item) = {scrutinee} {{ let n: i64 = item.n\nbreak }}"),
+            ] {
+                let main = format!(
+                    "import app.payloads
+                     fn f(value: Option<payloads.Payload>) {{
+                         {setup}
+                         {body}
+                     }}"
+                );
+                assert_eq!(
+                    all(&[("app", "main", &main), ("app", "payloads", &defs)]),
+                    expected,
+                    "{main}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_borrowed_option_requires_prelude_constructor_and_proven_holder() {
+    let defs = "pub struct Payload { pub n: i64 }
+                pub struct Unrelated { n: String }";
+    for (decl, setup, scrutinee) in [
+        ("enum Option<T> { Some(value: T)\n None }", "", "&value"),
+        ("", "let Some = 0", "&value"),
+        ("", "let r: &Option<payloads.Payload> = todo()", "r"),
+    ] {
+        let main = format!(
+            "import app.payloads
+             {decl}
+             fn f(value: Option<payloads.Payload>) {{
+                {setup}
+                match {scrutinee} {{ Some(item) => {{ let n: i64 = item.n }}, _ => {{}} }}
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "payloads", defs)]),
+            ["E1505"],
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn checked_map_literal_keys_keep_the_unresolved_fallback() {
+    let defs = "pub struct Value { pub n: i64 }
+                pub struct Other { n: String }";
+    for (key, expected) in [
+        ("\"key\"", &["E1505"][..]),
+        ("\"key\".toString()", NONE.as_slice()),
+        ("true", &["E1505"][..]),
+    ] {
+        for method in ["get", "getMut"] {
+            let main = format!(
+                "import app.m
+                 fn f(map: &mut Map<String, m.Value>) {{
+                     let n: i64 = map.{method}({key}).unwrap().n
+                 }}"
+            );
+            assert_eq!(
+                all(&[("app", "main", &main), ("app", "m", defs)]),
+                expected,
+                "{main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_rebound_map_receiver_uses_its_payload_declaration() {
+    let defs = "pub struct Value { pub n: i64 }
+                pub struct Other { n: String }";
+    for (rebind, key, expected) in [
+        ("chosen = &b", "127", NONE.as_slice()),
+        ("chosen = &b", "128", &["E1505"][..]),
+        ("chosen = &b", "true", &["E1505"][..]),
+        ("chosen = &b", "key: 0", &["E1505"][..]),
+        ("if flag { chosen = &b }", "0", &["E1505"][..]),
+        ("chosen = todo()", "0", &["E1505"][..]),
+        (
+            "let b: Map<i8, m.Value> = todo()\nchosen = &b",
+            "0",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+             fn f(a: Map<i8, m.Value>, b: Map<i8, m.Value>, flag: bool) {{
+                 var chosen: &Map<i8, m.Value> = &a
+                 {rebind}
+                 let n: i64 = chosen.get({key}).unwrap().n
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn checked_option_reference_parameter_uses_its_payload_declaration() {
+    for (setup, signature, public, expected) in [
+        ("", "&Option<m.Payload>", "pub ", NONE.as_slice()),
+        ("", "&mut Option<m.Payload>", "pub ", NONE.as_slice()),
+        ("", "&mut Option<m.Payload>", "", &["E1505"][..]),
+        (
+            "enum Option<T> { Some(value: T)\n None }",
+            "&Option<m.Payload>",
+            "pub ",
+            &["E1505"][..],
+        ),
+        ("", "&Option<&m.Payload>", "pub ", &["E1505"][..]),
+    ] {
+        let defs = format!(
+            "pub struct Payload {{ {public}n: i64 }}
+                            pub struct Decoy {{ n: String }}"
+        );
+        let main = format!(
+            "import app.m
+            {setup}
+            fn f(opt: {signature}) {{
+                match opt {{ Some(item) => {{ let n: i64 = item.n }}, _ => {{}} }}
+            }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", &defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn checked_filter_map_option_join_uses_only_proven_payload_declarations() {
+    let defs = "pub struct Public { pub n: i64 }
+                pub struct Private { n: i64 }";
+    for (item, callback, expected) in [
+        (
+            "Public",
+            "x => if true { Some(x) } else { None }",
+            NONE.as_slice(),
+        ),
+        (
+            "Private",
+            "x => if true { None } else { Some(x) }",
+            &["E1505"][..],
+        ),
+        (
+            "Public",
+            "x => { let None = Some(x)\n if true { Some(x) } else { None } }",
+            &["E1505"][..],
+        ),
+        (
+            "Public",
+            "x => if true { Some(x) } else { let x: m.Public = todo()\n Some(x) }",
+            &["E1505"][..],
+        ),
+        (
+            "Public",
+            "callback: x => if true { Some(x) } else { None }",
+            &["E1505"][..],
+        ),
+    ] {
+        let main = format!(
+            "import app.m
+             fn f(xs: List<m.{item}>) {{
+                 let cursor = xs.iter().filterMap({callback})
+                 let n: i64 = cursor.next().unwrap().n
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
 fn checked_for_struct_patterns_use_visible_field_declarations() {
     let defs = "pub struct Public<T> { pub value: T }
                 pub struct Private<T> { value: T }";
