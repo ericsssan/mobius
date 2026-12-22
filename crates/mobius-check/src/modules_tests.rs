@@ -6180,3 +6180,96 @@ fn opaque_string_holder_alias_keeps_unchecked_result_fallback() {
                 }";
     assert_eq!(all(&[("app", "main", main)]), NONE);
 }
+
+#[test]
+fn checked_collection_receiver_access_requires_resolved_supported_calls() {
+    use crate::typeck::BorrowAccess::{Exclusive, Shared};
+
+    for source in [
+        "fn f(m: &mut Map<i64, i64>) i64 = m.containsKey(0)",
+        "fn f(xs: &mut List<i64>) i64 = xs.contains(0)",
+    ] {
+        assert_eq!(all(&[("app", "main", source)]), ["E0401"], "{source}");
+    }
+    for (source, access) in [
+        (
+            "fn f(m: &mut Map<i64, i64>) bool { let a = m\na.containsKey(0) }",
+            Some(Shared),
+        ),
+        (
+            "fn f(xs: &mut List<i64>) bool { let a = xs\na.contains(0) }",
+            Some(Shared),
+        ),
+        (
+            "fn f(m: Map<i64, i64>) bool = m.containsKey(0)",
+            Some(Shared),
+        ),
+        (
+            "fn f(m: &Map<i64, i64>) bool { let a = m\na.containsKey(0) }",
+            Some(Shared),
+        ),
+        (
+            "fn f(m: &mut Map<i64, i64>) { let a = m\nlet result = a.getMut(0) }",
+            Some(Exclusive),
+        ),
+        (
+            "fn f(m: &mut Map<i64, (i64, i64)>) { let result = m.getMut(0) }",
+            Some(Exclusive),
+        ),
+        (
+            "fn f(xs: List<i64>) bool { let a = &xs\na.contains(0) }",
+            Some(Shared),
+        ),
+        ("fn f(m: Map<u32, i64>) bool = m.containsKey(0)", None),
+        ("fn f(m: Map<i64, i64>) bool = m.containsKey(key: 0)", None),
+        ("fn f(m: Map<i64, i64>) bool = m.containsKey(0, 1)", None),
+        ("fn f(m: &Map<i64, i64>) { let r = m.getMut(0) }", None),
+        (
+            "fn f(m: &mut Map<String, i64>) { let r = m.getMut(\"x\") }",
+            None,
+        ),
+        ("fn f(xs: List<i64>) bool = xs.contains(true)", None),
+        (
+            "fn f(xs: List<f64>, key: f64) bool = xs.contains(key)",
+            None,
+        ),
+        ("fn f(xs: List<i64>) bool = xs.contains(...[0])", None),
+        ("fn f(m: Map<i64, i64>) bool = m.isEmpty()", None),
+    ] {
+        let parsed = mobius_syntax::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{source}");
+        let files = pkg(&[("app", "main", source)]);
+        let (package, _) = crate::modules::resolve(&files, &[parsed.syntax()]);
+        let (_, facts) = crate::typeck::check_module(&package, 0, false, &Default::default());
+        assert_eq!(
+            facts
+                .checked_collection_receiver_access
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            access.into_iter().collect::<Vec<_>>(),
+            "{source}",
+        );
+    }
+}
+
+#[test]
+fn checked_collection_receiver_access_does_not_override_shadowed_declarations() {
+    let source = "struct Map<T, U> { value: i64 }
+        impl<T, U> Map<T, U> {
+            fn getMut(self: &Map<T, U>, key: i64) i64 = self.value
+            fn containsKey(self: &Map<T, U>, key: i64) i64 = self.value
+        }
+        struct List<T> { value: i64 }
+        impl<T> List<T> { fn contains(self: &List<T>, key: i64) i64 = self.value }
+        fn f(m: Map<i64, i64>, xs: List<i64>) i64 {
+            m.getMut(0) + m.containsKey(0) + xs.contains(0)
+        }";
+    let files = pkg(&[("app", "main", source)]);
+    let parsed = mobius_syntax::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let (package, _) = crate::modules::resolve(&files, &[parsed.syntax()]);
+    let (_, facts) = crate::typeck::check_module(&package, 0, false, &Default::default());
+    assert!(facts.checked_collection_receiver_access.is_empty());
+    assert_eq!(all(&[("app", "main", source)]), NONE);
+}

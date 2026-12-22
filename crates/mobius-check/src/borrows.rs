@@ -926,10 +926,16 @@ impl Mover<'_> {
                     out.extend(self.args_srcs(e).into_iter().map(Src::iterator_only));
                     return out;
                 }
-                if let Some(payload) = self.facts.checked_collection_lookups.get(&span(e)) {
-                    let Storage::IteratorView(access) = payload else {
-                        return Vec::new();
-                    };
+                let checked_access = self.facts.checked_collection_receiver_access.get(&span(e));
+                if checked_access == Some(&BorrowAccess::Shared) {
+                    // A checked membership query returns an owned bool.
+                    return Vec::new();
+                }
+                let lookup = self.facts.checked_collection_lookups.get(&span(e));
+                if let Some(access) = checked_access.or(match lookup {
+                    Some(Storage::IteratorView(access)) => Some(access),
+                    _ => None,
+                }) {
                     let mutable = *access == BorrowAccess::Exclusive;
                     let mut sources = self.borrow_of(&recv, mutable);
                     if matches!(sources.as_slice(), [Src::Ext]) {
@@ -942,6 +948,9 @@ impl Mover<'_> {
                         }
                     }
                     return sources;
+                }
+                if lookup.is_some() {
+                    return Vec::new();
                 }
                 if self.facts.iterator_producers.contains_key(&span(e)) {
                     return self.borrow_of(&recv, false);

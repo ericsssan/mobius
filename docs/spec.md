@@ -467,9 +467,11 @@ On a list or typed iterator with a resolved element type `T`, `any(f)` and `all(
 
 Under the same receiver and callback conditions, `position(f)` produces an owned prelude `Option<usize>` with the zero-based index of the first matching element, or `None` when no element matches. A shadowed prelude `Option` keeps the existing fallback.
 
-On a resolved standard `Map<K, V>`, `containsKey(k)` produces an owned `bool` when the single positional argument has type `K` after defaulting integer literals. The result carries no receiver loan. Other argument forms and unresolved key types keep the existing checks. Map methods remain outside native lowering (§19).
+On a resolved standard `Map<K, V>`, `containsKey(k)` produces an owned `bool` when the single positional argument has type `K` after defaulting integer literals. A checked call reads the receiver and its result carries no receiver loan. Other argument forms and unresolved key types keep the existing checks. Map methods remain outside native lowering (§19).
 
-On a resolved standard list of `T` or an iterator represented by that list type, `contains(value)` produces an owned `bool` when the single positional argument has type `T` after defaulting integer literals. The result carries no receiver loan. Other receivers and unresolved or incompatible arguments keep the existing fallback. List and iterator methods remain outside native lowering (§19).
+A checked `Map.getMut(k)` requires exclusive receiver access. Its borrowed payload, including a tuple payload, carries the receiver loan through last use.
+
+On a resolved standard list of `T` or an iterator represented by that list type, `contains(value)` produces an owned `bool` when the single positional argument has type `T` after defaulting integer literals. A checked call reads the receiver and its result carries no receiver loan. Other receivers and unresolved or incompatible arguments keep the existing fallback. List and iterator methods remain outside native lowering (§19).
 
 On a list or typed iterator with a resolved element type `T`, `reduce((a, b) => ...)` checks the single positional, two-parameter lambda as `fn(T, T) T`. A compatible inline or named callback with a checked return type gives the call a prelude `Option<T>` result. An empty collection yields `None`. Unresolved callbacks and receivers, other argument forms, and a shadowed prelude `Option` keep the existing fallback.
 

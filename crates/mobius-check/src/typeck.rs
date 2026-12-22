@@ -1169,6 +1169,7 @@ struct Checker<'a> {
     call_ref_access: HashMap<Span, CallRefResult>,
     option_call_results: HashMap<Span, OptionRefResult>,
     checked_collection_lookups: HashMap<Span, Storage>,
+    checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
     checked_iterator_next: HashMap<Span, Storage>,
     checked_collection_aliases: HashSet<Span>,
     option_unwrap_access: HashMap<Span, BorrowAccess>,
@@ -1288,6 +1289,9 @@ pub struct Facts {
     pub(crate) list_method_callees: HashSet<Span>,
     /// Copy or view storage for checked collection lookup payloads.
     pub(super) checked_collection_lookups: HashMap<Span, Storage>,
+    /// Membership queries read and return an owned bool. Checked Map getMut
+    /// calls borrow exclusively and carry that loan in the returned Option.
+    pub(super) checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
     /// Item storage proved by a resolved standard iterator and its next call.
     pub(super) checked_iterator_next: HashMap<Span, Storage>,
     /// Stable local aliases of checked collection reference bindings.
@@ -1447,6 +1451,7 @@ pub(crate) fn check_module(
         call_ref_access: HashMap::new(),
         option_call_results: HashMap::new(),
         checked_collection_lookups: HashMap::new(),
+        checked_collection_receiver_access: HashMap::new(),
         checked_iterator_next: HashMap::new(),
         checked_collection_aliases: HashSet::new(),
         option_unwrap_access: HashMap::new(),
@@ -1522,6 +1527,7 @@ pub(crate) fn check_module(
             .filter_map(|(at, ty)| matches!(ty, Ty::List(_)).then_some(at))
             .collect(),
         checked_collection_lookups: c.checked_collection_lookups,
+        checked_collection_receiver_access: c.checked_collection_receiver_access,
         checked_iterator_next: c.checked_iterator_next,
         checked_collection_aliases: c.checked_collection_aliases,
         option_unwrap_access: c.option_unwrap_access,
@@ -7704,6 +7710,16 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             {
                 return Ty::Unknown;
             }
+            let rt = if rt == Ty::Unknown && matches!(tok.text(), "contains" | "containsKey") {
+                recv.as_ref()
+                    .and_then(|r| self.method_argument_receiver(r))
+                    .map_or(rt, |(pointee, _)| match (pointee, tok.text()) {
+                        (Ty::List(_), "contains") | (Ty::Map(_), "containsKey") => pointee,
+                        _ => rt,
+                    })
+            } else {
+                rt
+            };
             let (rt, through_shared) = if rt == Ty::Unknown
                 && matches!(tok.text(), "first" | "last" | "get" | "getMut")
             {
@@ -9487,7 +9503,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(self.list_of(payload))
                     }
                     "find" => self.option_of(el),
-                    "contains" if has_matching_positional_arg(e, &args, el) => Some(Ty::Bool),
+                    "contains" if has_matching_positional_arg(e, &args, el) => {
+                        self.checked_collection_receiver_access
+                            .insert(span(e), BorrowAccess::Shared);
+                        Some(Ty::Bool)
+                    }
                     "any" | "all" | "position"
                         if el != Ty::Unknown && has_single_positional_arg(e) =>
                     {
@@ -9664,22 +9684,32 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 "values" if value != Ty::Unknown && has_positional_args(call, 0) => {
                     Some(self.list_of(value))
                 }
-                "containsKey" if has_matching_positional_arg(call, args, key) => Some(Ty::Bool),
+                "containsKey" if has_matching_positional_arg(call, args, key) => {
+                    self.checked_collection_receiver_access
+                        .insert(span(call), BorrowAccess::Shared);
+                    Some(Ty::Bool)
+                }
                 "get" | "getMut" if key != Ty::Unknown && has_single_positional_arg(call) => {
                     let [arg] = args else { return None };
                     if !self.result_operand_fits(key, *arg, first_call_argument(call)) {
                         return None;
                     }
-                    if let Some(id) = self.tuple_lookup_slot(rt, method) {
-                        return self.tuple_lookup_result(call, id, method);
-                    }
-                    let option = self.option_of(value)?;
                     let access = if method == "getMut" {
                         BorrowAccess::Exclusive
                     } else {
                         BorrowAccess::Shared
                     };
-                    self.record_collection_lookup(call, value, access);
+                    let option = if let Some(id) = self.tuple_lookup_slot(rt, method) {
+                        self.tuple_lookup_result(call, id, method)?
+                    } else {
+                        let option = self.option_of(value)?;
+                        self.record_collection_lookup(call, value, access);
+                        option
+                    };
+                    if access == BorrowAccess::Exclusive {
+                        self.checked_collection_receiver_access
+                            .insert(span(call), access);
+                    }
                     Some(option)
                 }
                 _ => None,
@@ -12425,6 +12455,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.option_unwrap_access.remove(&span(e));
         self.option_unwrap_views.remove(&span(e));
         self.checked_collection_lookups.remove(&span(e));
+        self.checked_collection_receiver_access.remove(&span(e));
         self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         self.checked_string_results.remove(&span(e));
@@ -12583,7 +12614,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 return ret;
             }
         }
-        fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t)
+        let ret = fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t);
+        if !checked_args {
+            self.checked_collection_receiver_access.remove(&span(e));
+        }
+        ret
     }
 
     fn checked_option_callback_result(

@@ -3381,16 +3381,27 @@ impl Mover<'_> {
                         let resolved = self.facts.method_ref_results.get(&span(e));
                         let checked_string =
                             self.facts.checked_string_results.contains_key(&span(e));
+                        let checked_collection = self
+                            .facts
+                            .checked_collection_receiver_access
+                            .get(&span(e))
+                            .copied();
                         let consuming = !advances_iterator
                             && !checked_string
+                            && checked_collection.is_none()
                             && !self.facts.option_predicate_calls.contains(&span(e))
                             && !self.facts.option_clone_calls.contains(&span(e))
                             && resolved.is_none()
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
                         let mutates = !checked_string
-                            && resolved.map_or_else(
-                                || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
-                                |result| result.mode == SelfMode::Mut,
+                            && checked_collection.map_or_else(
+                                || {
+                                    resolved.map_or_else(
+                                        || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
+                                        |result| result.mode == SelfMode::Mut,
+                                    )
+                                },
+                                |access| access == BorrowAccess::Exclusive,
                             );
                         if advances_iterator {
                             // Advancing changes the cursor, even in a let binding.
@@ -3403,7 +3414,8 @@ impl Mover<'_> {
                                 if self.checked_access(v).is_some() || owned {
                                     self.check_mut_borrow_via(v, &recv, method.as_deref());
                                 }
-                                if self.tracks_borrow_access(v)
+                                if checked_collection == Some(BorrowAccess::Exclusive)
+                                    || self.tracks_borrow_access(v)
                                     || owned
                                     || self.binding_borrow_value(v).is_some_and(|value| {
                                         value.access == Some(BorrowAccess::Exclusive)
@@ -3412,6 +3424,10 @@ impl Mover<'_> {
                                     self.bw.next_acc = Some(Acc::Write);
                                 }
                             }
+                        } else if checked_collection == Some(BorrowAccess::Shared)
+                            && self.place(&recv).is_some()
+                        {
+                            self.bw.next_acc = Some(Acc::Shared);
                         }
                         let owns_receiver = consuming
                             && method.as_deref().is_some_and(|method| {
