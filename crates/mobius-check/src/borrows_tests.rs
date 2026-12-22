@@ -8254,3 +8254,122 @@ fn checked_borrowed_option_cannot_supply_an_owned_payload() {
         NONE
     );
 }
+
+#[test]
+fn checked_rebound_map_payload_loans_use_the_current_source() {
+    for (reference, method, conflict) in [("&", "get", "E0709"), ("&mut ", "getMut", "E0708")] {
+        for (extract, before, after, expected) in [
+            (
+                format!("let item = chosen.{method}(0)!"),
+                "old.clear()",
+                "current.clear()",
+                &NONE[..],
+            ),
+            (
+                format!("let item = chosen.{method}(0).unwrap()"),
+                "current.clear()",
+                "",
+                &[conflict][..],
+            ),
+            (
+                format!("let item = chosen.{method}(0).unwrap()"),
+                "",
+                "current.clear()",
+                &NONE[..],
+            ),
+        ] {
+            let source = format!(
+                "fn f(a: Map<i64, User>, b: Map<i64, User>) {{
+                     var old = a
+                     var current = b
+                     var chosen: {reference}Map<i64, User> = {reference}old
+                     chosen = {reference}current
+                     {extract}
+                     {before}
+                     show(item)
+                     {after}
+                 }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+        let source = format!(
+            "fn f(a: Map<i64, User>, b: Map<i64, User>) {{
+                 var old = a
+                 var current = b
+                 var chosen: {reference}Map<i64, User> = {reference}old
+                 chosen = {reference}current
+                 if let Some(item) = chosen.{method}(0) {{
+                     current.clear()
+                     show(item)
+                 }}
+             }}"
+        );
+        assert_eq!(codes(&source), [conflict], "{source}");
+    }
+}
+
+#[test]
+fn checked_rebound_map_copy_and_exclusive_access() {
+    let source = "fn f(a: Map<i8, i64>, b: Map<i8, i64>) {
+        var old = a
+        var current = b
+        var chosen: &mut Map<i8, i64> = &mut old
+        chosen = &mut current
+        let n = chosen.get(127)!
+        current.clear()
+        use(n)
+    }";
+    assert_eq!(codes(source), NONE);
+    let source = "fn f(a: Map<i8, User>, b: Map<i8, User>) {
+        var old = a
+        var current = b
+        var chosen: &mut Map<i8, User> = &mut old
+        chosen = &mut current
+        let item = chosen.getMut(127).unwrap()
+        item.age = 1
+        bump(item)
+        current.clear()
+    }";
+    assert_eq!(codes(source), NONE);
+}
+
+#[test]
+fn checked_rebound_map_tuple_keeps_the_current_source_loan() {
+    let source = |before: &str, after: &str| {
+        format!(
+            "fn f(a: Map<i8, (User, i64)>, b: Map<i8, (User, i64)>) {{
+             var old = a
+             var current = b
+             var chosen: &mut Map<i8, (User, i64)> = &mut old
+             chosen = &mut current
+             if let Some((item, count)) = chosen.getMut(127) {{
+                 {before}
+                 bump(item)
+                 use(count)
+                 {after}
+             }}
+         }}"
+        )
+    };
+    assert_eq!(codes(&source("old.clear()", "current.clear()")), NONE);
+    assert_eq!(codes(&source("current.clear()", "")), ["E0708"]);
+}
+
+#[test]
+fn checked_map_stable_borrow_still_keeps_its_original_source() {
+    for (inside, expected) in [
+        ("original.clear()\nshow(item)", &["E0709"][..]),
+        ("show(item)\noriginal.clear()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn f(input: Map<i64, User>) {{
+                 var original = input
+                 let stable = &original
+                 let alias = stable
+                 let item = alias.get(0).unwrap()
+                 {inside}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
