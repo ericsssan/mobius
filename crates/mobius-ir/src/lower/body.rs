@@ -1691,13 +1691,11 @@ impl Lower {
     }
 
     fn branch_result(context: ValueContext<'_>, types: &[&Ty]) -> Ty {
-        if context.sibling {
-            if let Some(Ty::Union(ok, _)) = context.ty {
-                return Self::union_result(ok, types.iter().copied());
-            }
-            return Self::join(None, types);
+        match (context.sibling, context.ty) {
+            (true, Some(Ty::Union(ok, _))) => Self::union_result(ok, types.iter().copied()),
+            (true, Some(Ty::Err(_))) => Self::join(None, types),
+            (_, want) => Self::join(want, types),
         }
-        Self::join(context.ty, types)
     }
 
     fn if_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {

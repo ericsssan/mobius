@@ -473,6 +473,73 @@ pub fn main() {
 }
 
 #[test]
+fn nested_statement_branches_keep_void_context() {
+    let r = run(
+        "nested_statement_context",
+        r#"
+error E { Failed }
+
+fn value() i64 {
+    print("value")
+    3
+}
+
+fn result() E!i64 {
+    print("result")
+    4
+}
+
+fn chain(n: i64) {
+    if n == 0 { print("first") } else if n == 1 { value() } else { print("last") }
+    print("chain")
+}
+
+fn nestedIf(n: i64) {
+    if n == 0 { print("first") } else { if n == 1 { value() } else { print("last") } }
+    print("if")
+}
+
+fn nestedMatch(n: i64) {
+    if n == 0 { print("first") } else { match n { 1 => value(), _ => print("last") } }
+    print("match")
+}
+
+fn matchIf(n: i64) {
+    match n {
+        0 => print("first"),
+        _ => if n == 1 { value() } else { print("last") },
+    }
+    print("match-if")
+}
+
+fn caught(n: i64) {
+    if n == 0 { print("first") } else if n == 1 { result() catch 1 } else { print("last") }
+    print("catch")
+}
+
+pub fn main() {
+    for n in 0..=2 {
+        chain(n)
+        nestedIf(n)
+        nestedMatch(n)
+        matchIf(n)
+        caught(n)
+        if n == 0 { print("tail-first") } else if n == 1 { value() } else { print("tail-last") }
+    }
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        concat!(
+            "first\nchain\nfirst\nif\nfirst\nmatch\nfirst\nmatch-if\nfirst\ncatch\ntail-first\n",
+            "value\nchain\nvalue\nif\nvalue\nmatch\nvalue\nmatch-if\nresult\ncatch\nvalue\n",
+            "last\nchain\nlast\nif\nlast\nmatch\nlast\nmatch-if\nlast\ncatch\ntail-last\n",
+        ),
+    );
+}
+
+#[test]
 fn panics_exit_101_with_a_location() {
     let cases = [
         (
