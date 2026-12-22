@@ -1727,6 +1727,10 @@ impl Mover<'_> {
         let pat = s
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
+        let string_reborrow = self
+            .facts
+            .checked_string_reborrow_aliases
+            .contains(&span(s));
         let exclusive_view = init.as_ref().and_then(|init| {
             if !pat.as_ref().is_some_and(|pat| pat.kind() == K::IDENT_PAT) {
                 return None;
@@ -1740,7 +1744,11 @@ impl Mover<'_> {
             } else {
                 init.clone()
             };
-            if self.expression_storage(&source) != Storage::IteratorView(BorrowAccess::Exclusive) {
+            let storage = self.expression_storage(&source);
+            if storage != Storage::IteratorView(BorrowAccess::Exclusive)
+                && !(string_reborrow
+                    && storage == Storage::IteratorReference(BorrowAccess::Exclusive))
+            {
                 return None;
             }
             let access = match ty.as_ref() {
@@ -1821,7 +1829,9 @@ impl Mover<'_> {
                     }
                     self.expr(
                         &e,
-                        if ty.as_ref().is_some_and(|ty| {
+                        if string_reborrow && exclusive_view.is_some() {
+                            Mode::Read
+                        } else if ty.as_ref().is_some_and(|ty| {
                             !Storage::written(ty, self.shadow(None)).is_reference()
                         }) {
                             Mode::Own
@@ -1869,7 +1879,11 @@ impl Mover<'_> {
                 .as_ref()
                 .map_or(Storage::Unknown, |e| self.expression_storage(e));
             let storage = if let Some((access, _)) = exclusive_view {
-                Storage::IteratorView(access)
+                if string_reborrow {
+                    Storage::IteratorReference(access)
+                } else {
+                    Storage::IteratorView(access)
+                }
             } else {
                 ty.as_ref().map_or_else(
                     || init_storage.clone(),

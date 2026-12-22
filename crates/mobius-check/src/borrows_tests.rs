@@ -8634,3 +8634,57 @@ fn checked_string_owned_and_scalar_results_release_source_loans() {
         ["E0701"]
     );
 }
+
+#[test]
+fn checked_string_inferred_exclusive_aliases_reborrow_until_last_use() {
+    for binding in ["let", "var"] {
+        for (action, expected) in [
+            ("a.push(\"x\")\na.push(\"y\")", &NONE[..]),
+            ("a.clear()\na.clear()", &NONE[..]),
+            ("a.push(\"x\")\nprint(a.len())", &NONE[..]),
+            ("s.push(\"x\")", &NONE[..]),
+            ("print(a.len())\ns.push(\"x\")", &NONE[..]),
+            (
+                "let view = a.asStr()\nprint(view)\ns.push(\"x\")",
+                &NONE[..],
+            ),
+            ("s.push(\"x\")\na.clear()", &["E0708"][..]),
+            ("print(s.len())\na.clear()", &["E0708"][..]),
+            (
+                "let view = a.asStr()\ns.push(\"x\")\nprint(view)",
+                &["E0708"][..],
+            ),
+            (
+                "let b = a\nb.push(\"x\")\nb.clear()\ns.push(\"x\")",
+                &NONE[..],
+            ),
+            (
+                "let b = a\nlet view = b.trim()\ns.clear()\nprint(view)",
+                &["E0708"][..],
+            ),
+            (
+                "let b = a\nlet view = b.trim()\na.clear()\nprint(view)",
+                &["E0708"][..],
+            ),
+        ] {
+            let source = format!("fn f(s: &mut String) {{\n {binding} a = s\n {action}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_string_explicit_reference_transfer_still_moves() {
+    assert_eq!(
+        codes(
+            "fn f(s: &mut String) {\n let moved: &mut String = s\n moved.push(\"x\")\n moved.clear()\n print(s.len())\n}"
+        ),
+        ["E0701"]
+    );
+    assert_eq!(
+        codes(
+            "fn f(s: &mut String) {\n let alias = s\n let moved: &mut String = alias\n moved.clear()\n print(alias.len())\n}"
+        ),
+        ["E0701"]
+    );
+}

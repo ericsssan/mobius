@@ -1033,6 +1033,7 @@ struct Checker<'a> {
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     reference_option_holders: HashSet<Span>,
     checked_reference_parameters: HashMap<Span, BorrowAccess>,
+    checked_string_reborrow_aliases: HashSet<Span>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1258,6 +1259,7 @@ pub struct Facts {
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     pub(crate) reference_option_holders: HashSet<Span>,
     pub(crate) checked_reference_parameters: HashMap<Span, BorrowAccess>,
+    pub(crate) checked_string_reborrow_aliases: HashSet<Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
@@ -1349,6 +1351,7 @@ pub(crate) fn check_module(
         borrowed_option_bindings: HashMap::new(),
         reference_option_holders: HashSet::new(),
         checked_reference_parameters: HashMap::new(),
+        checked_string_reborrow_aliases: HashSet::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1485,6 +1488,7 @@ pub(crate) fn check_module(
         borrowed_option_bindings: c.borrowed_option_bindings,
         reference_option_holders: c.reference_option_holders,
         checked_reference_parameters: c.checked_reference_parameters,
+        checked_string_reborrow_aliases: c.checked_string_reborrow_aliases,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
@@ -3974,6 +3978,12 @@ impl Checker<'_> {
                     }
                     let method_receiver = match &reference_expectation {
                         Some(ReferenceExpectation::Direct {
+                            target: Some((BorrowAccess::Exclusive, Ty::String)),
+                            ..
+                        }) if self.checked_reference_parameters.contains_key(&tspan(&t)) => {
+                            Some((Ty::String, BorrowAccess::Exclusive))
+                        }
+                        Some(ReferenceExpectation::Direct {
                             target: Some((BorrowAccess::Exclusive, ty @ Ty::List(_))),
                             ..
                         }) if call_sequence.first() == Some(&SequenceKind::List)
@@ -4774,6 +4784,19 @@ impl Checker<'_> {
         } else {
             None
         };
+        let string_reborrow = single
+            && written.is_none()
+            && (!mutable
+                || first_token(&pats[0], K::IDENT)
+                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())))
+            && init.as_ref().is_some_and(|init| {
+                single_ident(&Self::ungroup_expr(init)).is_some()
+                    && self.method_argument_receiver(init)
+                        == Some((Ty::String, BorrowAccess::Exclusive))
+            });
+        if string_reborrow {
+            self.checked_string_reborrow_aliases.insert(span(s));
+        }
         let method_receiver = if rebound_map.is_some() {
             rebound_map
         } else if single
@@ -6042,6 +6065,15 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             self.expr_copy.insert(span(e), copy);
         }
         let owner = match t {
+            Ty::Unknown
+                if e.kind() == K::PATH_EXPR
+                    && matches!(
+                        self.expression_item(e, t),
+                        Some(IteratorItem::Value(Ty::String, Some(_)))
+                    ) =>
+            {
+                Some(Owner::Std)
+            }
             Ty::Unknown if matches!(self.iterator_value(e), Some(IteratorValue::Set(..))) => {
                 Some(Owner::Std)
             }
