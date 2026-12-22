@@ -9396,10 +9396,15 @@ fn checked_map_views_cannot_return_a_loan_of_a_local_map_as_a_list() {
             format!("return m.{method}()"),
             format!("let view = m.{method}()\nlet alias: List<i64> = view\nalias"),
             format!("id(m.{method}())"),
+            format!("make().{method}()"),
+            format!("if flag {{ m.{method}() }} else {{ [1] }}"),
+            format!("Some(m.{method}()).unwrapOr([1])"),
+            format!("var view: List<i64> = [1]\nview = m.{method}()\nview"),
         ] {
             let source = format!(
                 "fn id<T>(x: T) T = x
-                 fn f() List<i64> {{
+                 fn make() Map<i64, i64> = todo()
+                 fn f(flag: bool) List<i64> {{
                      let m: Map<i64, i64> = todo()
                      {tail}
                  }}"
@@ -9416,5 +9421,96 @@ fn checked_map_views_cannot_return_a_loan_of_a_local_map_as_a_list() {
              }}"
         );
         assert_eq!(codes(&source), NONE, "{source}");
+
+        let source = format!(
+            "fn f(m: &mut Map<i64, i64>) {{
+                 let view: List<i64> = m.{method}()
+                 m.clear()
+                 print(view.isEmpty())
+             }}"
+        );
+        assert_eq!(codes(&source), ["E0709"], "{source}");
+
+        let source = format!(
+            "fn view(m: &Map<i64, i64>) List<i64> = m.{method}()
+             fn f(input: Map<i64, i64>) {{
+                 var m = input
+                 let result = view(&m)
+                 m.clear()
+                 print(result.isEmpty())
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn checked_map_view_derivations_retain_only_ordinary_loans() {
+    for (item, result, expression) in [
+        ("i64", "i64", "view.map(x => x + 1)"),
+        ("String", "String", "view.map(x => \"a\".toString())"),
+        ("i64", "Point", "view.map(x => Point { n: x })"),
+        ("i64", "i64", "view.map(x => 1)"),
+        ("Point", "i64", "view.map(p => p.n)"),
+        ("i64", "i64", "view.sorted()"),
+        ("i64", "i64", "view.sortedBy((a, b) => a < b)"),
+        ("i64", "i64", "view.reversed()"),
+        ("i64", "i64", "view.dedup()"),
+        ("i64", "i64", "view.filter(x => x > 0)"),
+        ("i64", "i64", "view.take(1)"),
+        ("i64", "i64", "view.concat([1])"),
+        ("i64", "i64", "view.flatMap(x => [x])"),
+        ("i64", "i64", "view.filterMap(x => Some(x))"),
+        ("i64", "i64", "view.cloned()"),
+        ("i64", "i64", "[view.first()!]"),
+        ("i64", "i64", "[view.last()!]"),
+        ("i64", "i64", "[view.get(0)!]"),
+        ("i64", "i64", "[view.max()!]"),
+        ("i64", "i64", "view.clone()"),
+        ("i64", "i64", "view.collect()"),
+        ("i64", "i64", "view.toList()"),
+    ] {
+        let prefix = format!(
+            "struct Point {{ n: i64 }}
+             fn f(input: Map<i64, {item}>) List<{result}> {{
+                 var m = input
+                 let view = m.values()"
+        );
+        let source = format!("{prefix}\n{expression}\n}}");
+        assert_eq!(codes(&source), NONE, "{source}");
+
+        let source = format!(
+            "{prefix}
+                 let result: List<{result}> = {expression}
+                 m.clear()
+                 result
+             }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+
+        let source = format!(
+            "{prefix}
+                 let result = {expression}
+                 m.clear()
+                 result
+             }}"
+        );
+        let expected: &[&str] = match expression {
+            "view.clone()" | "view.collect()" | "view.toList()" => &[],
+            _ => &["E0709"],
+        };
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+
+    for (last, expected) in [("derived", &NONE[..]), ("view", &["E0707"][..])] {
+        let source = format!(
+            "fn f(input: Map<i64, i64>) List<i64> {{
+                 let m = input
+                 let view = m.values()
+                 let derived = view.map(x => x + 1)
+                 {last}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
     }
 }

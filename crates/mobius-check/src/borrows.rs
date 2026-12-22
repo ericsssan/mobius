@@ -183,13 +183,20 @@ pub(super) enum Src {
     Temp(Span),
     /// A borrow from outside the function (a borrow parameter).
     Ext,
-    /// A list-shaped Map projection borrows its source.
-    MapView(Box<Src>),
+    /// The outer result decides whether a source is a loan of the same
+    /// Map view or an ordinary loan held by a derived value.
+    ViewResult(Box<Src>, ViewRole),
     /// Mark whether a source is needed by the iterator, its items, or both.
     IteratorInput {
         source: Box<Src>,
         iterator_only: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ViewRole {
+    MapView,
+    Derived,
 }
 
 #[derive(Clone, Debug)]
@@ -451,10 +458,10 @@ impl Src {
         (source, role)
     }
 
-    fn source_roles(&self) -> (&Src, Option<bool>, bool) {
+    fn source_roles(&self) -> (&Src, Option<bool>, Option<ViewRole>) {
         let mut src = self;
         let mut role = None;
-        let mut map_view = false;
+        let mut view_role = None;
         loop {
             match src {
                 Src::IteratorInput {
@@ -464,11 +471,11 @@ impl Src {
                     role.get_or_insert(*iterator_only);
                     src = source;
                 }
-                Src::MapView(source) => {
-                    map_view = true;
+                Src::ViewResult(source, result_role) => {
+                    view_role.get_or_insert(*result_role);
                     src = source;
                 }
-                _ => return (src, role, map_view),
+                _ => return (src, role, view_role),
             }
         }
     }
@@ -792,7 +799,24 @@ impl Mover<'_> {
                 }
                 Vec::new()
             }
-            K::CALL_EXPR => self.call_srcs(&e),
+            K::CALL_EXPR => {
+                let sources = self.call_srcs(&e);
+                if self.facts.derived_list_results.contains(&span(&e))
+                    && self.has_map_view_source(&sources)
+                {
+                    return sources
+                        .into_iter()
+                        .map(|source| {
+                            if self.is_map_view_source(&source) {
+                                Src::ViewResult(Box::new(source), ViewRole::Derived)
+                            } else {
+                                source
+                            }
+                        })
+                        .collect();
+                }
+                sources
+            }
             K::UNWRAP_EXPR | K::CAST_EXPR | K::TUPLE_EXPR | K::STRUCT_LIT | K::LIST_EXPR => {
                 let mut out = Vec::new();
                 for c in e.descendants().filter(|d| {
@@ -976,7 +1000,7 @@ impl Mover<'_> {
                     if self.facts.checked_map_views.contains(&span(e)) {
                         return sources
                             .into_iter()
-                            .map(|source| Src::MapView(Box::new(source)))
+                            .map(|source| Src::ViewResult(Box::new(source), ViewRole::MapView))
                             .collect();
                     }
                     return sources;
@@ -1312,7 +1336,8 @@ impl Mover<'_> {
     pub(super) fn hold(&mut self, h: usize, srcs: &[Src], at: Span, temps: bool) {
         let mut ids = Vec::new();
         for s in srcs {
-            let (s, iterator_role, map_view) = s.source_roles();
+            let (s, iterator_role, view_role) = s.source_roles();
+            let map_view = view_role.map(|role| matches!(role, ViewRole::MapView));
             let iterator_only = iterator_role.unwrap_or(false);
             match s {
                 Src::Place(v, f, m) | Src::Reborrow(v, f, m) => {
@@ -1332,20 +1357,22 @@ impl Mover<'_> {
                         path: f.clone(),
                         kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
                         iterator_only,
-                        map_view,
+                        map_view: map_view.unwrap_or(false),
                         at: at.clone(),
                     });
                 }
                 Src::Loan(l) => {
                     if temps || self.bw.loans[*l].kind != LoanKind::Temp {
                         if iterator_role.is_some_and(|role| role != self.bw.loans[*l].iterator_only)
-                            || (map_view && !self.bw.loans[*l].map_view)
+                            || map_view.is_some_and(|role| role != self.bw.loans[*l].map_view)
                         {
                             let mut loan = self.bw.loans[*l].clone();
                             if let Some(role) = iterator_role {
                                 loan.iterator_only = role;
                             }
-                            loan.map_view |= map_view;
+                            if let Some(role) = map_view {
+                                loan.map_view = role;
+                            }
                             ids.push(self.bw.loans.len());
                             self.bw.loans.push(loan);
                         } else {
@@ -1361,13 +1388,13 @@ impl Mover<'_> {
                         path: Vec::new(),
                         kind: LoanKind::Temp,
                         iterator_only,
-                        map_view,
+                        map_view: map_view.unwrap_or(false),
                         at: sp.clone(),
                     });
                 }
                 Src::Temp(_) => {}
                 Src::Ext => self.vars[h].carry = true,
-                Src::IteratorInput { .. } | Src::MapView(_) => {
+                Src::IteratorInput { .. } | Src::ViewResult(..) => {
                     unreachable!("source roles already unwrapped")
                 }
             }
@@ -1451,8 +1478,12 @@ impl Mover<'_> {
     }
 
     fn is_map_view_source(&self, source: &Src) -> bool {
-        let (source, _, map_view) = source.source_roles();
-        map_view || matches!(source, Src::Loan(id) if self.bw.loans[*id].map_view)
+        let (source, _, role) = source.source_roles();
+        match role {
+            Some(ViewRole::MapView) => true,
+            Some(ViewRole::Derived) => false,
+            None => matches!(source, Src::Loan(id) if self.bw.loans[*id].map_view),
+        }
     }
 
     /// A returned value must not borrow a local or a temporary (E0707).
@@ -1479,7 +1510,7 @@ impl Mover<'_> {
                 }
                 Src::Temp(sp) => (None, sp.clone()),
                 Src::Ext => continue,
-                Src::IteratorInput { .. } | Src::MapView(_) => {
+                Src::IteratorInput { .. } | Src::ViewResult(..) => {
                     unreachable!("source roles already unwrapped")
                 }
             };

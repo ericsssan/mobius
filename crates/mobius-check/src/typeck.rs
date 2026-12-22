@@ -1171,6 +1171,7 @@ struct Checker<'a> {
     checked_collection_lookups: HashMap<Span, Storage>,
     checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
     checked_map_views: HashSet<Span>,
+    derived_list_results: HashSet<Span>,
     checked_std_receiver_modes: HashMap<Span, SelfMode>,
     checked_iterator_next: HashMap<Span, Storage>,
     checked_collection_aliases: HashSet<Span>,
@@ -1295,6 +1296,9 @@ pub struct Facts {
     /// Map views and lookups can carry a loan, while bool queries do not.
     pub(super) checked_collection_receiver_access: HashMap<Span, BorrowAccess>,
     pub(super) checked_map_views: HashSet<Span>,
+    // A checked List transformation or scalar lookup does not return the same
+    // Map view. The borrow pass can still retain its ordinary source loans.
+    pub(super) derived_list_results: HashSet<Span>,
     pub(super) checked_std_receiver_modes: HashMap<Span, SelfMode>,
     /// Item storage proved by a resolved standard iterator and its next call.
     pub(super) checked_iterator_next: HashMap<Span, Storage>,
@@ -1457,6 +1461,7 @@ pub(crate) fn check_module(
         checked_collection_lookups: HashMap::new(),
         checked_collection_receiver_access: HashMap::new(),
         checked_map_views: HashSet::new(),
+        derived_list_results: HashSet::new(),
         checked_std_receiver_modes: HashMap::new(),
         checked_iterator_next: HashMap::new(),
         checked_collection_aliases: HashSet::new(),
@@ -1535,6 +1540,7 @@ pub(crate) fn check_module(
         checked_collection_lookups: c.checked_collection_lookups,
         checked_collection_receiver_access: c.checked_collection_receiver_access,
         checked_map_views: c.checked_map_views,
+        derived_list_results: c.derived_list_results,
         checked_std_receiver_modes: c.checked_std_receiver_modes,
         checked_iterator_next: c.checked_iterator_next,
         checked_collection_aliases: c.checked_collection_aliases,
@@ -9499,6 +9505,68 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         (method == "map" && element != Ty::Unknown).then_some(element)
     }
 
+    fn is_owned_list_result(&self, result: Ty) -> bool {
+        let Ty::List(id) = result else {
+            return false;
+        };
+        let item = self.lists[id as usize];
+        Self::scalar_copies(item) || matches!(item, Ty::String | Ty::Struct(_))
+    }
+
+    fn is_derived_list_result(
+        &self,
+        call: &SyntaxNode,
+        receiver: Ty,
+        method: &str,
+        ret: Ty,
+    ) -> bool {
+        let Ty::List(list) = receiver else {
+            return false;
+        };
+        if matches!(method, "flatMap" | "filterMap") {
+            return self.is_owned_list_result(ret);
+        }
+        let item = self.lists[list as usize];
+        if method == "max" {
+            return has_positional_args(call, 0)
+                && Self::scalar_copies(item)
+                && self.prelude_option_payload(ret) == Some(item);
+        }
+        let args = self.call_args.get(&span(call)).map(Vec::as_slice);
+        if method == "concat" {
+            return item != Ty::Unknown
+                && has_single_positional_arg(call)
+                && args == Some(&[receiver]);
+        }
+        if ret != receiver || item == Ty::Unknown {
+            return false;
+        }
+        match method {
+            "sorted" | "reversed" | "dedup" | "cloned" => has_positional_args(call, 0),
+            "filter" => {
+                has_single_positional_arg(call)
+                    && matches!(args, Some([Ty::Func(f)]) if {
+                        let callback = &self.fn_tys[*f as usize];
+                        callback.params.as_slice() == [item]
+                            && self.callback_return(call, callback) == Ty::Bool
+                    })
+            }
+            "sortedBy" => {
+                // The existing comparator form can leave its unannotated
+                // parameters unresolved. Its result follows the List type.
+                has_single_positional_arg(call)
+                    && (matches!(args, Some([Ty::Func(_)]))
+                        || first_call_argument(call)
+                            .and_then(ungrouped_lambda)
+                            .is_some_and(|lambda| lambda_arity(&lambda) == 2))
+            }
+            "take" => {
+                has_single_positional_arg(call) && matches!(args, Some([index]) if index.is_int())
+            }
+            _ => false,
+        }
+    }
+
     fn checked_list_map_result(&mut self, call: &SyntaxNode, element: Ty) -> Option<Ty> {
         if !has_single_positional_arg(call)
             || !self.has_checked_callback_return(&first_call_argument(call)?)
@@ -12506,6 +12574,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.checked_collection_lookups.remove(&span(e));
         self.checked_collection_receiver_access.remove(&span(e));
         self.checked_map_views.remove(&span(e));
+        self.derived_list_results.remove(&span(e));
         self.checked_std_receiver_modes.remove(&span(e));
         self.option_predicate_calls.remove(&span(e));
         self.checked_iterator_next.remove(&span(e));
@@ -12620,6 +12689,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .then(|| self.checked_list_map_result(e, element))
                 .flatten()
                 .unwrap_or(Ty::Unknown);
+            if self.is_owned_list_result(ret) {
+                self.derived_list_results.insert(span(e));
+            }
             self.checked_method_results.insert(span(e), ret);
             return ret;
         }
@@ -12667,6 +12739,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         .then(|| self.checked_list_lookup(e, &c, list, &method))
                         .flatten()
                         .unwrap_or(Ty::Unknown);
+                    if ret != Ty::Unknown
+                        && method != "getMut"
+                        && Self::scalar_copies(self.lists[list as usize])
+                    {
+                        self.derived_list_results.insert(span(e));
+                    }
                     if ret != Ty::Unknown {
                         let access = if method == "getMut" {
                             BorrowAccess::Exclusive
@@ -12693,6 +12771,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
         }
         let ret = fixed.or_else(|| self.lambda_method_ret(e, &c)).unwrap_or(t);
+        if checked_args
+            && self
+                .std_callee(Some(&c))
+                .is_some_and(|(rt, method)| self.is_derived_list_result(e, rt, &method, ret))
+        {
+            self.derived_list_results.insert(span(e));
+        }
+
         if !checked_args {
             self.checked_collection_receiver_access.remove(&span(e));
         }
