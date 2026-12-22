@@ -6098,3 +6098,81 @@ fn checked_for_struct_patterns_use_visible_field_declarations() {
         );
     }
 }
+
+#[test]
+fn checked_string_results_from_exclusive_references_ignore_unrelated_members() {
+    let defs = "pub struct Other { n: i64 }
+                impl Other { fn len(self: &Other) i64 = self.n }";
+    for (receiver, setup, expr, ret, expected) in [
+        (
+            "&mut String",
+            "",
+            "text.asStr().len()",
+            "i64",
+            NONE.as_slice(),
+        ),
+        (
+            "&mut String",
+            "let alias = text",
+            "alias.asStr().len()",
+            "i64",
+            NONE.as_slice(),
+        ),
+        (
+            "&mut String",
+            "let alias = text",
+            "alias.trim().toLower()",
+            "String",
+            NONE.as_slice(),
+        ),
+        (
+            "&mut String",
+            "let alias = text",
+            "alias.len()",
+            "bool",
+            &["E0401"][..],
+        ),
+        ("&mut String", "", "text.isEmpty()", "i64", &["E0401"][..]),
+        ("&mut String", "", "text.len(0)", "bool", NONE.as_slice()),
+        (
+            "&mut String",
+            "",
+            "text.toUpper(...[])",
+            "i64",
+            NONE.as_slice(),
+        ),
+        ("&String", "", "text.trim().len()", "i64", NONE.as_slice()),
+        ("&str", "", "text.trim().len()", "i64", NONE.as_slice()),
+        ("m.Other", "", "text.len()", "i64", &["E1505"][..]),
+    ] {
+        let main = format!(
+            "import app.m
+             fn f(text: {receiver}) {ret} {{
+                 {setup}
+                 let result = {expr}
+                 result
+             }}"
+        );
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", defs)]),
+            expected,
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn opaque_string_holder_alias_keeps_unchecked_result_fallback() {
+    let main = "fn pick(t: &mut String) &mut String = t
+                fn f(t: &mut String) bool {
+                    var own = \"a\".toString()
+                    var h = &mut own
+                    h = pick(t)
+                    let a = h
+                    let b = a
+                    b.push(\"x\")
+                    a.push(\"y\")
+                    a.len(0)
+                }";
+    assert_eq!(all(&[("app", "main", main)]), NONE);
+}

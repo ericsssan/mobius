@@ -151,6 +151,7 @@ impl Loan {
 pub(super) enum Acc {
     Read,
     Write,
+    Rebind,
     Move,
     Shared,
     Mut,
@@ -230,8 +231,11 @@ impl FnSig {
 #[derive(Default)]
 pub(super) struct Borrows {
     pub(super) loans: Vec<Loan>,
-    /// Holder uses: binding, position, node.
-    pub(super) uses: Vec<(usize, Span, SyntaxNode)>,
+    /// Loans held by a String reference when its child was created. A later
+    /// binding assignment does not give that child access to the new value.
+    string_reborrow_parents: HashMap<usize, Vec<usize>>,
+    /// Holder uses: binding, position, node and loans held at that use.
+    pub(super) uses: Vec<(usize, Span, SyntaxNode, Vec<usize>)>,
     pub(super) accesses: Vec<Access>,
     /// A holder outliving the owner of a loan it holds: holder, loan,
     /// end of the owner's scope.
@@ -532,6 +536,20 @@ impl Mover<'_> {
         if self.cx.loops.iter().any(|l| l.tracks_condition) {
             self.state.condition_accesses.insert(self.bw.accesses.len());
         }
+        let mut active = active;
+        if !self.bw.string_reborrow_parents.is_empty() {
+            let current = self.holds_of(v);
+            active.retain(|(loan, _)| {
+                self.bw.loans[*loan].owner != Some(v)
+                    || self
+                        .bw
+                        .string_reborrow_parents
+                        .get(loan)
+                        .is_none_or(|parent| {
+                            kind != Acc::Rebind && parent.iter().any(|id| current.contains(id))
+                        })
+            });
+        }
         self.bw.accesses.push(Access {
             v: self.collection_alias_source(v),
             path,
@@ -545,8 +563,8 @@ impl Mover<'_> {
     /// Record a holder use for liveness and check whether a loan it carries
     /// has outlived its owner or temporary.
     pub(super) fn holder_use(&mut self, v: usize, at: &SyntaxNode) {
-        self.bw.uses.push((v, span(at), at.clone()));
         let held = self.holds_of(v);
+        self.bw.uses.push((v, span(at), at.clone(), held.clone()));
         if !self.state.dead {
             for &l in &held {
                 let end = std::iter::once(&self.state)
@@ -710,6 +728,9 @@ impl Mover<'_> {
     /// What the value of `e` borrows.
     pub(super) fn srcs(&self, e: &SyntaxNode) -> Vec<Src> {
         let e = strip_parens(e);
+        if let Some(access) = self.string_assignment_access(&e) {
+            return self.borrow_of(&e, access == BorrowAccess::Exclusive);
+        }
         if self.facts.scalar_reference_reads.contains(&span(&e)) {
             return Vec::new();
         }
@@ -837,6 +858,9 @@ impl Mover<'_> {
         method: &str,
         call: &SyntaxNode,
     ) -> bool {
+        if let Some(&access) = self.facts.checked_string_results.get(&span(call)) {
+            return access == Some(BorrowAccess::Shared);
+        }
         if self.facts.split_calls.contains(&span(call)) {
             return true;
         }
@@ -873,6 +897,13 @@ impl Mover<'_> {
                 let Some(recv) = exprs(&callee).next() else {
                     return Vec::new();
                 };
+                if let Some(&access) = self.facts.checked_string_results.get(&span(e)) {
+                    return if access == Some(BorrowAccess::Shared) {
+                        self.borrow_of(&recv, false)
+                    } else {
+                        Vec::new()
+                    };
+                }
                 if let Some(result) = self.facts.method_ref_results.get(&span(e)) {
                     let mut out = self.borrow_of(&recv, result.mode == SelfMode::Mut);
                     out.extend(self.args_srcs(e));
@@ -1181,7 +1212,7 @@ impl Mover<'_> {
 
     /// Keep the external referent through aliases and create ordinary local
     /// holder loans when the view is reborrowed.
-    pub(super) fn hold_external_option_reference(&mut self, h: usize, mutable: bool, at: Span) {
+    pub(super) fn hold_external_reference(&mut self, h: usize, mutable: bool, at: Span) {
         let id = self.bw.loans.len();
         self.bw.loans.push(Loan {
             owner: None,
@@ -1242,7 +1273,16 @@ impl Mover<'_> {
             let iterator_only = iterator_role.unwrap_or(false);
             match s {
                 Src::Place(v, f, m) | Src::Reborrow(v, f, m) => {
-                    ids.push(self.bw.loans.len());
+                    let loan = self.bw.loans.len();
+                    ids.push(loan);
+                    if matches!(s, Src::Reborrow(..))
+                        && self.facts.checked_string_reborrows.contains_key(&at)
+                    {
+                        let parent = self.holds_of(*v);
+                        if !parent.is_empty() {
+                            self.bw.string_reborrow_parents.insert(loan, parent);
+                        }
+                    }
                     self.bw.loans.push(Loan {
                         owner: Some(*v),
                         holder_only: matches!(s, Src::Reborrow(..)),
@@ -1546,15 +1586,20 @@ impl Mover<'_> {
                 }
                 let code = match (loan.kind, a.kind) {
                     (LoanKind::Mut, _) => "E0708",
-                    (LoanKind::Shared, Acc::Write | Acc::Move | Acc::Mut) => "E0709",
+                    (LoanKind::Shared, Acc::Write | Acc::Rebind | Acc::Move | Acc::Mut) => "E0709",
                     _ => continue,
                 };
                 let later = holders.iter().find_map(|h| {
                     let decl = self.vars[*h].decl.clone();
                     bw.uses
                         .iter()
-                        .find(|(u, at, node)| u == h && reaches(a, at, node, &decl))
-                        .map(|(_, at, _)| at.clone())
+                        .find(|(u, at, node, loans)| {
+                            u == h
+                                && (!self.facts.checked_string_reborrows.contains_key(&loan.at)
+                                    || loans.contains(l))
+                                && reaches(a, at, node, &decl)
+                        })
+                        .map(|(_, at, _, _)| at.clone())
                 });
                 let Some(later) = later else {
                     continue;
@@ -1563,7 +1608,7 @@ impl Mover<'_> {
                 let owner = self.render(a.v, &loan.path);
                 let verb = match a.kind {
                     Acc::Read => "use",
-                    Acc::Write => "assign to or mutate",
+                    Acc::Write | Acc::Rebind => "assign to or mutate",
                     Acc::Move => "move",
                     Acc::Shared => "borrow",
                     Acc::Mut => "mutably borrow",
@@ -1591,8 +1636,11 @@ impl Mover<'_> {
             }
         }
         for (h, l, end) in &bw.escapes {
-            let later = bw.uses.iter().find(|(u, at, _)| u == h && at.start >= *end);
-            let Some((_, later, _)) = later else {
+            let later = bw
+                .uses
+                .iter()
+                .find(|(u, at, _, _)| u == h && at.start >= *end);
+            let Some((_, later, _, _)) = later else {
                 continue;
             };
             if let Some(d) = self.scope_escape(*h, &bw.loans[*l], *end, later.clone()) {

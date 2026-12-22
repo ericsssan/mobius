@@ -264,6 +264,9 @@ struct BorrowValue {
     checked: bool,
     /// A field or index read can supply a value or serve as a returned borrow.
     shared_projection: bool,
+    string_reference: bool,
+    /// A compatible reference result whose source is tracked by the call rules.
+    opaque_string_reference: bool,
 }
 
 impl BorrowValue {
@@ -289,10 +292,18 @@ impl BorrowValue {
         let checked = a.is_some_and(|v| v.checked) || b.is_some_and(|v| v.checked);
         let shared_projection =
             a.is_some_and(|v| v.shared_projection) || b.is_some_and(|v| v.shared_projection);
+        let string_reference =
+            a.is_some_and(|v| v.string_reference) && b.is_some_and(|v| v.string_reference);
+        let opaque_string_reference = !string_reference
+            && [a, b].into_iter().all(|value| {
+                value.is_some_and(|v| v.string_reference || v.opaque_string_reference)
+            });
         (access.is_some() || checked || shared_projection).then_some(Self {
             access,
             checked,
             shared_projection,
+            string_reference,
+            opaque_string_reference,
         })
     }
 }
@@ -653,6 +664,8 @@ struct LambdaCtx {
 #[derive(Clone)]
 struct StorageWrite {
     binding: usize,
+    string_reference: bool,
+    opaque_string_reference: bool,
     storage: Storage,
     loans: Vec<usize>,
     replaces: bool,
@@ -1063,14 +1076,15 @@ impl Mover<'_> {
                 }
                 for id in first..self.vars.len() {
                     let at = self.vars[id].decl.clone();
-                    if let Some(&access) = self.facts.borrowed_option_parameters.get(&at) {
+                    if let Some(&access) = self.facts.checked_reference_parameters.get(&at) {
                         self.set_storage(id, Storage::IteratorReference(access));
                         self.establish_iterator_item_access(id);
-                        self.hold_external_option_reference(
-                            id,
-                            access == BorrowAccess::Exclusive,
-                            at,
-                        );
+                        if self.facts.checked_string_reborrows.contains_key(&at) {
+                            if let Some(value) = self.state.borrow_values.get_mut(&id) {
+                                value.string_reference = true;
+                            }
+                        }
+                        self.hold_external_reference(id, access == BorrowAccess::Exclusive, at);
                     }
                 }
             }
@@ -1731,6 +1745,30 @@ impl Mover<'_> {
         let pat = s
             .children()
             .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
+        let string_access = self.facts.checked_string_reborrows.get(&span(s)).copied();
+        let checked_string_reborrow = string_access.filter(|_| {
+            init.as_ref().is_some_and(|e| {
+                self.is_checked_string_reference(e)
+                    || self
+                        .facts
+                        .string_local_borrows
+                        .contains(&span(&strip_parens(e)))
+            })
+        });
+        let opaque_string_reborrow = string_access.filter(|&access| {
+            init.as_ref().is_some_and(|e| {
+                self.place(e).is_some_and(|(v, path)| {
+                    path.is_empty()
+                        && self.binding_borrow_value(v).is_some_and(|value| {
+                            value.opaque_string_reference
+                                && value.access.is_some_and(|source| {
+                                    access == BorrowAccess::Shared || source == access
+                                })
+                        })
+                })
+            })
+        });
+        let string_reborrow = checked_string_reborrow.or(opaque_string_reborrow);
         let exclusive_view = init.as_ref().and_then(|init| {
             if !pat.as_ref().is_some_and(|pat| pat.kind() == K::IDENT_PAT) {
                 return None;
@@ -1744,7 +1782,11 @@ impl Mover<'_> {
             } else {
                 init.clone()
             };
-            if self.expression_storage(&source) != Storage::IteratorView(BorrowAccess::Exclusive) {
+            let storage = self.expression_storage(&source);
+            if let Some(access) = string_reborrow {
+                return Some((access, explicit_access.is_none()));
+            }
+            if storage != Storage::IteratorView(BorrowAccess::Exclusive) {
                 return None;
             }
             let access = match ty.as_ref() {
@@ -1825,7 +1867,9 @@ impl Mover<'_> {
                     }
                     self.expr(
                         &e,
-                        if ty.as_ref().is_some_and(|ty| {
+                        if string_reborrow.is_some() {
+                            Mode::Read
+                        } else if ty.as_ref().is_some_and(|ty| {
                             !Storage::written(ty, self.shadow(None)).is_reference()
                         }) {
                             Mode::Own
@@ -1873,7 +1917,11 @@ impl Mover<'_> {
                 .as_ref()
                 .map_or(Storage::Unknown, |e| self.expression_storage(e));
             let storage = if let Some((access, _)) = exclusive_view {
-                Storage::IteratorView(access)
+                if string_reborrow.is_some() {
+                    Storage::IteratorReference(access)
+                } else {
+                    Storage::IteratorView(access)
+                }
             } else {
                 ty.as_ref().map_or_else(
                     || init_storage.clone(),
@@ -1929,6 +1977,12 @@ impl Mover<'_> {
                                         self.facts.expr_owner.get(&span(e)),
                                         Some(Owner::Std)
                                     )
+                                    || self
+                                        .facts
+                                        .string_local_borrows
+                                        .contains(&span(&strip_parens(e)))
+                                    || (self.facts.checked_string_reborrows.contains_key(&span(s))
+                                        && self.recv_owner(e) == Some(Owner::Std))
                             });
                     }
                     id
@@ -1954,8 +2008,19 @@ impl Mover<'_> {
                 let owned_slot = !single
                     && (self.owned_pattern_slot(&at, &storage)
                         || (borrowed_aggregate && self.facts.owned_pattern_bindings.contains(&at)));
+                if var_kw && string_reborrow.is_some() {
+                    // Captured assignments use the same state summaries as other
+                    // tracked holders, including assignments made by local calls.
+                    self.state.storage.insert(id, storage.clone());
+                }
                 self.set_storage(id, storage);
                 self.establish_iterator_item_access(id);
+                if string_reborrow.is_some() {
+                    if let Some(value) = self.state.borrow_values.get_mut(&id) {
+                        value.string_reference = checked_string_reborrow.is_some();
+                        value.opaque_string_reference = opaque_string_reborrow.is_some();
+                    }
+                }
                 self.vars[id].decl = at;
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
@@ -2118,6 +2183,7 @@ impl Mover<'_> {
                             .then_some(BorrowAccess::Exclusive)
                     },
                     checked: source.is_some_and(|v| v.checked),
+                    string_reference: self.facts.string_local_borrows.contains(&span(&expr)),
                     ..BorrowValue::default()
                 });
             }
@@ -2339,6 +2405,7 @@ impl Mover<'_> {
             return;
         };
         let plain = first_token(s, K::EQ).is_some();
+        let reborrow = self.facts.checked_string_reborrows.get(&span(s)).copied();
         if let Some(v) = &value {
             // `x += v` is arithmetic: `v` is read.
             let mode = if !plain {
@@ -2349,15 +2416,25 @@ impl Mover<'_> {
                 Mode::Own
             };
             self.expr(v, mode);
+            self.bw.next_acc = None;
         }
         let mut srcs = value.as_ref().map(|v| self.srcs(v)).unwrap_or_default();
         let borrow_value = value.as_ref().and_then(|e| self.borrow_value(e));
+        let reborrow = reborrow.filter(|_| borrow_value.is_some_and(|v| v.string_reference));
         let target = strip_parens(&target);
         if let Some((v, fields)) = self.place(&target) {
             if !fields.is_empty() && self.checked_access(v).is_some() {
                 self.check_mut_borrow(v, &target);
             }
-            self.access(v, fields, Acc::Write, &target);
+            let access = if fields.is_empty()
+                && (reborrow.is_some()
+                    || self.facts.string_reference_replacements.contains(&span(s)))
+            {
+                Acc::Rebind
+            } else {
+                Acc::Write
+            };
+            self.access(v, fields, access, &target);
         } else if let Some((v, _)) = self.borrow_place(&target) {
             if self.checked_access(v).is_some() {
                 self.check_mut_borrow(v, &target);
@@ -2369,6 +2446,17 @@ impl Mover<'_> {
                     self.state.slots.remove(&v);
                     let checked = self.tracks_borrow_access(v);
                     let mut rhs = borrow_value.unwrap_or_default();
+                    if let Some(access) = reborrow {
+                        rhs.access = Some(access);
+                        rhs.checked = true;
+                        self.state
+                            .storage
+                            .insert(v, Storage::IteratorReference(access));
+                    }
+                    rhs.string_reference = reborrow.is_some();
+                    rhs.opaque_string_reference =
+                        self.facts.string_reference_replacements.contains(&span(s))
+                            && rhs.access.is_some();
                     rhs.checked |= checked;
                     self.set_borrow_value(v, rhs);
                     if !self.captured(v) || self.state.storage.contains_key(&v) {
@@ -2719,10 +2807,37 @@ impl Mover<'_> {
 
     // ---- expressions ----
 
+    pub(super) fn string_assignment_access(&self, e: &SyntaxNode) -> Option<BorrowAccess> {
+        self.facts
+            .string_assignment_tails
+            .get(&span(e))
+            .copied()
+            .filter(|_| self.is_checked_string_reference(e))
+    }
+
+    fn is_checked_string_reference(&self, e: &SyntaxNode) -> bool {
+        self.place(e).is_some_and(|(v, fields)| {
+            fields.is_empty()
+                && self
+                    .binding_borrow_value(v)
+                    .is_some_and(|v| v.string_reference)
+        })
+    }
+
     fn expr(&mut self, e: &SyntaxNode, mode: Mode) {
         let returned = self.bw.ret_carry && self.bw.returned.contains(&span(e));
         // A place returned as a borrow is borrowed, not moved (§4.3).
         let at = span(&strip_parens(e));
+        if let Some(access) = self.string_assignment_access(&strip_parens(e)) {
+            self.bw.next_acc = Some(if access == BorrowAccess::Exclusive {
+                Acc::Mut
+            } else {
+                Acc::Shared
+            });
+            self.expr_inner(e, Mode::Read);
+            self.bw.next_acc = None;
+            return;
+        }
         let scalar_read = self.facts.scalar_reference_reads.contains(&at)
             || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
         let view = !scalar_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
@@ -3264,15 +3379,19 @@ impl Mover<'_> {
                         let advances_iterator = method.as_deref() == Some("next")
                             && self.extraction_storage(e, &c, &recv, "next").is_some();
                         let resolved = self.facts.method_ref_results.get(&span(e));
+                        let checked_string =
+                            self.facts.checked_string_results.contains_key(&span(e));
                         let consuming = !advances_iterator
+                            && !checked_string
                             && !self.facts.option_predicate_calls.contains(&span(e))
                             && !self.facts.option_clone_calls.contains(&span(e))
                             && resolved.is_none()
                             && method.as_ref().is_none_or(|m| self.consumes(&recv, m));
-                        let mutates = resolved.map_or_else(
-                            || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
-                            |result| result.mode == SelfMode::Mut,
-                        );
+                        let mutates = !checked_string
+                            && resolved.map_or_else(
+                                || method.as_ref().is_some_and(|m| self.mutates(&recv, m)),
+                                |result| result.mode == SelfMode::Mut,
+                            );
                         if advances_iterator {
                             // Advancing changes the cursor, even in a let binding.
                             if self.place(&recv).is_some() {
@@ -3441,6 +3560,13 @@ impl Mover<'_> {
         }
         for write in storage_writes.into_iter().flatten() {
             let v = write.binding;
+            if let Some(value) = self.state.borrow_values.get_mut(&v) {
+                let compatible = (write.string_reference || write.opaque_string_reference)
+                    && (write.replaces || value.string_reference || value.opaque_string_reference);
+                value.string_reference =
+                    write.string_reference && (write.replaces || value.string_reference);
+                value.opaque_string_reference = compatible && !value.string_reference;
+            }
             if let Some(current) = self.state.storage.get_mut(&v) {
                 *current = current.common(&write.storage);
             }
@@ -3645,6 +3771,14 @@ impl Mover<'_> {
                 .filter_map(|&binding| {
                     Some(StorageWrite {
                         binding,
+                        string_reference: state
+                            .borrow_values
+                            .get(&binding)
+                            .is_some_and(|v| v.string_reference),
+                        opaque_string_reference: state
+                            .borrow_values
+                            .get(&binding)
+                            .is_some_and(|v| v.opaque_string_reference),
                         storage: state.storage.get(&binding)?.clone(),
                         loans: state.holds.get(&binding).cloned().unwrap_or_default(),
                         replaces: state.storage_replacements.contains(&binding),
@@ -4119,7 +4253,7 @@ impl Mover<'_> {
                     || (binding.source == OptionBindingSource::CallPayload
                         && matches!(sources, [borrows::Src::Ext]))
                 {
-                    self.hold_external_option_reference(id, mutable, at);
+                    self.hold_external_reference(id, mutable, at);
                 } else {
                     self.hold(id, sources, at, false);
                 }
@@ -4210,9 +4344,12 @@ impl Mover<'_> {
                     self.vars[it].decl = span(e).start..span(e).start;
                     self.hold(it, &srcs, span(e), false);
                     let end = span(b).end;
-                    self.bw
-                        .uses
-                        .push((it, end.saturating_sub(1)..end, b.clone()));
+                    self.bw.uses.push((
+                        it,
+                        end.saturating_sub(1)..end,
+                        b.clone(),
+                        self.holds_of(it),
+                    ));
                 }
             }
             if let Some(p) = &pat {

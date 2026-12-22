@@ -8693,3 +8693,517 @@ fn borrowed_loop_nested_struct_field_patterns_bind_values() {
         assert_eq!(codes(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn checked_string_view_keeps_exclusive_parameter_borrowed() {
+    for method in ["asStr", "trim"] {
+        for (setup, receiver) in [("", "s"), ("let alias = s", "alias")] {
+            for (first, second, expected) in [
+                ("{receiver}.push(\"x\")", "print(view)", &["E0709"][..]),
+                ("print(view)", "{receiver}.push(\"x\")", &NONE[..]),
+            ] {
+                let first = first.replace("{receiver}", receiver);
+                let second = second.replace("{receiver}", receiver);
+                let source = format!(
+                    "fn f(s: &mut String) {{
+                         {setup}
+                         let view = {receiver}.{method}()
+                         {first}
+                         {second}
+                    }}"
+                );
+                assert_eq!(codes(&source), expected, "{source}");
+            }
+        }
+    }
+    assert_eq!(
+        codes(
+            "fn f(input: String) { var s = input\nlet alias = &mut s\nlet v = alias.asStr()\ns.push(\"x\")\nprint(v) }"
+        ),
+        ["E0708"]
+    );
+}
+
+#[test]
+fn checked_string_owned_and_scalar_results_release_source_loans() {
+    for method in ["toUpper", "toLower", "toString", "len", "isEmpty"] {
+        let source = format!(
+            "fn f(s: &mut String) {{
+                let output = s.trim().{method}()
+                s.push(\"x\")
+                print(output)
+            }}"
+        );
+        assert_eq!(codes(&source), NONE, "{source}");
+    }
+    assert_eq!(
+        codes(
+            "fn consumeText(s: String) {}\nfn f(s: &mut String) { let text = s.toUpper()\nconsumeText(text)\nconsumeText(text) }"
+        ),
+        ["E0701"]
+    );
+}
+
+#[test]
+fn checked_string_exclusive_aliases_reborrow_until_last_use() {
+    for binding in ["let a", "var a", "let a: &mut String", "var a: &mut String"] {
+        for (action, expected) in [
+            ("a.push(\"x\")\na.push(\"y\")", &NONE[..]),
+            ("a.clear()\na.clear()", &NONE[..]),
+            ("a.push(\"x\")\nprint(a.len())", &NONE[..]),
+            ("s.push(\"x\")", &NONE[..]),
+            ("print(a.len())\ns.push(\"x\")", &NONE[..]),
+            (
+                "let view = a.asStr()\nprint(view)\ns.push(\"x\")",
+                &NONE[..],
+            ),
+            ("s.push(\"x\")\na.clear()", &["E0708"][..]),
+            ("print(s.len())\na.clear()", &["E0708"][..]),
+            (
+                "let view = a.asStr()\ns.push(\"x\")\nprint(view)",
+                &["E0708"][..],
+            ),
+            (
+                "let b = a\nb.push(\"x\")\nb.clear()\ns.push(\"x\")",
+                &NONE[..],
+            ),
+            (
+                "let b = a\nlet view = b.trim()\ns.clear()\nprint(view)",
+                &["E0708"][..],
+            ),
+            (
+                "let b = a\nlet view = b.trim()\na.clear()\nprint(view)",
+                &["E0708"][..],
+            ),
+        ] {
+            let source = format!("fn f(s: &mut String) {{\n {binding} = s\n {action}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_string_typed_exclusive_aliases_compose() {
+    for (action, expected) in [
+        ("a.clear()\nlet b = s\nb.clear()\ns.clear()", &NONE[..]),
+        ("let b = s\nb.clear()\na.clear()", &["E0708"][..]),
+        ("write(s)\nwrite(s)\ns.clear()", &NONE[..]),
+    ] {
+        let source = format!(
+            "fn write(s: &mut String) {{ s.clear() }}\nfn f(s: &mut String) {{\n let a: &mut String = s\n {action}\n}}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (action, expected) in [
+        ("b.push(\"x\")\na.clear()\ns.clear()", &NONE[..]),
+        ("a.clear()\nb.push(\"x\")", &["E0708"][..]),
+        ("s.clear()\nb.push(\"x\")", &["E0708"][..]),
+    ] {
+        for (parent, child) in [("a", "b: &mut String"), ("a: &mut String", "b")] {
+            let source = format!(
+                "fn f(s: &mut String) {{\n let {parent} = s\n let {child} = a\n {action}\n}}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_string_by_value_transfer_still_moves() {
+    for binding in ["", "let a: &mut String = s\n"] {
+        let value = if binding.is_empty() { "s" } else { "a" };
+        let source = format!(
+            "fn f(s: &mut String) {{\n {binding}let pair = ({value}, 0)\n {value}.clear()\n}}"
+        );
+        assert_eq!(codes(&source), ["E0701"], "{source}");
+    }
+}
+
+#[test]
+fn checked_string_typed_alias_requires_matching_access_type_and_stability() {
+    for (params, body, expected) in [
+        ("s: &String", "let a: &mut String = &mut s", &["E0301"][..]),
+        ("s: &mut i64", "let a: &mut String = s", &["E0401"][..]),
+        (
+            "s: &mut String",
+            "let a: &mut i64 = s\ns.clear()",
+            &["E0701"][..],
+        ),
+        (
+            "s: &mut String, t: &mut String",
+            "var a: &mut String = s\na = t\na.clear()\ns.clear()",
+            &NONE[..],
+        ),
+        (
+            "s: &mut String, t: &mut String",
+            "var a: &mut String = s\na = t\na.clear()",
+            &NONE[..],
+        ),
+    ] {
+        let source = format!("fn f({params}) {{\n{body}\n}}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_string_shared_aliases_keep_shared_access_until_last_use() {
+    for ty in ["String", "str"] {
+        for (body, expected) in [
+            ("s.clear()", &NONE[..]),
+            ("print(a.len())\ns.clear()", &NONE[..]),
+            ("print(s.len())\nprint(a.len())", &NONE[..]),
+            ("s.clear()\nprint(a.len())", &["E0709"][..]),
+            ("a.clear()", &["E0301"][..]),
+            ("let b = a\ns.clear()\nprint(b.len())", &["E0709"][..]),
+            ("let b = a\nprint(b.len())\ns.clear()", &NONE[..]),
+        ] {
+            // str does not have a standard clear method.
+            if ty == "str" && body == "a.clear()" {
+                continue;
+            }
+            let source = format!("fn f(s: &mut String) {{\nlet a: &{ty} = s\n{body}\n}}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_string_rebindings_use_current_sources() {
+    for binding in ["var a = s", "var a: &mut String = s"] {
+        for (body, expected) in [
+            ("a = t\ns.clear()\na.clear()\nt.clear()", &NONE[..]),
+            ("s.clear()\na = t\na.clear()", &NONE[..]),
+            ("a = t\nt.clear()\na.clear()", &["E0708"][..]),
+            ("a = t\na = s\nt.clear()\na.clear()\ns.clear()", &NONE[..]),
+            ("a = t\na = s\ns.clear()\na.clear()", &["E0708"][..]),
+            (
+                "let replacement = t\na = replacement\na.clear()\nt.clear()",
+                &NONE[..],
+            ),
+            (
+                "let replacement = t\na = replacement\nt.clear()\na.clear()",
+                &["E0708"][..],
+            ),
+            (
+                "let old = a\na = t\na.clear()\nold.clear()\ns.clear()",
+                &NONE[..],
+            ),
+            ("let old = a\na = t\ns.clear()\nold.clear()", &["E0708"][..]),
+            (
+                "if flag { a = t }\na.clear()\ns.clear()\nt.clear()",
+                &NONE[..],
+            ),
+            ("if flag { a = t }\ns.clear()\na.clear()", &["E0708"][..]),
+            ("if flag { a = t }\nt.clear()\na.clear()", &["E0708"][..]),
+            (
+                "a = if flag { t } else { s }\nt.clear()\na.clear()",
+                &["E0708"][..],
+            ),
+            (
+                "a = if flag { t } else { s }\na.clear()\ns.clear()\nt.clear()",
+                &NONE[..],
+            ),
+            (
+                "let set = () => { a = t }\nset()\na.clear()\ns.clear()\nt.clear()",
+                &NONE[..],
+            ),
+            (
+                "let set = () => { a = t }\nset()\nt.clear()\na.clear()",
+                &["E0708"][..],
+            ),
+        ] {
+            let source = format!(
+                "fn f(s: &mut String, t: &mut String, flag: bool) {{\n{binding}\n{body}\n}}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_string_rebinding_parameters_and_reference_results() {
+    let fallback = "fn get(s: &mut String) &mut String = s
+        fn f(s: &mut String, t: &mut String, flag: bool) {
+            var a = s
+            a = if flag { t } else { get(s) }
+            a.clear()
+            t.clear()
+            s.clear()
+        }";
+    assert_eq!(codes(fallback), NONE);
+    for (end, expected) in [
+        ("a.clear()\ns.clear()", &NONE[..]),
+        ("s.clear()\na.clear()", &["E0708"][..]),
+    ] {
+        let source = format!(
+            "fn f(s: &mut String) {{\nvar text = \"\".toString()\nvar a: &mut String = &mut text\na = s\n{end}\n}}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (source, expected) in [
+        (
+            "fn f(var s: &mut String, t: &mut String) { s = t\ns.clear()\nt.clear() }",
+            &NONE[..],
+        ),
+        (
+            "fn f(var s: &mut String, t: &mut String) { s = t\nt.clear()\ns.clear() }",
+            &["E0708"][..],
+        ),
+        (
+            "fn f(s: &mut String) &str { let a: &str = s\na }",
+            &NONE[..],
+        ),
+        (
+            "fn f(s: &mut String) &str { let a: &str = s\ns.clear()\na }",
+            &["E0709"][..],
+        ),
+        (
+            "fn f(s: &mut List<i64>, t: &mut List<i64>) { var a: &mut List<i64> = s\na = t\ns.push(1)\na.push(2)\nt.push(3) }",
+            &NONE[..],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_string_holders_infer_the_pointee_from_an_ordinary_local_borrow() {
+    for (binding, use_holder, use_source, expected) in [
+        ("var h = &mut own", "", "", &NONE[..]),
+        ("var h = &mut own", "h.push(\"pre\")", "", &NONE[..]),
+        (
+            "var h: &mut String = &mut own",
+            "h.push(\"pre\")",
+            "",
+            &NONE[..],
+        ),
+        ("var h = &mut own", "", "s.push(\"early\")", &["E0708"][..]),
+        ("var h = &mut own", "", "print(s.len())", &["E0708"][..]),
+        (
+            "var h = &own",
+            "print(h.len())",
+            "print(s.len())",
+            &NONE[..],
+        ),
+        (
+            "var h: &String = &own",
+            "",
+            "s.push(\"early\")",
+            &["E0709"][..],
+        ),
+    ] {
+        let action = if binding.contains("&mut") {
+            "h.push(\"x\")"
+        } else {
+            "print(h.len())"
+        };
+        let source = format!(
+            "fn f(s: &mut String) {{
+                 var own = \"a\".toString()
+                 {binding}
+                 {use_holder}
+                 h = s
+                 own.push(\"y\")
+                 {use_source}
+                 {action}
+                 s.push(\"z\")
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_string_holders_reborrow_local_replacements_and_keep_old_aliases() {
+    for (body, expected) in [
+        ("h = &mut own\ns.clear()\nh.clear()\nown.clear()", &NONE[..]),
+        ("h = &mut own\nown.clear()\nh.clear()", &["E0708"][..]),
+        (
+            "if flag { h = &mut own } else { h = t }\nown.clear()\nh.clear()",
+            &["E0708"][..],
+        ),
+        (
+            "if flag { h = &mut own } else { h = t }\nt.clear()\nh.clear()",
+            &["E0708"][..],
+        ),
+        (
+            "let a: &mut String = h\nh = &mut own\nh.clear()\na.clear()\ns.clear()",
+            &NONE[..],
+        ),
+        (
+            "let a: &mut String = h\nh = &mut own\ns.clear()\na.clear()",
+            &["E0708"][..],
+        ),
+        (
+            "h = &mut own\nlet a = h\nlet tuple = (a, 0)\na.clear()",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn f(s: &mut String, t: &mut String, flag: bool) {{
+                 var own = \"a\".toString()
+                 var h = s
+                 {body}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_string_opaque_replacements_keep_ordinary_alias_method_access() {
+    for binding in ["var h = s", "var h: &mut String = s"] {
+        for alias in [
+            "let a = h",
+            "let a: &mut String = h",
+            "let nested = h\nlet a = nested",
+        ] {
+            let source = format!(
+                "fn pick(x: &mut String) &mut String = x
+                 fn f(s: &mut String, t: &mut String) {{
+                     {binding}
+                     h = pick(t)
+                     {alias}
+                     a.push(\"x\")
+                     a.push(\"y\")
+                 }}"
+            );
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+}
+
+#[test]
+fn checked_string_holder_methods_survive_opaque_local_and_parameter_replacements() {
+    for init in ["&mut own", "s"] {
+        for binding in ["var h", "var h: &mut String"] {
+            for replace in ["t", "pick(t)"] {
+                for (alias, recv) in [
+                    ("", "h"),
+                    ("let a = h\n", "a"),
+                    ("let a: &mut String = h\nlet b = a\n", "b"),
+                ] {
+                    let source = format!(
+                        "fn pick(t: &mut String) &mut String = t
+                         fn f(s: &mut String, t: &mut String) {{
+                             var own = \"a\".toString()
+                             {binding} = {init}
+                             h = {replace}
+                             {alias}{recv}.push(\"x\")
+                             {recv}.push(\"y\")
+                             print({recv}.len())
+                             own.push(\"z\")
+                             s.push(\"z\")
+                             t.push(\"z\")
+                         }}"
+                    );
+                    assert_eq!(codes(&source), NONE, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_string_compatible_opaque_replacements_preserve_call_and_old_alias_loans() {
+    for (body, expected) in [
+        (
+            "h = pick(t)\nlet a = h\nt.clear()\na.push(\"x\")",
+            &["E0708"][..],
+        ),
+        (
+            "h = pick(t)\nlet a = h\na.push(\"x\")\nt.clear()",
+            &NONE[..],
+        ),
+        (
+            "own.clear()\nh.push(\"x\")\nh = pick(t)\nh.push(\"y\")",
+            &["E0708"][..],
+        ),
+        (
+            "h = pick(t)\nown.clear()\nlet a = h\na.push(\"x\")",
+            &NONE[..],
+        ),
+        (
+            "let old = h\nh = pick(t)\nh.push(\"x\")\nold.push(\"y\")\nown.clear()",
+            &NONE[..],
+        ),
+        (
+            "let old = h\nh = pick(t)\nown.clear()\nold.push(\"y\")",
+            &["E0708"][..],
+        ),
+        (
+            "h = pick(t)\nlet a = h\nlet moved = (a, 0)\na.push(\"x\")",
+            &["E0701"][..],
+        ),
+    ] {
+        let source = format!(
+            "fn pick(t: &mut String) &mut String = t
+             fn f(t: &mut String) {{
+                 var own = \"a\".toString()
+                 var h = &mut own
+                 {body}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn checked_string_alias_chains_reborrow_opaque_replacements_until_last_use() {
+    for init in ["s", "&mut own"] {
+        for holder in ["var h", "var h: &mut String"] {
+            for replace in ["t", "pick(t)"] {
+                for (actions, expected) in [
+                    ("b.push(\"x\")\na.push(\"y\")\nt.push(\"z\")", &NONE[..]),
+                    (
+                        "let c = b\nc.clear()\nb.clear()\na.clear()\nh.clear()\nt.clear()",
+                        &NONE[..],
+                    ),
+                    ("a.clear()\nb.clear()", &["E0708"][..]),
+                    ("print(a.len())\nb.clear()", &["E0708"][..]),
+                    ("t.clear()\nb.clear()", &["E0708"][..]),
+                    ("let moved = (a, 0)\na.clear()", &["E0701"][..]),
+                    ("let c = b\nlet moved = (c, 0)\nc.clear()", &["E0701"][..]),
+                ] {
+                    let source = format!(
+                        "fn pick(t: &mut String) &mut String = t
+                         fn f(s: &mut String, t: &mut String) {{
+                             var own = \"a\".toString()
+                             {holder} = {init}
+                             h = {replace}
+                             let a = h
+                             let b = a
+                             {actions}
+                         }}"
+                    );
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_string_nested_old_aliases_keep_the_original_call_loan() {
+    for (before, after, expected) in [
+        ("", "t.clear()", &NONE[..]),
+        ("t.clear()", "", &["E0708"][..]),
+    ] {
+        let source = format!(
+            "fn pick(t: &mut String) &mut String = t
+             fn f(s: &mut String, t: &mut String) {{
+                 var h = s
+                 h = pick(t)
+                 let a = h
+                 let old = a
+                 h = s
+                 h.clear()
+                 {before}
+                 old.clear()
+                 a.clear()
+                 {after}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}

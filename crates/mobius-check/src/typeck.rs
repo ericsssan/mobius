@@ -846,6 +846,7 @@ struct Local {
     iterator_value: Option<IteratorValue>,
     /// Receiver evidence for argument checks through simple reference aliases.
     method_receiver: Option<(Ty, BorrowAccess)>,
+    string_reference: Option<(Ty, BorrowAccess)>,
     projected_param: Option<(Ty, Option<BorrowAccess>)>,
     generic_self: Option<(u32, SelfMode)>,
     reference_expectation: Option<ReferenceExpectation>,
@@ -1032,7 +1033,11 @@ struct Checker<'a> {
     borrowed_option_reads: HashMap<Span, Span>,
     borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     reference_option_holders: HashSet<Span>,
-    borrowed_option_parameters: HashMap<Span, BorrowAccess>,
+    checked_reference_parameters: HashMap<Span, BorrowAccess>,
+    checked_string_reborrows: HashMap<Span, BorrowAccess>,
+    string_assignment_tails: HashMap<Span, BorrowAccess>,
+    string_local_borrows: HashSet<Span>,
+    string_reference_replacements: HashSet<Span>,
     diags: Vec<Diagnostic>,
     pkg: &'a Pkg,
     /// The module being checked.
@@ -1171,6 +1176,7 @@ struct Checker<'a> {
     tuple_field_storage: HashMap<Span, Storage>,
     reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
+    checked_string_results: HashMap<Span, Option<BorrowAccess>>,
     method_ref_results: HashMap<Span, MethodRefResult>,
     named_call_arg_slots: HashMap<Span, usize>,
     pass_through_calls: std::collections::HashSet<Span>,
@@ -1256,7 +1262,11 @@ pub struct Facts {
     pub borrowed_option_reads: HashMap<Span, Span>,
     pub(crate) borrowed_option_bindings: HashMap<Span, BorrowedOptionBinding>,
     pub(crate) reference_option_holders: HashSet<Span>,
-    pub(crate) borrowed_option_parameters: HashMap<Span, BorrowAccess>,
+    pub(crate) checked_reference_parameters: HashMap<Span, BorrowAccess>,
+    pub(crate) checked_string_reborrows: HashMap<Span, BorrowAccess>,
+    pub(crate) string_assignment_tails: HashMap<Span, BorrowAccess>,
+    pub(crate) string_local_borrows: HashSet<Span>,
+    pub(crate) string_reference_replacements: HashSet<Span>,
     pub expr_copy: HashMap<Span, Option<bool>>,
     pub(crate) never_exprs: HashSet<Span>,
     /// Binding tokens for locals inferred to hold a reference.
@@ -1290,6 +1300,7 @@ pub struct Facts {
     pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
     pub(crate) option_clone_calls: HashSet<Span>,
     pub(crate) owned_call_results: HashSet<Span>,
+    pub(crate) checked_string_results: HashMap<Span, Option<BorrowAccess>>,
     /// Written modes of resolved reference-returning calls with checked arguments.
     pub(crate) method_ref_results: HashMap<Span, MethodRefResult>,
     /// Actual parameter slots for arguments in checked direct calls with names.
@@ -1346,7 +1357,11 @@ pub(crate) fn check_module(
         borrowed_option_reads: HashMap::new(),
         borrowed_option_bindings: HashMap::new(),
         reference_option_holders: HashSet::new(),
-        borrowed_option_parameters: HashMap::new(),
+        checked_reference_parameters: HashMap::new(),
+        checked_string_reborrows: HashMap::new(),
+        string_assignment_tails: HashMap::new(),
+        string_local_borrows: HashSet::new(),
+        string_reference_replacements: HashSet::new(),
         diags: Vec::new(),
         pkg,
         me,
@@ -1439,6 +1454,7 @@ pub(crate) fn check_module(
         tuple_field_storage: HashMap::new(),
         reference_method_args: HashMap::new(),
         owned_call_results: HashSet::new(),
+        checked_string_results: HashMap::new(),
         method_ref_results: HashMap::new(),
         named_call_arg_slots: HashMap::new(),
         pass_through_calls: std::collections::HashSet::new(),
@@ -1481,7 +1497,11 @@ pub(crate) fn check_module(
         borrowed_option_reads: c.borrowed_option_reads,
         borrowed_option_bindings: c.borrowed_option_bindings,
         reference_option_holders: c.reference_option_holders,
-        borrowed_option_parameters: c.borrowed_option_parameters,
+        checked_reference_parameters: c.checked_reference_parameters,
+        checked_string_reborrows: c.checked_string_reborrows,
+        string_assignment_tails: c.string_assignment_tails,
+        string_local_borrows: c.string_local_borrows,
+        string_reference_replacements: c.string_reference_replacements,
         expr_copy: c.expr_copy,
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
@@ -1510,6 +1530,7 @@ pub(crate) fn check_module(
         reference_method_args: c.reference_method_args,
         option_clone_calls: c.option_clone_calls,
         owned_call_results: c.owned_call_results,
+        checked_string_results: c.checked_string_results,
         method_ref_results: c.method_ref_results,
         named_call_arg_slots: c.named_call_arg_slots,
         pass_through_calls: c.pass_through_calls,
@@ -3953,9 +3974,31 @@ impl Checker<'_> {
                         self.reference_option_holders.insert(tspan(&t));
                     }
                     if let Some((_, access, _)) = option_reference {
-                        self.borrowed_option_parameters.insert(tspan(&t), access);
+                        self.checked_reference_parameters.insert(tspan(&t), access);
+                    }
+                    if child(&p, K::IDENT_PAT).is_some()
+                        && matches!(
+                            reference_expectation,
+                            Some(ReferenceExpectation::Direct {
+                                target: Some((BorrowAccess::Exclusive, Ty::String)),
+                                ..
+                            })
+                        )
+                    {
+                        self.checked_reference_parameters
+                            .insert(tspan(&t), BorrowAccess::Exclusive);
+                        self.checked_string_reborrows
+                            .insert(tspan(&t), BorrowAccess::Exclusive);
                     }
                     let method_receiver = match &reference_expectation {
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((BorrowAccess::Exclusive, Ty::String)),
+                            ..
+                        }) if self.checked_reference_parameters.contains_key(&tspan(&t))
+                            && (!mutable || Self::binding_is_unrebound(&p, t.text())) =>
+                        {
+                            Some((Ty::String, BorrowAccess::Exclusive))
+                        }
                         Some(ReferenceExpectation::Direct {
                             target: Some((BorrowAccess::Exclusive, ty @ Ty::List(_))),
                             ..
@@ -3977,6 +4020,14 @@ impl Checker<'_> {
                         Local {
                             iterator_value,
                             method_receiver,
+                            string_reference: Self::string_reference_target(
+                                reference_expectation.as_ref(),
+                            )
+                            .filter(|&(ty, access)| {
+                                ty == Ty::String
+                                    && access == BorrowAccess::Exclusive
+                                    && child(&p, K::IDENT_PAT).is_some()
+                            }),
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: reference_expectation.clone(),
@@ -4176,6 +4227,7 @@ impl Checker<'_> {
                     Local {
                         iterator_value: None,
                         method_receiver: None,
+                        string_reference: None,
                         projected_param: None,
                         generic_self: None,
                         reference_expectation: None,
@@ -4703,7 +4755,7 @@ impl Checker<'_> {
                             else {
                                 return None;
                             };
-                            Self::scalar_copies(ty).then_some((access, ty))
+                            (Self::scalar_copies(ty) || ty == Ty::String).then_some((access, ty))
                         })
                 },
             });
@@ -4757,18 +4809,44 @@ impl Checker<'_> {
         } else {
             None
         };
-        let method_receiver = if rebound_map.is_some() {
-            rebound_map
-        } else if single
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
+        let stable = single
             && (!mutable
                 || first_token(&pats[0], K::IDENT)
-                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())))
-        {
+                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())));
+        let valid = !self.diags[start_diags..]
+            .iter()
+            .any(|d| d.severity == Severity::Error);
+        let string_reference = if single && valid {
+            init.as_ref()
+                .and_then(|e| self.string_reference_source(e))
+                .and_then(|source| {
+                    if written.is_none() {
+                        Some(source)
+                    } else {
+                        let target = Self::string_reference_target(reference_expectation.as_ref())?;
+                        Self::string_reborrow_compatible(target, source).then_some(target)
+                    }
+                })
+        } else {
+            None
+        };
+        if let Some((_, access)) = string_reference {
+            self.checked_string_reborrows.insert(span(s), access);
+            if let Some(init) = init
+                .as_ref()
+                .filter(|e| self.string_local_borrow(e).is_some())
+            {
+                self.string_local_borrows
+                    .insert(span(&Self::ungroup_expr(init)));
+            }
+        }
+        let method_receiver = if rebound_map.is_some() {
+            rebound_map
+        } else if stable && valid {
             let source = init.as_ref().and_then(|e| self.method_argument_receiver(e));
-            if declared.is_none() {
+            if string_reference.is_some() && source.is_some() {
+                string_reference
+            } else if declared.is_none() {
                 source
             } else {
                 match (&reference_expectation, source) {
@@ -5036,6 +5114,7 @@ impl Checker<'_> {
                     Local {
                         iterator_value,
                         method_receiver,
+                        string_reference,
                         projected_param,
                         generic_self,
                         reference_expectation: reference_expectation.clone(),
@@ -5198,7 +5277,57 @@ impl Checker<'_> {
         }
     }
 
+    fn string_local_borrow(&self, expr: &SyntaxNode) -> Option<(Ty, BorrowAccess)> {
+        let expr = Self::ungroup_expr(expr);
+        if expr.kind() != K::PREFIX_EXPR {
+            return None;
+        }
+        let access = ref_access(&expr)?;
+        let target = Self::ungroup_expr(&expr.children().find(|c| is_expr(c.kind()))?);
+        let local = self.lookup(single_ident(&target)?.text())?;
+        (local.ty == Ty::String
+            && local.string_reference.is_none()
+            && local.reference_expectation.is_none()
+            && local.assignment_ref.is_none()
+            && (access == BorrowAccess::Shared || local.mutable))
+            .then_some((Ty::String, access))
+    }
+
+    fn string_reference_source(&self, expr: &SyntaxNode) -> Option<(Ty, BorrowAccess)> {
+        let expr = Self::ungroup_expr(expr);
+        if expr.kind() == K::PREFIX_EXPR {
+            return self.string_local_borrow(&expr);
+        }
+        let local = self.lookup(single_ident(&expr)?.text())?;
+        local
+            .string_reference
+            .or_else(|| Self::string_reference_target(local.reference_expectation.as_ref()))
+    }
+
+    fn string_reference_target(
+        expectation: Option<&ReferenceExpectation>,
+    ) -> Option<(Ty, BorrowAccess)> {
+        match expectation? {
+            ReferenceExpectation::Direct {
+                target: Some((access, ty @ (Ty::String | Ty::Str))),
+                ..
+            } => Some((*ty, *access)),
+            _ => None,
+        }
+    }
+
+    fn string_reborrow_compatible(
+        (target, access): (Ty, BorrowAccess),
+        (source, source_access): (Ty, BorrowAccess),
+    ) -> bool {
+        match access {
+            BorrowAccess::Exclusive => target == source && source_access == access,
+            BorrowAccess::Shared => target == source || (target == Ty::Str && source == Ty::String),
+        }
+    }
+
     fn assign(&mut self, s: &SyntaxNode) {
+        let start_diags = self.diags.len();
         let mut exprs = s.children().filter(|c| is_expr(c.kind()));
         let (Some(target), value) = (exprs.next(), exprs.next()) else {
             return;
@@ -5231,6 +5360,7 @@ impl Checker<'_> {
         let mut shared_list = None;
         let mut owned_scalar = false;
         let mut reference_expectation = None;
+        let mut string_target = None;
         if root.kind() == K::PATH_EXPR {
             if let Some(name) = single_ident(&root) {
                 if let Some(local) = self.lookup(name.text()) {
@@ -5241,6 +5371,9 @@ impl Checker<'_> {
                         && !through_field
                         && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
                     {
+                        string_target = local.string_reference.or_else(|| {
+                            Self::string_reference_target(local.reference_expectation.as_ref())
+                        });
                         owned_scalar = local.reference_expectation.is_none()
                             && local.assignment_ref.is_none()
                             && Self::scalar_copies(target_ty);
@@ -5309,6 +5442,49 @@ impl Checker<'_> {
                     self.expect_shared_list_assignment(expected, &shape, value_ty, &v);
                 } else {
                     self.expect(target_ty, value_ty, &v);
+                }
+            }
+            if let Some((ty, access)) = string_target {
+                let mut values = Vec::new();
+                tails(&v, &mut values);
+                if !self.diags[start_diags..]
+                    .iter()
+                    .any(|d| d.severity == Severity::Error)
+                {
+                    let mut complete = !values.is_empty();
+                    let mut compatible = complete;
+                    for value in values {
+                        if self.string_reference_source(&value).is_some_and(|source| {
+                            Self::string_reborrow_compatible((ty, access), source)
+                        }) && single_ident(&value)
+                            .zip(single_ident(&root))
+                            .is_some_and(|(source, target)| source.text() != target.text())
+                        {
+                            self.string_assignment_tails.insert(span(&value), access);
+                        } else if self.string_local_borrow(&value).is_some_and(|source| {
+                            Self::string_reborrow_compatible((ty, access), source)
+                        }) {
+                            self.string_local_borrows.insert(span(&value));
+                        } else {
+                            complete = false;
+                            compatible &=
+                                self.call_ref_access
+                                    .get(&span(&value))
+                                    .is_some_and(|result| {
+                                        Self::string_reborrow_compatible(
+                                            (ty, access),
+                                            (result.pointee, result.access),
+                                        )
+                                    });
+                        }
+                    }
+                    if complete {
+                        self.checked_string_reborrows.insert(span(s), access);
+                    } else if compatible {
+                        // The call's signature establishes the replacement type,
+                        // while the ordinary call analysis supplies its loans.
+                        self.string_reference_replacements.insert(span(s));
+                    }
                 }
             }
         }
@@ -6025,6 +6201,15 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             self.expr_copy.insert(span(e), copy);
         }
         let owner = match t {
+            Ty::Unknown
+                if e.kind() == K::PATH_EXPR
+                    && matches!(
+                        self.expression_item(e, t),
+                        Some(IteratorItem::Value(Ty::String, Some(_)))
+                    ) =>
+            {
+                Some(Owner::Std)
+            }
             Ty::Unknown if matches!(self.iterator_value(e), Some(IteratorValue::Set(..))) => {
                 Some(Owner::Std)
             }
@@ -6417,6 +6602,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         Local {
                             iterator_value: None,
                             method_receiver: None,
+                            string_reference: None,
                             projected_param: None,
                             generic_self: None,
                             reference_expectation: None,
@@ -6449,6 +6635,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             Local {
                                 iterator_value: None,
                                 method_receiver: None,
+                                string_reference: None,
                                 projected_param: None,
                                 generic_self: None,
                                 reference_expectation: None,
@@ -7604,15 +7791,27 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::List(_)) {
                 self.method_recv.insert(span(e), rt);
             }
+            let string_receiver = if rt == Ty::Unknown {
+                recv.as_ref().and_then(|receiver| {
+                    let receiver = Self::ungroup_expr(receiver);
+                    single_ident(&receiver)?;
+                    match self.expression_item(&receiver, rt) {
+                        Some(IteratorItem::Value(ty @ (Ty::String | Ty::Str), Some(_))) => Some(ty),
+                        _ => None,
+                    }
+                })
+            } else {
+                Some(rt)
+            };
+            if let Some(ty) =
+                string_receiver.filter(|&ty| Self::string_result(ty, tok.text()).is_some())
+            {
+                self.method_recv.insert(span(e), ty);
+                return Ty::Unknown;
+            }
             let zero_arg_ret = match (tok.text(), rt) {
-                ("isEmpty", Ty::List(_) | Ty::String | Ty::Str) => Some(Ty::Bool),
-                ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
-                ("trim", Ty::String | Ty::Str) => Some(Ty::Str),
-                ("asStr", Ty::String) => Some(Ty::Str),
-                ("toUpper" | "toLower", Ty::String | Ty::Str) => Some(Ty::String),
-                ("toString", Ty::String | Ty::Str | Ty::Int(_) | Ty::IntLit | Ty::Bool) => {
-                    Some(Ty::String)
-                }
+                ("isEmpty", Ty::List(_)) => Some(Ty::Bool),
+                ("toString", Ty::Int(_) | Ty::IntLit | Ty::Bool) => Some(Ty::String),
                 _ => None,
             };
             let ret = zero_arg_ret
@@ -8544,6 +8743,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
         matches!(expected, Ty::Int(_) | Ty::Bool | Ty::Char)
             && (expected == found || matches!((expected, found), (Ty::Int(_), Ty::IntLit)))
+    }
+
+    /// The existing standard zero-argument string signatures.
+    fn string_result(receiver: Ty, method: &str) -> Option<Ty> {
+        match (method, receiver) {
+            ("isEmpty", Ty::String | Ty::Str) => Some(Ty::Bool),
+            ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
+            ("trim", Ty::String | Ty::Str) | ("asStr", Ty::String) => Some(Ty::Str),
+            ("toUpper" | "toLower" | "toString", Ty::String | Ty::Str) => Some(Ty::String),
+            _ => None,
+        }
     }
 
     /// The receiver type and method name of a std method callee.
@@ -11220,6 +11430,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Local {
                 iterator_value: None,
                 method_receiver: None,
+                string_reference: None,
                 projected_param: None,
                 generic_self: None,
                 reference_expectation: None,
@@ -12220,6 +12431,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.checked_collection_lookups.remove(&span(e));
         self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
+        self.checked_string_results.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
@@ -12326,6 +12538,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return ret;
         }
         if let Some((rt, method)) = self.std_callee(Some(&c)) {
+            if checked_args && has_positional_args(e, 0) {
+                if let Some(ret) = Self::string_result(rt, &method) {
+                    let access = (ret == Ty::Str).then_some(BorrowAccess::Shared);
+                    self.checked_string_results.insert(span(e), access);
+                    self.checked_method_results.insert(span(e), ret);
+                    return ret;
+                }
+            }
             if let Ty::List(list) = rt {
                 if matches!(method.as_str(), "iter" | "iterMut" | "intoIter")
                     && !has_positional_args(e, 0)
