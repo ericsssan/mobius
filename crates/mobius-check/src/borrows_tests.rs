@@ -3366,7 +3366,7 @@ fn option_reference_parameters_keep_unproven_patterns_on_fallback() {
 fn inferred_option_reference_holder_is_an_owned_value() {
     for borrow in ["&", "&mut "] {
         let setup = format!("var user = mk()\nlet opt = Some({borrow}user)");
-        assert_eq!(body(&format!("{setup}\nshow(opt)")), ["E0712"]);
+        assert_eq!(body(&format!("{setup}\nshow(opt)")), ["E0401", "E0712"]);
         assert_eq!(body(&format!("{setup}\nlet r = &mut opt")), ["E0301"]);
     }
 }
@@ -9136,7 +9136,7 @@ fn checked_string_typed_alias_requires_matching_access_type_and_stability() {
         (
             "s: &mut String",
             "let a: &mut i64 = s\ns.clear()",
-            &["E0701"][..],
+            &["E0401", "E0701"][..],
         ),
         (
             "s: &mut String, t: &mut String",
