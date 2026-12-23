@@ -10078,3 +10078,311 @@ fn checked_map_view_written_lists_keep_only_view_loans() {
         assert_eq!(codes(&source), [expected], "{source}");
     }
 }
+
+// ---- §4.9, §7.1 owned uses of borrowed values ----
+
+/// Check each program and list every mismatch at once.
+fn assert_programs(defs: &str, programs: &[(&str, &[&str])]) {
+    let failures: Vec<_> = programs
+        .iter()
+        .map(|&(program, expected)| (program, expected, codes(&format!("{defs}{program}"))))
+        .filter(|(_, expected, actual)| actual != expected)
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+const OWNERS: &str = "struct Row { val: User, n: i64 }
+struct Num { n: i64, b: bool }
+struct Pos { p: [3]i64, t: (i64, i64) }
+struct Pair { t: (User, i64) }
+enum Ev { Go(v: User), Num(n: i64), Stop }
+enum Bad { Broken(u: User) }
+trait Eat { fn eat(self) }
+impl Eat for User { fn eat(self) {} }
+impl User { fn consume(self) {}
+  fn me(self: &User) &User = self }
+impl Ev { fn go(self) {} }
+fn pick(o: Option<&User>) Option<&User> = o
+fn pickText(o: Option<&String>) Option<&String> = o
+fn gshow<T>(x: &T) {}
+fn gid<T>(x: &T) &T = x
+fn takeText(s: String) {}
+fn showText(s: &str) {}
+fn takeRow(a: i64, val: User) {}
+fn takeCopy(e: i64) {}
+";
+
+#[test]
+fn borrowed_structs_are_checked_at_every_owning_place() {
+    assert_owning_places("User", "");
+}
+
+#[test]
+fn borrowed_strings_are_checked_at_every_owning_place() {
+    assert_owning_places("String", "");
+}
+
+#[test]
+fn borrowed_type_parameters_are_checked_at_every_owning_place() {
+    assert_owning_places("T", "<T>");
+}
+
+/// Give each borrowed source to each owning place, then a clone of it.
+fn assert_owning_places(ty: &str, generics: &str) {
+    let sources = [
+        ("o: Option<&TY>", "if let Some(u) = o { ACT }", "u"),
+        (
+            "o: Option<&TY>",
+            "match o { Some(u) => { ACT }, None => {} }",
+            "u",
+        ),
+        ("o: Option<&TY>", "if let Some(u) = same(o) { ACT }", "u"),
+        ("o: Option<&TY>", "let u = o!\nACT", "u"),
+        ("o: &Option<TY>", "if let Some(u) = o { ACT }", "u"),
+        ("u: &TY", "ACT", "u"),
+        ("u: &TY", "ACT", "(u)"),
+        ("u: &mut TY", "ACT", "u"),
+        ("p: &TY", "let u = p\nACT", "u"),
+        ("p: &TY", "var u = p\nACT", "u"),
+        ("p: TY", "let u = &p\nACT", "u"),
+        ("r: &Holder", "ACT", "r.val"),
+        ("xs: &List<TY>", "for u in xs { ACT }", "u"),
+        ("xs: &List<TY>", "for u in xs.iter() { ACT }", "u"),
+        ("xs: &List<TY>", "if let Some(u) = xs.first() { ACT }", "u"),
+    ];
+    let places = [
+        ("", "own(@)"),
+        ("", "let z = @\nown(z)"),
+        ("", "let z: TY = @"),
+        ("", "let z = Holder { val: @, n: 1 }"),
+        ("", "let val = @\nlet z = Holder { val, n: 1 }"),
+        ("", "d.val = @"),
+        ("", "l[0] = @"),
+        ("", "l.push(@)"),
+        ("", "let z: Option<TY> = Some(@)"),
+        ("", "ownOption(Some(@))"),
+        ("", "let z = Ev2.Go(@)"),
+        ("", "let z: Ev2 = Go(v: @)"),
+        ("", "let z: List<TY> = [@]"),
+        ("", "ownList([@])"),
+        ("", "let z: (TY, i64) = (@, 1)"),
+        ("", "ownTuple((@, 1))"),
+        ("", "let z = () => own(@)\nz()"),
+        ("", "let z: fn() TY = () => @"),
+        ("TY", "return @"),
+        ("TY", "return if c { @ } else { todo() }"),
+        ("TY", "return match c { true => @, false => todo() }"),
+        ("TY", "return { @ }"),
+    ];
+    let holder = if generics.is_empty() {
+        "struct Holder { val: TY, n: i64 }\nenum Ev2 { Go(v: TY), Stop }\n"
+    } else {
+        ""
+    };
+    let defs = format!(
+        "{holder}fn same{generics}(o: Option<&TY>) Option<&TY> = o
+             fn own{generics}(x: TY) {{}}
+             fn ownOption{generics}(x: Option<TY>) {{}}
+             fn ownList{generics}(x: List<TY>) {{}}
+             fn ownTuple{generics}(x: (TY, i64)) {{}}\n"
+    );
+    let mut missed = Vec::new();
+    for (param, body, value) in sources {
+        for (ret, place) in places {
+            let named = format!("{param} {place}");
+            if !generics.is_empty() && ["Holder", "Ev2", "d.val"].iter().any(|n| named.contains(n))
+            {
+                continue;
+            }
+            let tail = if ret.is_empty() { "" } else { "\ntodo()" };
+            let state = if generics.is_empty() {
+                ", var d: Holder"
+            } else {
+                ""
+            };
+            let program = |value: &str| {
+                let body = body.replace("ACT", &place.replace('@', value));
+                format!(
+                        "fn f{generics}({param}, c: bool, var l: List<TY>{state}) {ret} {{\n{body}{tail}\n}}\n"
+                    )
+                    .replace("TY", ty)
+            };
+            let check = |program: &str| codes(&format!("{}{program}", defs.replace("TY", ty)));
+            let borrowed = program(value);
+            let found = check(&borrowed);
+            // A `&T` where a `T` is written is a mismatched type.
+            let reported =
+                found.contains(&"E0702") || (!generics.is_empty() && found.contains(&"E0401"));
+            if !reported {
+                missed.push((borrowed, found));
+            }
+            let cloned = program(&format!("{value}.clone()"));
+            let found = check(&cloned);
+            if found.contains(&"E0702") {
+                missed.push((cloned, found));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{ty}: {} {missed:#?}", missed.len());
+}
+
+#[test]
+fn borrowed_values_reach_owning_places_through_other_forms() {
+    const E: &[&str] = &["E0702"];
+    assert_programs(
+        OWNERS,
+        &[
+            ("fn f(u: &User) { let a = u\nlet b = a\ntake(b) }", E),
+            (
+                "fn f(u: &User, v: &User, c: bool) { let z = if c { u } else { v }\ntake(z) }",
+                E,
+            ),
+            (
+                "fn f(u: &User, v: &User, c: bool) { let z = match c { true => u, false => v }\nlet r = Row { val: z, n: 1 } }",
+                E,
+            ),
+            (
+                "fn f(u: &User) { let z = { u }\nlet r = Row { val: z, n: 1 } }",
+                E,
+            ),
+            (
+                "fn f(o: Option<&User>) { let p = o\nif let Some(u) = p { let r = Row { val: u, n: 1 } } }",
+                E,
+            ),
+            (
+                "fn f(o: Option<&User>) { while let Some(u) = o { take(u) } }",
+                E,
+            ),
+            ("fn f(o: Option<&User>) { take(pick(o)!) }", E),
+            ("fn f(o: Option<&String>) { takeText(pickText(o)!) }", E),
+            (
+                "fn f(o: Option<&User>) { let q = pick(o)\nif let Some(u) = q { take(u) } }",
+                E,
+            ),
+            (
+                "fn f(o: Option<&User>) { if let Some(u) = (o) { take((u)) } }",
+                E,
+            ),
+            ("fn f(o: Option<&User>) { take(o.unwrap()) }", E),
+            ("fn f(o: Option<&String>) { takeText(o.unwrap()) }", E),
+            ("fn f(u: &User) { take(gid(u)) }", E),
+            ("fn f(u: &User) { let r = Row { val: u.me(), n: 1 } }", E),
+            ("fn f(u: &User) { let z = User { age: 2, ...u } }", E),
+            (
+                "fn f(o: Option<&User>) { if let Some(u) = o { let z = User { age: 2, ...u } } }",
+                E,
+            ),
+            ("fn f(u: &User) { u.consume() }", E),
+            (
+                "fn f(o: Option<&User>) { if let Some(u) = o { u.consume() } }",
+                E,
+            ),
+            ("fn f(xs: &List<User>) { for u in xs { u.consume() } }", E),
+            ("fn f(u: &User) { u.eat() }", E),
+            ("fn f(e: &Ev) { e.go() }", E),
+            ("fn f<T: Eat>(t: &T) { t.eat() }", E),
+            ("fn f(r: &mut Row, u: &User) { r.val = u }", E),
+            ("fn f(xs: &mut List<User>, u: &User) { xs[0] = u }", E),
+            ("fn f(xs: &mut List<User>, u: &User) { xs.push(u) }", E),
+            ("fn f(u: &User) { var z = mk()\nz = u }", E),
+            ("fn f(u: &User) { let p = Pair { t: (u, 1) } }", E),
+            (
+                "fn f(u: &User) { let p: Option<User> = if true { Some(u) } else { None } }",
+                E,
+            ),
+            ("fn f(u: &User) { takeRow(val: u, a: 1) }", E),
+            ("fn f(o: Option<User>, u: &User) User = o.unwrapOr(u)", E),
+            ("fn f(u: &User) { let g: fn(&User) User = x => x }", E),
+            (
+                "fn f(u: &User) { let g: fn() User = () => { return u } }",
+                E,
+            ),
+            (
+                "fn f(t: &(User, i64)) { let r = Row { val: t.0, n: 1 } }",
+                E,
+            ),
+            (
+                "fn f(ps: &List<(User, i64)>) { for (u, n) in ps { let r = Row { val: u, n: 1 } } }",
+                E,
+            ),
+            (
+                "fn f(l: &List<User>) { let o: Option<List<User>> = Some(l) }",
+                E,
+            ),
+            (
+                "impl User { fn w(self: &User) Row = Row { val: self, n: 1 } }",
+                E,
+            ),
+            ("impl User { fn w(self: &User) { self.consume() } }", E),
+            (
+                "impl User { fn w(self: &User) { let s = self\nlet r = Row { val: s, n: 1 } } }",
+                E,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn borrowed_payloads_can_be_cloned_into_owning_places() {
+    // The clone reads its source, so the borrow can be used again.
+    assert_programs(
+        OWNERS,
+        &[
+            (
+                "fn f(o: Option<&String>) {
+                     if let Some(s) = o { takeText(s.clone())\ntakeText(s.clone())\nshowText(s) }
+                 }",
+                &[],
+            ),
+            (
+                "fn f(o: Option<&String>) {
+                     if let Some(s) = o { let g = () => takeText(s.clone())\ng() }
+                 }",
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn owned_use_checks_accept_copies_borrows_and_moves() {
+    let controls = [
+        "fn f(o: Option<&User>) { if let Some(u) = o { take(u.clone())\nlet r = Row { val: u.clone(), n: u.age }\nshow(u)\nu.greet() } }",
+        "fn f(o: Option<&User>) Option<&User> { if let Some(u) = o { return Some(u) }\nNone }",
+        "fn f(o: Option<&User>) &User { match o { Some(u) => u, None => todo() } }",
+        "fn f(o: Option<&User>) { if let Some(u) = o { let z = u\nshow(z)\nlet w: &User = z\nshow(w) } }",
+        "fn f(o: Option<User>) { if let Some(u) = o { take(u) } }",
+        "fn f(o: Option<User>) Row { match o { Some(u) => Row { val: u, n: 1 }, None => todo() } }",
+        "fn f(o: Option<&i64>) i64 { match o { Some(n) => n, None => 0 } }",
+        "fn f(n: &i64) i64 { let r = Num { n, b: true }\nlet l: List<i64> = [n]\nlet t: (i64, i64) = (n, 1)\nreturn n }",
+        "fn f(t: &(i64, i64)) (i64, i64) { let p = Pos { p: [1, 2, 3], t: t }\nlet o: Option<(i64, i64)> = Some(t)\nreturn t }",
+        "fn f(p: &[3]i64) { let q = Pos { p: p, t: (1, 2) }\nvar r = Pos { p: [1, 2, 3], t: (1, 2) }\nr.p = p\nlet l: List<[3]i64> = [p] }",
+        "fn f(xs: &List<[3]i64>) { for p in xs { let q = Pos { p: p, t: (1, 2) } } }",
+        "fn f(xs: &List<i64>) { for n in xs { let r = Num { n, b: false } } }",
+        "fn f(xs: List<User>) { for u in xs { let r = Row { val: u, n: 1 } } }",
+        "fn f(xs: &List<User>) { for u in xs { show(u)\ntake(u.clone()) } }",
+        "fn f(a: &User, b: &User) { var cur = a\ncur = b\nshow(cur) }",
+        "fn f(a: &User, b: &User) { var best: Option<&User> = None\nbest = Some(a)\nbest = Some(b) }",
+        "fn f(a: &User) { let l = [a]\nlet t = (a, 1)\nlet v: (&User, i64) = (a, 1) }",
+        "fn f(a: &User) { gshow(a)\nlet z = gid(a)\nshow(z) }",
+        "fn f<T>(a: &T) &T { gshow(a)\nreturn gid(a) }",
+        "fn f<T>(a: T) T { let z = a\nreturn z }",
+        "fn f(a: &User) { let g: fn(&User) &User = u => u\nlet h: fn(&User) User = u => u.clone() }",
+        "fn f(xs: &List<User>) { let r = xs.iter().reduce((a, b) => a)\nlet q = xs.iter().reduce((a, b) => { return a }) }",
+        "fn f(a: &User) &User = a.me()",
+        "fn f(a: User) { a.consume() }",
+        "fn f(a: User) { let b = User { age: 1, ...a }\nlet r = Row { val: b, n: 1 } }",
+        "fn f(r: &mut Row, u: User) { r.val = u }",
+        "fn f(xs: &mut List<User>, u: User) { xs.push(u) }",
+        "fn f(o: &mut Option<User>) { if let Some(u) = o { bump(u)\nu.age = 3 } }",
+        "fn f(o: Option<&User>, u: User) { if let Some(u) = o { show(u) }\ntake(u) }",
+        "fn f(o: Option<&User>, w: User) { if let Some(u) = o { let u = w\ntake(u) } }",
+        "fn f(e: &Ev) { match e { Go(v) => show(v), Num(n) => use(n), Stop => {} } }",
+        "fn f(xs: &List<List<i64>>) { for x in xs { let n: []i64 = x } }",
+    ];
+    for control in controls {
+        assert_eq!(codes(&format!("{OWNERS}{control}")), NONE, "{control}");
+    }
+    let invalid = "fn f(o: Option<&User>) { if let Some(u) = o { let r = Row { val: u, n: 1 } } }";
+    assert_eq!(codes(&format!("{OWNERS}{invalid}")), ["E0702"]);
+}

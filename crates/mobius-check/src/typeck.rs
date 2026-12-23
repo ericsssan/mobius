@@ -652,10 +652,13 @@ enum ReferenceExpectation {
         target: Option<(BorrowAccess, Ty)>,
     },
     Option(Box<Self>),
+    /// A written tuple type, whose slots own their values unless they are references.
+    Tuple(IteratorItem),
 }
 
 struct FnSig {
     params: Vec<Ty>,
+    ret_reference: Option<ReferenceExpectation>,
     param_references: Vec<Option<ReferenceExpectation>>,
     /// Pointees of written shared parameters in monomorphic direct signatures.
     shared_params: Vec<(Ty, Vec<SequenceKind>)>,
@@ -682,6 +685,8 @@ struct MethodDecl {
     /// Declared receiver mode and written result of a supported inherent method.
     inherent_result: Option<(SelfMode, Ty)>,
     signature: Option<usize>,
+    /// Receiver mode, unless impls of the same type name disagree.
+    mode: Option<SelfMode>,
 }
 
 struct MethodSignature {
@@ -853,6 +858,10 @@ struct Local {
     generic_self: Option<(u32, SelfMode)>,
     reference_expectation: Option<ReferenceExpectation>,
     tuple_references: Box<[bool]>,
+    /// The non-copy type behind a binding that holds a borrow.
+    borrowed_pointee: Option<Ty>,
+    /// The non-copy type behind the payload of an Option that holds a borrow.
+    borrowed_payload: Option<Ty>,
     // Field-read evidence for a simple Some binding, separate from its value type.
     borrowed_option_payload: Option<(u32, Span, OptionBindingSource)>,
     option_payload_reference: Option<(u32, BorrowAccess, OptionBindingSource)>,
@@ -1028,7 +1037,7 @@ struct Checker<'a> {
     iterator_producers: HashMap<Span, Option<BorrowAccess>>,
     iterator_values: HashMap<Span, IteratorValue>,
     iterator_tuples: Vec<Vec<IteratorItem>>,
-    option_clone_calls: HashSet<Span>,
+    shared_clone_calls: HashSet<Span>,
     borrowed_field_receivers: HashMap<Span, (Ty, BorrowAccess)>,
     borrowed_struct_places: HashMap<Span, (u32, BorrowAccess)>,
     checked_option_reads: &'a std::collections::HashSet<Span>,
@@ -1132,6 +1141,14 @@ struct Checker<'a> {
     return_reference: Option<ReferenceExpectation>,
     reference_values: HashSet<Span>,
     noncopy_reference_pointees: HashMap<Span, Ty>,
+    /// Expressions that read a borrow, with the non-copy type behind it.
+    borrowed_pointees: HashMap<Span, Ty>,
+    /// Calls that return an Option of a borrow, with the type behind it.
+    borrowed_call_payloads: HashMap<Span, Ty>,
+    borrowed_owned_uses: HashSet<Span>,
+    /// Inside a method's callback, whose expected type does not say
+    /// whether it returns a borrow.
+    opaque_callback: bool,
     inferred_reference_bindings: HashSet<Span>,
     option_payload_values: HashMap<Span, SyntaxNode>,
     prelude_some_calls: HashSet<Span>,
@@ -1313,7 +1330,7 @@ pub struct Facts {
     pub(super) option_unwrap_views: HashMap<Span, BorrowAccess>,
     pub(super) tuple_field_storage: HashMap<Span, Storage>,
     pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
-    pub(crate) option_clone_calls: HashSet<Span>,
+    pub(crate) shared_clone_calls: HashSet<Span>,
     pub(crate) owned_call_results: HashSet<Span>,
     pub(crate) checked_string_results: HashMap<Span, Option<BorrowAccess>>,
     /// Written modes of resolved reference-returning calls with checked arguments.
@@ -1336,6 +1353,8 @@ pub struct Facts {
     pub(super) owned_value_uses: HashSet<Span>,
     /// Checked pointees recorded before reference types are erased.
     pub(super) noncopy_reference_pointees: HashMap<Span, Ty>,
+    /// Borrowed non-copy values given to a place that takes ownership.
+    pub(super) borrowed_owned_uses: HashSet<Span>,
     /// By-value reads of checked scalar referents.
     pub(super) scalar_reference_reads: HashSet<Span>,
     /// Expressions that refer to a checked copy scalar with exclusive access.
@@ -1367,7 +1386,7 @@ pub(crate) fn check_module(
         iterator_producers: HashMap::new(),
         iterator_values: HashMap::new(),
         iterator_tuples: Vec::new(),
-        option_clone_calls: HashSet::new(),
+        shared_clone_calls: HashSet::new(),
         borrowed_field_receivers: HashMap::new(),
         borrowed_struct_places: HashMap::new(),
         checked_option_reads,
@@ -1440,6 +1459,10 @@ pub(crate) fn check_module(
         return_reference: None,
         reference_values: HashSet::new(),
         noncopy_reference_pointees: HashMap::new(),
+        borrowed_pointees: HashMap::new(),
+        borrowed_call_payloads: HashMap::new(),
+        borrowed_owned_uses: HashSet::new(),
+        opaque_callback: false,
         inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
         prelude_some_calls: HashSet::new(),
@@ -1516,6 +1539,15 @@ pub(crate) fn check_module(
     for item in root.children() {
         c.item(&item);
     }
+    // A mismatched type is already reported where the value is used.
+    let diags = &c.diags;
+    c.borrowed_owned_uses.retain(|at| {
+        !diags.iter().any(|d| {
+            d.code == "E0401"
+                && (d.span.start <= at.start && at.end <= d.span.end
+                    || at.start <= d.span.start && d.span.end <= at.end)
+        })
+    });
     let facts = Facts {
         borrowed_option_reads: c.borrowed_option_reads,
         borrowed_option_bindings: c.borrowed_option_bindings,
@@ -1556,7 +1588,7 @@ pub(crate) fn check_module(
         option_unwrap_views: c.option_unwrap_views,
         tuple_field_storage: c.tuple_field_storage,
         reference_method_args: c.reference_method_args,
-        option_clone_calls: c.option_clone_calls,
+        shared_clone_calls: c.shared_clone_calls,
         owned_call_results: c.owned_call_results,
         checked_string_results: c.checked_string_results,
         method_ref_results: c.method_ref_results,
@@ -1569,6 +1601,7 @@ pub(crate) fn check_module(
         borrowed_match_tuples: c.borrowed_match_tuples,
         owned_value_uses: c.owned_value_uses,
         noncopy_reference_pointees: c.noncopy_reference_pointees,
+        borrowed_owned_uses: c.borrowed_owned_uses,
         scalar_reference_reads: c.scalar_reference_reads,
         exclusive_scalar_referents: c.scalar_referents.into_keys().collect(),
         owned_pattern_bindings: c.owned_pattern_bindings,
@@ -3509,8 +3542,12 @@ impl Checker<'_> {
                         .is_none()
                         .then_some((payload, source, mutable))
                 });
+        let ret_reference = written_ret
+            .as_ref()
+            .and_then(|t| self.reference_expectation(t));
         FnSig {
             params,
+            ret_reference,
             param_references,
             shared_params,
             names,
@@ -3777,6 +3814,11 @@ impl Checker<'_> {
                         .filter(|_| after_for.is_none())
                         .and_then(|owner| self.inherent_result(&f, owner, name.text()));
                     let signature = unique_owner.and_then(|owner| self.method_signature(&f, owner));
+                    let mode = self_mode(&f).filter(|mode| {
+                        self.method_vis
+                            .get(&key)
+                            .is_none_or(|other| other.mode == Some(*mode))
+                    });
                     self.method_vis.insert(
                         key,
                         MethodDecl {
@@ -3784,6 +3826,7 @@ impl Checker<'_> {
                             vis: vis_of(&f),
                             inherent_result,
                             signature,
+                            mode,
                         },
                     );
                 }
@@ -3947,6 +3990,14 @@ impl Checker<'_> {
                 };
                 let reference_expectation =
                     written.as_ref().and_then(|t| self.reference_expectation(t));
+                let (borrowed_pointee, borrowed_payload) = if child(&p, K::IDENT_PAT).is_some() {
+                    (
+                        self.expected_pointee(reference_expectation.as_ref()),
+                        self.expected_payload(reference_expectation.as_ref()),
+                    )
+                } else {
+                    (None, None)
+                };
                 let call_sequence = if child(&p, K::IDENT_PAT).is_none() {
                     Vec::new()
                 } else {
@@ -4078,6 +4129,8 @@ impl Checker<'_> {
                             generic_self: None,
                             reference_expectation: reference_expectation.clone(),
                             tuple_references: tuple_references.clone(),
+                            borrowed_pointee,
+                            borrowed_payload,
                             borrowed_option_payload: None,
                             option_payload_reference,
                             option_reference,
@@ -4278,6 +4331,8 @@ impl Checker<'_> {
                         generic_self: None,
                         reference_expectation: None,
                         tuple_references: Box::default(),
+                        borrowed_pointee: None,
+                        borrowed_payload: None,
                         borrowed_option_payload: None,
                         option_payload_reference: None,
                         option_reference: None,
@@ -4581,17 +4636,25 @@ impl Checker<'_> {
         let saved = std::mem::replace(&mut self.ret, ret_want);
         let saved_infer = std::mem::replace(&mut self.infer_ret, expected.is_none() && !method_arg);
         let saved_returns_fit = std::mem::replace(&mut self.lambda_returns_fit, true);
+        let opaque = lambda_argument(e)
+            .and_then(|arg| arg.parent()?.parent())
+            .filter(|call| call.kind() == K::CALL_EXPR)
+            .and_then(|call| call.children().find(|c| is_expr(c.kind())))
+            .is_some_and(|callee| {
+                callee.kind() == K::FIELD_EXPR && self.module_callee(&callee).is_none()
+            });
+        let saved_opaque = std::mem::replace(&mut self.opaque_callback, opaque);
         self.lambdas += 1;
         let body = e.children().filter(|c| is_expr(c.kind())).last();
         let (found, operand) = match &body {
             Some(b) if b.kind() == K::BLOCK => {
                 let (t, tail) = self.block_as(b, ret_want);
-                self.expect(ret_want, t, tail.as_ref().unwrap_or(b));
+                self.expect_result(ret_want, t, tail.as_ref().unwrap_or(b));
                 (t, tail)
             }
             Some(b) => {
                 let t = self.expr_as(b, ret_want);
-                self.expect(ret_want, t, b);
+                self.expect_result(ret_want, t, b);
                 (t, Some(b.clone()))
             }
             None => (Ty::Void, None),
@@ -4599,6 +4662,7 @@ impl Checker<'_> {
         self.lambdas -= 1;
         self.ret = saved;
         self.infer_ret = saved_infer;
+        self.opaque_callback = saved_opaque;
         let returns_fit = std::mem::replace(&mut self.lambda_returns_fit, saved_returns_fit);
         if self.diags.len() == start_diags && returns_fit && !lambda_has_explicit_return(e) {
             if let Some(item) = operand
@@ -4809,6 +4873,25 @@ impl Checker<'_> {
                 },
             });
         }
+        let (borrowed_pointee, borrowed_payload) = if written.is_some() {
+            (
+                self.expected_pointee(reference_expectation.as_ref()),
+                self.expected_payload(reference_expectation.as_ref()),
+            )
+        } else if let Some(init) = &init {
+            let mut values = Vec::new();
+            tails(init, &mut values);
+            (
+                values.iter().find_map(|v| {
+                    self.borrowed_pointees
+                        .get(&span(&Self::ungroup_expr(v)))
+                        .copied()
+                }),
+                values.iter().find_map(|v| self.option_payload_pointee(v)),
+            )
+        } else {
+            (None, None)
+        };
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
         let pats: Vec<_> = s
             .children()
@@ -5174,6 +5257,8 @@ impl Checker<'_> {
                         } else {
                             Box::default()
                         },
+                        borrowed_pointee,
+                        borrowed_payload,
                         borrowed_option_payload: borrowed_option_payload.clone(),
                         option_payload_reference,
                         option_reference,
@@ -5469,6 +5554,12 @@ impl Checker<'_> {
             }
         }
         if let Some(v) = value {
+            let owned = self.owned_place(&target, target_ty);
+            match &reference_expectation {
+                Some(ReferenceExpectation::Tuple(item)) => self.record_tuple_use(*item, &v),
+                None => self.record_borrowed_use(owned, &v),
+                _ => {}
+            }
             if owned_scalar {
                 let rhs = Self::ungroup_expr(&v);
                 if matches!(
@@ -5715,6 +5806,9 @@ impl Checker<'_> {
     fn destination_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
         if matches!(written.kind(), K::ARRAY_TYPE | K::SLICE_TYPE) {
             Some(ReferenceExpectation::ArrayOrSlice)
+        } else if written.kind() == K::TUPLE_TYPE {
+            self.written_tuple_value(written)
+                .map(ReferenceExpectation::Tuple)
         } else {
             self.reference_expectation(written)
         }
@@ -5768,7 +5862,12 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
-        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::ArrayOrSlice));
+        let reference = reference.filter(|r| {
+            !matches!(
+                r,
+                ReferenceExpectation::ArrayOrSlice | ReferenceExpectation::Tuple(_)
+            )
+        });
         if reference.is_none() && expected != Ty::Unknown {
             let mut results = Vec::new();
             tails(value, &mut results);
@@ -5852,7 +5951,7 @@ impl Checker<'_> {
         result: &SyntaxNode,
     ) -> Option<(Span, &'a str, String)> {
         match reference {
-            ReferenceExpectation::ArrayOrSlice => None,
+            ReferenceExpectation::ArrayOrSlice | ReferenceExpectation::Tuple(_) => None,
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
                 let (actual, access) = self
@@ -6051,6 +6150,7 @@ impl Checker<'_> {
     /// enum case such as `None`.
     fn expr_as(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
         let t = self.expr_as_inner(e, want);
+        self.record_case_use(e, want);
         self.record_reference_value(e, t);
         if self.lambdas > 0 {
             // Record the checked tail before a block can pop its bindings.
@@ -6100,6 +6200,7 @@ impl Checker<'_> {
 
     fn expr(&mut self, e: &SyntaxNode) -> Ty {
         let t = self.expr_inner(e);
+        self.record_case_use(e, Ty::Unknown);
         if t == Ty::Never {
             self.never_exprs.insert(span(e));
         }
@@ -6111,6 +6212,9 @@ impl Checker<'_> {
     }
 
     fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
+        if let Some(pointee) = self.borrowed_value(e, ty) {
+            self.borrowed_pointees.insert(span(e), pointee);
+        }
         if ty == Ty::Unknown {
             let pointee = single_ident(e)
                 .filter(|_| e.kind() == K::PATH_EXPR)
@@ -6355,7 +6459,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 for c in e.children() {
                     if is_expr(c.kind()) {
                         let t = self.expr_as(&c, el);
-                        self.expect(el, t, &c);
+                        self.expect_owned(el, t, &c);
                     } else {
                         self.walk(&c);
                     }
@@ -6623,9 +6727,11 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         let payload = self
             .value_option_match_payload(cond)
             .or_else(|| self.borrowed_match_payload(cond));
+        let pointee = self.scrutinee_payload(cond);
         self.scopes.push(HashMap::new());
         if let Some(pat) = pat {
             self.declare_option_pattern(&pat, ty, payload, iterator);
+            self.declare_borrowed_payload(&pat, pointee);
             if owned {
                 self.owned_while_conditions.insert(span(cond));
             }
@@ -6698,6 +6804,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             generic_self: None,
                             reference_expectation: None,
                             tuple_references: Box::default(),
+                            borrowed_pointee: None,
+                            borrowed_payload: None,
                             borrowed_option_payload: None,
                             option_payload_reference: None,
                             option_reference: None,
@@ -6731,6 +6839,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 generic_self: None,
                                 reference_expectation: None,
                                 tuple_references: Box::default(),
+                                borrowed_pointee: None,
+                                borrowed_payload: None,
                                 borrowed_option_payload: None,
                                 option_payload_reference: None,
                                 option_reference: None,
@@ -7050,7 +7160,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     ),
             );
         } else if let Some(b) = &body {
-            self.expect(ok, bt, b);
+            self.expect_owned(ok, bt, b);
         }
         ok
     }
@@ -7141,7 +7251,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         for (v, k) in typed {
             let (Some(v), Some(k)) = (v, k) else { continue };
             let t = self.expr_as(&v, payload[k]);
-            self.expect(payload[k], t, &v);
+            self.expect_owned(payload[k], t, &v);
         }
         Ty::Enum(s)
     }
@@ -7161,7 +7271,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             [a] => {
                 if let Some(v) = a.children().find(|c| is_expr(c.kind())) {
                     let t = self.expr_as(&v, okt);
-                    self.expect(okt, t, &v);
+                    self.expect_owned(okt, t, &v);
                 }
             }
             _ => {
@@ -7395,6 +7505,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         continue;
                     };
                     let want = field.ty;
+                    let tuple = field.tuple;
                     if let Some(prev) = seen.get(&name) {
                         self.diags.push(
                             Diagnostic::error(
@@ -7407,14 +7518,29 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         continue;
                     }
                     seen.insert(name, tspan(&tok));
-                    self.expect(want, found, value.as_ref().unwrap_or(&c));
+                    match &value {
+                        Some(value) => {
+                            if let Some(item) = tuple {
+                                self.record_tuple_use(item, value);
+                            }
+                        }
+                        None => {
+                            let borrowed = self
+                                .lookup(tok.text())
+                                .and_then(|local| local.borrowed_pointee);
+                            if let Some(pointee) = borrowed {
+                                self.borrowed_pointees.insert(span(&c), pointee);
+                            }
+                        }
+                    }
+                    self.expect_owned(want, found, value.as_ref().unwrap_or(&c));
                 }
                 K::SPREAD => {
                     spread = true;
                     if let Some(v) = c.children().find(|x| is_expr(x.kind())) {
                         let t = self.expr(&v);
                         if let Some(id) = id {
-                            self.expect(Ty::Struct(id), t, &v);
+                            self.expect_owned(Ty::Struct(id), t, &v);
                         }
                     }
                 }
@@ -7880,7 +8006,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Never) {
                 if zero_arg_clone {
                     if projected.is_some() && self.is_prelude_option(rt) {
-                        self.option_clone_calls.insert(span(&call));
+                        self.shared_clone_calls.insert(span(&call));
                     }
                     if matches!(rt, Ty::List(_) | Ty::Map(_)) {
                         self.checked_std_receiver_modes
@@ -10857,8 +10983,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
         match (then, els) {
             (Some(t), Some((et, eb))) if matches!(want, Ty::Union(_)) => {
-                self.expect(want, t, &parts[1]);
-                self.expect(want, et, &eb);
+                self.expect_owned(want, t, &parts[1]);
+                self.expect_owned(want, et, &eb);
                 want
             }
             (Some(t), Some((et, eb))) => match self.join_branches(t, et, false) {
@@ -10878,6 +11004,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let payload = self
             .value_option_match_payload(cond)
             .or_else(|| self.borrowed_match_payload(cond));
+        let pointee = self.scrutinee_payload(cond);
         let mut branches = e.children().filter(|c| is_expr(c.kind()));
         if let Some(success) = branches.next() {
             self.scopes.push(HashMap::new());
@@ -10886,6 +11013,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
             {
                 self.declare_option_pattern(&pat, ty, payload, iterator);
+                self.declare_borrowed_payload(&pat, pointee);
             }
             self.expr(&success);
             self.scopes.pop();
@@ -10905,6 +11033,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let borrowed_payload = self
             .value_option_match_payload(e)
             .or_else(|| self.borrowed_match_payload(e));
+        let pointee = self.scrutinee_payload(e);
         let enum_id = match scrut_ty {
             Ty::Enum(id) => Some(id),
             Ty::Union(u) => Some(self.union_enum(u)),
@@ -10934,6 +11063,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
                     self.declare_option_pattern(&pat, scrut_ty, borrowed_payload, iterator);
+                    self.declare_borrowed_payload(&pat, pointee);
                 }
                 for c in arm.children() {
                     if c.kind() == K::MATCH_GUARD {
@@ -10956,7 +11086,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let bodies: Vec<(Ty, SyntaxNode)> = bodies.into_iter().flatten().collect();
         let as_union = |this: &mut Self, bodies: &[(Ty, SyntaxNode)]| {
             for (t, b) in bodies {
-                this.expect(want, *t, b);
+                this.expect_owned(want, *t, b);
             }
             want
         };
@@ -11081,6 +11211,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     },
                 );
             }
+        }
+    }
+
+    fn scrutinee_payload(&self, holder: &SyntaxNode) -> Option<Ty> {
+        let scrutinee = holder.children().find(|c| is_expr(c.kind()))?;
+        self.option_payload_pointee(&scrutinee)
+    }
+
+    fn declare_borrowed_payload(&mut self, pat: &SyntaxNode, pointee: Option<Ty>) {
+        let Some(name) = pointee.and_then(|_| self.simple_some_binding(pat)) else {
+            return;
+        };
+        if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
+            local.borrowed_pointee = pointee;
         }
     }
 
@@ -11589,6 +11733,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 generic_self: None,
                 reference_expectation: None,
                 tuple_references: Box::default(),
+                borrowed_pointee: None,
+                borrowed_payload: None,
                 borrowed_option_payload: None,
                 option_payload_reference: None,
                 option_reference: None,
@@ -11762,7 +11908,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             for (v, k) in values.iter().zip(&slots) {
                 let (Some(v), Some(k)) = (v, k) else { continue };
                 let t = self.expr_as(v, payload[*k]);
-                self.expect(payload[*k], t, v);
+                self.expect_owned(payload[*k], t, v);
             }
             return Some(Ty::Enum(id));
         }
@@ -11805,7 +11951,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
         for (k, t, v) in typed {
             let p = self.enums[id as usize].cases[c].payload[k];
-            self.expect(p, t, &v);
+            self.expect_owned(p, t, &v);
         }
         Some(Ty::Enum(id))
     }
@@ -13207,6 +13353,401 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             && (matches!(ty, Ty::List(_)) || self.copy_of(ty) == Some(false))
     }
 
+    /// The non-copy type behind an expression that reads a borrow.
+    fn borrowed_value(&self, e: &SyntaxNode, ty: Ty) -> Option<Ty> {
+        let moves = |ty: &Ty| matches!(ty, Ty::Param(_)) || self.is_noncopy_value_type(*ty);
+        let local = (e.kind() == K::PATH_EXPR)
+            .then(|| single_ident(e))
+            .flatten()
+            .and_then(|name| self.lookup(name.text()));
+        if let Some(pointee) = local.and_then(|local| local.borrowed_pointee) {
+            return Some(pointee);
+        }
+        if let Some((id, SelfMode::Shared | SelfMode::Mut)) = self.self_field_receiver(e) {
+            return Some(Ty::Struct(id));
+        }
+        // An item's type does not tell a list from a fixed array.
+        if let Some(IteratorItem::Value(pointee, Some(_))) = self.expression_item(e, ty) {
+            return Some(pointee).filter(|ty| moves(ty) && !matches!(ty, Ty::List(_)));
+        }
+        match e.kind() {
+            K::PREFIX_EXPR => {
+                ref_access(e)?;
+                let at = span(e);
+                self.shared_pointees
+                    .get(&at)
+                    .or_else(|| self.exclusive_pointees.get(&at))
+                    .copied()
+                    .filter(|ty| moves(ty) && !matches!(ty, Ty::List(_)))
+            }
+            K::UNWRAP_EXPR => {
+                let option = e.children().find(|c| is_expr(c.kind()))?;
+                self.option_payload_pointee(&option)
+            }
+            K::CALL_EXPR => {
+                let callee = child(e, K::FIELD_EXPR)?;
+                let method = first_token(&callee, K::IDENT)?;
+                if !matches!(method.text(), "unwrap" | "expect") {
+                    return None;
+                }
+                let option = callee.children().find(|c| is_expr(c.kind()))?;
+                self.option_payload_pointee(&option)
+            }
+            _ => None,
+        }
+    }
+
+    /// The non-copy type a written reference type points to. A written
+    /// array lowers to a list, so a list needs its own name.
+    fn expected_pointee(&self, reference: Option<&ReferenceExpectation>) -> Option<Ty> {
+        let ReferenceExpectation::Direct {
+            written,
+            target: Some((_, ty)),
+        } = reference?
+        else {
+            return None;
+        };
+        let list = written
+            .trim_start_matches('&')
+            .trim_start()
+            .trim_start_matches("mut ")
+            .trim_start()
+            .starts_with("List");
+        (matches!(ty, Ty::Param(_))
+            || (self.is_noncopy_value_type(*ty) && (list || !matches!(ty, Ty::List(_)))))
+        .then_some(*ty)
+    }
+
+    /// The non-copy type behind the payload of an `Option<&T>` or a borrowed `Option<T>`.
+    fn expected_payload(&self, reference: Option<&ReferenceExpectation>) -> Option<Ty> {
+        match reference? {
+            ReferenceExpectation::Option(payload) => self.expected_pointee(Some(payload)),
+            ReferenceExpectation::Direct {
+                target: Some((_, ty)),
+                ..
+            } => self.borrowed_option(*ty),
+            _ => None,
+        }
+    }
+
+    fn borrowed_option(&self, ty: Ty) -> Option<Ty> {
+        self.prelude_option_payload(ty).filter(|&ty| {
+            matches!(ty, Ty::Param(_))
+                || (self.is_noncopy_value_type(ty) && !matches!(ty, Ty::List(_)))
+        })
+    }
+
+    /// The non-copy type behind the borrow in an Option expression's payload.
+    fn option_payload_pointee(&self, e: &SyntaxNode) -> Option<Ty> {
+        let e = Self::ungroup_expr(e);
+        let at = span(&e);
+        if let Some(ty) = self.borrowed_call_payloads.get(&at) {
+            return Some(*ty);
+        }
+        if let Some(value) = self.option_payload_values.get(&at) {
+            let mut values = Vec::new();
+            tails(value, &mut values);
+            return values.iter().find_map(|v| {
+                self.borrowed_pointees
+                    .get(&span(&Self::ungroup_expr(v)))
+                    .copied()
+            });
+        }
+        if let Some((ty, _)) = self.option_borrow(&e) {
+            return self.borrowed_option(ty);
+        }
+        let local = self.lookup(single_ident(&e)?.text())?;
+        local
+            .borrowed_payload
+            .or_else(|| self.borrowed_option(local.borrowed_pointee?))
+    }
+
+    /// Check `found` against a place that owns its value.
+    fn expect_owned(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
+        self.record_borrowed_use(expected, at);
+        self.expect(expected, found, at);
+    }
+
+    /// Check the result of a lambda.
+    fn expect_result(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
+        if !self.opaque_callback {
+            self.record_borrowed_use(expected, at);
+        }
+        self.expect(expected, found, at);
+    }
+
+    /// The type an assignment target owns, also when it is reached through a borrow.
+    fn owned_place(&self, target: &SyntaxNode, ty: Ty) -> Ty {
+        if ty != Ty::Unknown {
+            return ty;
+        }
+        let place = Self::ungroup_expr(target);
+        match place.kind() {
+            K::FIELD_EXPR => self
+                .method_field_place(&place)
+                .map_or(Ty::Unknown, |(ty, _)| ty),
+            K::INDEX_EXPR => place
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .and_then(|list| self.borrowed_list_item(&list))
+                .unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn borrowed_list_item(&self, list: &SyntaxNode) -> Option<Ty> {
+        match self.borrowed_pointees.get(&span(&Self::ungroup_expr(list))) {
+            Some(Ty::List(id)) => Some(self.lists[*id as usize]),
+            _ => None,
+        }
+    }
+
+    /// Note each borrow that `value` gives to a place owning an `expected`.
+    /// Every place that takes ownership comes through here.
+    fn record_borrowed_use(&mut self, expected: Ty, value: &SyntaxNode) {
+        let expected = match expected {
+            Ty::Union(u) => self.unions[u as usize].ok,
+            ty => ty,
+        };
+        if expected == Ty::Unknown {
+            return;
+        }
+        let mut values = Vec::new();
+        tails(value, &mut values);
+        for value in values {
+            let at = span(&Self::ungroup_expr(&value));
+            if self.borrowed_pointees.get(&at) == Some(&expected) {
+                self.borrowed_owned_uses.insert(at);
+            }
+        }
+    }
+
+    /// Check the slots of tuple literals against a written tuple type.
+    fn record_tuple_use(&mut self, item: IteratorItem, value: &SyntaxNode) {
+        match item {
+            IteratorItem::Value(ty, None) => self.record_borrowed_use(ty, value),
+            IteratorItem::Tuple(id, None) => {
+                let slots = self.iterator_tuples[id].clone();
+                let mut values = Vec::new();
+                tails(value, &mut values);
+                for value in values {
+                    let value = Self::ungroup_expr(&value);
+                    let items: Vec<_> = value.children().filter(|c| is_expr(c.kind())).collect();
+                    if value.kind() == K::TUPLE_EXPR && items.len() == slots.len() {
+                        for (slot, item) in slots.iter().zip(&items) {
+                            self.record_tuple_use(*slot, item);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Note a borrowed value of a caller's type parameter given to a place
+    /// typed by the callee's own type parameter.
+    fn record_generic_use(
+        &mut self,
+        expected: Ty,
+        reference: Option<&ReferenceExpectation>,
+        value: &SyntaxNode,
+    ) {
+        let mut values = Vec::new();
+        tails(value, &mut values);
+        for value in values {
+            let value = Self::ungroup_expr(&value);
+            let at = span(&value);
+            match (expected, reference) {
+                (Ty::Param(_), None) => {
+                    if matches!(self.borrowed_pointees.get(&at), Some(Ty::Param(_))) {
+                        self.borrowed_owned_uses.insert(at);
+                    }
+                }
+                (Ty::List(list), None) if value.kind() == K::LIST_EXPR => {
+                    let item = self.lists[list as usize];
+                    for value in value.children().filter(|c| is_expr(c.kind())) {
+                        self.record_generic_use(item, None, &value);
+                    }
+                }
+                (_, Some(ReferenceExpectation::Tuple(IteratorItem::Tuple(id, None))))
+                    if value.kind() == K::TUPLE_EXPR =>
+                {
+                    let slots = self.iterator_tuples[*id].clone();
+                    let items = value.children().filter(|c| is_expr(c.kind()));
+                    for (slot, value) in slots.iter().zip(items) {
+                        if let IteratorItem::Value(ty, None) = slot {
+                            self.record_generic_use(*ty, None, &value);
+                        }
+                    }
+                }
+                (_, None) => {
+                    let payload = self.prelude_option_payload(expected);
+                    let some = self.option_payload_values.get(&at).cloned();
+                    if let (Some(payload), Some(value)) = (payload, some) {
+                        self.record_generic_use(payload, None, &value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Note borrowed payloads of a case of an enum without type parameters.
+    fn record_case_use(&mut self, call: &SyntaxNode, want: Ty) {
+        let Some(callee) = call.children().find(|c| is_expr(c.kind())) else {
+            return;
+        };
+        let text = callee.text().to_string();
+        let text = text.trim();
+        let root = text.split('.').next().unwrap_or(text);
+        if call.kind() != K::CALL_EXPR || self.lookup(root).is_some() {
+            return;
+        }
+        let (id, name) = match text.rsplit_once('.') {
+            Some((owner, name)) => (self.enum_ids.get(&self.canon(owner)).copied(), name),
+            None if self.fns.contains_key(text) => return,
+            None => {
+                let id = match want {
+                    Ty::Enum(id) => Some(id),
+                    _ => (0..self.enums.len() as u32).find(|&id| {
+                        let def = &self.enums[id as usize];
+                        def.generic.is_none() && !def.foreign && self.case_index(id, text).is_some()
+                    }),
+                };
+                (id, text)
+            }
+        };
+        let Some(id) = id.filter(|&id| self.enums[id as usize].generic.is_none()) else {
+            return;
+        };
+        let Some(case) = self.case_index(id, name) else {
+            return;
+        };
+        let case = &self.enums[id as usize].cases[case];
+        let (payload, fields) = (case.payload.clone(), case.fields.clone());
+        let args = child(call, K::ARG_LIST)
+            .map(|l| l.children().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for (index, arg) in args.iter().enumerate() {
+            let slot = match first_token(arg, K::COLON).and_then(|_| first_token(arg, K::IDENT)) {
+                Some(label) => fields.iter().position(|field| field == label.text()),
+                None => Some(index),
+            };
+            let value = arg.children().find(|c| is_expr(c.kind()));
+            let expected = slot.and_then(|slot| payload.get(slot));
+            if let (K::ARG, Some(&expected), Some(value)) = (arg.kind(), expected, value) {
+                self.record_borrowed_use(expected, &value);
+            }
+        }
+    }
+
+    /// Note borrowed values that a standard method stores or returns.
+    fn record_std_use(&mut self, callee: &SyntaxNode, args: &[Option<(Ty, SyntaxNode)>]) {
+        let borrowed = || {
+            let list = callee.children().find(|c| is_expr(c.kind()))?;
+            let at = span(&Self::ungroup_expr(&list));
+            let ty = *self.borrowed_pointees.get(&at)?;
+            let method = first_token(callee, K::IDENT)?.text().to_string();
+            matches!(ty, Ty::List(_) | Ty::Map(_)).then_some((ty, method))
+        };
+        let Some((receiver, method)) = self.std_callee(Some(callee)).or_else(borrowed) else {
+            return;
+        };
+        let owned = match (receiver, method.as_str()) {
+            (Ty::List(list), "push") => vec![self.lists[list as usize]],
+            (Ty::List(list), "insert") => vec![Ty::Unknown, self.lists[list as usize]],
+            (Ty::Map(map), "insert") => {
+                let (key, value) = self.maps[map as usize];
+                vec![key, value]
+            }
+            (option, "unwrapOr") => match self.prelude_option_payload(option) {
+                Some(payload) => vec![payload],
+                None => return,
+            },
+            _ => return,
+        };
+        for (expected, arg) in owned.into_iter().zip(args) {
+            if let Some((_, value)) = arg {
+                self.record_borrowed_use(expected, value);
+            }
+        }
+    }
+
+    /// Note a borrowed receiver of a method that takes `self` by value.
+    fn record_receiver_use(&mut self, callee: &SyntaxNode) {
+        if callee.kind() != K::FIELD_EXPR {
+            return;
+        }
+        let (Some(receiver), Some(method)) = (
+            callee.children().find(|c| is_expr(c.kind())),
+            first_token(callee, K::IDENT),
+        ) else {
+            return;
+        };
+        let at = span(&Self::ungroup_expr(&receiver));
+        let owner = match self.borrowed_pointees.get(&at) {
+            Some(Ty::Param(param)) => {
+                let method = self.bound_method(*param, method.text(), callee);
+                if matches!(method, Some((_, _, SelfMode::Value))) {
+                    self.borrowed_owned_uses.insert(at);
+                }
+                return;
+            }
+            Some(Ty::Struct(id)) => self.structs[*id as usize].name.clone(),
+            Some(Ty::Enum(id)) if self.enums[*id as usize].generic.is_none() => {
+                self.enums[*id as usize].name.clone()
+            }
+            _ => return,
+        };
+        let takes_self = self
+            .method_vis
+            .get(&(owner, method.text().to_string()))
+            .is_some_and(|method| method.mode == Some(SelfMode::Value));
+        if takes_self {
+            self.borrowed_owned_uses.insert(at);
+        }
+    }
+
+    /// The pointee of a call's reference result, or of its Option payload.
+    fn record_call_borrow(
+        &mut self,
+        call: &SyntaxNode,
+        params: &[Option<ReferenceExpectation>],
+        result: &ReferenceExpectation,
+        args: &[Option<(Ty, SyntaxNode)>],
+    ) {
+        let payload = matches!(result, ReferenceExpectation::Option(_));
+        let pointee = if payload {
+            self.expected_payload(Some(result))
+        } else {
+            self.expected_pointee(Some(result))
+        };
+        let Some(mut pointee) = pointee else { return };
+        if let Ty::Param(_) = pointee {
+            // The callee's own parameter: take the type from the argument.
+            let source = params.iter().zip(args).find_map(|(param, arg)| {
+                let (_, value) = arg.as_ref()?;
+                if self.expected_pointee(param.as_ref()) == Some(pointee) {
+                    let at = span(&Self::ungroup_expr(value));
+                    return self.borrowed_pointees.get(&at).copied();
+                }
+                if matches!(param, Some(ReferenceExpectation::Option(_)))
+                    && self.expected_payload(param.as_ref()) == Some(pointee)
+                {
+                    return self.option_payload_pointee(value);
+                }
+                None
+            });
+            let Some(source) = source else { return };
+            pointee = source;
+        }
+        if payload {
+            self.borrowed_call_payloads.insert(span(call), pointee);
+        } else {
+            self.borrowed_pointees.insert(span(call), pointee);
+        }
+    }
+
     fn record_owned_use(
         &mut self,
         reference: Option<&ReferenceExpectation>,
@@ -13214,6 +13755,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         found: Ty,
         value: &SyntaxNode,
     ) {
+        match reference {
+            None if self.opaque_callback => {}
+            None => self.record_borrowed_use(expected, value),
+            Some(ReferenceExpectation::Tuple(item)) => self.record_tuple_use(*item, value),
+            _ => {}
+        }
         if reference.is_some() || !self.is_noncopy_value_type(expected) {
             return;
         }
@@ -13243,6 +13790,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .map(|t| t.text().to_string())
             .or(module_fn);
         let callee_ty = callee.as_ref().map_or(Ty::Unknown, |c| self.expr(c));
+        if let Some(callee) = &callee {
+            self.record_receiver_use(callee);
+            let clone = callee.kind() == K::FIELD_EXPR
+                && first_token(callee, K::IDENT).is_some_and(|name| name.text() == "clone")
+                && callee
+                    .children()
+                    .find(|c| is_expr(c.kind()))
+                    .is_some_and(|receiver| {
+                        let at = span(&Self::ungroup_expr(&receiver));
+                        matches!(
+                            self.borrowed_pointees.get(&at),
+                            Some(Ty::String | Ty::Param(_))
+                        )
+                    });
+            // A clone only reads the borrowed value.
+            if clone && args.is_empty() {
+                self.shared_clone_calls.insert(span(e));
+            }
+        }
         let method = self.method_callees.remove(&span(e));
         self.method_ref_results.remove(&span(e));
         self.call_ref_access.remove(&span(e));
@@ -13263,6 +13829,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .map(|ty| matches!(ty, Ty::Param(_)))
                 .collect::<Vec<_>>()
         });
+        let ret_reference = named_sig.and_then(|s| s.ret_reference.clone());
+        // A call that returns its bare type parameter keeps its argument's loans.
+        let raw_params = named_sig
+            .filter(|s| !matches!(s.ret, Ty::Param(_)))
+            .map(|s| s.params.clone());
         let exclusive_source = named_sig.and_then(|s| s.exclusive_source);
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
@@ -13513,6 +14084,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
         }
+        if let Some(callee) = &callee {
+            self.record_std_use(callee, &arg_tys);
+        }
+        if let (Some(result), Some(params)) = (&ret_reference, &param_references) {
+            if !spread {
+                let named = args.iter().any(|a| first_token(a, K::COLON).is_some());
+                let params = if named { &[][..] } else { params };
+                self.record_call_borrow(e, params, result, &arg_tys);
+            }
+        }
         if let Some([seed, _]) = fold_slots {
             let acc = arg_tys[seed]
                 .as_ref()
@@ -13678,6 +14259,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     && (is_value || bare_generic_params.as_ref().is_some_and(|p| p[slot]));
                 if !erased_sequence {
                     self.record_owned_use(reference, params[slot], t, &v);
+                }
+                if let Some(raw) = raw_params.as_ref().map(|p| p[slot]) {
+                    self.record_generic_use(raw, reference, &v);
                 }
                 self.expect_reference(params[slot], reference, t, &v);
                 if let Some(shared_params) = &shared_params {

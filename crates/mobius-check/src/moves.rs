@@ -2852,20 +2852,22 @@ impl Mover<'_> {
         let copy_read = self.facts.scalar_reference_reads.contains(&at)
             || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
         let view = !copy_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
-        let owned_use = !copy_read
-            && !returned
-            && self.facts.owned_value_uses.contains(&at)
-            && (view
-                || (self.facts.borrowed_option_reads.contains_key(&at)
-                    && self.place(e).is_some_and(|(v, fields)| {
-                        fields.is_empty() && self.checked_access(v).is_some()
-                    }))
-                || matches!(
-                    self.expression_storage(e),
-                    Storage::CheckedIteratorReference(_)
-                )
-                || (self.facts.noncopy_reference_pointees.contains_key(&at)
-                    && self.expression_storage(e).is_reference()));
+        let borrowed_use = !returned && self.facts.borrowed_owned_uses.contains(&at);
+        let owned_use = borrowed_use
+            || !copy_read
+                && !returned
+                && self.facts.owned_value_uses.contains(&at)
+                && (view
+                    || (self.facts.borrowed_option_reads.contains_key(&at)
+                        && self.place(e).is_some_and(|(v, fields)| {
+                            fields.is_empty() && self.checked_access(v).is_some()
+                        }))
+                    || matches!(
+                        self.expression_storage(e),
+                        Storage::CheckedIteratorReference(_)
+                    )
+                    || (self.facts.noncopy_reference_pointees.contains_key(&at)
+                        && self.expression_storage(e).is_reference()));
         if owned_use || (view && !returned && mode == Mode::Own) {
             self.reject_iterator_view_move(&strip_parens(e));
         }
@@ -3228,7 +3230,9 @@ impl Mover<'_> {
 
     fn shorthand(&mut self, c: &SyntaxNode, v: usize) {
         self.check_use(v, &[], c);
-        if matches!(self.vars[v].storage, Storage::IteratorView(_)) {
+        if matches!(self.vars[v].storage, Storage::IteratorView(_))
+            || self.facts.borrowed_owned_uses.contains(&span(c))
+        {
             self.reject_iterator_view_move(c);
             self.access(v, Vec::new(), Acc::Read, c);
             return;
@@ -3404,7 +3408,7 @@ impl Mover<'_> {
                             && !checked_string
                             && checked_collection.is_none()
                             && !self.facts.option_predicate_calls.contains(&span(e))
-                            && !self.facts.option_clone_calls.contains(&span(e))
+                            && !self.facts.shared_clone_calls.contains(&span(e))
                             && resolved.is_none()
                             && checked_std.map_or_else(
                                 || method.as_ref().is_none_or(|m| self.consumes(&recv, m)),
