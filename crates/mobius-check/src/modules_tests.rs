@@ -699,6 +699,21 @@ fn array_copy_checks_resolve_imported_aliases_in_their_declaring_module() {
 }
 
 #[test]
+fn array_copy_aliases_use_their_declaring_scope() {
+    let files = [
+        (
+            "app",
+            "main",
+            "import app.model
+             struct Clock {}
+             fn f(xs: &List<[2]model.Clocks>) [2]model.Clocks = xs.first()!",
+        ),
+        ("app", "model", "pub type Clocks = Clock"),
+    ];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
 fn foreign_call_arguments_are_checked() {
     let ret = "users.LoadError!i64";
     assert_eq!(

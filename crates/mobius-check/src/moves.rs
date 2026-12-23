@@ -179,13 +179,18 @@ fn exprs(n: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
 /// syntax alone: primitives, borrows and slices copy; a fixed array copies
 /// if its element does; a named type that is not primitive moves.
 pub(super) fn syn_copy(t: &SyntaxNode) -> Option<bool> {
+    syn_copy_type(t, false)
+}
+
+fn syn_copy_type(t: &SyntaxNode, array_element: bool) -> Option<bool> {
     match t.kind() {
-        K::REF_TYPE | K::SLICE_TYPE => Some(true),
+        K::REF_TYPE => Some(!array_element || first_token(t, K::AMP_MUT).is_none()),
+        K::SLICE_TYPE => Some(true),
         K::FN_TYPE => Some(first_token(t, K::ESCAPING_KW).is_none()),
         K::ARRAY_TYPE | K::TUPLE_TYPE => {
             let mut all = true;
             for c in t.children().filter(|c| is_type(c.kind())) {
-                match syn_copy(&c) {
+                match syn_copy_type(&c, array_element || t.kind() == K::ARRAY_TYPE) {
                     Some(true) => {}
                     Some(false) => return Some(false),
                     None => all = false,

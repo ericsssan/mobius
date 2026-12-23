@@ -6491,6 +6491,84 @@ fn fixed_arrays_resolve_named_element_copy_types() {
 }
 
 #[test]
+fn borrowed_arrays_use_resolved_copy_elements() {
+    for (element, setup, expected) in [
+        ("f32", "", &NONE[..]),
+        ("Pct", "type Pct = i64 in 0..100", &NONE[..]),
+        ("G<i64>", "type G<T> = (T, i64)", &NONE[..]),
+        ("P<f32>", "type P<T> = T", &NONE[..]),
+        ("G<User>", "type G<T> = (T, i64)", &["E0702"][..]),
+        ("P<User>", "type P<T> = T", &["E0702"][..]),
+    ] {
+        let ty = format!("[2]{element}");
+        for body in [
+            format!("fn f(xs: &{ty}) {{ accept(xs) }}"),
+            format!("fn f(xs: &{ty}) {{ let value: {ty} = xs }}"),
+            format!("fn f(xs: &{ty}) {ty} = xs"),
+            format!("fn f(xs: &List<{ty}>) {{ for x in xs.iter() {{ accept(x) }} }}"),
+        ] {
+            let source = format!("{setup}\nfn accept(x: {ty}) {{}}\n{body}");
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+
+    for (owner, expected) in [("i64", &NONE[..]), ("User", &["E0702"][..])] {
+        let source =
+            format!("impl {owner} {{ fn f(self, xs: &List<[2]Self>) [2]Self = xs.first()! }}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn arrays_of_exclusive_references_do_not_copy() {
+    for (alias, element) in [
+        ("", "&mut User"),
+        ("type R = &mut User", "R"),
+        ("type R = &mut User", "(R, i64)"),
+    ] {
+        let ty = format!("[2]{element}");
+        for body in [
+            format!("fn f(x: &{ty}) {{ accept(x) }}"),
+            format!("fn f(t: &({ty}, i64)) {{ accept(t.0) }}"),
+            format!("fn f(t: &({ty}, i64)) {{ let value: {ty} = t.0 }}"),
+        ] {
+            let source = format!("{alias}\nfn accept(x: {ty}) {{}}\n{body}");
+            assert_eq!(codes(&source), ["E0702"], "{source}");
+        }
+        if !alias.is_empty() {
+            let source = format!("{alias}\nfn f(xs: &List<{ty}>) {ty} = xs.first()!");
+            assert_eq!(codes(&source), ["E0702"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn nested_array_copy_aliases_reuse_results() {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut source = String::from("type Z0 = i64\n");
+        for i in 1..=30 {
+            source.push_str(&format!("type Z{i} = (Z{}, Z{})\n", i - 1, i - 1));
+        }
+        for depth in [18, 30] {
+            source.push_str(&format!(
+                "fn f{depth}(xs: &List<[2]Z{depth}>) [2]Z{depth} = xs.first()!\n"
+            ));
+        }
+        source.push_str(
+            "type Cycle = (Cycle, i64)\nfn cycle(xs: &List<[2]Cycle>) [2]Cycle = xs.first()!",
+        );
+        done.send(codes(&source)).unwrap();
+    });
+    assert_eq!(
+        result
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("array alias check did not finish"),
+        ["E0702"]
+    );
+}
+
+#[test]
 fn unresolved_array_elements_do_not_suppress_borrowed_item_moves() {
     for (element, declaration) in [
         ("Names", "type Names = [2]String"),
