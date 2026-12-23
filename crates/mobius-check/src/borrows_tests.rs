@@ -6592,6 +6592,394 @@ fn exclusive_list_parameter_iterators_preserve_existing_valid_uses() {
     }
 }
 
+/// Loops over lists of `T` whose items are borrowed: parameter, setup and head.
+fn borrowed_item_loops(item: &str) -> Vec<(String, &'static str, &'static str, bool)> {
+    let owned = format!("ys: List<{item}>");
+    let shared = format!("xs: &List<{item}>");
+    vec![
+        (shared.clone(), "", "for t in xs", false),
+        (shared.clone(), "", "for t in xs.iter()", false),
+        (shared, "", "for (_, t) in xs.iter().enumerate()", false),
+        (format!("xs: []{item}"), "", "for t in xs.iter()", false),
+        (owned.clone(), "", "for t in ys.iter()", false),
+        (owned.clone(), "", "for t in ys.iter().skip(1)", false),
+        (owned.clone(), "var xs = ys", "for t in xs.iterMut()", true),
+        (
+            owned,
+            "var xs = ys",
+            "for (_, t) in xs.iterMut().enumerate()",
+            true,
+        ),
+    ]
+}
+
+#[test]
+fn borrowed_items_satisfy_generic_references() {
+    let generics = "fn gr<T>(x: &T) {}\nfn gm<T>(x: &mut T) {}";
+    for (parameter, setup, head, exclusive) in borrowed_item_loops("T") {
+        for (action, expected) in [
+            ("gr(t)", &NONE[..]),
+            ("gr(x: t)", &NONE[..]),
+            ("let a = t\ngr(a)", &NONE[..]),
+            ("let u: &T = t", &NONE[..]),
+            ("let u: &U = t", &["E0401"][..]),
+            ("gu(t)", &["E0401"][..]),
+            (
+                "gm(t)",
+                if exclusive {
+                    &NONE[..]
+                } else {
+                    &["E0401", "E0301"][..]
+                },
+            ),
+            (
+                "let u: &mut T = t",
+                if exclusive { &NONE[..] } else { &["E0401"][..] },
+            ),
+        ] {
+            let source = format!(
+                "{generics}\nfn gu(x: &User) {{}}
+                 fn f<T, U>({parameter}) {{ {setup}\n{head} {{ {action} }} }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    for scalar in ["i64", "bool", "Uid"] {
+        for head in [
+            "for t in xs.iterMut()",
+            "for (_, t) in xs.iterMut().enumerate()",
+        ] {
+            for action in ["gr(t)", "gm(t)", "gm(t)\ngm(t)", "let a = t\ngm(a)"] {
+                let source = format!(
+                    "distinct Uid = i64\n{generics}
+                     fn f(ys: List<{scalar}>) {{ var xs = ys\n{head} {{ {action} }} }}"
+                );
+                assert_eq!(codes(&source), NONE, "{source}");
+            }
+        }
+    }
+    for source in [
+        "fn gm<T>(x: &mut T) {}
+         fn f(ys: List<i64>) { var xs = ys\nxs.iterMut().forEach(t => gm(t)) }",
+        "fn gr<T>(x: &T) {}\nfn f<T>(xs: &List<T>) { xs.iter().forEach(t => gr(t)) }",
+        "fn pair<T>(x: &T, y: &T) {}
+         fn f<T>(xs: &List<T>, ys: &List<T>) { for t in xs { for u in ys { pair(t, u) } } }",
+    ] {
+        assert_eq!(codes(source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn generic_references_still_reject_mismatched_and_reused_items() {
+    let generics = "fn pair<T>(x: &mut T, y: &mut T) {}
+                    fn with<T>(x: &mut T, y: T) {}
+                    fn all<T>(x: &mut T, y: &List<T>) {}";
+    for (parameters, action, expected) in [
+        ("", "pair(t, t)", &["E0401", "E0401"][..]),
+        ("", "with(t, t)", &["E0401"][..]),
+        ("", "with(t, true)", &["E0401"][..]),
+        (", y: &List<bool>", "all(t, y)", &["E0401"][..]),
+        (", y: &List<i64>", "all(t, y)", &NONE[..]),
+        ("", "with(t, 3)", &NONE[..]),
+    ] {
+        let source = format!(
+            "{generics}\nfn f(ys: List<i64>{parameters}) {{
+                 var xs = ys\nfor t in xs.iterMut() {{ {action} }}
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (source, expected) in [
+        (
+            "fn pair<T>(x: &mut T, y: &mut T) {}
+             fn f<T>(ys: List<T>) { var xs = ys\nfor t in xs.iterMut() { pair(t, t) } }",
+            &["E0401", "E0401"][..],
+        ),
+        (
+            "fn pair<T>(x: &T, y: &T) {}
+             fn f<T, U>(xs: &List<T>, ys: &List<U>) {
+                 for t in xs { for u in ys { pair(t, u) } }
+             }",
+            &["E0401", "E0401"][..],
+        ),
+        (
+            "fn with<T>(x: &T, y: T) {}
+             fn f<T>(xs: &List<T>) { for t in xs { with(t, t) } }",
+            &["E0401"][..],
+        ),
+        (
+            "fn same<T>(x: &mut T) &mut T = x\nfn gm<T>(x: &mut T) {}
+             fn f(ys: List<i64>) { var xs = ys
+                 for t in xs.iterMut() { let a = same(t)\nlet b = same(t)\ngm(a)\ngm(b) }
+             }",
+            &["E0708"][..],
+        ),
+        (
+            "fn gr<T>(x: &T) {}
+             fn f<T>(ys: List<T>) { var xs = ys
+                 for t in xs.iter() { let u: &T = t\nxs.clear()\ngr(u) }
+             }",
+            &["E0709"][..],
+        ),
+        (
+            "fn f<T>(xs: List<T>) { for t in xs { let u: &T = t } }",
+            &["E0401"][..],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_string_items_coerce_to_string_views() {
+    for (parameter, setup, head, _) in borrowed_item_loops("String") {
+        for action in [
+            "let z: &str = t",
+            "text(t)",
+            "text(x: t)",
+            "let a = t\ntext(a)",
+            "let z: &str = if c { t } else { t }",
+        ] {
+            let source = format!(
+                "fn text(x: &str) {{}}
+                 fn f({parameter}, c: bool) {{ {setup}\n{head} {{ {action} }} }}"
+            );
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+    for (source, expected) in [
+        (
+            "fn f(xs: &List<User>) { for t in xs { let z: &str = t } }",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: List<String>) { for t in xs { let z: &str = t } }",
+            &["E0401"][..],
+        ),
+        (
+            "fn f(xs: &List<String>) {
+                 for t in xs { let z: &str = { let t = \"a\".toString()\nt } }
+             }",
+            &["E0401"][..],
+        ),
+        (
+            "fn text(x: &str) {}
+             fn f(ys: List<String>) { var xs = ys
+                 for t in xs.iter() { let z: &str = t\nxs.clear()\ntext(z) }
+             }",
+            &["E0709"][..],
+        ),
+        (
+            "fn view(x: &str) &str = x\nfn text(x: &str) {}
+             fn f(ys: List<String>) { var xs = ys
+                 for t in xs.iterMut() { let z = view(t)\nt.push(\"a\")\ntext(z) }
+             }",
+            &["E0709"][..],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn extracted_iterator_items_return_as_optional_references() {
+    for receiver in ["&List<User>", "[]User"] {
+        for (call, item) in [
+            ("find(u => u.age == 1)", true),
+            ("last()", true),
+            ("filter(u => u.age == 1).last()", true),
+            ("rev().last()", true),
+            ("cloned().last()", false),
+        ] {
+            for (ret, matches) in [("User", true), ("Point", false), ("mut User", false)] {
+                for body in ["return ITEM", "ITEM", "let r: RET = ITEM\nreturn r"] {
+                    let ret = format!("Option<&{ret}>");
+                    let body = body
+                        .replace("ITEM", &format!("xs.iter().{call}"))
+                        .replace("RET", &ret);
+                    let source =
+                        format!("struct Point {{}}\nfn f(xs: {receiver}) {ret} {{ {body} }}");
+                    let expected = if item && matches {
+                        &NONE[..]
+                    } else {
+                        &["E0401"][..]
+                    };
+                    assert_eq!(codes(&source), expected, "{source}");
+                }
+            }
+        }
+    }
+    for (source, expected) in [
+        (
+            "fn f(xs: &List<User>, ys: List<User>) Option<&User> = ys.iter().last()",
+            &["E0707"][..],
+        ),
+        (
+            "fn f(ys: List<User>) { var xs = ys
+                 let r: Option<&User> = xs.iter().last()\nprint(r!.age)\nxs.clear()
+             }",
+            &NONE[..],
+        ),
+        (
+            "fn f(ys: List<User>) { var xs = ys
+                 let r: Option<&User> = xs.iter().last()\nxs.clear()\nprint(r!.age)
+             }",
+            &["E0709"][..],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn exclusive_option_items_allow_payload_field_writes() {
+    let writes = [
+        "if let Some(u) = t { u.age = 1 }",
+        "if let Some(u) = t { u.age += 1 }",
+        "if let Some(u) = t { u.name = \"a\".toString() }",
+        "match t { Some(u) => { u.age = 1 }, None => {} }",
+        "while let Some(u) = t { u.age = 1\nbreak }",
+        "let y = t\nif let Some(u) = y { u.age = 1 }",
+    ];
+    for (parameter, setup, head, exclusive) in borrowed_item_loops("Option<User>") {
+        for write in writes {
+            let source = format!("fn f({parameter}) {{ {setup}\n{head} {{ {write} }} }}");
+            let expected = if exclusive { &NONE[..] } else { &["E0301"][..] };
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    for (method, expected) in [("iterMut", &NONE[..]), ("iter", &["E0301"][..])] {
+        let source = format!(
+            "fn f(ys: List<Option<User>>) {{ var xs = ys
+                 xs.{method}().forEach(t => {{ if let Some(u) = t {{ u.age = 1 }} }})
+             }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+    for (body, expected) in [
+        ("if let Some(u) = t { u.age = true }", &["E0401"][..]),
+        (
+            "if let Some(u) = t { if let Some(v) = t { v.age = 1\nu.age = 1 } }",
+            &["E0701"][..],
+        ),
+        (
+            "if let Some(u) = t { xs.clear()\nu.age = 1 }",
+            &["E0708"][..],
+        ),
+        ("if let Some(u) = t { u = user() }", &["E0301"][..]),
+    ] {
+        let source = format!(
+            "fn user() User = User {{ name: \"a\".toString(), age: 1 }}
+             fn f(ys: List<Option<User>>) {{ var xs = ys\nfor t in xs.iterMut() {{ {body} }} }}"
+        );
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn borrowed_list_slots_pass_as_slices() {
+    for (parameter, setup, head) in [
+        ("xs: &List<(List<i64>, i64)>", "", "for (a, _) in xs"),
+        ("xs: &List<(List<i64>, i64)>", "", "for (a, _) in xs.iter()"),
+        (
+            "xs: &List<(List<i64>, i64)>",
+            "",
+            "for (_, (a, _)) in xs.iter().enumerate()",
+        ),
+        (
+            "xs: &List<(List<i64>, i64)>",
+            "",
+            "if let Some((a, _)) = xs.iter().next()",
+        ),
+        ("ys: List<(List<i64>, i64)>", "", "for (a, _) in ys.iter()"),
+        (
+            "ys: List<(List<i64>, i64)>",
+            "var xs = ys",
+            "for (a, _) in xs.iterMut()",
+        ),
+    ] {
+        for (action, expected) in [
+            ("read(a)", &NONE[..]),
+            ("read(x: a)\nread((a))", &NONE[..]),
+            ("r.read(a)", &NONE[..]),
+            ("flags(a)", &["E0401", "E0702"][..]),
+            ("own(a)", &["E0702"][..]),
+            ("three(a)", &["E0702"][..]),
+        ] {
+            let source = format!(
+                "struct Reader {{}}
+                 impl Reader {{ fn read(self: &Reader, x: []i64) {{}} }}
+                 fn read(x: []i64) {{}}\nfn flags(x: []bool) {{}}
+                 fn own(x: List<i64>) {{}}\nfn three(x: [3]i64) {{}}
+                 fn f({parameter}, r: &Reader) {{ {setup}\n{head} {{ {action} }} }}"
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    for (source, expected) in [
+        (
+            "fn read(x: [][]i64) {}
+             fn f(xs: &List<(List<List<i64>>, i64)>) { for (a, _) in xs { read(a) } }",
+            &["E0702"][..],
+        ),
+        (
+            "fn read(x: []i64) {}
+             fn f(xs: &List<(List<i64>, i64)>) { for t in xs { read(t.0) } }",
+            &["E0702"][..],
+        ),
+        (
+            "fn first(x: []i64) &i64 = &x[0]
+             fn f(ys: List<(List<i64>, i64)>) { var xs = ys
+                 for (a, _) in xs.iter() { let r = first(a)\nxs.clear()\nprint(r) }
+             }",
+            &["E0709"][..],
+        ),
+        (
+            "fn first(x: []i64) &i64 = &x[0]
+             fn f(ys: List<(List<i64>, i64)>) { var xs = ys
+                 for (a, _) in xs.iterMut() { let r = first(a)\na.push(1)\nprint(r) }
+             }",
+            &["E0709"][..],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn callback_items_pass_copy_array_fields() {
+    for (parameter, setup, iterable) in [
+        ("xs: &List<Row>", "", "xs.iter()"),
+        ("xs: []Row", "", "xs.iter()"),
+        ("ys: List<Row>", "", "ys.iter()"),
+        ("ys: List<Row>", "var xs = ys", "xs.iterMut()"),
+    ] {
+        for (field, destination, expected) in [
+            ("[3]i64", "[3]i64", &NONE[..]),
+            ("[2][3]i64", "[2][3]i64", &NONE[..]),
+            ("[3]i64", "[4]i64", &["E0702"][..]),
+            ("[3]i64", "[3]bool", &["E0702"][..]),
+            ("[2][3]i64", "[3][2]i64", &["E0702"][..]),
+            ("[3]i64", "List<i64>", &["E0702"][..]),
+            ("[3]String", "[3]String", &["E0702"][..]),
+            ("List<i64>", "[3]i64", &["E0702"][..]),
+        ] {
+            for body in ["accept(r.pos)", "{ accept(r.pos)\naccept(x: r.pos) }"] {
+                let source = format!(
+                    "struct Row {{ pos: {field} }}\nfn accept(x: {destination}) {{}}
+                     fn f({parameter}) {{ {setup}\n{iterable}.forEach(r => {body}) }}"
+                );
+                let count = body.matches("accept").count();
+                assert_eq!(
+                    codes(&source),
+                    expected.repeat(if expected.is_empty() { 0 } else { count }),
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn inherent_borrowed_self_cannot_supply_owned_values() {
     for (receiver, diagnostic) in [

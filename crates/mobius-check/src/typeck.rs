@@ -645,8 +645,9 @@ const MAX_INSTANCES: usize = 10_000;
 /// Reference requirements that survive the value type checker's erasure.
 #[derive(Clone)]
 enum ReferenceExpectation {
-    // A written array or slice type whose owned uses keep their earlier checks.
-    ArrayOrSlice,
+    // A written array or slice type, with its sequence kinds. Owned uses keep
+    // their earlier checks.
+    ArrayOrSlice(AssignmentSequence),
     Direct {
         written: String,
         target: Option<(BorrowAccess, Ty)>,
@@ -751,6 +752,8 @@ struct Field {
     /// The written type's hint, for members of values held in the field.
     hint: Hint,
     tuple: Option<IteratorItem>,
+    /// The written sequence kinds, which `ty` does not keep.
+    sequence: AssignmentSequence,
 }
 
 struct StructDef {
@@ -876,6 +879,9 @@ struct Local {
     /// Ownership identity from a written iterator return, without its item type.
     std_iter: bool,
     checked_callback_return: bool,
+    callback_parameter: bool,
+    /// An Option payload bound from an exclusive list or iterator item.
+    exclusive_payload: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -1198,6 +1204,9 @@ struct Checker<'a> {
     indexed_tuple_items: HashMap<Span, IteratorItem>,
     owned_value_uses: HashSet<Span>,
     scalar_referents: HashMap<Span, Ty>,
+    slice_view_reads: HashSet<Span>,
+    /// Fields of array type read through a borrow, with their written kinds.
+    array_fields: HashMap<Span, (Ty, AssignmentSequence)>,
     scalar_reference_reads: HashSet<Span>,
     owned_pattern_bindings: std::collections::HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
@@ -1338,6 +1347,8 @@ pub struct Facts {
     pub(super) noncopy_reference_pointees: HashMap<Span, Ty>,
     /// By-value reads of checked scalar referents.
     pub(super) scalar_reference_reads: HashSet<Span>,
+    /// Borrowed list bindings passed where a slice of the same element is written.
+    pub(super) slice_view_reads: HashSet<Span>,
     /// Expressions that refer to a checked copy scalar with exclusive access.
     pub(super) exclusive_scalar_referents: HashSet<Span>,
     /// Scalar bindings whose iterator slot type has no reference access.
@@ -1491,6 +1502,8 @@ pub(crate) fn check_module(
         owned_value_uses: HashSet::new(),
         scalar_referents: HashMap::new(),
         scalar_reference_reads: HashSet::new(),
+        slice_view_reads: HashSet::new(),
+        array_fields: HashMap::new(),
         owned_pattern_bindings: std::collections::HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
@@ -1570,6 +1583,7 @@ pub(crate) fn check_module(
         owned_value_uses: c.owned_value_uses,
         noncopy_reference_pointees: c.noncopy_reference_pointees,
         scalar_reference_reads: c.scalar_reference_reads,
+        slice_view_reads: c.slice_view_reads,
         exclusive_scalar_referents: c.scalar_referents.into_keys().collect(),
         owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
@@ -2411,9 +2425,13 @@ impl Checker<'_> {
             let ty = tnode.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
             let hint = tnode.as_ref().map_or(Hint::None, |t| self.type_hints(t));
             let tuple = tnode.as_ref().and_then(|t| self.written_tuple_value(t));
+            let sequence = tnode.as_ref().map_or(AssignmentSequence::Unknown, |t| {
+                self.assignment_type_sequence(t, ty)
+            });
             fields.push(Field {
                 hint,
                 tuple,
+                sequence,
                 name: text,
                 ty,
                 has_default: first_token(&f, K::EQ).is_some(),
@@ -4093,6 +4111,8 @@ impl Checker<'_> {
                             string_item: None,
                             std_iter: matches!(iterator_value, Some(IteratorValue::Cursor(_))),
                             checked_callback_return: false,
+                            callback_parameter: false,
+                            exclusive_payload: false,
                             hint,
                         },
                     );
@@ -4293,6 +4313,8 @@ impl Checker<'_> {
                         string_item: None,
                         std_iter: false,
                         checked_callback_return: false,
+                        callback_parameter: false,
+                        exclusive_payload: false,
                         hint: Hint::None,
                     },
                 );
@@ -4501,6 +4523,10 @@ impl Checker<'_> {
                 }
                 for name in binders(&pat) {
                     let at = tspan(&name);
+                    if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
+                    {
+                        local.callback_parameter = true;
+                    }
                     let Some(local) = self.lookup(name.text()) else {
                         continue;
                     };
@@ -5189,6 +5215,8 @@ impl Checker<'_> {
                         string_item,
                         std_iter,
                         checked_callback_return,
+                        callback_parameter: false,
+                        exclusive_payload: false,
                         hint,
                     },
                 );
@@ -5437,8 +5465,9 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    let owned_struct =
-                        matches!(local.ty, Ty::Struct(_)) && local.reference_expectation.is_none();
+                    let owned_struct = matches!(local.ty, Ty::Struct(_))
+                        && local.reference_expectation.is_none()
+                        && !local.exclusive_payload;
                     if !local.mutable && (!through_field || owned_struct) {
                         let msg = if through_field {
                             format!(
@@ -5714,7 +5743,10 @@ impl Checker<'_> {
 
     fn destination_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
         if matches!(written.kind(), K::ARRAY_TYPE | K::SLICE_TYPE) {
-            Some(ReferenceExpectation::ArrayOrSlice)
+            let (ty, _) = self.with_discarded_diagnostics(|c| c.lower(written));
+            Some(ReferenceExpectation::ArrayOrSlice(
+                self.assignment_type_sequence(written, ty),
+            ))
         } else {
             self.reference_expectation(written)
         }
@@ -5750,7 +5782,7 @@ impl Checker<'_> {
                     .take_while(|n| n.kind() != K::FN_DECL)
                     .any(|n| n.kind() == K::DEFER_STMT)
         });
-        if matches!(reference, Some(ReferenceExpectation::ArrayOrSlice)) {
+        if matches!(reference, Some(ReferenceExpectation::ArrayOrSlice(_))) {
             // Keep the existing move check for a return with a resolved sequence type.
             if self.ret == found {
                 self.record_owned_use(None, self.ret, found, value);
@@ -5768,7 +5800,7 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
-        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::ArrayOrSlice));
+        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::ArrayOrSlice(_)));
         if reference.is_none() && expected != Ty::Unknown {
             let mut results = Vec::new();
             tails(value, &mut results);
@@ -5806,9 +5838,265 @@ impl Checker<'_> {
                 }
             }
         }
-        if !self.check_reference(reference, found, value) {
+        if !self.option_item_matches(reference, found, value)
+            && !self.check_reference(reference, found, value)
+            && !self.string_item_coerces(expected, found, value)
+        {
             self.expect(expected, found, value);
         }
+    }
+
+    /// The type and access of a list or iterator item that is a reference.
+    fn borrowed_item(&self, e: &SyntaxNode) -> Option<(Ty, BorrowAccess)> {
+        match self.iterator_value(e)? {
+            IteratorValue::Item(IteratorItem::Value(ty, Some(access))) if ty != Ty::Unknown => {
+                Some((ty, access))
+            }
+            _ => None,
+        }
+    }
+
+    /// `&String` items coerce to `&str` (§4.3).
+    fn string_item_coerces(&self, expected: Ty, found: Ty, value: &SyntaxNode) -> bool {
+        if (expected, found) != (Ty::Str, Ty::String) {
+            return false;
+        }
+        let mut results = Vec::new();
+        tails(value, &mut results);
+        // `reference_values` was recorded in the scope of each tail, so a
+        // block's own binding cannot be taken for an outer item.
+        !results.is_empty()
+            && results.iter().all(|result| {
+                self.reference_values.contains(&span(result))
+                    && matches!(self.borrowed_item(result), Some((Ty::String, _)))
+            })
+    }
+
+    /// Whether an extracted iterator item (`find`, `last`) is an `Option` of
+    /// the written reference. Its value type alone has lost the borrow.
+    fn option_item_matches(
+        &self,
+        reference: Option<&ReferenceExpectation>,
+        found: Ty,
+        value: &SyntaxNode,
+    ) -> bool {
+        let Some(ReferenceExpectation::Option(payload)) = reference else {
+            return false;
+        };
+        let ReferenceExpectation::Direct {
+            target: Some((want, pointee)),
+            ..
+        } = payload.as_ref()
+        else {
+            return false;
+        };
+        if *pointee == Ty::Unknown || self.prelude_option_payload(found) != Some(*pointee) {
+            return false;
+        }
+        let mut results = Vec::new();
+        tails(value, &mut results);
+        !results.is_empty()
+            && results.iter().all(|result| {
+                let call = Self::ungroup_expr(result);
+                let Some(IteratorValue::Payload(IteratorItem::Value(ty, Some(access)))) = call
+                    .children()
+                    .find(|c| call.kind() == K::CALL_EXPR && c.kind() == K::FIELD_EXPR)
+                    .and_then(|callee| callee.children().find(|c| is_expr(c.kind())))
+                    .filter(|receiver| self.iterable_item(receiver).is_some())
+                    .and_then(|_| self.iterator_value(&call))
+                else {
+                    return false;
+                };
+                ty == *pointee && (*want == BorrowAccess::Shared || access == *want)
+            })
+    }
+
+    /// Give a sequence argument the evidence the move check needs: a borrowed
+    /// list binding is viewed as a slice, and an array field of a callback
+    /// parameter copies when its elements do (§4.4, §4.9).
+    fn record_sequence_argument(
+        &mut self,
+        reference: Option<&ReferenceExpectation>,
+        expected: Ty,
+        value: &SyntaxNode,
+    ) {
+        let Some(ReferenceExpectation::ArrayOrSlice(shape)) = reference else {
+            return;
+        };
+        let value = Self::ungroup_expr(value);
+        let at = span(&value);
+        if matches!(shape, AssignmentSequence::Sequence(SequenceKind::Slice, _)) {
+            if let (Some((Ty::List(found), _)), Ty::List(want)) =
+                (self.borrowed_item(&value), expected)
+            {
+                let element = self.lists[want as usize];
+                if single_ident(&value).is_some()
+                    && element == self.lists[found as usize]
+                    && self.has_no_erased_sequence(element)
+                {
+                    self.slice_view_reads.insert(at);
+                }
+            }
+            return;
+        }
+        let mut root = value.clone();
+        while matches!(root.kind(), K::FIELD_EXPR | K::PAREN_EXPR) {
+            let Some(base) = root.children().find(|c| is_expr(c.kind())) else {
+                return;
+            };
+            root = base;
+        }
+        let callback = single_ident(&root)
+            .and_then(|name| self.lookup(name.text()))
+            .is_some_and(|local| local.callback_parameter);
+        if callback
+            && self
+                .array_fields
+                .get(&at)
+                .is_some_and(|(ty, found)| self.same_copy_array(expected, shape, *ty, found))
+        {
+            self.expr_copy.insert(at, Some(true));
+        }
+    }
+
+    /// Lists, slices and arrays share one lowered type, so only elements that
+    /// cannot hide one of them prove that two sequences have the same items.
+    fn has_no_erased_sequence(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::String | Ty::Param(_) => true,
+            Ty::Struct(id) => !self.instance_of.contains_key(&id),
+            Ty::Enum(id) => self.enums[id as usize].generic.is_none(),
+            _ => Self::scalar_copies(ty),
+        }
+    }
+
+    /// Two written fixed array types of equal lengths and one copy element.
+    fn same_copy_array(
+        &self,
+        a: Ty,
+        a_shape: &AssignmentSequence,
+        b: Ty,
+        b_shape: &AssignmentSequence,
+    ) -> bool {
+        match (a, a_shape, b, b_shape) {
+            (
+                Ty::List(a),
+                AssignmentSequence::Sequence(SequenceKind::Array(Some(n)), a_shape),
+                Ty::List(b),
+                AssignmentSequence::Sequence(SequenceKind::Array(Some(m)), b_shape),
+            ) if n == m => {
+                let (a, b) = (self.lists[a as usize], self.lists[b as usize]);
+                (a == b && Self::scalar_copies(a)) || self.same_copy_array(a, a_shape, b, b_shape)
+            }
+            _ => false,
+        }
+    }
+
+    /// A call that uses one exclusive item in two arguments cannot borrow it
+    /// for both. Its access is not proven, so a borrowed parameter refuses it.
+    fn withhold_reused_item(&mut self, value: &SyntaxNode, arguments: &[SyntaxNode]) -> bool {
+        let Some((ty, BorrowAccess::Exclusive)) = self.borrowed_item(value) else {
+            return false;
+        };
+        let value = Self::ungroup_expr(value);
+        let Some(name) = single_ident(&value) else {
+            return false;
+        };
+        let uses = arguments
+            .iter()
+            .flat_map(SyntaxNode::descendants_with_tokens)
+            .filter_map(|element| element.into_token())
+            .filter(|token| token.kind() == K::IDENT && token.text() == name.text())
+            .count();
+        if uses < 2 {
+            return false;
+        }
+        if matches!(ty, Ty::Param(_)) {
+            self.param_values.insert(span(&value), (ty, None));
+        }
+        true
+    }
+
+    /// The types that a call's arguments prove for the type parameters its
+    /// signature borrows (`x: &T`). A parameter is left out unless every
+    /// argument that mentions it is known and agrees.
+    fn item_type_arguments(
+        &mut self,
+        params: &[Ty],
+        references: &[Option<ReferenceExpectation>],
+        foreign: &[u32],
+        arguments: &[(usize, Ty, SyntaxNode)],
+    ) -> HashMap<u32, Ty> {
+        let mut map: HashMap<u32, Ty> = HashMap::new();
+        if !arguments
+            .iter()
+            .any(|(_, _, value)| self.borrowed_item(value).is_some())
+        {
+            return map;
+        }
+        // The written type of each parameter, without its reference.
+        let mut written = Vec::new();
+        for (&param, reference) in params.iter().zip(references) {
+            let ty = match reference {
+                Some(ReferenceExpectation::Direct {
+                    target: Some((_, pointee)),
+                    ..
+                }) => *pointee,
+                Some(ReferenceExpectation::ArrayOrSlice(_)) | None => param,
+                _ => Ty::Unknown,
+            };
+            if ty == Ty::Unknown {
+                return map;
+            }
+            written.push((
+                ty,
+                matches!(reference, Some(ReferenceExpectation::Direct { .. })),
+            ));
+        }
+        let mut actual = Vec::new();
+        for (slot, found, value) in arguments {
+            let Some(&(ty, by_reference)) = written.get(*slot) else {
+                return map;
+            };
+            let item = self.borrowed_item(value);
+            let known = if by_reference {
+                match self.expression_item(value, *found) {
+                    Some(IteratorItem::Value(ty, Some(_))) => ty,
+                    _ => Ty::Unknown,
+                }
+            } else if item.is_some_and(|(ty, _)| !Self::scalar_copies(ty)) {
+                // A borrowed non-copy item cannot fill an owned parameter.
+                Ty::Unknown
+            } else {
+                found.defaulted()
+            };
+            actual.push((*slot, ty, known));
+        }
+        for &p in foreign {
+            let mentioning: Vec<_> = (0..written.len())
+                .filter(|&slot| self.mentions_params(written[slot].0, &[p]))
+                .collect();
+            let proof = actual
+                .iter()
+                .find(|(_, ty, _)| *ty == Ty::Param(p))
+                .map(|&(_, _, known)| known)
+                .filter(|&ty| ty != Ty::Unknown);
+            let Some(proof) = proof else {
+                continue;
+            };
+            let only = HashMap::from([(p, proof)]);
+            let agrees = mentioning.iter().all(|slot| {
+                let Some(&(_, ty, known)) = actual.iter().find(|(s, ..)| s == slot) else {
+                    return false;
+                };
+                let expected = self.subst(ty, &[p], &only);
+                known != Ty::Unknown && self.fits(expected, known) && self.fits(known, expected)
+            });
+            if agrees {
+                map.insert(p, proof);
+            }
+        }
+        map
     }
 
     /// An unconstrained parameter is a value type. The ordinary compatibility
@@ -5852,7 +6140,7 @@ impl Checker<'_> {
         result: &SyntaxNode,
     ) -> Option<(Span, &'a str, String)> {
         match reference {
-            ReferenceExpectation::ArrayOrSlice => None,
+            ReferenceExpectation::ArrayOrSlice(_) => None,
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
                 let (actual, access) = self
@@ -6151,7 +6439,11 @@ impl Checker<'_> {
         }
         let at = span(e);
         if matches!(ty, Ty::Param(_)) {
-            self.param_values.insert(at.clone(), (ty, None));
+            let access = self
+                .borrowed_item(e)
+                .filter(|&(item, _)| item == ty)
+                .map(|(_, access)| access);
+            self.param_values.insert(at.clone(), (ty, access));
         }
         if e.kind() == K::PATH_EXPR {
             if let Some(param) = single_ident(e)
@@ -6713,6 +7005,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             string_item: None,
                             std_iter: false,
                             checked_callback_return: false,
+                            callback_parameter: false,
+                            exclusive_payload: false,
                             hint: Hint::None,
                         },
                     );
@@ -6746,6 +7040,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 string_item: None,
                                 std_iter: false,
                                 checked_callback_return: false,
+                                callback_parameter: false,
+                                exclusive_payload: false,
                                 hint: Hint::None,
                             },
                         );
@@ -7560,6 +7856,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     })
                 {
                     let copy = self.copy_of(ty);
+                    let field = self.structs[id as usize]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == tok.text());
+                    if let Some(field) = field.filter(|_| matches!(ty, Ty::List(_))) {
+                        self.array_fields
+                            .insert(at.clone(), (ty, field.sequence.clone()));
+                    }
                     self.expr_copy.insert(at, copy);
                     if !Self::is_method_receiver(e) {
                         return if copy == Some(true) { ty } else { Ty::Unknown };
@@ -11037,6 +11341,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             ty
         };
         self.declare_pattern(pat, pattern_ty);
+        if let Some(IteratorValue::Item(IteratorItem::Value(item, Some(BorrowAccess::Exclusive)))) =
+            iterator
+        {
+            if item == ty && matches!(self.prelude_option_payload(ty), Some(Ty::Struct(_))) {
+                if let Some(local) = self
+                    .simple_some_binding(pat)
+                    .and_then(|name| self.scopes.last_mut()?.get_mut(name.text()))
+                {
+                    local.exclusive_payload = true;
+                }
+            }
+        }
         if let Some((pattern, item)) = projection {
             if let IteratorItem::Tuple(id, Some(access)) = item {
                 if pattern.kind() == K::WILDCARD_PAT
@@ -11604,6 +11920,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 string_item: None,
                 std_iter: false,
                 checked_callback_return: false,
+                callback_parameter: false,
+                exclusive_payload: false,
                 hint: Hint::None,
             },
         );
@@ -13263,6 +13581,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .map(|ty| matches!(ty, Ty::Param(_)))
                 .collect::<Vec<_>>()
         });
+        let raw_params = named_sig.map_or_else(Vec::new, |s| s.params.clone());
         let exclusive_source = named_sig.and_then(|s| s.exclusive_source);
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
@@ -13555,7 +13874,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
         }
+        let arg_values: Vec<SyntaxNode> = arg_tys
+            .iter()
+            .flatten()
+            .map(|(_, value)| value.clone())
+            .collect();
         if let Some((index, slots, infer_result)) = method {
+            for value in &arg_values {
+                self.withhold_reused_item(value, &arg_values);
+            }
             let signature = &self.method_signatures[index];
             let references = signature.args.param_references.clone();
             let params = signature.args.params.clone();
@@ -13570,6 +13897,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         self.reference_method_args
                             .insert(span(&Self::ungroup_expr(value)), *access);
                     }
+                    self.record_sequence_argument(reference, params[slot + 1], value);
                     self.record_owned_use(reference, params[slot + 1], *found, value);
                     self.check_reference(reference, *found, value);
                 }
@@ -13614,7 +13942,54 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         // An unmatched argument makes a missing-argument error noise.
         let mut bad_name = false;
         let complete_args = arg_tys.iter().all(Option::is_some);
-        for (a, ty) in args.iter().zip(arg_tys) {
+        let reused: Vec<bool> = arg_tys
+            .iter()
+            .map(|value| {
+                value
+                    .as_ref()
+                    .is_some_and(|(_, value)| self.withhold_reused_item(value, &arg_values))
+            })
+            .collect();
+        // `x: &T` lowers to an unknown type, so its `T` is in neither `ret`
+        // nor `foreign` when no other part of the signature names it.
+        let item_types = match &param_references {
+            Some(references) if complete_args => {
+                let pointees: Vec<Ty> = references
+                    .iter()
+                    .filter_map(|reference| match reference {
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((_, pointee @ Ty::Param(_))),
+                            ..
+                        }) => Some(*pointee),
+                        _ => None,
+                    })
+                    .collect();
+                let borrowed = self.foreign_params(&pointees);
+                let arguments: Vec<_> = args
+                    .iter()
+                    .zip(&arg_tys)
+                    .enumerate()
+                    .filter_map(|(i, (a, value))| {
+                        let (found, value) = value.clone()?;
+                        let slot =
+                            match first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT)) {
+                                Some(label) => names
+                                    .iter()
+                                    .position(|n| n.as_deref() == Some(label.text()))?,
+                                None => i,
+                            };
+                        Some((slot, found, value))
+                    })
+                    .collect();
+                if borrowed.is_empty() || arguments.len() != args.len() {
+                    HashMap::new()
+                } else {
+                    self.item_type_arguments(&raw_params, references, &borrowed, &arguments)
+                }
+            }
+            _ => HashMap::new(),
+        };
+        for ((a, ty), reused) in args.iter().zip(arg_tys).zip(reused) {
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
             let slot = match &label {
                 None => {
@@ -13669,9 +14044,22 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             filled[slot] = Some(span(a));
             if let Some((t, v)) = ty {
-                let reference = param_references
+                let mut resolved = param_references
                     .as_ref()
-                    .and_then(|refs| refs[slot].as_ref());
+                    .and_then(|refs| refs[slot].clone());
+                if let Some(ReferenceExpectation::Direct {
+                    target: Some((_, pointee)),
+                    ..
+                }) = &mut resolved
+                {
+                    if let (Ty::Param(p), Some(_), false) =
+                        (*pointee, self.borrowed_item(&v), reused)
+                    {
+                        *pointee = item_types.get(&p).copied().unwrap_or(*pointee);
+                    }
+                }
+                let reference = resolved.as_ref();
+                self.record_sequence_argument(reference, params[slot], &v);
                 // A lowered List can also be an array inferred for a type parameter
                 // or a slice in a function value's signature.
                 let erased_sequence = matches!(params[slot], Ty::List(_))
