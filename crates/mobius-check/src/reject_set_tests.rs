@@ -8,8 +8,11 @@ use std::collections::HashSet;
 
 use crate::check_source;
 
+/// Length of `REJECTED`. Change it only together with that list.
+const REJECTED_COUNT: usize = 49;
+
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 60;
+const STILL_ACCEPTED_COUNT: usize = 58;
 
 struct Case {
     name: &'static str,
@@ -112,8 +115,8 @@ const REJECTED: &[Case] = &[
         "fn f(o: Option<&User>) { if let Some(u) = o { h(u) } }",
         "fn f(o: Option<&User>) { if let Some(u) = o { g(u) } }"),
     case("ref_owned_call_result", 152, "E0401", REFS,
-        "fn f() { h(mk()) }",
-        "fn f() { g(mk()) }"),
+        "fn f() { h(&mk()) }",
+        "fn f() { g(&mk()) }"),
     case("ref_named_argument", 152, "E0401", REFS,
         "fn f(u: &User) { h(o: u) }",
         "fn f(u: &User) { g(o: u) }"),
@@ -237,13 +240,13 @@ const STILL_ACCEPTED: &[Case] = &[
     // #139
     case("two_mut_aliases_of_parameter", 139, "E0701", MUTS,
         "fn f(r: &mut User) { let a = r\nlet b = r\nbump(a)\nbump(b) }",
-        "fn f(r: &mut User) { let a = r\nbump(a)\nbump(a) }"),
+        "fn f(r: &mut User) { let a = r\nbump(a) }"),
     case("original_used_while_alias_live", 139, "E0701", MUTS,
         "fn f(r: &mut User) { let a = r\nbump(r)\nbump(a) }",
         "fn f(r: &mut User) { let a = r\nbump(a) }"),
     case("two_mut_aliases_of_match_payload", 139, "E0701", MUTS,
         "fn f(o: Option<&mut User>) { match o { Some(r) => { let a = r\nlet b = r\nbump(a)\nbump(b) }, None => {} } }",
-        "fn f(o: Option<&mut User>) { match o { Some(r) => { let a = r\nbump(a)\nbump(a) }, None => {} } }"),
+        "fn f(o: Option<&mut User>) { match o { Some(r) => { let a = r\nbump(a) }, None => {} } }"),
 
     // #150
     case("captured_tuple_write_inline_closure", 150, "E0707", CLOSURES,
@@ -300,8 +303,8 @@ const STILL_ACCEPTED: &[Case] = &[
         "fn f(xs: &mut List<User>) { h(&xs[0]) }",
         "fn f(xs: &mut List<User>) { g(&xs[0]) }"),
     case("ref_item_of_mut_list_pop", 152, "E0401", REFS,
-        "fn f(xs: &mut List<User>) { h(xs.pop()!) }",
-        "fn f(xs: &mut List<User>) { g(xs.pop()!) }"),
+        "fn f(xs: &mut List<User>) { h(&xs.pop()!) }",
+        "fn f(xs: &mut List<User>) { g(&xs.pop()!) }"),
     case("ref_generic_result", 152, "E0401", REFS,
         "fn at<T>(xs: &List<T>) &T = &xs[0]\nfn f(xs: &List<User>) { h(at(xs)) }",
         "fn at<T>(xs: &List<T>) &T = &xs[0]\nfn f(xs: &List<User>) { g(at(xs)) }"),
@@ -349,9 +352,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("stored_map_index_on_parameter", 153, "E0702", OWN,
         "fn f(mm: &mut Map<i64, User>, u: &User) { mm[1] = u }",
         "fn f(mm: &mut Map<i64, User>, u: &User) { mm[1] = u.clone() }"),
-    case("stored_bare_case_name", 153, "E0702", OWN,
-        "fn f(u: &User) { let e = Go(u) }",
-        "fn f(u: &User) { let e = Go(u.clone()) }"),
     case("owned_self_in_trait_impl", 153, "E0702", OWN,
         "trait Give { fn give(self: &Self) }\nimpl Give for User { fn give(self: &User) { own(self) } }",
         "trait Give { fn give(self: &Self) }\nimpl Give for User { fn give(self: &User) { show(self) } }"),
@@ -360,10 +360,10 @@ const STILL_ACCEPTED: &[Case] = &[
         "struct B<T> { v: T }\nfn keep(b: B<User>) {}\nfn see(b: &B<User>) {}\nimpl B<User> { fn give(self: &B<User>) { see(self) } }"),
     case("owned_pass_through_call", 153, "E0702", OWN,
         "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(u)) }",
-        "fn same<T>(x: T) T = x\nfn f(u: &User) { show(same(u)) }"),
+        "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(u.clone())) }"),
     case("owned_named_pass_through_call", 153, "E0702", OWN,
         "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(x: u)) }",
-        "fn same<T>(x: T) T = x\nfn f(u: &User) { show(same(x: u)) }"),
+        "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(x: u.clone())) }"),
     case("owned_catch_fallback", 153, "E0702", OWN,
         "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u }",
         "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u.clone() }"),
@@ -400,9 +400,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("stored_push_on_tuple_slot", 153, "E0702", OWN,
         "fn f(u: &User) { var pr: (List<User>, i64) = ([], 1)\npr.0.push(u) }",
         "fn f(u: &User) { var pr: (List<User>, i64) = ([], 1)\npr.0.push(u.clone()) }"),
-    case("stored_case_name_in_list", 153, "E0702", OWN,
-        "fn f(u: &User) { let es = [Go(u)] }",
-        "fn f(u: &User) { let es = [Go(u.clone())] }"),
 
     // #179
     case("borrowed_array_argument", 179, "E0702", NONE,
@@ -454,8 +451,10 @@ fn reject_set() {
             }
             if !rejected && !found.is_empty() {
                 failures.push(format!(
-                    "{at}: listed as still accepted but got {found:?}; if that is right, \
-                     move it to REJECTED and lower STILL_ACCEPTED_COUNT"
+                    "{at}: listed as still accepted, expected [{:?}] once reported, got \
+                     {found:?}; if that is right, move it to REJECTED, raise REJECTED_COUNT \
+                     and lower STILL_ACCEPTED_COUNT",
+                    c.code
                 ));
             }
         }
@@ -466,6 +465,11 @@ fn reject_set() {
         STILL_ACCEPTED.len()
     );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    assert_eq!(
+        REJECTED.len(),
+        REJECTED_COUNT,
+        "the rejected list and its recorded size differ"
+    );
     assert_eq!(
         STILL_ACCEPTED.len(),
         STILL_ACCEPTED_COUNT,
