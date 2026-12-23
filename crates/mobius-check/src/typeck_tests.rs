@@ -2871,23 +2871,47 @@ fn reference_pointee_check_covers_patterns_items_and_owned_values() {
 
 #[test]
 fn reference_pointee_mismatch_messages() {
-    for (params, body, message) in [
+    for (params, body, accepted, message) in [
         (
             "u: &User",
             "let o: &Other = u",
+            "let o: &User = u",
             "expected &Other, found &User",
         ),
         (
             "u: &mut User",
             "let o: &mut Other = u",
+            "let o: &mut User = u",
             "expected &mut Other, found &mut User",
         ),
-        ("", "let o: &Other = mk()", "expected &Other, found User"),
-        ("", "let o: &i64 = true", "expected &i64, found bool"),
-        ("", "let o: &String = \"a\"", "expected &String, found &str"),
+        (
+            "",
+            "let o: &Other = mk()",
+            "let o: &User = mk()",
+            "expected &Other, found User",
+        ),
+        (
+            "",
+            "let o: &i64 = true",
+            "let o: &bool = true",
+            "expected &i64, found bool",
+        ),
+        (
+            "",
+            "let o: &String = \"a\"",
+            "let o: &str = \"a\"",
+            "expected &String, found &str",
+        ),
+        (
+            "",
+            "let s: &str = \"a\"\nlet o: &i64 = s",
+            "let s: &str = \"a\"\nlet o: &str = s",
+            "expected &i64, found &str",
+        ),
         (
             "c: Cell<i64>",
             "let o: &Cell<bool> = &c",
+            "let o: &Cell<i64> = &c",
             "expected &Cell<bool>, found &Cell<i64>",
         ),
     ] {
@@ -2899,6 +2923,8 @@ fn reference_pointee_mismatch_messages() {
             .collect();
         let message = format!("mismatched types: {message}");
         assert_eq!(found, [("E0401", message)], "{src}");
+        let fixed = src.replace(body, accepted);
+        assert_eq!(codes(&fixed), Vec::<&str>::new(), "{fixed}");
     }
 }
 
@@ -2945,4 +2971,70 @@ impl User { fn me(self: &User) { let a: &Self = self\nlet b: &User = self } }",
     ] {
         assert_eq!(codes(src), Vec::<&str>::new(), "{src}");
     }
+}
+
+const LITERALS: &str = "enum Tree<T> { Leaf(v: T), Node(a: T, b: T), Nil }
+distinct Id = u8
+fn val(o: &Option<u8>) {}
+fn put(o: &mut Option<u8>) {}
+fn walk(t: &Tree<u8>) {}
+fn nest(o: &Option<Option<u8>>) {}
+";
+
+#[test]
+fn reference_pointee_check_takes_literals_in_generic_cases_as_written() {
+    for body in [
+        "val(&Some(1))",
+        "val(Some(1))",
+        "val((&Some((1))))",
+        "val(&Some(value: 1))",
+        "val(&Option.Some(1))",
+        "val(&Some(1 + 1))",
+        "val(&Some(if true { 1 } else { 2 }))",
+        "val(&(if true { Some(1) } else { None }))",
+        "val(&match true { true => Some(1), false => Option.None })",
+        "val(&{ Some(1) })",
+        "put(&mut Some(1))",
+        "let c: &Option<u8> = &Some(1)",
+        "walk(&Leaf(1))",
+        "walk(&Node(1, 2))",
+        "walk(&Tree.Leaf(1))",
+        "let t: &Tree<u8> = &Node(a: 1, b: 2)",
+        "nest(&Some(Some(1)))",
+    ] {
+        let src = format!("{LITERALS}fn f() {{\n{body}\n}}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+        let wrong = src
+            .replace("&Option<u8>", "&Option<bool>")
+            .replace("&mut Option<u8>", "&mut Option<bool>")
+            .replace("&Tree<u8>", "&Tree<bool>")
+            .replace("&Option<Option<u8>>", "&Option<Option<bool>>");
+        assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+    }
+}
+
+#[test]
+fn reference_pointee_check_still_rejects_literals_that_do_not_fit() {
+    for (accepted, rejected) in [
+        ("val(&Some(255))", "val(&Some(256))"),
+        ("val(&Some(0))", "val(&Some(-1))"),
+        ("walk(&Node(1, 2))", "walk(&Node(1, 300))"),
+        (
+            "let a: u8 = 1\nwalk(&Node(a, 2))",
+            "let a = 1\nwalk(&Node(a, 2))",
+        ),
+        (
+            "let o: Option<u8> = Some(1)\nval(&o)",
+            "let o = Some(1)\nval(&o)",
+        ),
+    ] {
+        let src = format!("{LITERALS}fn f() {{\n{accepted}\n}}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+        let wrong = src.replace(accepted, rejected);
+        assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+    }
+    let src = format!("{LITERALS}fn g(o: &Option<Id>) {{}}\nfn f() {{ g(&Some(1)) }}");
+    assert_eq!(codes(&src), ["E0401"], "{src}");
+    let fixed = src.replace("Option<Id>", "Option<i64>");
+    assert_eq!(codes(&fixed), Vec::<&str>::new(), "{fixed}");
 }

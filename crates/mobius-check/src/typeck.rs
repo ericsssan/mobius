@@ -793,6 +793,14 @@ struct EnumCase {
     fields: Vec<String>,
 }
 
+/// What a generic enum case was built from: its generic, its case and each
+/// argument's payload field, type and value.
+struct InferredCase {
+    generic: u32,
+    case: usize,
+    args: Vec<(usize, Ty, SyntaxNode)>,
+}
+
 /// An enum declaration, stored by index (parallel to structs).
 struct EnumDef {
     name: String,
@@ -1244,6 +1252,9 @@ struct Checker<'a> {
     opaque_callback: bool,
     inferred_reference_bindings: HashSet<Span>,
     option_payload_values: HashMap<Span, SyntaxNode>,
+    /// Unit cases, and payload cases typed without an expected type, of
+    /// generic enums.
+    inferred_cases: HashMap<Span, InferredCase>,
     prelude_some_calls: HashSet<Span>,
     param_values: HashMap<Span, (Ty, Option<BorrowAccess>)>,
     unions: Vec<UnionDef>,
@@ -1561,6 +1572,7 @@ pub(crate) fn check_module(
         opaque_callback: false,
         inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
+        inferred_cases: HashMap::new(),
         prelude_some_calls: HashSet::new(),
         param_values: HashMap::new(),
         unions: Vec::new(),
@@ -4292,6 +4304,7 @@ impl Checker<'_> {
         self.return_reference = None;
         self.reference_values.clear();
         self.option_payload_values.clear();
+        self.inferred_cases.clear();
         self.param_values.clear();
         self.scopes.pop();
     }
@@ -6147,6 +6160,7 @@ impl Checker<'_> {
             || (same_generic && !(self.is_concrete(want) && self.is_concrete(have)))
             || self.fits(want, have)
             || (want == Ty::Str && have == Ty::String)
+            || self.literals_fit(want, value)
         {
             return None;
         }
@@ -6163,11 +6177,56 @@ impl Checker<'_> {
                 )
             });
         let prefix = match self.ownership_of(value).value {
+            // A `&str` value is already written with its `&`.
+            _ if have == Ty::Str => "",
             Held::Borrowed(_) if exclusive => "&mut ",
             Held::Borrowed(_) => "&",
             _ => "",
         };
         Some(format!("{prefix}{}", self.tn(have)))
+    }
+
+    /// Whether `value` is a generic enum case, possibly borrowed, whose type
+    /// is not `want` only because its number literals defaulted to `i64`.
+    fn literals_fit(&self, want: Ty, value: &SyntaxNode) -> bool {
+        let value = Self::ungroup_expr(value);
+        if value.kind() == K::PREFIX_EXPR && ref_access(&value).is_some() {
+            return value
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|operand| self.literals_fit(want, &operand));
+        }
+        let mut results = Vec::new();
+        tails(&value, &mut results);
+        !results.is_empty()
+            && results.iter().all(|result| {
+                if result.kind() == K::PREFIX_EXPR && ref_access(result).is_some() {
+                    return self.literals_fit(want, result);
+                }
+                let (Ty::Enum(id), Some(built)) = (want, self.inferred_cases.get(&span(result)))
+                else {
+                    return false;
+                };
+                let def = &self.enums[id as usize];
+                if def.generic.as_ref().is_none_or(|g| g.0 != built.generic) {
+                    return false;
+                }
+                built.args.iter().all(|(field, found, arg)| {
+                    let want = def.cases[built.case].payload[*field];
+                    match (want, *found) {
+                        (Ty::Int(int), Ty::IntLit) => {
+                            let mut literals = Vec::new();
+                            tails(arg, &mut literals);
+                            literals.into_iter().all(|literal| {
+                                mobius_syntax::integer_literal(&literal).is_none()
+                                    || literal_fits(int, Some(literal))
+                            })
+                        }
+                        (_, Ty::IntLit) => false,
+                        _ => self.fits(want, *found) || self.literals_fit(want, arg),
+                    }
+                })
+            })
     }
 
     fn is_comparable(ty: Ty) -> bool {
@@ -12062,6 +12121,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if self.lambdas > 0 && Some(g) == self.prelude_option_id() && tok.text() == "None" {
                 self.prelude_none_values.insert(span(e));
             }
+            // A sibling's type may have been passed down as `want`, so a
+            // unit case is recorded either way.
+            let case = InferredCase {
+                generic: g,
+                case: c,
+                args: Vec::new(),
+            };
+            self.inferred_cases.insert(span(e), case);
             if want.is_none() && !self.generics[g as usize].params.is_empty() {
                 self.cannot_infer(e, &tok, g);
             }
@@ -12125,6 +12192,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         // A parameter whose value is untyped: not inferable, but no error.
         let mut blocked = false;
         let mut typed = Vec::new();
+        let mut built = Vec::new();
         for (v, k) in values.iter().zip(&slots) {
             let (Some(v), Some(k)) = (v, k) else { continue };
             let t = if self.lambdas > 0 && self.prelude_some_calls.contains(&span(e)) {
@@ -12132,6 +12200,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             } else {
                 self.expr(v)
             };
+            built.push((*k, t, v.clone()));
             if let Some(p) = fields[*k].1 {
                 if t == Ty::IntLit && inferred[p].is_none() {
                     self.literal_range(Int::I64, v);
@@ -12160,6 +12229,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             let p = self.enums[id as usize].cases[c].payload[k];
             self.expect_owned(p, t, &v);
         }
+        let case = InferredCase {
+            generic: g,
+            case: c,
+            args: built,
+        };
+        self.inferred_cases.insert(span(e), case);
         Some(Ty::Enum(id))
     }
 
