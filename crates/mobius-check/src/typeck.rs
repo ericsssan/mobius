@@ -6198,6 +6198,8 @@ impl Checker<'_> {
         }
         let mut results = Vec::new();
         tails(&value, &mut results);
+        // A branch that never returns yields no value to compare.
+        results.retain(|result| !self.never_exprs.contains(&span(result)));
         !results.is_empty()
             && results.iter().all(|result| {
                 if result.kind() == K::PREFIX_EXPR && ref_access(result).is_some() {

@@ -3038,3 +3038,40 @@ fn reference_pointee_check_still_rejects_literals_that_do_not_fit() {
     let fixed = src.replace("Option<Id>", "Option<i64>");
     assert_eq!(codes(&fixed), Vec::<&str>::new(), "{fixed}");
 }
+
+#[test]
+fn reference_pointee_check_ignores_branches_that_never_return() {
+    let stop = "fn stop() never = panic(\"x\")\n";
+    for body in [
+        "val(&(if c { Some(1) } else { panic(\"x\") }))",
+        "val(&(if c { panic(\"x\") } else { Some(1) }))",
+        "val(&(if c { Some(1) } else { todo() }))",
+        "val(&(if c { Some(1) } else { stop() }))",
+        "val(&match c { true => Some(1), false => panic(\"x\") })",
+        "val(&match c { true => Some(1), false => todo() })",
+        "for i in 0..3 { val(&(if c { Some(1) } else { break })) }",
+        "for i in 0..3 { val(&(if c { Some(1) } else { continue })) }",
+        "for i in 0..3 { val(&match c { true => Some(1), false => break }) }",
+        "let o: &Option<u8> = &(if c { Some(1) } else { panic(\"x\") })",
+        "walk(&(if c { Leaf(1) } else { panic(\"x\") }))",
+        "val(&Some(if c { 1 } else { panic(\"x\") }))",
+        "nest(&Some(if c { Some(1) } else { panic(\"x\") }))",
+    ] {
+        let src = format!("{LITERALS}{stop}fn f(c: bool) {{\n{body}\n}}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+        let wrong = src.replace("Some(1)", "Some(300)");
+        let wrong = wrong.replace("Leaf(1)", "Leaf(300)");
+        let wrong = wrong.replace("if c { 1 }", "if c { 300 }");
+        assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+    }
+    for body in [
+        "val(&Some(-(1)))",
+        "val(&Some(-(300)))",
+        "val(&Some(if c { 1 } else { 300 }))",
+        "val(&(if c { id(Some(1)) } else { panic(\"x\") }))",
+        "let o = Some(1)\nval(&(if c { o } else { panic(\"x\") }))",
+    ] {
+        let src = format!("{LITERALS}fn id<T>(t: T) T = t\nfn f(c: bool) {{\n{body}\n}}");
+        assert_eq!(codes(&src), ["E0401"], "{src}");
+    }
+}
