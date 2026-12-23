@@ -2850,6 +2850,7 @@ impl Mover<'_> {
             return;
         }
         let copy_read = self.facts.scalar_reference_reads.contains(&at)
+            || self.facts.slice_view_reads.contains(&at)
             || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
         let view = !copy_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
         let owned_use = !copy_read

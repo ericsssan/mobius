@@ -57,6 +57,19 @@ fn checked_tuple_lookup_patterns_respect_member_visibility() {
 }
 
 #[test]
+fn string_items_do_not_coerce_to_an_imported_str_type() {
+    for (declaration, expected) in [("", &NONE[..]), ("pub struct str {}", &["E0401"][..])] {
+        let library = format!("{declaration}\npub fn text(x: &str) {{}}");
+        let main = "import app.m\nfn f(xs: &List<String>) { for t in xs { m.text(t) } }";
+        assert_eq!(
+            all(&[("app", "m", &library), ("app", "main", main)]),
+            expected,
+            "{library}"
+        );
+    }
+}
+
+#[test]
 fn generic_method_arguments_respect_receiver_visibility() {
     let library = "
         pub struct User { age: i64 }
