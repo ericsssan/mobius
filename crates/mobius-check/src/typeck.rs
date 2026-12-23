@@ -4066,7 +4066,7 @@ impl Checker<'_> {
                     self.in_default = true;
                     let t = self.expr_as(&d, ty);
                     self.in_default = false;
-                    self.expect_reference(ty, sig.param_references[i].as_ref(), t, &d);
+                    self.expect_reference(ty, sig.param_references[i].as_ref(), t, &d, false);
                     self.scopes.pop();
                 }
             }
@@ -4944,7 +4944,7 @@ impl Checker<'_> {
                 } else {
                     self.record_owned_use(reference, d, found, e);
                 }
-                self.expect_reference(d, reference_expectation.as_ref(), found, e);
+                self.expect_reference(d, reference_expectation.as_ref(), found, e, true);
                 d
             }
             (Some(d), None) => d,
@@ -5673,7 +5673,7 @@ impl Checker<'_> {
                     ),
                     span(&target),
                 ));
-            } else if !self.check_reference(reference_expectation.as_ref(), value_ty, &v) {
+            } else if !self.check_reference(reference_expectation.as_ref(), value_ty, &v, false) {
                 if let Some((expected, shape)) = shared_list {
                     self.expect_shared_list_assignment(expected, &shape, value_ty, &v);
                 } else {
@@ -5950,7 +5950,7 @@ impl Checker<'_> {
                 self.record_owned_use(reference.as_ref(), self.ret, found, value);
             }
         }
-        self.expect_reference(self.ret, reference.as_ref(), found, value);
+        self.expect_reference(self.ret, reference.as_ref(), found, value, false);
     }
 
     fn expect_reference(
@@ -5959,6 +5959,7 @@ impl Checker<'_> {
         reference: Option<&ReferenceExpectation>,
         found: Ty,
         value: &SyntaxNode,
+        check_pointee: bool,
     ) {
         let reference = reference.filter(|r| {
             !matches!(
@@ -6003,7 +6004,7 @@ impl Checker<'_> {
                 }
             }
         }
-        if !self.check_reference(reference, found, value) {
+        if !self.check_reference(reference, found, value, check_pointee) {
             self.expect(expected, found, value);
         }
     }
@@ -6015,6 +6016,7 @@ impl Checker<'_> {
         reference: Option<&ReferenceExpectation>,
         found: Ty,
         value: &SyntaxNode,
+        check_pointee: bool,
     ) -> bool {
         let Some(reference) = reference else {
             return false;
@@ -6023,7 +6025,7 @@ impl Checker<'_> {
         tails(value, &mut results);
         let Some((at, expected, actual)) = results
             .iter()
-            .find_map(|result| self.reference_mismatch(reference, found, result))
+            .find_map(|result| self.reference_mismatch(reference, found, result, check_pointee))
         else {
             return false;
         };
@@ -6047,6 +6049,7 @@ impl Checker<'_> {
         reference: &'a ReferenceExpectation,
         found: Ty,
         result: &SyntaxNode,
+        check_pointee: bool,
     ) -> Option<(Span, &'a str, String)> {
         match reference {
             ReferenceExpectation::ArrayOrSlice | ReferenceExpectation::Tuple(_) => None,
@@ -6075,6 +6078,11 @@ impl Checker<'_> {
                             .map(|&ty| (ty, Some(BorrowAccess::Exclusive)))
                     })
                     .unwrap_or((found, None));
+                if let (true, None, Some((_, pointee))) = (check_pointee, access, *target) {
+                    if let Some(actual) = self.incompatible_pointee(pointee, actual, result) {
+                        return Some((at, written, actual));
+                    }
+                }
                 let actual = self.incompatible_reference(*target, actual, access)?;
                 Some((at, written, actual))
             }
@@ -6085,7 +6093,7 @@ impl Checker<'_> {
                     tails(value, &mut tails_of_payload);
                     return tails_of_payload
                         .iter()
-                        .find_map(|tail| self.reference_mismatch(item, payload, tail));
+                        .find_map(|tail| self.reference_mismatch(item, payload, tail, false));
                 }
                 let local_payload = self.checked_option_value(result);
                 if let (Some((id, access, _)), ReferenceExpectation::Direct { written, target }) =
@@ -6095,7 +6103,7 @@ impl Checker<'_> {
                         self.incompatible_reference(*target, Ty::Struct(id), Some(access))?;
                     return Some((span(result), written, actual));
                 }
-                self.reference_mismatch(item, payload, result)
+                self.reference_mismatch(item, payload, result, false)
             }
         }
     }
@@ -6122,6 +6130,94 @@ impl Checker<'_> {
             _ => return None,
         };
         Some(format!("{prefix}{}", self.tn(actual)))
+    }
+
+    /// A value whose access mode is not known, passed or bound as `&T`: its
+    /// recorded pointee, or else its own type, must fit `T`. Lists, maps,
+    /// unions, function types, type parameters, untyped literals and unknown
+    /// types are not compared, nor are two instances of one generic type when
+    /// a type argument is one of those.
+    fn incompatible_pointee(&self, want: Ty, found: Ty, value: &SyntaxNode) -> Option<String> {
+        let have = self.pointee_of(value).unwrap_or(found);
+        let same_generic = self
+            .generic_name(want)
+            .is_some_and(|name| self.generic_name(have) == Some(name));
+        if !Self::is_comparable(want)
+            || !Self::is_comparable(have)
+            || (same_generic && !(self.is_concrete(want) && self.is_concrete(have)))
+            || self.fits(want, have)
+            || (want == Ty::Str && have == Ty::String)
+        {
+            return None;
+        }
+        // A written `&mut T` binding keeps its mode in the message.
+        let exclusive = single_ident(&Self::ungroup_expr(value))
+            .and_then(|name| self.lookup(name.text()))
+            .is_some_and(|local| {
+                matches!(
+                    local.reference_expectation,
+                    Some(ReferenceExpectation::Direct {
+                        target: Some((BorrowAccess::Exclusive, _)),
+                        ..
+                    })
+                )
+            });
+        let prefix = match self.ownership_of(value).value {
+            Held::Borrowed(_) if exclusive => "&mut ",
+            Held::Borrowed(_) => "&",
+            _ => "",
+        };
+        Some(format!("{prefix}{}", self.tn(have)))
+    }
+
+    fn is_comparable(ty: Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Int(_)
+                | Ty::F64
+                | Ty::Bool
+                | Ty::Char
+                | Ty::Str
+                | Ty::String
+                | Ty::Distinct(..)
+                | Ty::Cap(_)
+                | Ty::Caps
+                | Ty::Struct(_)
+                | Ty::Enum(_)
+        )
+    }
+
+    /// The generic struct or enum that `ty` instantiates.
+    fn generic_name(&self, ty: Ty) -> Option<&str> {
+        match ty {
+            Ty::Struct(id) => self
+                .struct_instances
+                .iter()
+                .find(|&(_, &instance)| instance == id)
+                .map(|((name, _), _)| name.as_str()),
+            Ty::Enum(id) => {
+                let (generic, _) = self.enums[id as usize].generic.as_ref()?;
+                Some(self.generics[*generic as usize].name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a type and all its type arguments are comparable.
+    fn is_concrete(&self, ty: Ty) -> bool {
+        Self::is_comparable(ty)
+            && match ty {
+                Ty::Struct(id) => self
+                    .struct_instances
+                    .iter()
+                    .filter(|&(_, &instance)| instance == id)
+                    .all(|((_, args), _)| args.iter().all(|&arg| self.is_concrete(arg))),
+                Ty::Enum(id) => self.enums[id as usize]
+                    .generic
+                    .as_ref()
+                    .is_none_or(|(_, args)| args.iter().all(|&arg| self.is_concrete(arg))),
+                _ => true,
+            }
     }
 
     fn type_mismatch(&mut self, expected: Ty, found: Ty, at: &SyntaxNode) {
@@ -8935,15 +9031,20 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 span(argument),
             ));
         } else if !self.shared_argument_pointees_fit(expected, found) {
-            self.diags.push(Diagnostic::error(
-                "E0401",
-                format!(
-                    "mismatched types: expected &{}, found &{}",
-                    self.tn(expected),
-                    self.tn(found)
-                ),
-                span(argument),
-            ));
+            let at = span(argument);
+            let message = format!(
+                "mismatched types: expected &{}, found &{}",
+                self.tn(expected),
+                self.tn(found)
+            );
+            // The reference check of the same argument may have reported it.
+            if !self
+                .diags
+                .iter()
+                .any(|d| d.message == message && d.span.start >= at.start && d.span.end <= at.end)
+            {
+                self.diags.push(Diagnostic::error("E0401", message, at));
+            }
         }
     }
 
@@ -14590,7 +14691,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     } else {
                         self.record_owned_use(reference, params[slot + 1], *found, value);
                     }
-                    self.check_reference(reference, *found, value);
+                    self.check_reference(reference, *found, value, false);
                 }
             }
             if infer_result
@@ -14707,7 +14808,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if let Some(raw) = raw_params.as_ref().map(|p| p[slot]) {
                     self.record_generic_use(raw, reference, &v);
                 }
-                self.expect_reference(params[slot], reference, t, &v);
+                self.expect_reference(params[slot], reference, t, &v, true);
                 if let Some(shared_params) = &shared_params {
                     self.check_shared_argument(&shared_params[slot], &v);
                     if named_iter {

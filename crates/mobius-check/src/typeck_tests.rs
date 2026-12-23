@@ -2818,3 +2818,131 @@ fn distinct_casts_require_the_declared_backing_type() {
         ["E0101"]
     );
 }
+
+const POINTEES: &str = "struct User { age: i64 }
+struct Other { k: i64 }
+struct W { u: User }
+struct Cell<T> { v: T }
+fn g(o: &User) {}
+fn get(u: &User) &User = u
+fn mk() User = User { age: 1 }
+";
+
+#[test]
+fn reference_argument_and_let_check_the_pointee() {
+    for (params, value) in [
+        ("u: &User", "u"),
+        ("u: &User", "get(u)"),
+        ("w: &W", "&w.u"),
+        ("xs: &List<User>", "&xs[0]"),
+        ("xs: &List<User>", "xs.first()!"),
+    ] {
+        for body in [
+            format!("g({value})"),
+            format!("let o: &User = {value}"),
+            format!("let a = {value}\ng(a)"),
+        ] {
+            let src = format!("{POINTEES}fn f({params}) {{\n{body}\n}}");
+            assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+            let wrong = src
+                .replace("fn g(o: &User)", "fn g(o: &Other)")
+                .replace("let o: &User", "let o: &Other");
+            assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+        }
+    }
+}
+
+#[test]
+fn reference_pointee_check_covers_patterns_items_and_owned_values() {
+    for (params, body) in [
+        ("o: Option<&User>", "if let Some(u) = o { g(u) }"),
+        ("xs: &List<User>", "for u in xs.iter() { g(u) }"),
+        ("", "g(mk())"),
+        ("u: &User", "var o: &User = u"),
+    ] {
+        let src = format!("{POINTEES}fn f({params}) {{\n{body}\n}}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+        let wrong = src
+            .replace("fn g(o: &User)", "fn g(o: &Other)")
+            .replace("var o: &User", "var o: &Other");
+        assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+    }
+}
+
+#[test]
+fn reference_pointee_mismatch_messages() {
+    for (params, body, message) in [
+        (
+            "u: &User",
+            "let o: &Other = u",
+            "expected &Other, found &User",
+        ),
+        (
+            "u: &mut User",
+            "let o: &mut Other = u",
+            "expected &mut Other, found &mut User",
+        ),
+        ("", "let o: &Other = mk()", "expected &Other, found User"),
+        ("", "let o: &i64 = true", "expected &i64, found bool"),
+        ("", "let o: &String = \"a\"", "expected &String, found &str"),
+        (
+            "c: Cell<i64>",
+            "let o: &Cell<bool> = &c",
+            "expected &Cell<bool>, found &Cell<i64>",
+        ),
+    ] {
+        let src = format!("{POINTEES}fn f({params}) {{\n{body}\n}}");
+        let found: Vec<_> = check_source(&src)
+            .diagnostics
+            .into_iter()
+            .map(|d| (d.code, d.message))
+            .collect();
+        let message = format!("mismatched types: {message}");
+        assert_eq!(found, [("E0401", message)], "{src}");
+    }
+}
+
+#[test]
+fn reference_pointee_check_reports_a_named_argument_once() {
+    let src = format!("{POINTEES}fn f(u: &User) {{ g(o: u) }}");
+    assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+    let wrong = src.replace("fn g(o: &User)", "fn g(o: &Other)");
+    assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+}
+
+#[test]
+fn reference_pointee_check_accepts_what_it_cannot_compare() {
+    for src in [
+        "fn g(s: &str) {}
+fn f(s: &String, v: &str) {
+    g(s)
+    g(v)
+    g(\"a\")
+    let a: &str = s
+    let t = \"x\".toString()
+    g(&t)
+}",
+        "fn g(n: &u8) {}\nfn f() { g(&1)\nlet a: &i64 = &2 }",
+        "distinct Id = u8\nfn g(n: &Id) {}\nfn f(n: &Id) { g(n)\nlet a: &Id = n }",
+        "struct B<T> { v: T }
+fn g<T>(b: &B<T>, o: &Option<T>) {}
+fn f(b: &B<i64>, o: Option<i64>) { g(b, &o)\nlet a: &Option<i64> = &o }",
+        "struct User { age: i64 }
+fn g(o: &Option<User>) {}
+fn h(o: &Option<&User>) {}
+fn f(xs: &List<User>) {
+    let o = xs.first()
+    g(&o)
+    h(&o)
+    let p: &Option<&User> = &o
+}",
+        "struct User { age: i64 }
+type U = User
+fn g(n: &U) {}
+fn f(n: &User) { g(n)\nlet a: &U = n }",
+        "struct User { age: i64 }
+impl User { fn me(self: &User) { let a: &Self = self\nlet b: &User = self } }",
+    ] {
+        assert_eq!(codes(src), Vec::<&str>::new(), "{src}");
+    }
+}
