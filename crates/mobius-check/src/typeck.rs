@@ -17,9 +17,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::{Pkg, Vis, vis_of};
-use crate::moves::{
-    SelfMode, Storage, binders, check_signature, ret_type, self_mode, syn_copy, tails,
-};
+use crate::moves::{SelfMode, Storage, binders, check_signature, ret_type, self_mode, tails};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
@@ -644,12 +642,10 @@ const MAX_INSTANCE_DEPTH: usize = 32;
 /// type is E0311 instead of growing without bound.
 const MAX_INSTANCES: usize = 10_000;
 
-// A missing result marks an alias currently being resolved.
-type ArrayCopyAliases = HashMap<(usize, String, Vec<bool>), Option<bool>>;
-
 /// Reference requirements that survive the value type checker's erasure.
 #[derive(Clone)]
 enum ReferenceExpectation {
+    FixedArray,
     Direct {
         written: String,
         target: Option<(BorrowAccess, Ty)>,
@@ -3471,7 +3467,11 @@ impl Checker<'_> {
                     ));
                 }
                 params.push(ty);
-                param_references.push(written.as_ref().and_then(|t| self.reference_expectation(t)));
+                param_references.push(
+                    written
+                        .as_ref()
+                        .and_then(|t| self.destination_expectation(t)),
+                );
                 let pointee = if monomorphic && ty == Ty::Unknown {
                     self.deref_of(written.as_ref())
                 } else {
@@ -4100,7 +4100,7 @@ impl Checker<'_> {
         }
         self.prove_shared_list_parameters(f, &mut scope);
         self.scopes.push(scope);
-        self.return_reference = ret_type(f).and_then(|t| self.reference_expectation(&t));
+        self.return_reference = ret_type(f).and_then(|t| self.destination_expectation(&t));
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
@@ -4751,8 +4751,9 @@ impl Checker<'_> {
         let start_diags = self.diags.len();
         let written = s.children().find(|c| is_type(c.kind()));
         let declared = written.as_ref().map(|t| self.lower(t));
-        let mut reference_expectation =
-            written.as_ref().and_then(|t| self.reference_expectation(t));
+        let mut reference_expectation = written
+            .as_ref()
+            .and_then(|t| self.destination_expectation(t));
         let init = s.children().find(|c| is_expr(c.kind()));
         let found = init.as_ref().map_or(Ty::Unknown, |e| {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
@@ -5710,138 +5711,16 @@ impl Checker<'_> {
         self.type_mismatch(expected, found, at);
     }
 
-    fn written_type_copies(
-        &self,
-        written: &SyntaxNode,
-        scope: usize,
-        params: &[(String, bool)],
-        depth: usize,
-        aliases: &mut ArrayCopyAliases,
-    ) -> Option<bool> {
-        match written.kind() {
-            K::ARRAY_TYPE | K::TUPLE_TYPE => {
-                for element in written.children().filter(|element| is_type(element.kind())) {
-                    if !self.written_type_copies(&element, scope, params, depth, aliases)? {
-                        return Some(false);
-                    }
-                }
-                return Some(true);
-            }
-            K::REF_TYPE => return Some(ref_access(written) == Some(BorrowAccess::Shared)),
-            K::PATH_TYPE => {}
-            _ => return Some(syn_copy(written) == Some(true)),
+    fn destination_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
+        if written.kind() == K::ARRAY_TYPE {
+            Some(ReferenceExpectation::FixedArray)
+        } else {
+            self.reference_expectation(written)
         }
-
-        if child(written, K::PATH).is_some_and(|path| first_token(&path, K::SELF_TYPE_KW).is_some())
-        {
-            if depth >= 33 {
-                return None;
-            }
-            let imp = written
-                .ancestors()
-                .find(|node| node.kind() == K::IMPL_DECL)?;
-            let after = first_token(&imp, K::FOR_KW).map(|token| token.text_range().end());
-            let owner = imp.children().find(|node| {
-                is_type(node.kind()) && after.is_none_or(|end| node.text_range().start() >= end)
-            })?;
-            return self.written_type_copies(&owner, scope, params, depth + 1, aliases);
-        }
-        let parts = path_idents(written);
-        let imports = &self.pkg.mods[scope];
-        let (module, std_module, name) = match parts.as_slice() {
-            [name] => (Some(scope), None, name.text()),
-            [qualifier, name] => (
-                imports.aliases.get(qualifier.text()).copied(),
-                imports
-                    .std_aliases
-                    .iter()
-                    .find(|(alias, _)| alias == qualifier.text())
-                    .map(|(_, module)| module.as_str()),
-                name.text(),
-            ),
-            _ => return Some(false),
-        };
-        if parts.len() == 1 {
-            if let Some((_, copy)) = params.iter().find(|(param, _)| param == name) {
-                return Some(*copy);
-            }
-            if generic_in_scope(written, name)
-                || imports.aliases.contains_key(name)
-                || imports.std_aliases.iter().any(|(alias, _)| alias == name)
-            {
-                return Some(false);
-            }
-        }
-
-        let args = child(written, K::GENERIC_ARGS);
-        if let Some((module, declaration)) =
-            module.and_then(|module| Some((module, self.pkg.item(module, name)?)))
-        {
-            if declaration.kind() == K::DISTINCT_DECL {
-                return Some(args.is_none());
-            }
-            if declaration.kind() != K::TYPE_ALIAS {
-                return Some(false);
-            }
-            if depth >= 33 {
-                return None;
-            }
-            let arguments = args
-                .iter()
-                .flat_map(|args| args.children().filter(|arg| is_type(arg.kind())))
-                .map(|arg| self.written_type_copies(&arg, scope, params, depth + 1, aliases))
-                .collect::<Option<Vec<_>>>()?;
-            let generics = own_generics(&declaration);
-            if generics.len() != arguments.len() {
-                return Some(false);
-            }
-            let key = (module, name.to_owned(), arguments.clone());
-            if let Some(cached) = aliases.get(&key) {
-                return Some(cached.unwrap_or(false));
-            }
-            let target = declaration.children().find(|node| is_type(node.kind()))?;
-            let bindings: Vec<_> = generics.into_iter().zip(arguments).collect();
-            aliases.insert(key.clone(), None);
-            let result = self.written_type_copies(&target, module, &bindings, depth + 1, aliases);
-            if let Some(copy) = result {
-                aliases.insert(key, Some(copy));
-            } else {
-                aliases.remove(&key);
-            }
-            return result;
-        }
-
-        if parts.len() == 1 && args.is_none() {
-            if name == "f32" || Cap::from_name(name).is_some() {
-                return Some(true);
-            }
-            if let Some(ty) = prim(name) {
-                return self.copy_of(ty);
-            }
-        }
-        if let Some(module) = std_module {
-            if args.is_none()
-                && Cap::from_name(name).is_some()
-                && std_io_members(module).is_some_and(|members| members.contains(&name))
-            {
-                return Some(true);
-            }
-        }
-        let module = match (name, args.is_some()) {
-            ("Duration" | "Instant", false) => "time",
-            ("Id", true) => "arena",
-            ("Pid", true) => "process",
-            _ => return Some(false),
-        };
-        Some(std_module == Some(module) || parts.len() == 1)
     }
 
     fn reference_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
-        if matches!(written.kind(), K::REF_TYPE | K::SLICE_TYPE)
-            || (written.kind() == K::ARRAY_TYPE
-                && self.written_type_copies(written, self.scope_mod(), &[], 0, &mut HashMap::new())
-                    == Some(true))
-        {
+        if matches!(written.kind(), K::REF_TYPE | K::SLICE_TYPE) {
             return Some(ReferenceExpectation::Direct {
                 written: written.text().to_string().trim().into(),
                 target: ref_access(written).map(|access| (access, self.ref_pointee(written, None))),
@@ -5870,7 +5749,14 @@ impl Checker<'_> {
                     .take_while(|n| n.kind() != K::FN_DECL)
                     .any(|n| n.kind() == K::DEFER_STMT)
         });
-        self.record_owned_use(reference.as_ref(), self.ret, found, value);
+        if matches!(reference, Some(ReferenceExpectation::FixedArray)) {
+            // Keep the existing move check for a return with a resolved array type.
+            if self.ret == found {
+                self.record_owned_use(None, self.ret, found, value);
+            }
+        } else {
+            self.record_owned_use(reference.as_ref(), self.ret, found, value);
+        }
         self.expect_reference(self.ret, reference.as_ref(), found, value);
     }
 
@@ -5881,6 +5767,7 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
+        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::FixedArray));
         if reference.is_none() && expected != Ty::Unknown {
             let mut results = Vec::new();
             tails(value, &mut results);
@@ -5964,6 +5851,7 @@ impl Checker<'_> {
         result: &SyntaxNode,
     ) -> Option<(Span, &'a str, String)> {
         match reference {
+            ReferenceExpectation::FixedArray => None,
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
                 let (actual, access) = self
