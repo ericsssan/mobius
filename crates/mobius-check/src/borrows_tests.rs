@@ -10123,6 +10123,11 @@ fn borrowed_strings_are_checked_at_every_owning_place() {
 }
 
 #[test]
+fn borrowed_enums_are_checked_at_every_owning_place() {
+    assert_owning_places("Kind", "");
+}
+
+#[test]
 fn borrowed_type_parameters_are_checked_at_every_owning_place() {
     assert_owning_places("T", "<T>");
 }
@@ -10149,6 +10154,40 @@ fn assert_owning_places(ty: &str, generics: &str) {
         ("xs: &List<TY>", "for u in xs { ACT }", "u"),
         ("xs: &List<TY>", "for u in xs.iter() { ACT }", "u"),
         ("xs: &List<TY>", "if let Some(u) = xs.first() { ACT }", "u"),
+        ("t: (TY, i64)", "let u = &t.0\nACT", "u"),
+        ("t: &(TY, i64)", "let u = &t.0\nACT", "u"),
+        ("h: Maybe", "if let Some(u) = &h.o { ACT }", "u"),
+        ("h: &Maybe", "if let Some(u) = &h.o { ACT }", "u"),
+        (
+            "h: &Maybe",
+            "match &h.o { Some(u) => { ACT }, None => {} }",
+            "u",
+        ),
+        ("o: &Option<TY>", "ACT", "o.unwrapOr(todo())"),
+        ("o: &Option<TY>", "let u = o.unwrapOr(todo())\nACT", "u"),
+        ("o: Option<&TY>", "if let Some(u) = { o } { ACT }", "u"),
+        (
+            "o: Option<&TY>",
+            "if let Some(u) = (if c { o } else { None }) { ACT }",
+            "u",
+        ),
+        (
+            "o: Option<&TY>",
+            "match (match c { true => o, false => None }) { Some(u) => { ACT }, None => {} }",
+            "u",
+        ),
+        ("o: Option<&TY>", "let u = { o }!\nACT", "u"),
+        ("o: Option<&TY>", "let u = { o }.unwrap()\nACT", "u"),
+        (
+            "o: Option<&TY>",
+            "if let Some(u) = same({ o }) { ACT }",
+            "u",
+        ),
+        ("p: &TY", "ACT", "pass({ p })"),
+        ("self: &Holder", "let u = &self.val\nACT", "u"),
+        ("self: &Maybe", "if let Some(u) = &self.o { ACT }", "u"),
+        ("self: &TY", "ACT", "self"),
+        ("self: &TY", "let u = self\nACT", "u"),
     ];
     let places = [
         ("", "own(@)"),
@@ -10175,51 +10214,76 @@ fn assert_owning_places(ty: &str, generics: &str) {
         ("TY", "return { @ }"),
     ];
     let holder = if generics.is_empty() {
-        "struct Holder { val: TY, n: i64 }\nenum Ev2 { Go(v: TY), Stop }\n"
+        "struct Holder { val: TY, n: i64 }\nstruct Maybe { o: Option<TY> }\nenum Ev2 { Go(v: TY), Stop }\n"
     } else {
         ""
     };
     let defs = format!(
-        "{holder}fn same{generics}(o: Option<&TY>) Option<&TY> = o
+        "{holder}enum Kind {{ Named(name: String), Empty }}
+             fn same{generics}(o: Option<&TY>) Option<&TY> = o
+             fn pass{generics}(x: &TY) &TY = x
              fn own{generics}(x: TY) {{}}
              fn ownOption{generics}(x: Option<TY>) {{}}
              fn ownList{generics}(x: List<TY>) {{}}
              fn ownTuple{generics}(x: (TY, i64)) {{}}\n"
     );
+    let state = if generics.is_empty() {
+        ", var d: Holder"
+    } else {
+        ""
+    };
     let mut missed = Vec::new();
     for (param, body, value) in sources {
-        for (ret, place) in places {
+        // `String` has no inherent impl here.
+        if ty == "String" && param == "self: &TY" {
+            continue;
+        }
+        // One source file per source: every place is a function of its own.
+        let mut source = format!("{PRELUDE}{}", defs.replace("TY", ty));
+        let mut functions = Vec::new();
+        for (index, (ret, place)) in places.into_iter().enumerate() {
             let named = format!("{param} {place}");
-            if !generics.is_empty() && ["Holder", "Ev2", "d.val"].iter().any(|n| named.contains(n))
+            if !generics.is_empty()
+                && ["Holder", "Maybe", "self", "Ev2", "d.val"]
+                    .iter()
+                    .any(|n| named.contains(n))
             {
                 continue;
             }
             let tail = if ret.is_empty() { "" } else { "\ntodo()" };
-            let state = if generics.is_empty() {
-                ", var d: Holder"
-            } else {
-                ""
-            };
-            let program = |value: &str| {
-                let body = body.replace("ACT", &place.replace('@', value));
-                format!(
-                        "fn f{generics}({param}, c: bool, var l: List<TY>{state}) {ret} {{\n{body}{tail}\n}}\n"
-                    )
-                    .replace("TY", ty)
-            };
-            let check = |program: &str| codes(&format!("{}{program}", defs.replace("TY", ty)));
-            let borrowed = program(value);
-            let found = check(&borrowed);
+            for cloned in [false, true] {
+                let value = format!("{value}{}", if cloned { ".clone()" } else { "" });
+                let body = body.replace("ACT", &place.replace('@', &value));
+                let function = format!(
+                    "fn f{index}{cloned}{generics}({param}, c: bool, var l: List<TY>{state}) {ret} {{\n{body}{tail}\n}}\n"
+                );
+                let function = match param.strip_prefix("self: &") {
+                    Some(owner) => format!("impl {owner} {{ {function} }}\n"),
+                    None => function,
+                }
+                .replace("TY", ty);
+                let start = source.len();
+                source.push_str(&function);
+                functions.push((start..source.len(), cloned, function));
+            }
+        }
+        let diagnostics = check_source(&source).diagnostics;
+        let outside = diagnostics
+            .iter()
+            .filter(|d| d.span.start < functions[0].0.start)
+            .count();
+        assert_eq!(outside, 0, "{diagnostics:#?}");
+        for (range, cloned, function) in functions {
+            let found: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| range.contains(&d.span.start))
+                .map(|d| d.code)
+                .collect();
             // A `&T` where a `T` is written is a mismatched type.
             let reported =
                 found.contains(&"E0702") || (!generics.is_empty() && found.contains(&"E0401"));
-            if !reported {
-                missed.push((borrowed, found));
-            }
-            let cloned = program(&format!("{value}.clone()"));
-            let found = check(&cloned);
-            if found.contains(&"E0702") {
-                missed.push((cloned, found));
+            if (cloned && found.contains(&"E0702")) || (!cloned && !reported) {
+                missed.push((function, found));
             }
         }
     }
@@ -10385,4 +10449,354 @@ fn owned_use_checks_accept_copies_borrows_and_moves() {
     }
     let invalid = "fn f(o: Option<&User>) { if let Some(u) = o { let r = Row { val: u, n: 1 } } }";
     assert_eq!(codes(&format!("{OWNERS}{invalid}")), ["E0702"]);
+}
+
+#[test]
+fn an_option_read_through_another_expression_keeps_its_payload_borrowed() {
+    assert_programs(
+        OWNERS,
+        &[
+            (
+                "fn f(o: Option<&User>) { if let Some(u) = { let p = o\np } { take(u) } }",
+                &["E0702"],
+            ),
+            (
+                "fn f(v: &User) { let q = { Some({ v }) }\nif let Some(u) = q { take(u) } }",
+                &["E0702"],
+            ),
+            (
+                "fn f(o: Option<&User>, c: bool) { let q = if c { None } else { pick(o) }\ntake(q!) }",
+                &["E0702"],
+            ),
+            (
+                "fn f(u: &User, v: &User, c: bool) { take(gid(if c { u } else { v })) }",
+                &["E0702"],
+            ),
+            (
+                "fn f(o: Option<&User>) { while let Some(u) = { pick(o) } { take(u)\nbreak } }",
+                &["E0702"],
+            ),
+            (
+                "fn f(o: Option<&User>) { if let Some(u) = { o } { take(u.clone())\nshow(u) } }",
+                &[],
+            ),
+            // The inner `o` holds the borrow, the outer one is owned.
+            (
+                "fn f(o: Option<User>, w: Option<&User>) { let q = { let o = w\no }\nif let Some(u) = q { take(u) } }",
+                &["E0702"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_shadowed_name_does_not_make_a_value_borrowed() {
+    // The inner `o` is owned, the outer one is or holds a borrow.
+    let mut programs = Vec::new();
+    for (outer, inner, none, uses) in [
+        (
+            "o: Option<&User>",
+            "w: Option<User>",
+            "None",
+            [
+                "let q = @\nif let Some(u) = q { take(u) }",
+                "let q = @\nmatch q { Some(u) => take(u), None => {} }",
+                "if let Some(u) = (@) { take(u) }",
+                "let q = @\ntake(q!)",
+            ],
+        ),
+        (
+            "o: &User",
+            "w: User",
+            "mk()",
+            [
+                "let q = @\ntake(q)",
+                "let r = Row { val: @, n: 1 }",
+                "let q: Option<User> = Some(@)",
+                "var q = mk()\nq = @",
+            ],
+        ),
+    ] {
+        for value in [
+            "{ let o = w\no }",
+            "{ var o = w\no }",
+            "{ let o = { let o = w\no }\no }",
+            "if c { let o = w\no } else { NONE }",
+            "if c { NONE } else { let o = w\no }",
+            "match c { true => { let o = w\no }, false => NONE }",
+            "match Some(w) { Some(o) => o, None => NONE }",
+        ] {
+            for place in uses {
+                let body = place.replace('@', &value.replace("NONE", none));
+                programs.push(format!("fn f({outer}, {inner}, c: bool) {{ {body} }}"));
+            }
+        }
+    }
+    assert_valid("", &programs);
+}
+
+/// Check programs that must have no diagnostics.
+fn assert_valid(defs: &str, programs: &[String]) {
+    let programs: Vec<_> = programs.iter().map(|p| (p.as_str(), &NONE[..])).collect();
+    assert_programs(&format!("{OWNERS}{defs}"), &programs);
+}
+
+#[test]
+fn borrows_from_lookups_can_replace_each_other() {
+    let mut programs = Vec::new();
+    for lookup in [
+        "xs.first()",
+        "xs.last()",
+        "xs.get(0)",
+        "xs.iter().find(u => u.age > 1)",
+        "xs.iter().last()",
+        "m.get(\"a\".toString())",
+        "{ xs.first() }",
+        "(if c { xs.first() } else { None })",
+        "(match c { true => xs.get(1), false => None })",
+    ] {
+        for body in [
+            "show(@.unwrapOr(d))",
+            "let o = @\nlet p = o\nlet z = p.unwrapOr(d)\nshow(z)",
+            "let o = @.orElse(() => Some(d))",
+            "var o = @\no = Some(d)\nif let Some(u) = o { show(u) }",
+            "var b = @!\nb = d\nshow(b)",
+            "var b = @.unwrap()\nb = d\nshow(b)",
+            "var b = @.expect(\"x\")\nb = d\nshow(b)",
+            "var b = @.unwrapOr(d)\nb = d\nshow(b)",
+            "if let Some(u) = @ { var b = u\nb = d\nshow(b) }",
+        ] {
+            let body = body.replace('@', lookup);
+            programs.push(format!(
+                "fn f(xs: List<User>, m: Map<String, User>, d: &User, c: bool) {{ {body} }}"
+            ));
+        }
+    }
+    for (init, step) in [
+        ("xs.first()!", "if u.age > b.age { b = u }"),
+        ("xs.first().unwrapOr(d)", "if u.age > b.age { b = u }"),
+        ("o.unwrap()", "if u.age > b.age { b = u }"),
+        ("p!", "if u.age > b.age { b = u }"),
+        ("xs.first()", "b = Some(u)"),
+        ("p", "b = Some(u)"),
+    ] {
+        for items in ["&xs", "xs.iter()", "xs.iter().filter(u => u.age > 0)"] {
+            programs.push(format!(
+                "fn f(xs: List<User>, d: &User, o: &Option<User>, p: Option<&User>) {{ var b = {init}\nfor u in {items} {{ {step} }} }}"
+            ));
+        }
+    }
+    for body in [
+        "let r = xs.iter().fold(xs.first(), (a, b) => Some(b))",
+        "let r = xs.iter().fold(d, (a, b) => { if a.age > b.age { return a }\nreturn b })",
+        "let l = [xs.first()!, d]",
+        "var l = [xs.first()!]\nl.push(d)\nl = [d]",
+        "var t = (xs.first()!, 1)\nt = (d, 2)",
+        "var o = Some(Some(xs.first()!))\no = Some(Some(d))",
+    ] {
+        programs.push(format!("fn f(xs: List<User>, d: &User) {{ {body} }}"));
+    }
+    assert_valid("", &programs);
+
+    // A payload, item or binding that is known to be owned needs an owned value.
+    for invalid in [
+        "fn f(o: Option<User>, d: &User) { take(o.unwrapOr(d)) }",
+        "fn f(d: &User) { var b = mk()\nb = d }",
+        "fn f(xs: List<User>, d: &User) { var b = xs.first()!.clone()\nb = d }",
+        "fn f(o: Option<User>, d: &User) { var p = o\np = Some(d) }",
+        "fn f(d: &User) { var l = [mk()]\nl.push(d) }",
+        "fn f(xs: List<User>, d: &User) { var l = xs.iter().filter(u => u.age > 1).toList()\nl.push(d) }",
+    ] {
+        assert_eq!(codes(&format!("{OWNERS}{invalid}")), ["E0702"], "{invalid}");
+    }
+}
+
+#[test]
+fn a_trait_for_a_reference_takes_the_reference() {
+    let tag = "trait Tag { fn tag(self) i64 }\n";
+    let by_reference = "impl Tag for &TY { fn tag(self) i64 = 1 }\n";
+    let by_value = "impl Tag for TY { fn tag(self) i64 = 2 }\n";
+    let uses = [
+        "fn f(u: &TY) i64 = u.tag()",
+        "fn f(xs: &List<TY>) { for u in xs { use(u.tag()) } }",
+        "fn f(o: Option<&TY>) { if let Some(u) = o { use(u.tag()) } }",
+        "impl TY { fn w(self: &TY) i64 = self.tag() }",
+    ];
+    for ty in ["User", "Ev"] {
+        for impls in [
+            by_reference.to_string(),
+            format!("{by_reference}{by_value}"),
+            format!("{by_value}{by_reference}"),
+        ] {
+            let defs = format!("{tag}{impls}").replace("TY", ty);
+            assert_valid(&defs, &uses.map(|program| program.replace("TY", ty)));
+        }
+        let program = format!("{OWNERS}{tag}{by_value}{}", uses[0]).replace("TY", ty);
+        assert_eq!(codes(&program), ["E0702"], "{program}");
+    }
+}
+
+#[test]
+fn a_bare_case_name_belongs_to_the_expected_enum() {
+    for case in ["Some", "Ok", "None", "Error", "Put"] {
+        let defs = format!("enum Msg {{ {case}(v: User), Other }}\n");
+        assert_valid(
+            &defs,
+            &[
+                format!("fn f(u: &User) {{ let z = {case}(u) }}"),
+                format!("fn f(u: &User) {{ let l = [{case}(u)] }}"),
+                "fn f(u: &User) Option<&User> { return Some(u) }".into(),
+                "fn f(xs: List<User>) { var o = xs.first()\nfor u in &xs { o = Some(u) } }".into(),
+                format!("fn f(u: &User) {{ let m: Msg = {case}(u.clone()) }}"),
+            ],
+        );
+        for body in [
+            format!("let m: Msg = {case}(u)"),
+            format!("let m = Msg.{case}(u)"),
+        ] {
+            let program = format!("{OWNERS}{defs}fn f(u: &User) {{ {body} }}");
+            assert_eq!(codes(&program), ["E0702"], "{program}");
+        }
+    }
+    // Two enums share a case name, in either order.
+    let shared = [
+        "enum Aa { Put(v: User), No }\n",
+        "enum Bb { Put(v: &str2), Yes }\n",
+    ];
+    let shared = shared.map(|def| def.replace("&str2", "Num"));
+    for defs in [
+        format!("{}{}", shared[0], shared[1]),
+        format!("{}{}", shared[1], shared[0]),
+    ] {
+        let program = |body: &str| format!("{OWNERS}{defs}fn f(u: &User, n: &Num) {{ {body} }}");
+        for (body, expected) in [
+            ("let a: Aa = Put(u)", &["E0702"][..]),
+            ("let b: Bb = Put(n)", &["E0702"]),
+            (
+                "let a: Aa = Put(u.clone())\nlet b: Bb = Put(n.clone())",
+                &[],
+            ),
+            ("let l = [Put(u)]", &[]),
+        ] {
+            assert_eq!(codes(&program(body)), expected, "{defs}{body}");
+        }
+    }
+    assert_programs(
+        OWNERS,
+        &[
+            (
+                "fn f(u: &User) { let z: Option<User> = Some((u)) }",
+                &["E0702"],
+            ),
+            (
+                "fn f(u: &User) { let z: Option<User> = Option.Some(u) }",
+                &["E0702"],
+            ),
+            ("fn f(u: &User) { let z = Option.Some(u) }", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_slice_inside_another_type_borrows_its_list() {
+    let programs = [
+        "fn g(o: Option<[]User>) {}\nfn f(xs: &List<User>) { g(Some(xs)) }",
+        "fn f(xs: &List<User>) { let o: Option<[]User> = Some(xs) }",
+        "fn f(xs: &List<User>) Option<[]User> = Some(xs)",
+        "fn f(xs: &List<User>) Option<[]User> { return Some(xs) }",
+        "fn f(xs: &List<User>, var o: Option<[]User>) { o = Some(xs) }",
+        "fn f(xs: &List<User>) { let g: fn() []User = () => xs }",
+        "fn f(xs: &List<User>, g: fn(Option<[]User>)) { g(Some(xs)) }",
+        "impl Row { fn w(self: &Row, o: Option<[]User>) {} }
+         fn f(xs: &List<User>, r: &Row) { r.w(Some(xs)) }",
+    ];
+    assert_valid("", &programs.map(String::from));
+    let owned = "fn f(xs: &List<User>) { let o: Option<List<User>> = Some(xs) }";
+    assert_eq!(codes(&format!("{OWNERS}{owned}")), ["E0702"]);
+}
+
+#[test]
+fn arguments_inside_a_callback_are_checked() {
+    assert_programs(
+        OWNERS,
+        &[
+            (
+                "fn f(o: Option<&User>, xs: List<i64>) { if let Some(u) = o { xs.iter().forEach(k => take(u)) } }",
+                &["E0702"],
+            ),
+            (
+                "fn f(o: Option<&User>, xs: List<i64>) { if let Some(u) = o { xs.iter().forEach(k => show(u)) } }",
+                &[],
+            ),
+            (
+                "fn f(u: &User, xs: List<i64>) { let r = xs.iter().map(k => u) }",
+                &[],
+            ),
+            // One mistake, one error.
+            (
+                "fn f(o: Option<&User>) { let g: fn() User = () => o! }",
+                &["E0702"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn an_owned_use_of_a_borrow_offers_a_clone() {
+    for (program, value, fixed) in [
+        (
+            "fn f(o: Option<&User>) { if let Some(u) = o { take(u) } }",
+            "u",
+            Some("take(u.clone())"),
+        ),
+        (
+            "fn f(s: &String) { takeText(s) }",
+            "s",
+            Some("takeText(s.clone())"),
+        ),
+        (
+            "fn f(val: &User) { let r = Row { val, n: 1 } }",
+            "val",
+            Some("Row { val: val.clone(), n: 1 }"),
+        ),
+        (
+            "fn f(o: Option<&User>) { take(o.unwrap()) }",
+            "o.unwrap()",
+            Some("take(o.unwrap().clone())"),
+        ),
+        (
+            "fn f(u: &User) { u.consume() }",
+            "u",
+            Some("u.clone().consume()"),
+        ),
+        (
+            "fn own<T>(x: Option<T>) {}\nfn f<T>(t: &T) { own(Some(t)) }",
+            "t",
+            None,
+        ),
+        (
+            "struct Once { n: i64 }\nimpl Once { fn clone(self) Once = self }\nfn own(x: Once) {}\nfn f(x: &Once) { own(x) }",
+            "x",
+            None,
+        ),
+    ] {
+        let source = format!("{PRELUDE}{OWNERS}{program}");
+        let diagnostics = check_source(&source).diagnostics;
+        let [d] = diagnostics.as_slice() else {
+            panic!("{program}: {diagnostics:?}");
+        };
+        assert_eq!(d.code, "E0702");
+        assert_eq!(
+            d.message,
+            format!("`{value}` is a borrow, but an owned value is needed here")
+        );
+        assert!(!d.notes.is_empty(), "{program}");
+        assert_eq!(d.fixes.len(), usize::from(fixed.is_some()), "{program}");
+        let Some(fixed) = fixed else { continue };
+        let edit = &d.fixes[0].edits[0];
+        let mut source = source.clone();
+        source.replace_range(edit.span.clone(), &edit.replacement);
+        assert!(source.contains(fixed), "{source}");
+        assert!(check_source(&source).diagnostics.is_empty(), "{source}");
+    }
 }
