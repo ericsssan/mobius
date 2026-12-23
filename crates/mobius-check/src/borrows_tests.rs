@@ -6621,52 +6621,34 @@ fn exclusive_item_codes(helpers: &str, item: &str, head: &str, body: &str) -> Ve
 }
 
 #[test]
-fn borrowed_items_satisfy_generic_references() {
-    let generics = "fn gr<T>(x: &T) {}\nfn gm<T>(x: &mut T) {}\nfn n<T>(x: &T) i64 = 1";
+fn shared_parameter_items_satisfy_generic_references() {
+    let helpers = "fn gr<T>(x: &T) {}\nfn gm<T>(x: &mut T) {}\nfn n<T>(x: &T) i64 = 1
+                   fn pair<T>(x: &T, y: &T) {}\nfn gu(x: &User) {}";
     for (parameter, setup, head, exclusive) in borrowed_item_loops("T") {
-        for (action, expected) in [
-            ("gr(t)", &NONE[..]),
-            ("gr(x: t)", &NONE[..]),
-            ("let a = t\ngr(a)", &NONE[..]),
-            ("let a = n(t) + n(t)", &NONE[..]),
-            ("let u: &T = t", &["E0401"][..]),
-            ("let u: &mut T = t", &["E0401"][..]),
-            ("let u: &U = t", &["E0401"][..]),
-            ("gu(t)", &["E0401"][..]),
-            (
-                "gm(t)",
-                if exclusive {
-                    &NONE[..]
-                } else {
-                    &["E0401", "E0301"][..]
-                },
-            ),
+        for (action, accepted) in [
+            ("gr(t)", true),
+            ("gr(x: t)", true),
+            ("let a = t\ngr(a)", true),
+            ("let a = n(t) + n(t)", true),
+            ("pair(t, t)\npair(t, r)", true),
+            ("let u: &T = t", false),
+            ("let u: &mut T = t", false),
+            ("let u: &U = t", false),
+            ("gu(t)", false),
+            ("gm(t)", false),
         ] {
             let source = format!(
-                "{generics}\nfn gu(x: &User) {{}}
-                 fn f<T, U>({parameter}) {{ {setup}\n{head} {{ {action} }} }}"
+                "{helpers}
+                 fn f<T, U>({parameter}, r: &T) {{ {setup}\n{head} {{ {action} }} }}"
             );
-            assert_eq!(codes(&source), expected, "{source}");
-        }
-    }
-    for scalar in ["i64", "bool", "Uid"] {
-        for head in [
-            "for t in xs.iterMut()",
-            "for (_, t) in xs.iterMut().enumerate()",
-        ] {
-            for action in ["gr(t)", "gm(t)", "gm(t)\ngm(t)", "let a = t\ngm(a)"] {
-                let source = format!(
-                    "distinct Uid = i64\n{generics}
-                     fn f(ys: List<{scalar}>) {{ var xs = ys\n{head} {{ {action} }} }}"
-                );
+            if accepted && !exclusive {
                 assert_eq!(codes(&source), NONE, "{source}");
+            } else {
+                assert!(codes(&source).contains(&"E0401"), "{source}");
             }
         }
     }
     for source in [
-        "fn gm<T>(x: &mut T) {}
-         fn f(ys: List<i64>) { var xs = ys\nxs.iterMut().forEach(t => gm(t)) }",
-        "fn gm<T>(x: &mut T) {}\nfn f() { var xs = [1, 2]\nfor t in xs.iterMut() { gm(t) } }",
         "fn gr<T>(x: &T) {}\nfn f<T>(xs: &List<T>) { xs.iter().forEach(t => gr(t)) }",
         "fn pair<T>(x: &T, y: &T) {}
          fn f<T>(xs: &List<T>, ys: &List<T>) { for t in xs { for u in ys { pair(t, u) } } }",
@@ -6681,54 +6663,26 @@ fn borrowed_items_satisfy_generic_references() {
 }
 
 #[test]
-fn generic_references_still_reject_mismatched_and_reused_items() {
-    let generics = "struct P { t: i64 }
-                    fn pair<T>(x: &mut T, y: &mut T) {}
-                    fn with<T>(x: &mut T, y: T) {}
-                    fn all<T>(x: &mut T, y: &List<T>) {}
-                    fn list<T>(x: &T, y: List<T>) {}
-                    fn call<T>(x: &T, y: fn(T) T) {}
-                    fn two<T, U>(x: &T, y: &U) {}
-                    fn bound<T: Clone>(x: &T) {}
-                    fn same<T>(x: &mut T) &mut T = x
-                    fn count<T>(x: &mut T) i64 = 1
-                    fn add<T>(x: &mut T, n: i64) {}";
-    for head in [
-        "for t in xs.iterMut()",
-        "for (_, t) in xs.iterMut().enumerate()",
+fn generic_references_still_reject_mismatched_items() {
+    let helpers = "fn list<T>(x: &T, y: List<T>) {}\nfn two<T, U>(x: &T, y: &U) {}
+                   fn bound<T: Clone>(x: &T) {}\nfn call<T>(x: &T, y: fn(T) T) {}
+                   fn mixed<T>(x: &T, y: &mut T) {}\nfn with<T>(x: &T, y: T) {}";
+    for action in [
+        "list(t, [true])",
+        "two(t, t)",
+        "bound(t)",
+        "call(t, z => z)",
+        "mixed(t, t)",
+        "with(t, true)",
+        "let k = () => count(t)\nk()",
     ] {
-        for (action, expected) in [
-            ("pair(t, t)", &["E0401", "E0401"][..]),
-            ("pair(x: t, y: t)", &["E0401", "E0401"][..]),
-            ("pair(same(t), same(t))", &["E0401", "E0401"][..]),
-            ("pair(same(t), t)", &["E0401", "E0401"][..]),
-            ("pair(x: same(t), y: same(t))", &["E0401", "E0401"][..]),
-            ("add(t, count(t))", &["E0401", "E0401"][..]),
-            ("add(t, 2)", &NONE[..]),
-            ("add(t, P { t: 1 }.t)", &NONE[..]),
-            ("let p = P { t: 1 }\nadd(t, p.t)", &NONE[..]),
-            ("let k = () => count(t)\nk()", &["E0401"][..]),
-            ("with(t, t)", &["E0401"][..]),
-            ("with(t, true)", &["E0401"][..]),
-            ("with(t, 3)", &NONE[..]),
-            ("list(t, [true])", &["E0401"][..]),
-            ("list(t, y: [true])", &["E0401"][..]),
-            ("list(t, [\"a\"])", &["E0401"][..]),
-            ("list(t, if c { [true] } else { [true] })", &["E0401"][..]),
-            ("call(t, z => true)", &["E0401"][..]),
-            ("two(t, t)", &["E0401", "E0401"][..]),
-            ("bound(t)", &["E0401"][..]),
-        ] {
-            let got = exclusive_item_codes(generics, "i64", head, action);
-            assert_eq!(got, expected, "{head} {action}");
-        }
+        let source = format!(
+            "{helpers}\nfn count<T>(x: &T) i64 = 1
+             fn f<T>(xs: &List<T>) {{ for t in xs {{ {action} }} }}"
+        );
+        assert!(codes(&source).contains(&"E0401"), "{source}");
     }
     for (source, expected) in [
-        (
-            "fn pair<T>(x: &mut T, y: &mut T) {}
-             fn f<T>(ys: List<T>) { var xs = ys\nfor t in xs.iterMut() { pair(t, t) } }",
-            &["E0401", "E0401"][..],
-        ),
         (
             "fn pair<T>(x: &T, y: &T) {}
              fn f<T, U>(xs: &List<T>, ys: &List<U>) {
@@ -6770,7 +6724,7 @@ fn generic_references_still_reject_mismatched_and_reused_items() {
 
 #[test]
 fn generic_results_that_mention_the_item_type_stay_rejected() {
-    let helpers = "fn w<T>(x: &T) &T = x\nfn wm<T>(x: &mut T) &mut T = x
+    let helpers = "fn w<T>(x: &T) &T = x
                    fn wo<T>(x: &T) Option<&T> { return Some(x) }";
     for (ret, action) in [
         ("", "let b: &U = w(t)"),
@@ -6788,57 +6742,80 @@ fn generic_results_that_mention_the_item_type_stay_rejected() {
         );
         assert_eq!(codes(&source), ["E0401"], "{source}");
     }
-    for action in [
-        "let b: &mut bool = wm(t)",
-        "let b: &mut i64 = wm(t)",
-        "let b: &bool = wm(t)",
-        "let b = wm(t)",
+}
+
+#[test]
+fn exclusive_items_keep_the_earlier_checks() {
+    let helpers = "fn gr<T>(x: &T) {}\nfn gm<T>(x: &mut T) {}";
+    let write = "if let Some(u) = t { u.age = 1 }";
+    for (item, action, code) in [
+        ("i64", "gm(t)", "E0401"),
+        ("i64", "gr(t)", "E0401"),
+        ("T", "gm(t)", "E0401"),
+        ("T", "gr(t)", "E0401"),
+        ("Option<User>", write, "E0301"),
+        (
+            "Option<User>",
+            "match t { Some(u) => { u.age = 1 }, None => {} }",
+            "E0301",
+        ),
     ] {
-        let got = exclusive_item_codes(helpers, "i64", "for t in xs.iterMut()", action);
-        assert_eq!(got, ["E0401"], "{action}");
+        for setup in ["", "(xs) = r", "{ xs } = r", "if c { xs } else { xs } = r"] {
+            for (open, close) in [
+                ("for t in xs.iterMut() {", "}"),
+                ("for (_, t) in xs.iterMut().enumerate() {", "}"),
+                ("xs.iterMut().forEach(t => {", "})"),
+            ] {
+                let source = format!(
+                    "{helpers}\nfn f<T>(ys: List<{item}>, r: List<{item}>, c: bool) {{
+                         var xs = ys\n{setup}\n{open} {action} {close}
+                     }}"
+                );
+                assert!(codes(&source).contains(&code), "{source}");
+            }
+        }
+        for outer in [
+            "xs.iterMut().forEach(q => { INNER })",
+            "xs.iter().forEach(q => { INNER })",
+            "xs.iter().map(q => { INNER\n1 })",
+            "xs.iter().filter(q => { INNER\ntrue })",
+            "xs.iterMut().forEach(q => { xs.iterMut().forEach(t => { ACTION }) })",
+        ] {
+            let source = format!(
+                "{helpers}\nfn f<T>(ys: List<{item}>) {{ var xs = ys\n{} }}",
+                outer
+                    .replace("INNER", "for t in xs.iterMut() { ACTION }")
+                    .replace("ACTION", action)
+            );
+            assert!(codes(&source).contains(&code), "{source}");
+        }
     }
 }
 
 #[test]
-fn exclusive_items_need_an_owned_mutable_list() {
-    let helpers = "fn gr<T>(x: &T) {}\nfn gm<T>(x: &mut T) {}";
-    for (item, actions, code) in [
-        ("i64", &["gm(t)", "gr(t)"][..], "E0401"),
-        ("T", &["gm(t)", "gr(t)", "let u: &mut T = t"][..], "E0401"),
-        (
-            "Option<User>",
-            &[
-                "if let Some(u) = t { u.age = 1 }",
-                "match t { Some(u) => { u.age = 1 }, None => {} }",
-                "while let Some(u) = t { u.age = 1\nbreak }",
-            ][..],
-            "E0301",
-        ),
-    ] {
-        for (parameters, setup) in [
-            (format!("xs: &List<{item}>"), ""),
-            (format!("xs: []{item}"), ""),
-            (format!("ys: []{item}"), "var xs = ys"),
-            (
-                format!("ys: List<{item}>, zs: []{item}"),
-                "var xs = ys\nxs = zs",
-            ),
+fn list_literals_of_borrows_do_not_change_their_checks() {
+    for (item, action) in [("T", "gr(t)"), ("String", "text(t)")] {
+        for body in [
+            "var ws = [z]\nfor t in ws.iter() { ACTION }",
+            "var ws = [z, z]\nfor t in ws { ACTION }",
+            "let ws = [z]\nlet vs = ws\nfor t in vs.iter() { let u = t\nACTION }",
+            "for t in [z].iter() { ACTION }",
+            "[z].iter().forEach(t => ACTION)",
+            "var ws = [z]\nfor t in ws.iterMut() { ACTION }",
         ] {
-            for (open, close) in [
-                ("for t in xs.iterMut() {", "}"),
-                ("for (_, t) in xs.iterMut().enumerate() {", "}"),
-                ("let it = xs.iterMut()\nfor t in it {", "}"),
-                ("xs.iterMut().forEach(t => {", "})"),
-            ] {
-                for action in actions {
-                    let source = format!(
-                        "{helpers}\nfn f<T>({parameters}) {{ {setup}\n{open} {action} {close} }}"
-                    );
-                    assert_eq!(codes(&source), [code], "{source}");
-                }
-            }
+            let source = format!(
+                "fn gr<T>(x: &T) {{}}\nfn text(x: &str) {{}}
+                 fn f<T>(zs: &List<{item}>) {{ for z in zs {{ {} }} }}",
+                body.replace("ACTION", action)
+            );
+            assert_eq!(codes(&source), ["E0401"], "{source}");
         }
     }
+    let source = "fn text(x: &str) {}
+                  fn f(zs: &List<String>) {
+                      for z in zs { let ws = [z.toString()]\nfor t in ws.iter() { text(t) } }
+                  }";
+    assert_eq!(codes(source), NONE);
 }
 
 #[test]
@@ -6959,6 +6936,211 @@ fn a_declared_str_type_takes_no_string_items() {
 }
 
 #[test]
+fn views_need_output_parameters_without_borrows() {
+    let types = "struct R {}\nstruct Text { s: &str }\nstruct Outer { t: Text }
+                 struct Part { s: []i64 }\nenum Case { A(v: []i64), B }
+                 struct Tree { kids: List<Tree>\nname: Option<String> }
+                 enum Plain { A(v: i64), B }\ntype Out = &mut Option<&str>\ntype Call = fn(&str)";
+    for (output, accepted) in [
+        ("&mut i64", true),
+        ("&mut String", true),
+        ("&mut User", true),
+        ("&mut Tree", true),
+        ("&mut Plain", true),
+        ("&mut List<i64>", true),
+        ("&mut List<User>", true),
+        ("&mut List<List<String>>", true),
+        ("&mut (i64, &str)", false),
+        ("&mut (i64, []i64)", false),
+        ("&mut &str", false),
+        ("&mut []i64", false),
+        ("&mut Option<&str>", false),
+        ("&mut Option<[]i64>", false),
+        ("&mut Text", false),
+        ("&mut Outer", false),
+        ("&mut Part", false),
+        ("&mut Case", false),
+        ("(&mut Option<&str>, i64)", false),
+        ("Out", false),
+        ("fn(&str)", false),
+        ("fn([]i64)", false),
+        ("Call", false),
+    ] {
+        for (view, item, pattern, refused) in [
+            ("&str", "String", "t", "E0401"),
+            ("[]i64", "(List<i64>, i64)", "(t, _)", "E0702"),
+        ] {
+            for (function, call) in [
+                ("fn sink(x: VIEW, o: OUT) {}", "sink(t, o)"),
+                ("fn sink(x: VIEW, o: OUT) {}", "sink(o: o, x: t)"),
+                (
+                    "impl R { fn sink(self: &R, x: VIEW, o: OUT) {} }",
+                    "R {}.sink(t, o)",
+                ),
+            ] {
+                // Methods do not compare `&str` arguments yet.
+                if view == "&str" && call.starts_with('R') {
+                    continue;
+                }
+                let function = function.replace("VIEW", view).replace("OUT", output);
+                let source = format!(
+                    "{types}\n{function}
+                     fn f(xs: &List<{item}>, o: {output}) {{
+                         for {pattern} in xs {{ {call}\nbreak }}
+                     }}"
+                );
+                assert_eq!(!codes(&source).contains(&refused), accepted, "{source}");
+            }
+        }
+    }
+    for (receiver, accepted) in [("User", true), ("Text", false), ("Part", false)] {
+        let source = format!(
+            "{types}\nimpl {receiver} {{ fn w(self: &mut {receiver}, x: []i64) {{}} }}
+             fn f(xs: &List<(List<i64>, i64)>, r: &mut {receiver}) {{ for (t, _) in xs {{ r.w(t) }} }}"
+        );
+        assert_eq!(!codes(&source).contains(&"E0702"), accepted, "{source}");
+    }
+    let source = "fn w(x: []i64, o: &mut List<i64>) {}
+                  fn f(xs: &List<(List<i64>, i64)>) {
+                      var out: List<i64> = []\nfor (t, _) in xs { w(t, &mut out) }
+                  }";
+    assert_eq!(codes(source), NONE);
+}
+
+#[test]
+fn returned_items_need_a_stored_list() {
+    let make = "u => \"a\".toString()";
+    for (ret, item, action) in [
+        ("&str", "String", "for t in LIST.iter() { return t }"),
+        ("&str", "String", "for t in LIST.iter().rev() { return t }"),
+        (
+            "&str",
+            "String",
+            "for t in LIST.iter() { let q = t\nreturn q }",
+        ),
+        (
+            "&str",
+            "String",
+            "let it = LIST.iter()\nfor t in it { return t }",
+        ),
+        ("&T", "T", "for t in LIST.iter() { return t }"),
+        ("Option<&i64>", "i64", "return LIST.iter().last()"),
+        ("Option<&T>", "T", "return LIST.iter().find(u => true)"),
+        (
+            "Option<&String>",
+            "String",
+            "return LIST.iter().rev().last()",
+        ),
+        (
+            "Option<&String>",
+            "String",
+            "return LIST.iter().find(u => true)",
+        ),
+    ] {
+        let map = match item {
+            "String" => make,
+            "i64" => "u => 1",
+            _ => "u => u",
+        };
+        for (list, accepted) in [
+            ("xs".to_string(), !action.starts_with("let")),
+            (format!("xs.map({map})"), false),
+            ("xs.cloned()".to_string(), false),
+            ("(xs.cloned())".to_string(), false),
+        ] {
+            let source = format!(
+                "fn f<T>(xs: &List<{item}>) {ret} {{ {}\nreturn loop {{}} }}",
+                action.replace("LIST", &list)
+            );
+            assert_eq!(!codes(&source).contains(&"E0401"), accepted, "{source}");
+        }
+    }
+    for (body, expected) in [
+        ("for t in q.names.iter() { return t }", &NONE[..]),
+        ("for t in qs[0].names.iter() { return t }", &NONE[..]),
+        (
+            "for r in qs { for t in r.names.iter() { return t } }",
+            &NONE[..],
+        ),
+        (
+            "for r in qs.cloned().iter() { for t in r.names.iter() { return t } }",
+            &["E0401"][..],
+        ),
+    ] {
+        let source = format!(
+            "struct Row {{ names: List<String> }}
+             fn f(q: &Row, qs: &List<Row>) &str {{ {body}\nreturn \"a\" }}"
+        );
+        let got: Vec<_> = codes(&source)
+            .into_iter()
+            .filter(|c| *c != "E0706")
+            .collect();
+        assert_eq!(got, expected, "{source}");
+    }
+    let source = "fn f(xs: &List<String>) &str {
+                      let ys = &xs.cloned()\nfor t in ys.iter() { return t }\nreturn \"a\"
+                  }";
+    assert_eq!(codes(source), ["E0401"]);
+    let source =
+        "fn mk1() List<i64> = todo()\nfn f(xs: &List<i64>) Option<&i64> = mk1().iter().last()";
+    assert!(codes(source).contains(&"E0707"));
+}
+
+#[test]
+fn items_in_callbacks_that_can_change_a_list_stay_rejected() {
+    for (item, action) in [("T", "gr(u)"), ("String", "text(u)")] {
+        for (callback, accepted) in [
+            ("xs.iter().forEach(t => { for u in t { ACTION } })", true),
+            (
+                "xs.iter().forEach(t => { var n = 1\nn += 1\nfor u in t { ACTION } })",
+                true,
+            ),
+            (
+                "xs.iter().forEach(t => { for u in t { xs.clear()\nACTION } })",
+                false,
+            ),
+            (
+                "xs.iter().forEach(t => { for q in t { let u = q\nxs.clear()\nACTION } })",
+                false,
+            ),
+            (
+                "xs.iter().forEach(t => { t.iter().forEach(u => { xs.clear()\nACTION }) })",
+                false,
+            ),
+            (
+                "xs.iter().forEach(t => { t.iter().forEach(u => ACTION)\nxs.clear() })",
+                false,
+            ),
+            (
+                "let k = () => xs.clear()
+                 xs.iter().forEach(t => { for u in t { k()\nACTION } })",
+                false,
+            ),
+            (
+                "xs.iterMut().forEach(t => { for u in t.iter() { t.clear()\nACTION } })",
+                false,
+            ),
+            (
+                "xs.iter().forEach(t => { var ys = zs.cloned()
+                     for u in ys.iter() { ys.clear()\nACTION } })",
+                false,
+            ),
+            (
+                "let k = (ys: &mut List<ITEM>) => { for u in ys.iter() { ys.clear()\nACTION } }",
+                false,
+            ),
+        ] {
+            let source = format!(
+                "fn gr<T>(x: &T) {{}}\nfn text(x: &str) {{}}
+                 fn f<T>(ls: List<List<{item}>>, zs: &List<{item}>) {{ var xs = ls\n{} }}",
+                callback.replace("ACTION", action).replace("ITEM", item)
+            );
+            assert_eq!(!codes(&source).contains(&"E0401"), accepted, "{source}");
+        }
+    }
+}
+
+#[test]
 fn extracted_iterator_items_return_as_optional_references() {
     for receiver in ["&List<User>", "[]User"] {
         for (call, item) in [
@@ -7074,69 +7256,6 @@ fn returned_optional_references_keep_the_sequence_type() {
 }
 
 #[test]
-fn exclusive_option_items_allow_scalar_payload_writes() {
-    let writes = [
-        "if let Some(u) = t { u.age = 1 }",
-        "if let Some(u) = t { u.age += 1 }",
-        "if let Some(u) = t { u.age = u.age + 1 }",
-        "match t { Some(u) => { u.age = 1 }, None => {} }",
-        "while let Some(u) = t { u.age = 1\nbreak }",
-        "let y = t\nif let Some(u) = y { u.age = 1 }",
-    ];
-    for (parameter, setup, head, exclusive) in borrowed_item_loops("Option<User>") {
-        for write in writes {
-            let source = format!("fn f({parameter}) {{ {setup}\n{head} {{ {write} }} }}");
-            let expected = if exclusive { &NONE[..] } else { &["E0301"][..] };
-            assert_eq!(codes(&source), expected, "{source}");
-        }
-    }
-    for (method, expected) in [("iterMut", &NONE[..]), ("iter", &["E0301"][..])] {
-        let source = format!(
-            "fn f(ys: List<Option<User>>) {{ var xs = ys
-                 xs.{method}().forEach(t => {{ if let Some(u) = t {{ u.age = 1 }} }})
-             }}"
-        );
-        assert_eq!(codes(&source), expected, "{source}");
-    }
-    for (body, expected) in [
-        ("u.age = true", &["E0301", "E0401"][..]),
-        ("u.age = r", &["E0301"][..]),
-        ("u.name = \"b\".toString()", &["E0301"][..]),
-        ("let n = u.name\nu.name = \"b\".toString()", &["E0301"][..]),
-        ("let n = u.name\nu.age = 1", &["E0301", "E0701"][..]),
-        ("take(u)\nu.age = 1", &["E0301", "E0701"][..]),
-        ("u.age = 1\ntake(u)", &["E0301"][..]),
-        ("u.age = 1\nlet z: User = u", &["E0301"][..]),
-        ("show(u)\nu.age = 1", &["E0301", "E0701"][..]),
-        ("let k = () => { u.age = 1 }\nk()", &["E0301"][..]),
-        (
-            "if let Some(v) = t { v.age = 1\nu.age = 1 }",
-            &["E0301", "E0301", "E0701"][..],
-        ),
-        ("xs.clear()\nu.age = 1", &["E0708"][..]),
-        ("u = mk()", &["E0301"][..]),
-    ] {
-        for pattern in [
-            "if let Some(u) = t { BODY }",
-            "match t { Some(u) => { BODY }, None => {} }",
-        ] {
-            let source = format!(
-                "fn f(ys: List<Option<User>>, r: &bool) {{ var xs = ys
-                     for t in xs.iterMut() {{ {} }}
-                 }}",
-                pattern.replace("BODY", body)
-            );
-            let mut got = codes(&source);
-            got.sort_unstable();
-            assert!(
-                expected == got || (body == "u.age = true" && got == ["E0401"]),
-                "{source}: {got:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn shared_list_slots_pass_as_slices() {
     let helpers = "struct Reader {}
                    impl Reader { fn read(self: &Reader, x: []i64) {} }
@@ -7237,60 +7356,10 @@ fn exclusive_list_items_do_not_pass_as_slices() {
 }
 
 #[test]
-fn callback_items_pass_copy_array_fields() {
-    for (parameter, setup, iterable) in [
-        ("xs: &List<Row>", "", "xs.iter()"),
-        ("xs: []Row", "", "xs.iter()"),
-        ("ys: List<Row>", "", "ys.iter()"),
-        ("ys: List<Row>", "var xs = ys", "xs.iterMut()"),
-    ] {
-        for (field, destination, expected) in [
-            ("[3]i64", "[3]i64", &NONE[..]),
-            ("[2][3]i64", "[2][3]i64", &NONE[..]),
-            ("[3]i64", "[4]i64", &["E0702"][..]),
-            ("[3]i64", "[3]bool", &["E0702"][..]),
-            ("[2][3]i64", "[3][2]i64", &["E0702"][..]),
-            ("[3]i64", "List<i64>", &["E0702"][..]),
-            ("[3]String", "[3]String", &["E0702"][..]),
-            ("List<i64>", "[3]i64", &["E0702"][..]),
-        ] {
-            for body in ["accept(r.pos)", "{ accept(r.pos)\naccept(x: r.pos) }"] {
-                let source = format!(
-                    "struct Row {{ pos: {field} }}\nfn accept(x: {destination}) {{}}
-                     fn f({parameter}) {{ {setup}\n{iterable}.forEach(r => {body}) }}"
-                );
-                let count = body.matches("accept").count();
-                assert_eq!(
-                    codes(&source),
-                    expected.repeat(if expected.is_empty() { 0 } else { count }),
-                    "{source}"
-                );
-            }
-        }
-    }
-    for (parameter, setup, call) in [
-        (
-            "xs: &List<Row>",
-            "",
-            "xs.iterMut().forEach(r => accept(r.pos))",
-        ),
-        (
-            "ys: List<Row>",
-            "var xs = ys",
-            "xs.iter().forEach(r => { xs.clear()\naccept(r.pos) })",
-        ),
-        (
-            "xs: &List<Row>",
-            "",
-            "xs.iter().forEach(r => { let p = same(r.pos) })",
-        ),
-    ] {
-        let source = format!(
-            "struct Row {{ pos: [3]i64 }}\nfn accept(x: [3]i64) {{}}
-             fn same(x: [3]i64) [3]i64 = x\nfn f({parameter}) {{ {setup}\n{call} }}"
-        );
-        assert_eq!(codes(&source), ["E0702"], "{source}");
-    }
+fn array_fields_of_callback_items_keep_the_earlier_checks() {
+    let source = "struct Row { pos: [3]i64 }\nfn accept(x: [3]i64) {}
+                  fn f(xs: &List<Row>) { xs.iter().forEach(r => accept(r.pos)) }";
+    assert_eq!(codes(source), ["E0702"]);
 }
 
 #[test]

@@ -377,16 +377,14 @@ const STD_TYPES: &[&str] = &[
 ];
 
 /// The type parameter names a declaration introduces itself.
-fn own_type_names(params: &SyntaxNode) -> impl Iterator<Item = String> + '_ {
-    params
-        .children()
-        .filter_map(|p| first_token(&p, K::IDENT))
-        .map(|t| t.text().to_string())
-}
-
 fn own_generics(f: &SyntaxNode) -> Vec<String> {
     child(f, K::GENERIC_PARAMS)
-        .map(|g| own_type_names(&g).collect())
+        .map(|g| {
+            g.children()
+                .filter_map(|p| first_token(&p, K::IDENT))
+                .map(|t| t.text().to_string())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -400,68 +398,13 @@ fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
     })
 }
 
-/// The uses of `name` as a value in `n`, without field names and labels.
-fn name_uses<'a>(n: &SyntaxNode, name: &'a str) -> impl Iterator<Item = SyntaxToken> + 'a {
-    n.descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(move |t| {
-            t.kind() == K::IDENT
-                && t.text() == name
-                && t.parent().is_none_or(|p| {
-                    !matches!(p.kind(), K::FIELD_EXPR | K::IDENT_PAT)
-                        && first_token(&p, K::COLON).is_none()
-                })
-        })
-}
-
-/// The innermost loop, lambda, block or function that binds `name` around `n`.
-fn binding_region(n: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
-    let binds = |pattern: &SyntaxNode| {
-        std::iter::once(pattern.clone())
-            .chain(pattern.descendants())
-            .filter(|d| d.kind() == K::IDENT_PAT)
-            .any(|d| first_token(&d, K::IDENT).is_some_and(|t| t.text() == name))
-    };
-    let at = n.text_range();
-    n.ancestors().skip(1).find(|a| match a.kind() {
-        K::FN_DECL => true,
-        // The iterable is outside the scope of the loop's own names.
-        K::FOR_EXPR => {
-            a.children().any(|c| !is_expr(c.kind()) && binds(&c))
-                && !a
-                    .children()
-                    .find(|c| is_expr(c.kind()))
-                    .is_some_and(|iterable| iterable.text_range().contains_range(at))
-        }
-        K::LAMBDA => child(a, K::PARAM_LIST)
-            .unwrap_or_else(|| a.clone())
-            .children()
-            .filter(|c| c.kind() == K::LAMBDA_PARAM)
-            .any(|c| binds(&c) || first_token(&c, K::IDENT).is_some_and(|t| t.text() == name)),
-        K::BLOCK => a
-            .children()
-            .filter(|c| c.kind() == K::LET_STMT && c.text_range().end() <= at.start())
-            .any(|c| c.children().any(|p| !is_expr(p.kind()) && binds(&p))),
-        _ => false,
-    })
-}
-
-/// Whether `place` is the target of an assignment.
-fn is_assigned(place: &SyntaxNode) -> bool {
-    place.parent().is_some_and(|p| {
-        p.kind() == K::ASSIGN_STMT
-            && p.children().find(|c| is_expr(c.kind())).as_ref() == Some(place)
-    })
-}
-
 /// Whether `name` is the only type parameter of the function `owner`, has no
 /// bound, and is mentioned only by parameters written `T`, `&T` or `&mut T`.
 fn bare_type_parameter(owner: &SyntaxNode, name: &str) -> bool {
     let mentions = |n: &SyntaxNode| {
         n.descendants_with_tokens()
             .filter_map(|e| e.into_token())
-            .filter(|t| t.kind() == K::IDENT && t.text() == name)
-            .count()
+            .any(|t| t.kind() == K::IDENT && t.text() == name)
     };
     owner.kind() == K::FN_DECL
         && own_generics(owner).len() == 1
@@ -471,18 +414,14 @@ fn bare_type_parameter(owner: &SyntaxNode, name: &str) -> bool {
                 p.children().next().is_none() && first_token(&p, K::COMPTIME_KW).is_none()
             }),
             K::PARAM_LIST => c.children().all(|p| {
-                mentions(&p) == 0
-                    || p.children().find(|t| is_type(t.kind())).is_some_and(|t| {
-                        mentions(&p) == 1
-                            && matches!(
-                                t.text().to_string().replace(' ', ""),
-                                text if text == name
-                                    || text.strip_prefix('&') == Some(name)
-                                    || text.strip_prefix("&mut") == Some(name)
-                            )
-                    })
+                let mut types = p.children().filter(|t| is_type(t.kind()));
+                types.all(|t| {
+                    let text = t.text().to_string().replace(' ', "");
+                    let target = text.strip_prefix("&mut").or(text.strip_prefix('&'));
+                    !mentions(&t) || target.unwrap_or(&text) == name
+                })
             }),
-            kind => is_expr(kind) || mentions(&c) == 0,
+            kind => is_expr(kind) || !mentions(&c),
         })
 }
 
@@ -733,9 +672,10 @@ const MAX_INSTANCES: usize = 10_000;
 /// Reference requirements that survive the value type checker's erasure.
 #[derive(Clone)]
 enum ReferenceExpectation {
-    // A written array or slice type, with its sequence kinds. Owned uses keep
-    // their earlier checks.
-    ArrayOrSlice(AssignmentSequence),
+    // A written array or slice type whose owned uses keep their earlier checks.
+    ArrayOrSlice {
+        slice: bool,
+    },
     Direct {
         written: String,
         target: Option<(BorrowAccess, Ty)>,
@@ -755,6 +695,9 @@ struct FnSig {
     /// Parameters without a default value.
     required: usize,
     ret: Ty,
+    /// What the callee can write through each `&mut` parameter, or None when a
+    /// parameter holds a `&mut` in another way.
+    outputs: Option<Vec<(Ty, AssignmentSequence)>>,
     ret_access: Option<BorrowAccess>,
     ret_pointee: Ty,
     option_ref_result: Option<((u32, BorrowAccess), usize, bool)>,
@@ -865,6 +808,8 @@ struct EnumCase {
     name_span: Option<Span>,
     /// Payload field types (empty for unit cases like `Empty`).
     payload: Vec<Ty>,
+    /// The written sequence kinds of the payload types.
+    sequences: Vec<AssignmentSequence>,
     /// Payload field names, parallel to `payload`.
     fields: Vec<String>,
 }
@@ -967,16 +912,12 @@ struct Local {
     /// Ownership identity from a written iterator return, without its item type.
     std_iter: bool,
     checked_callback_return: bool,
-    callback_parameter: bool,
-    /// A callback parameter whose callback could change the source of the item.
-    unstable_callback_item: bool,
-    /// An owned list parameter, or a local initialized from one or from a list
-    /// literal.
-    owned_list: bool,
-    /// An item of `iterMut()` on an owned `var` list, or an alias of one.
-    exclusive_item: bool,
-    /// An Option payload bound from such an item, used only through its fields.
-    exclusive_payload: bool,
+    /// An item of a loop over a list that a parameter leads to, or an alias of
+    /// one. An item of a temporary list cannot be returned.
+    stored_item: bool,
+    /// A list literal of borrows, or a value from one. Its lowered type names
+    /// the items as if the list owned them.
+    borrow_list: bool,
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
@@ -1299,12 +1240,19 @@ struct Checker<'a> {
     indexed_tuple_items: HashMap<Span, IteratorItem>,
     owned_value_uses: HashSet<Span>,
     scalar_referents: HashMap<Span, Ty>,
+    scalar_reference_reads: HashSet<Span>,
+    /// Names read as a shared item, with the item's type and whether the item
+    /// is in a stored list.
+    shared_items: HashMap<Span, (Ty, bool)>,
     slice_view_reads: HashSet<Span>,
+    /// Expressions that hold a list literal of borrows, or a value from one.
+    borrow_lists: HashSet<Span>,
     /// Whether a type or type parameter of the package is named `str`.
     str_declared: bool,
-    /// Fields of array type read through a borrow, with their written kinds.
-    array_fields: HashMap<Span, (Ty, AssignmentSequence)>,
-    scalar_reference_reads: HashSet<Span>,
+    /// The scope of the innermost lambda's parameters.
+    lambda_scope: usize,
+    /// Inside a callback that could change the collection it is called on.
+    unstable_callback: bool,
     owned_pattern_bindings: std::collections::HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
@@ -1599,16 +1547,19 @@ pub(crate) fn check_module(
         owned_value_uses: HashSet::new(),
         scalar_referents: HashMap::new(),
         scalar_reference_reads: HashSet::new(),
+        shared_items: HashMap::new(),
         slice_view_reads: HashSet::new(),
+        borrow_lists: HashSet::new(),
         str_declared: (0..pkg.mods.len()).any(|m| {
             pkg.item(m, "str").is_some()
                 || pkg.mods[m]
                     .root
                     .descendants()
-                    .filter(|n| n.kind() == K::GENERIC_PARAMS)
-                    .any(|g| own_type_names(&g).any(|name| name == "str"))
+                    .filter(|n| n.kind() == K::GENERIC_PARAM)
+                    .any(|p| first_token(&p, K::IDENT).is_some_and(|t| t.text() == "str"))
         }),
-        array_fields: HashMap::new(),
+        lambda_scope: 0,
+        unstable_callback: false,
         owned_pattern_bindings: std::collections::HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
@@ -3112,6 +3063,7 @@ impl Checker<'_> {
             name: "ok".into(),
             name_span: None,
             payload: vec![def.ok],
+            sequences: Vec::new(),
             fields: vec!["value".into()],
         }];
         match &def.set {
@@ -3122,6 +3074,7 @@ impl Checker<'_> {
                             name: format!("error.{}", c.name),
                             name_span: c.name_span.clone(),
                             payload: c.payload.clone(),
+                            sequences: c.sequences.clone(),
                             fields: c.fields.clone(),
                         });
                     }
@@ -3131,6 +3084,7 @@ impl Checker<'_> {
                 name: "error e".into(),
                 name_span: None,
                 payload: Vec::new(),
+                sequences: Vec::new(),
                 fields: Vec::new(),
             }),
         }
@@ -3300,14 +3254,18 @@ impl Checker<'_> {
                 .map_or(Vec::new(), |fl| {
                     fl.children().filter(|f| f.kind() == K::FIELD).collect()
                 });
-            let payload: Vec<Ty> = nodes
+            let (payload, sequences) = nodes
                 .iter()
                 .map(|f| {
-                    f.children()
-                        .find(|c| is_type(c.kind()))
-                        .map_or(Ty::Unknown, |t| self.lower(&t))
+                    f.children().find(|c| is_type(c.kind())).map_or(
+                        (Ty::Unknown, AssignmentSequence::Unknown),
+                        |t| {
+                            let ty = self.lower(&t);
+                            (ty, self.assignment_type_sequence(&t, ty))
+                        },
+                    )
                 })
-                .collect();
+                .unzip();
             let fields = nodes
                 .iter()
                 .map(|f| {
@@ -3319,6 +3277,7 @@ impl Checker<'_> {
                 name: text,
                 name_span: has_spans.then(|| tspan(&name_tok)),
                 payload,
+                sequences,
                 fields,
             });
         }
@@ -3553,6 +3512,7 @@ impl Checker<'_> {
         let mut required = 0;
         let mut exclusive_source = None;
         let mut borrow_source = None;
+        let mut outputs = Some(Vec::new());
         if let Some(list) = child(f, K::PARAM_LIST) {
             for p in list.children() {
                 let has_default = first_token(&p, K::EQ).is_some();
@@ -3589,6 +3549,11 @@ impl Checker<'_> {
                         params.len(),
                         written.as_ref().and_then(ref_access) == Some(BorrowAccess::Exclusive),
                     ));
+                }
+                match written.as_ref().map(|t| self.output_parameter(t, ty)) {
+                    Some(Some(output)) => outputs.iter_mut().for_each(|o| o.extend(output.clone())),
+                    Some(None) => outputs = None,
+                    None => {}
                 }
                 params.push(ty);
                 param_references.push(
@@ -3640,6 +3605,7 @@ impl Checker<'_> {
             defaults,
             required,
             ret,
+            outputs,
             ret_access: written_ret
                 .as_ref()
                 .filter(|t| t.kind() == K::REF_TYPE)
@@ -3655,6 +3621,50 @@ impl Checker<'_> {
                 .and_then(|t| self.written_receiver_value(t)),
             named_iter_list_unshadowed: self.prelude_name_unshadowed("List"),
         }
+    }
+
+    /// The type behind a parameter written `&mut X`, nothing for a parameter
+    /// that cannot keep another argument, and None for any other parameter: one
+    /// with a `&mut` or a function inside, or with an alias that can hide them.
+    fn output_parameter(
+        &mut self,
+        written: &SyntaxNode,
+        ty: Ty,
+    ) -> Option<Option<(Ty, AssignmentSequence)>> {
+        let mut inner = written.clone();
+        let exclusive = ref_access(written) == Some(BorrowAccess::Exclusive);
+        if exclusive {
+            inner = written.children().find(|t| is_type(t.kind()))?;
+        }
+        let known = Self::scalar_copies(ty) || matches!(ty, Ty::String | Ty::Struct(_));
+        if inner.descendants_with_tokens().any(|t| match t.kind() {
+            K::AMP_MUT | K::FN_TYPE => true,
+            K::PATH_TYPE => !known && t.as_node().is_some_and(|t| self.names_alias(t)),
+            _ => false,
+        }) {
+            return None;
+        }
+        if !exclusive {
+            return Some(None);
+        }
+        let (ty, _) = self.with_discarded_diagnostics(|c| c.lower(&inner));
+        Some(Some((ty, self.assignment_type_sequence(&inner, ty))))
+    }
+
+    fn names_alias(&self, t: &SyntaxNode) -> bool {
+        let scope = self.scope_mod();
+        let (module, name) = match path_idents(t).as_slice() {
+            [name] => (Some(scope), name.clone()),
+            [alias, name] => (
+                self.pkg.mods[scope].aliases.get(alias.text()).copied(),
+                name.clone(),
+            ),
+            _ => return false,
+        };
+        module.is_some_and(|m| {
+            self.transparent_aliases
+                .contains_key(&self.qualify(m, name.text()))
+        })
     }
 
     fn prelude_name_unshadowed(&self, name: &str) -> bool {
@@ -3758,7 +3768,13 @@ impl Checker<'_> {
             }
         }
         let reference = self.method_ref_signature(f, owner, mode, params);
-        let args = self.signature(f);
+        let mut args = self.signature(f);
+        if mode == SelfMode::Mut {
+            let receiver = (Ty::Struct(owner), AssignmentSequence::Unknown);
+            args.outputs
+                .iter_mut()
+                .for_each(|o| o.push(receiver.clone()));
+        }
         if reference.is_none()
             && args.param_references.iter().all(Option::is_none)
             && !args
@@ -4061,11 +4077,6 @@ impl Checker<'_> {
                 } else {
                     (None, AssignmentSequence::Unknown)
                 };
-                let owned_list = written_ref.is_none()
-                    && matches!(
-                        assignment_sequence,
-                        AssignmentSequence::Sequence(SequenceKind::List, _)
-                    );
                 // A `var` binding can be rebound to an unverified borrow.
                 let pointee = match written_ref {
                     Some(AssignmentRef::Shared(t)) if !mutable && t != Ty::Unknown => {
@@ -4221,11 +4232,8 @@ impl Checker<'_> {
                             string_item: None,
                             std_iter: matches!(iterator_value, Some(IteratorValue::Cursor(_))),
                             checked_callback_return: false,
-                            callback_parameter: false,
-                            unstable_callback_item: false,
-                            owned_list,
-                            exclusive_item: false,
-                            exclusive_payload: false,
+                            stored_item: false,
+                            borrow_list: false,
                             hint,
                         },
                     );
@@ -4270,6 +4278,8 @@ impl Checker<'_> {
         self.reference_values.clear();
         self.option_payload_values.clear();
         self.param_values.clear();
+        self.shared_items.clear();
+        self.borrow_lists.clear();
         self.scopes.pop();
     }
 
@@ -4426,11 +4436,8 @@ impl Checker<'_> {
                         string_item: None,
                         std_iter: false,
                         checked_callback_return: false,
-                        callback_parameter: false,
-                        unstable_callback_item: false,
-                        owned_list: false,
-                        exclusive_item: false,
-                        exclusive_payload: false,
+                        stored_item: false,
+                        borrow_list: false,
                         hint: Hint::None,
                     },
                 );
@@ -4538,14 +4545,9 @@ impl Checker<'_> {
                 );
             }
         }
-        let unstable = self.callback_can_change_source(e);
-        let exclusive_items = lambda_argument(e)
-            .and_then(|arg| arg.ancestors().find(|a| a.kind() == K::CALL_EXPR))
-            .and_then(|call| call.children().find(|c| c.kind() == K::FIELD_EXPR))
-            .filter(|callee| first_token(callee, K::IDENT).is_some_and(|m| m.text() == "forEach"))
-            .and_then(|callee| callee.children().find(|c| is_expr(c.kind())))
-            .is_some_and(|receiver| self.exclusive_cursor(&receiver));
+        let unstable = self.unstable_callback || self.callback_can_change_source(e);
         self.scopes.push(HashMap::new());
+        let lambda_scope = self.scopes.len() - 1;
         let mut params = Vec::new();
         let mut items = Vec::new();
         for (i, lp) in lparams.iter().enumerate() {
@@ -4644,14 +4646,13 @@ impl Checker<'_> {
                         local.ty = ty;
                     }
                 }
+                let receiver = lambda_argument(e)
+                    .and_then(|arg| arg.ancestors().find(|a| a.kind() == K::CALL_EXPR))
+                    .and_then(|call| child(&call, K::FIELD_EXPR))
+                    .and_then(|callee| callee.children().find(|c| is_expr(c.kind())));
+                self.mark_borrow_list(&pat, receiver.as_ref());
                 for name in binders(&pat) {
                     let at = tspan(&name);
-                    if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
-                    {
-                        local.callback_parameter = true;
-                        local.exclusive_item = exclusive_items;
-                        local.unstable_callback_item = unstable;
-                    }
                     let Some(local) = self.lookup(name.text()) else {
                         continue;
                     };
@@ -4732,6 +4733,8 @@ impl Checker<'_> {
         let saved = std::mem::replace(&mut self.ret, ret_want);
         let saved_infer = std::mem::replace(&mut self.infer_ret, expected.is_none() && !method_arg);
         let saved_returns_fit = std::mem::replace(&mut self.lambda_returns_fit, true);
+        let saved_scope = std::mem::replace(&mut self.lambda_scope, lambda_scope);
+        let saved_unstable = std::mem::replace(&mut self.unstable_callback, unstable);
         self.lambdas += 1;
         let body = e.children().filter(|c| is_expr(c.kind())).last();
         let (found, operand) = match &body {
@@ -4748,6 +4751,8 @@ impl Checker<'_> {
             None => (Ty::Void, None),
         };
         self.lambdas -= 1;
+        self.lambda_scope = saved_scope;
+        self.unstable_callback = saved_unstable;
         self.ret = saved;
         self.infer_ret = saved_infer;
         let returns_fit = std::mem::replace(&mut self.lambda_returns_fit, saved_returns_fit);
@@ -5286,31 +5291,12 @@ impl Checker<'_> {
                     .or_else(|| self.expression_item(init, ty))
             })
             .unwrap_or(IteratorItem::Value(ty, None));
-        let unstable_callback_item = init
-            .as_ref()
-            .and_then(|e| single_ident(&Self::ungroup_expr(e)))
-            .and_then(|name| self.lookup(name.text()))
-            .is_some_and(|local| local.unstable_callback_item);
-        let owned_list = single
-            && matches!(ty, Ty::List(_))
-            && (written.is_none()
-                || matches!(
-                    assignment_sequence,
-                    AssignmentSequence::Sequence(SequenceKind::List, _)
-                ))
-            && init.as_ref().is_some_and(|e| {
-                let e = Self::ungroup_expr(e);
-                e.kind() == K::LIST_EXPR
-                    || single_ident(&e)
-                        .and_then(|name| self.lookup(name.text()))
-                        .is_some_and(|local| local.owned_list && !local.mutable)
-            });
-        let exclusive_item = inferred_immutable
+        let stored_item = inferred_immutable
             && init
                 .as_ref()
                 .and_then(|e| single_ident(&Self::ungroup_expr(e)))
                 .and_then(|name| self.lookup(name.text()))
-                .is_some_and(|local| local.exclusive_item);
+                .is_some_and(|local| local.stored_item);
         for p in &pats {
             if p.kind() == K::TUPLE_PAT && p.children().count() == tuple_references.len() {
                 for (element, &reference) in p.children().zip(&tuple_references) {
@@ -5365,15 +5351,15 @@ impl Checker<'_> {
                         string_item,
                         std_iter,
                         checked_callback_return,
-                        callback_parameter: false,
-                        unstable_callback_item,
-                        owned_list,
-                        exclusive_item,
-                        exclusive_payload: false,
+                        stored_item,
+                        borrow_list: false,
                         hint,
                     },
                 );
             }
+        }
+        for p in &pats {
+            self.mark_borrow_list(p, init.as_ref());
         }
     }
 
@@ -5618,11 +5604,8 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    let owned_struct = matches!(local.ty, Ty::Struct(_))
-                        && local.reference_expectation.is_none()
-                        // The value must be known to be a scalar, not a reference.
-                        && !(local.exclusive_payload
-                            && (value_ty == Ty::IntLit || Self::scalar_copies(value_ty)));
+                    let owned_struct =
+                        matches!(local.ty, Ty::Struct(_)) && local.reference_expectation.is_none();
                     if !local.mutable && (!through_field || owned_struct) {
                         let msg = if through_field {
                             format!(
@@ -5898,10 +5881,9 @@ impl Checker<'_> {
 
     fn destination_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
         if matches!(written.kind(), K::ARRAY_TYPE | K::SLICE_TYPE) {
-            let (ty, _) = self.with_discarded_diagnostics(|c| c.lower(written));
-            Some(ReferenceExpectation::ArrayOrSlice(
-                self.assignment_type_sequence(written, ty),
-            ))
+            Some(ReferenceExpectation::ArrayOrSlice {
+                slice: written.kind() == K::SLICE_TYPE,
+            })
         } else {
             self.reference_expectation(written)
         }
@@ -5937,7 +5919,7 @@ impl Checker<'_> {
                     .take_while(|n| n.kind() != K::FN_DECL)
                     .any(|n| n.kind() == K::DEFER_STMT)
         });
-        if matches!(reference, Some(ReferenceExpectation::ArrayOrSlice(_))) {
+        if matches!(reference, Some(ReferenceExpectation::ArrayOrSlice { .. })) {
             // Keep the existing move check for a return with a resolved sequence type.
             if self.ret == found {
                 self.record_owned_use(None, self.ret, found, value);
@@ -5945,22 +5927,8 @@ impl Checker<'_> {
         } else {
             self.record_owned_use(reference.as_ref(), self.ret, found, value);
         }
-        if self.option_item_matches(reference.as_ref(), found, value) {
+        if self.returned_item_matches(reference.as_ref(), found, value) {
             return;
-        }
-        // A returned item keeps its access. A binding of the written reference
-        // type does not, because its later uses have lost the item's evidence.
-        if let Some(ReferenceExpectation::Direct { .. }) = reference {
-            if self.string_item_coerces(self.ret, found, value) {
-                return;
-            }
-            let mut results = Vec::new();
-            tails(value, &mut results);
-            for result in results {
-                if let Some((ty @ Ty::Param(_), access)) = self.borrowed_item(&result) {
-                    self.param_values.insert(span(&result), (ty, Some(access)));
-                }
-            }
         }
         self.expect_reference(self.ret, reference.as_ref(), found, value);
     }
@@ -5972,7 +5940,8 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
-        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::ArrayOrSlice(_)));
+        let reference =
+            reference.filter(|r| !matches!(r, ReferenceExpectation::ArrayOrSlice { .. }));
         if reference.is_none() && expected != Ty::Unknown {
             let mut results = Vec::new();
             tails(value, &mut results);
@@ -6015,43 +5984,83 @@ impl Checker<'_> {
         }
     }
 
-    /// The type and access of a list or iterator item that is a reference.
-    /// Exclusive access needs a proven source, and an item captured by another
-    /// lambda is left out because the lambda can run after later uses.
-    fn borrowed_item(&self, e: &SyntaxNode) -> Option<(Ty, BorrowAccess)> {
-        match self.iterator_value(e)? {
-            IteratorValue::Item(IteratorItem::Value(ty, Some(access)))
+    /// The type of the shared item that the name `e` reads. An item captured by
+    /// another lambda is left out because the lambda can run after later uses,
+    /// and so is any item in a callback that can change the source.
+    fn shared_item_read(&self, e: &SyntaxNode) -> Option<(Ty, bool)> {
+        let name = single_ident(e).filter(|_| !self.unstable_callback)?;
+        let (depth, local) = self
+            .scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(depth, scope)| Some((depth, scope.get(name.text())?)))?;
+        match local.iterator_value {
+            Some(IteratorValue::Item(IteratorItem::Value(ty, Some(BorrowAccess::Shared))))
                 if ty != Ty::Unknown
-                    && (access == BorrowAccess::Shared || self.is_exclusive_item(e))
-                    && self.is_direct_item(e) =>
+                    && !local.mutable
+                    && !local.borrow_list
+                    && depth >= self.lambda_scope =>
             {
-                Some((ty, access))
+                // The loans of a callback's own bindings are not all followed.
+                let mut locals = self.scopes[self.lambda_scope..]
+                    .iter()
+                    .flat_map(HashMap::values);
+                if self.lambdas > 0 && locals.any(Self::can_change_list) {
+                    return None;
+                }
+                Some((ty, local.stored_item))
             }
             _ => None,
         }
     }
 
-    /// Whether an item binding is used in the body that binds it, and no
-    /// callback around it can change the source.
-    fn is_direct_item(&self, e: &SyntaxNode) -> bool {
-        let e = Self::ungroup_expr(e);
-        let Some(name) = single_ident(&e) else {
-            return true;
-        };
-        if self
-            .lookup(name.text())
-            .is_some_and(|local| local.unstable_callback_item)
-        {
-            return false;
+    /// Whether `e` is a list literal of borrows, a part of one, or a value taken
+    /// from one.
+    fn is_borrow_list(&self, e: &SyntaxNode) -> bool {
+        let known = |e: &SyntaxNode| self.borrow_lists.contains(&span(e));
+        let borrow = |e: &SyntaxNode| known(e) || self.reference_values.contains(&span(e));
+        let first = |e: &SyntaxNode| e.children().find(|c| is_expr(c.kind()));
+        match e.kind() {
+            K::PATH_EXPR => single_ident(e)
+                .and_then(|name| self.lookup(name.text()))
+                .is_some_and(|local| local.borrow_list),
+            K::LIST_EXPR | K::TUPLE_EXPR => e.children().any(|c| borrow(&c)),
+            K::CALL_EXPR => first(e).is_some_and(|callee| {
+                if callee.kind() == K::FIELD_EXPR {
+                    first(&callee).is_some_and(|receiver| known(&receiver))
+                } else {
+                    single_ident(&callee).is_some_and(|name| name.text() == "Some")
+                        && first_call_argument(e).is_some_and(|value| borrow(&value))
+                }
+            }),
+            K::FIELD_EXPR | K::INDEX_EXPR | K::UNWRAP_EXPR | K::PREFIX_EXPR => {
+                first(e).is_some_and(|base| known(&base))
+            }
+            K::PAREN_EXPR | K::BLOCK | K::IF_EXPR | K::MATCH_EXPR => {
+                let mut results = Vec::new();
+                tails(e, &mut results);
+                results.iter().any(known)
+            }
+            _ => false,
         }
-        // Outside lambdas there is no need to look for the binding.
-        if !e.ancestors().any(|a| a.kind() == K::LAMBDA) {
-            return true;
+    }
+
+    /// Mark the names of `pat` when `source` holds a list literal of borrows.
+    fn mark_borrow_list(&mut self, pat: &SyntaxNode, source: Option<&SyntaxNode>) {
+        if source.is_some_and(|e| self.borrow_lists.contains(&span(e))) {
+            for name in binders(pat) {
+                if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text())) {
+                    local.borrow_list = true;
+                }
+            }
         }
-        let region = binding_region(&e, name.text());
-        !e.ancestors()
-            .take_while(|a| Some(a) != region.as_ref())
-            .any(|a| a.kind() == K::LAMBDA)
+    }
+
+    fn shared_item(&self, e: &SyntaxNode) -> Option<(Ty, bool)> {
+        self.shared_items
+            .get(&span(&Self::ungroup_expr(e)))
+            .copied()
     }
 
     /// Whether a callback names an outer local through which it could change
@@ -6062,41 +6071,38 @@ impl Checker<'_> {
             .filter_map(|e| e.into_token())
             .filter(|t| matches!(t.kind(), K::IDENT | K::SELF_KW));
         names.any(|t| {
-            t.kind() == K::SELF_KW
-                || self.lookup(t.text()).is_some_and(|local| {
-                    matches!(local.ty, Ty::Func(_))
-                        || matches!(local.assignment_ref, Some(AssignmentRef::Exclusive))
-                        || matches!(
-                            local.reference_expectation,
-                            Some(ReferenceExpectation::Direct {
-                                target: None | Some((BorrowAccess::Exclusive, _)),
-                                ..
-                            })
-                        )
-                        || (local.mutable && !Self::scalar_copies(local.ty))
-                })
+            t.kind() == K::SELF_KW || self.lookup(t.text()).is_some_and(Self::can_change_list)
         })
     }
 
-    fn is_exclusive_item(&self, e: &SyntaxNode) -> bool {
-        single_ident(&Self::ungroup_expr(e))
-            .and_then(|name| self.lookup(name.text()))
-            .is_some_and(|local| local.exclusive_item)
+    /// Whether a list could be changed through `local`: anything but a scalar,
+    /// an immutable string or type parameter, and a shared borrow.
+    fn can_change_list(local: &Local) -> bool {
+        let access = match (&local.reference_expectation, local.iterator_value) {
+            (Some(ReferenceExpectation::Direct { target, .. }), _) => target.map(|(a, _)| a),
+            (
+                _,
+                Some(IteratorValue::Item(IteratorItem::Value(_, a) | IteratorItem::Tuple(_, a))),
+            ) => a,
+            _ => None,
+        };
+        let plain = matches!(local.ty, Ty::Str | Ty::String | Ty::Param(_))
+            && access != Some(BorrowAccess::Exclusive);
+        !Self::scalar_copies(local.ty)
+            && (local.mutable || !(plain || access == Some(BorrowAccess::Shared)))
     }
 
-    /// The method that starts the iterator chain `e`, and its receiver, when
-    /// every adapter after it keeps the items and has checked arguments.
-    fn checked_cursor(&self, e: &SyntaxNode) -> Option<(String, SyntaxNode)> {
+    /// The receiver of `iter()` in the iterator chain `e`, when every adapter
+    /// after it keeps the items and has checked arguments.
+    fn iter_source(&self, e: &SyntaxNode) -> Option<SyntaxNode> {
         let mut call = Self::ungroup_expr(e);
         while call.kind() == K::CALL_EXPR {
             let callee = call.children().find(|c| c.kind() == K::FIELD_EXPR)?;
             let receiver = callee.children().find(|c| is_expr(c.kind()))?;
-            let method = first_token(&callee, K::IDENT)?;
+            let receiver = Self::ungroup_expr(&receiver);
             let zero = has_positional_args(&call, 0);
-            let checked = match method.text() {
-                "iter" | "iterMut" if zero => {
-                    return Some((method.text().to_string(), Self::ungroup_expr(&receiver)));
-                }
+            let checked = match first_token(&callee, K::IDENT)?.text() {
+                "iter" if zero => return Some(receiver),
                 "enumerate" | "rev" => zero,
                 "filter" => self.iterator_filter_callback(&call),
                 "skip" | "take" | "stepBy" => {
@@ -6109,190 +6115,184 @@ impl Checker<'_> {
             if !checked {
                 return None;
             }
-            call = Self::ungroup_expr(&receiver);
+            call = receiver;
         }
         None
     }
 
-    /// Whether `e` iterates with `iterMut()` over an owned `var` list. The access
-    /// mode of the items alone does not show that the source is mutable.
-    fn exclusive_cursor(&self, e: &SyntaxNode) -> bool {
-        let Some((_, receiver)) = self
-            .checked_cursor(e)
-            .filter(|(method, _)| method == "iterMut")
-        else {
-            return false;
-        };
-        let Some(name) = single_ident(&receiver) else {
-            return false;
-        };
-        let owned = self.lookup(name.text()).is_some_and(|local| {
-            local.mutable && local.owned_list && matches!(local.ty, Ty::List(_))
-        });
-        // An assignment could replace the list with a borrow.
-        owned
-            && binding_region(&receiver, name.text()).is_some_and(|region| {
-                name_uses(&region, name.text()).all(|t| {
-                    t.parent_ancestors()
-                        .find(|a| a.kind() == K::PATH_EXPR)
-                        .is_some_and(|place| !is_assigned(&place))
+    /// Whether `e` is a parameter or a returnable item, or a field or index of
+    /// one. A local can hold a temporary, whose items end with the function.
+    fn is_stored_place(&self, e: &SyntaxNode) -> bool {
+        let e = Self::ungroup_expr(e);
+        match e.kind() {
+            K::PATH_EXPR if first_token(&e, K::SELF_KW).is_some() => true,
+            K::PATH_EXPR => single_ident(&e).is_some_and(|name| {
+                let name = name.text();
+                self.lookup(name).is_some_and(|local| {
+                    let shadowed = self.scopes.iter().skip(1).any(|s| s.contains_key(name));
+                    local.stored_item || (!shadowed && !local.mutable)
                 })
-            })
+            }),
+            K::FIELD_EXPR | K::INDEX_EXPR => e
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|base| self.is_stored_place(&base)),
+            _ => false,
+        }
     }
 
-    /// Whether a result of type `ty` is known to be an owned value. A reference
-    /// could still be the borrowed item passed to the call.
-    fn plain_result(&self, ty: Ty) -> bool {
-        match ty {
-            Ty::Void | Ty::String => true,
-            Ty::Struct(_) | Ty::Enum(_) => self.has_no_erased_sequence(ty),
+    fn iterates_stored_list(&self, iterable: &SyntaxNode) -> bool {
+        self.is_stored_place(
+            &self
+                .iter_source(iterable)
+                .unwrap_or_else(|| iterable.clone()),
+        )
+    }
+
+    /// Whether a value of type `ty` cannot hold a borrow. Lists, slices and
+    /// arrays share one lowered type, so `written` tells them apart.
+    fn owns_value(&self, ty: Ty, written: &AssignmentSequence, seen: &mut HashSet<Ty>) -> bool {
+        match (ty, written) {
+            (Ty::String, _) => true,
+            (
+                Ty::List(id),
+                AssignmentSequence::Sequence(SequenceKind::List | SequenceKind::Array(_), item),
+            ) => self.owns_value(self.lists[id as usize], item, seen),
+            (Ty::Struct(id), _) => {
+                !self.instance_of.contains_key(&id)
+                    && (!seen.insert(ty)
+                        || self.structs[id as usize]
+                            .fields
+                            .iter()
+                            .all(|f| self.owns_value(f.ty, &f.sequence, seen)))
+            }
+            (Ty::Enum(_), AssignmentSequence::Option(item)) => self
+                .prelude_option_payload(ty)
+                .is_some_and(|payload| self.owns_value(payload, item, seen)),
+            (Ty::Enum(id), _) => {
+                let def = &self.enums[id as usize];
+                def.generic.is_none()
+                    && (!seen.insert(ty)
+                        || def
+                            .cases
+                            .iter()
+                            .flat_map(|c| c.payload.iter().zip(&c.sequences))
+                            .all(|(&ty, written)| self.owns_value(ty, written, seen)))
+            }
             _ => Self::scalar_copies(ty),
         }
     }
 
-    /// `&String` items coerce to `&str` (§4.3).
-    fn string_item_coerces(&self, expected: Ty, found: Ty, value: &SyntaxNode) -> bool {
-        if (expected, found) != (Ty::Str, Ty::String) || !self.str_is_builtin() {
-            return false;
-        }
-        let mut results = Vec::new();
-        tails(value, &mut results);
-        // `reference_values` was recorded in the scope of each tail, so a
-        // block's own binding cannot be taken for an outer item.
-        !results.is_empty()
-            && results.iter().all(|result| {
-                self.reference_values.contains(&span(result))
-                    && self.borrowed_item(result) == Some((Ty::String, BorrowAccess::Shared))
+    /// Whether a result of type `ty` is known to be an owned value. A reference
+    /// could still be the borrowed item passed to the call.
+    fn owned_result(&self, ty: Ty) -> bool {
+        ty == Ty::Void || self.owns_value(ty, &AssignmentSequence::Unknown, &mut HashSet::new())
+    }
+
+    /// Whether a view passed to this function ends with the call: neither the
+    /// result nor a `&mut` parameter can hold it.
+    fn view_ends_with_call(&self, signature: &FnSig) -> bool {
+        self.owned_result(signature.ret)
+            && signature.outputs.as_ref().is_some_and(|outputs| {
+                outputs
+                    .iter()
+                    .all(|(ty, written)| self.owns_value(*ty, written, &mut HashSet::new()))
             })
     }
 
-    /// `&str` is recognised by its spelling, so any declaration of that name
-    /// makes it ambiguous.
-    fn str_is_builtin(&self) -> bool {
-        !self.str_declared && self.prelude_name_unshadowed("str")
+    /// `&String` items coerce to `&str` (§4.3). `&str` is recognised by its
+    /// spelling, so any declaration of that name makes it ambiguous.
+    fn string_item_coerces(&self, expected: Ty, found: Ty, value: &SyntaxNode) -> bool {
+        let mut results = Vec::new();
+        tails(value, &mut results);
+        (expected, found) == (Ty::Str, Ty::String)
+            && !self.str_declared
+            && self.prelude_name_unshadowed("str")
+            && !results.is_empty()
+            && results
+                .iter()
+                .all(|r| self.shared_item(r).is_some_and(|(ty, _)| ty == Ty::String))
     }
 
-    /// Whether an extracted iterator item (`find`, `last`) is an `Option` of
-    /// the written reference. Its value type alone has lost the borrow.
-    fn option_item_matches(
-        &self,
+    /// A shared item keeps its access when it is returned. A binding of the
+    /// written reference type does not, because its later uses have lost the
+    /// item's evidence.
+    fn returned_item_matches(
+        &mut self,
         reference: Option<&ReferenceExpectation>,
         found: Ty,
         value: &SyntaxNode,
     ) -> bool {
-        let Some(ReferenceExpectation::Option(payload)) = reference else {
-            return false;
-        };
-        let ReferenceExpectation::Direct {
-            target: Some((BorrowAccess::Shared, pointee)),
-            ..
-        } = payload.as_ref()
-        else {
-            return false;
-        };
-        // The written type can be another kind of sequence than the item.
-        if !self.has_no_erased_sequence(*pointee)
-            || self.prelude_option_payload(found) != Some(*pointee)
-        {
-            return false;
-        }
         let mut results = Vec::new();
         tails(value, &mut results);
-        !results.is_empty()
-            && results.iter().all(|result| {
-                let call = Self::ungroup_expr(result);
-                let callee = call
-                    .children()
-                    .find(|c| call.kind() == K::CALL_EXPR && c.kind() == K::FIELD_EXPR);
-                // `min` and `max` need an ordered item.
-                let ordered = matches!(*pointee, Ty::Int(_) | Ty::Char | Ty::String);
-                let supported = callee
-                    .as_ref()
-                    .and_then(|callee| first_token(callee, K::IDENT))
-                    .is_some_and(|method| match method.text() {
-                        "find" => self.iterator_filter_callback(&call),
-                        "last" => true,
-                        "min" | "max" => ordered,
-                        _ => false,
-                    });
-                let Some(IteratorValue::Payload(IteratorItem::Value(
-                    ty,
-                    Some(BorrowAccess::Shared),
-                ))) = callee
-                    .filter(|_| supported)
-                    .and_then(|callee| callee.children().find(|c| is_expr(c.kind())))
-                    .filter(|receiver| {
-                        self.iterable_item(receiver).is_some()
-                            && self
-                                .checked_cursor(receiver)
-                                .is_some_and(|(method, _)| method == "iter")
-                    })
-                    .and_then(|_| self.iterator_value(&call))
+        match reference {
+            Some(ReferenceExpectation::Direct { .. }) => {
+                let stored = |r| self.shared_item(r).is_some_and(|(_, stored)| stored);
+                if !results.iter().all(stored) {
+                    return false;
+                }
+                for result in &results {
+                    self.reference_parameter_item(result);
+                }
+                self.string_item_coerces(self.ret, found, value)
+            }
+            Some(ReferenceExpectation::Option(payload)) => {
+                let ReferenceExpectation::Direct {
+                    target: Some((BorrowAccess::Shared, pointee)),
+                    ..
+                } = payload.as_ref()
                 else {
                     return false;
                 };
-                ty == *pointee
-            })
+                // The written type can be another kind of sequence than the item.
+                self.has_no_erased_sequence(*pointee)
+                    && self.prelude_option_payload(found) == Some(*pointee)
+                    && !results.is_empty()
+                    && results
+                        .iter()
+                        .all(|r| self.extracts_shared_item(r, *pointee))
+            }
+            _ => false,
+        }
     }
 
-    /// Give a sequence argument the evidence the move check needs: a borrowed
-    /// list binding is viewed as a slice, and an array field of a callback
-    /// parameter copies when its elements do (§4.4, §4.9).
-    fn record_sequence_argument(
-        &mut self,
-        reference: Option<&ReferenceExpectation>,
-        expected: Ty,
-        value: &SyntaxNode,
-    ) {
-        let Some(ReferenceExpectation::ArrayOrSlice(shape)) = reference else {
-            return;
+    /// Record the access of a shared item whose type is a type parameter.
+    fn reference_parameter_item(&mut self, e: &SyntaxNode) {
+        if let Some((ty @ Ty::Param(_), _)) = self.shared_item(e) {
+            self.param_values
+                .insert(span(e), (ty, Some(BorrowAccess::Shared)));
+        }
+    }
+
+    /// Whether `e` takes one item of type `ty` out of `iter()` on a stored list.
+    /// The value type of the resulting `Option` has lost the borrow.
+    fn extracts_shared_item(&self, e: &SyntaxNode, ty: Ty) -> bool {
+        let call = Self::ungroup_expr(e);
+        let Some(callee) = call
+            .children()
+            .find(|c| call.kind() == K::CALL_EXPR && c.kind() == K::FIELD_EXPR)
+        else {
+            return false;
         };
-        let value = Self::ungroup_expr(value);
-        let at = span(&value);
-        if matches!(shape, AssignmentSequence::Sequence(SequenceKind::Slice, _)) {
-            if let (Some((Ty::List(found), BorrowAccess::Shared)), Ty::List(want)) =
-                (self.borrowed_item(&value), expected)
-            {
-                let element = self.lists[want as usize];
-                if single_ident(&value).is_some()
-                    && element == self.lists[found as usize]
-                    && !matches!(element, Ty::Param(_))
-                    && self.has_no_erased_sequence(element)
-                {
-                    self.slice_view_reads.insert(at);
-                }
-            }
-            return;
-        }
-        let mut root = value.clone();
-        while matches!(root.kind(), K::FIELD_EXPR | K::PAREN_EXPR) {
-            let Some(base) = root.children().find(|c| is_expr(c.kind())) else {
-                return;
-            };
-            root = base;
-        }
-        let callback = single_ident(&root)
-            .and_then(|name| self.lookup(name.text()))
-            .is_some_and(|local| {
-                local.callback_parameter
-                    && !local.unstable_callback_item
-                    && match local.iterator_value {
-                        Some(IteratorValue::Item(
-                            IteratorItem::Value(_, access) | IteratorItem::Tuple(_, access),
-                        )) => access != Some(BorrowAccess::Exclusive) || local.exclusive_item,
-                        _ => true,
-                    }
-            })
-            && self.is_direct_item(&root)
-            && !self.used_again_in_call(&root);
-        if callback
-            && self
-                .array_fields
-                .get(&at)
-                .is_some_and(|(ty, found)| self.same_copy_array(expected, shape, *ty, found))
-        {
-            self.expr_copy.insert(at, Some(true));
-        }
+        let supported = first_token(&callee, K::IDENT).is_some_and(|method| match method.text() {
+            "find" => self.iterator_filter_callback(&call),
+            "last" => true,
+            // These need an ordered item.
+            "min" | "max" => matches!(ty, Ty::Int(_) | Ty::Char | Ty::String),
+            _ => false,
+        });
+        supported
+            && matches!(
+                self.iterator_value(&call),
+                Some(IteratorValue::Payload(IteratorItem::Value(item, Some(BorrowAccess::Shared))))
+                    if item == ty
+            )
+            && callee
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .filter(|receiver| self.iterable_item(receiver).is_some())
+                .and_then(|receiver| self.iter_source(&receiver))
+                .is_some_and(|source| self.is_stored_place(&source))
     }
 
     /// Lists, slices and arrays share one lowered type, so only elements that
@@ -6306,175 +6306,80 @@ impl Checker<'_> {
         }
     }
 
-    /// Two written fixed array types of equal lengths and one copy element.
-    fn same_copy_array(
-        &self,
-        a: Ty,
-        a_shape: &AssignmentSequence,
-        b: Ty,
-        b_shape: &AssignmentSequence,
-    ) -> bool {
-        match (a, a_shape, b, b_shape) {
-            (
-                Ty::List(a),
-                AssignmentSequence::Sequence(SequenceKind::Array(Some(n)), a_shape),
-                Ty::List(b),
-                AssignmentSequence::Sequence(SequenceKind::Array(Some(m)), b_shape),
-            ) if n == m => {
-                let (a, b) = (self.lists[a as usize], self.lists[b as usize]);
-                (a == b && Self::scalar_copies(a)) || self.same_copy_array(a, a_shape, b, b_shape)
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether the outermost call around `value` names this exclusive item more
-    /// than once. Two borrows of it could then overlap.
-    fn used_again_in_call(&self, value: &SyntaxNode) -> bool {
-        let value = Self::ungroup_expr(value);
-        let Some(name) = single_ident(&value) else {
-            return false;
-        };
-        if !self
-            .lookup(name.text())
-            .is_some_and(|local| local.exclusive_item)
+    /// A shared list item is viewed as a slice of the same element (§4.4).
+    fn record_slice_view(
+        &mut self,
+        reference: Option<&ReferenceExpectation>,
+        expected: Ty,
+        value: &SyntaxNode,
+    ) {
+        if let (
+            Some(ReferenceExpectation::ArrayOrSlice { slice: true }),
+            Ty::List(want),
+            Some((Ty::List(found), _)),
+        ) = (reference, expected, self.shared_item(value))
         {
-            return false;
+            let element = self.lists[want as usize];
+            if element == self.lists[found as usize]
+                && !matches!(element, Ty::Param(_))
+                && self.has_no_erased_sequence(element)
+            {
+                self.slice_view_reads
+                    .insert(span(&Self::ungroup_expr(value)));
+            }
         }
-        let repeats = |call: SyntaxNode| name_uses(&call, name.text()).nth(1).is_some();
-        let calls = || value.ancestors().filter(|a| a.kind() == K::CALL_EXPR);
-        if !calls().last().is_some_and(repeats) {
-            return false;
-        }
-        let region = binding_region(&value, name.text());
-        calls()
-            .take_while(|a| {
-                region
-                    .as_ref()
-                    .is_none_or(|r| r != a && r.text_range().contains_range(a.text_range()))
-            })
-            .last()
-            .is_some_and(repeats)
     }
 
-    /// Whether this pattern is the only use of an exclusive item and its payload
-    /// `name` serves only for writes and reads of scalar fields. Other uses can
-    /// move out of the item or borrow it again.
-    fn payload_used_by_fields(&self, pat: &SyntaxNode, name: &SyntaxToken, id: u32) -> bool {
-        let Some(holder) = pat
-            .ancestors()
-            .find(|a| matches!(a.kind(), K::LET_COND | K::MATCH_EXPR))
-        else {
-            return false;
-        };
-        let Some(scrutinee) = holder.children().find(|c| is_expr(c.kind())) else {
-            return false;
-        };
-        let scrutinee = Self::ungroup_expr(&scrutinee);
-        let Some(item) = single_ident(&scrutinee)
-            .filter(|_| self.is_exclusive_item(&scrutinee) && self.is_direct_item(&scrutinee))
-        else {
-            return false;
-        };
-        let once = binding_region(&scrutinee, item.text())
-            .is_some_and(|region| name_uses(&region, item.text()).count() == 1);
-        let scope = if holder.kind() == K::LET_COND {
-            holder.parent()
-        } else {
-            pat.parent()
-        };
-        let def = &self.structs[id as usize];
-        once && !self.instance_of.contains_key(&id)
-            && scope.is_some_and(|scope| {
-                name_uses(&scope, name.text()).all(|token| {
-                    let captured = token
-                        .parent_ancestors()
-                        .take_while(|a| *a != scope)
-                        .any(|a| a.kind() == K::LAMBDA);
-                    let Some(place) = token
-                        .parent_ancestors()
-                        .find(|a| a.kind() == K::PATH_EXPR)
-                        .filter(|e| single_ident(e).is_some())
-                        .and_then(|e| e.parent())
-                        .filter(|p| p.kind() == K::FIELD_EXPR)
-                    else {
-                        return false;
-                    };
-                    let scalar = first_token(&place, K::IDENT)
-                        .and_then(|field| def.fields.iter().find(|f| f.name == field.text()))
-                        .is_some_and(|field| Self::scalar_copies(field.ty));
-                    let borrowed = place
-                        .ancestors()
-                        .skip(1)
-                        .find(|p| p.kind() != K::PAREN_EXPR)
-                        .is_some_and(|p| {
-                            first_token(&p, K::AMP).is_some()
-                                || first_token(&p, K::AMP_MUT).is_some()
-                        });
-                    scalar && !captured && !borrowed
-                })
-            })
-    }
-
-    /// The type of `T` for each argument that is a borrowed item passed as
-    /// `x: &T` or `x: &mut T`. Every parameter that mentions `T` must be `T` or a
-    /// reference to it, and its argument must be known and agree. A bound or a
-    /// result that mentions `T` leaves it open.
-    fn item_type_arguments(
+    /// The caller's type parameter that a call binds to the callee's `T` through
+    /// a shared item passed as `x: &T`. Every parameter that mentions `T` must
+    /// be `T` or a reference to it, and its argument must be known and agree.
+    fn item_type_argument(
         &self,
         params: &[Ty],
         references: &[Option<ReferenceExpectation>],
         arguments: &[(usize, Ty, SyntaxNode)],
-    ) -> Vec<(usize, Ty)> {
-        let parameter = |slot: usize| match (params.get(slot), references.get(slot)) {
+    ) -> Option<Ty> {
+        // The callee's parameter and the access its argument needs.
+        let parameter = |slot: usize| match (params.get(slot)?, references.get(slot)?) {
             (
                 _,
-                Some(Some(ReferenceExpectation::Direct {
-                    target: Some((_, Ty::Param(p))),
+                Some(ReferenceExpectation::Direct {
+                    target: Some((access, Ty::Param(p))),
                     ..
-                })),
-            ) => Some((*p, true)),
-            (Some(Ty::Param(p)), Some(None)) => Some((*p, false)),
+                }),
+            ) => Some((*p, Some(*access))),
+            (Ty::Param(p), None) => Some((*p, None)),
             _ => None,
         };
-        let mut found = Vec::new();
-        for (slot, _, value) in arguments {
-            let (Some((p, true)), Some((item, _))) = (parameter(*slot), self.borrowed_item(value))
-            else {
-                continue;
+        let (p, item) = arguments.iter().find_map(|(slot, _, value)| {
+            let (p, access) = parameter(*slot)?;
+            let (item @ Ty::Param(_), _) = self.shared_item(value)? else {
+                return None;
             };
-            let (owner, name) = &self.tparams[p as usize];
-            // Inside its own body, the caller's `T` has the same identity as
-            // the callee's.
-            if !matches!(item, Ty::Param(_)) && !Self::scalar_copies(item)
-                || self
-                    .cur_fn
-                    .as_ref()
-                    .is_some_and(|f| f.ancestors().any(|a| a == *owner))
-                || !bare_type_parameter(owner, name)
-            {
-                continue;
-            }
-            let agrees = (0..params.len())
-                .filter_map(|other| Some((other, parameter(other)?)))
-                .filter(|(_, (q, _))| *q == p)
-                .all(|(other, (_, by_reference))| {
-                    arguments
-                        .iter()
-                        .find(|(slot, ..)| *slot == other)
-                        .and_then(|(_, ty, value)| match self.expression_item(value, *ty)? {
-                            IteratorItem::Value(ty, access) if access.is_some() == by_reference => {
-                                Some(ty.defaulted())
-                            }
-                            _ => None,
-                        })
-                        == Some(item)
-                });
-            if agrees {
-                found.push((*slot, item));
-            }
-        }
-        found
+            (access == Some(BorrowAccess::Shared)).then_some((p, item))
+        })?;
+        let (owner, name) = &self.tparams[p as usize];
+        // Inside its own body, the caller's `T` has the same identity as the
+        // callee's.
+        let own_body = self
+            .cur_fn
+            .as_ref()
+            .is_some_and(|f| f.ancestors().any(|a| a == *owner));
+        let agrees = (0..params.len())
+            .filter_map(|slot| Some((slot, parameter(slot)?)))
+            .filter(|(_, (q, _))| *q == p)
+            .all(|(slot, (_, want))| {
+                arguments
+                    .iter()
+                    .find(|(other, ..)| *other == slot)
+                    .and_then(|(_, ty, value)| self.expression_item(value, *ty))
+                    .is_some_and(|found| {
+                        matches!(found, IteratorItem::Value(ty, access) if ty == item
+                            && access.is_some() == want.is_some()
+                            && (want != Some(BorrowAccess::Exclusive) || access == want))
+                    })
+            });
+        (!own_body && agrees && bare_type_parameter(owner, name)).then_some(item)
     }
 
     /// An unconstrained parameter is a value type. The ordinary compatibility
@@ -6518,7 +6423,7 @@ impl Checker<'_> {
         result: &SyntaxNode,
     ) -> Option<(Span, &'a str, String)> {
         match reference {
-            ReferenceExpectation::ArrayOrSlice(_) => None,
+            ReferenceExpectation::ArrayOrSlice { .. } => None,
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
                 let (actual, access) = self
@@ -6864,8 +6769,15 @@ impl Checker<'_> {
                 _ => false,
             };
         if reference {
-            self.reference_values.insert(at);
+            self.reference_values.insert(at.clone());
         }
+        if self.is_borrow_list(e) {
+            self.borrow_lists.insert(at.clone());
+        }
+        match self.shared_item_read(e) {
+            Some(item) => self.shared_items.insert(at, item),
+            None => self.shared_items.remove(&at),
+        };
     }
 
     fn record_type(&mut self, at: Span, t: Ty) {
@@ -7379,11 +7291,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             string_item: None,
                             std_iter: false,
                             checked_callback_return: false,
-                            callback_parameter: false,
-                            unstable_callback_item: false,
-                            owned_list: false,
-                            exclusive_item: false,
-                            exclusive_payload: false,
+                            stored_item: false,
+                            borrow_list: false,
                             hint: Hint::None,
                         },
                     );
@@ -7417,11 +7326,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 string_item: None,
                                 std_iter: false,
                                 checked_callback_return: false,
-                                callback_parameter: false,
-                                unstable_callback_item: false,
-                                owned_list: false,
-                                exclusive_item: false,
-                                exclusive_payload: false,
+                                stored_item: false,
+                                borrow_list: false,
                                 hint: Hint::None,
                             },
                         );
@@ -7447,7 +7353,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         if ty == Ty::StrIter {
             self.string_view_iterables.insert(span(iterable));
         }
-        let exclusive = self.exclusive_cursor(iterable);
+        let stored_item = self.iterates_stored_list(iterable);
         self.scopes.push(HashMap::new());
         if let Some(pat) = e
             .children()
@@ -7456,14 +7362,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             if let Some(item) = item {
                 self.declare_pattern(&pat, Ty::Unknown);
                 self.project_iterator_item(&pat, item, IteratorProjection::Loop, None);
-                if exclusive {
-                    for name in binders(&pat) {
-                        if let Some(local) =
-                            self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
-                        {
-                            local.exclusive_item = true;
-                        }
-                    }
+                for local in self
+                    .scopes
+                    .last_mut()
+                    .into_iter()
+                    .flat_map(HashMap::values_mut)
+                {
+                    local.stored_item = stored_item;
                 }
             } else if let Some(&ty) = self.enumerated.get(&span(&Self::ungroup_expr(iterable))) {
                 self.declare_pattern(&pat, Ty::Unknown);
@@ -7483,6 +7388,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     }
                 }
             }
+            self.mark_borrow_list(&pat, Some(iterable));
         }
         for body in e
             .children()
@@ -8246,14 +8152,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     })
                 {
                     let copy = self.copy_of(ty);
-                    let field = self.structs[id as usize]
-                        .fields
-                        .iter()
-                        .find(|f| f.name == tok.text());
-                    if let Some(field) = field.filter(|_| matches!(ty, Ty::List(_))) {
-                        self.array_fields
-                            .insert(at.clone(), (ty, field.sequence.clone()));
-                    }
                     self.expr_copy.insert(at, copy);
                     if !Self::is_method_receiver(e) {
                         return if copy == Some(true) { ty } else { Ty::Unknown };
@@ -8378,8 +8276,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     {
                         let saved =
                             std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
-                        let (args, had_errors) =
+                        let (mut args, had_errors) =
                             self.with_discarded_diagnostics(|c| c.signature(&trait_method));
+                        if mode == SelfMode::Mut {
+                            args.outputs = None;
+                        }
                         self.cur = saved;
                         if !had_errors
                             && (args.param_references.iter().any(Option::is_some)
@@ -11731,22 +11632,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             ty
         };
         self.declare_pattern(pat, pattern_ty);
-        if let Some(IteratorValue::Item(IteratorItem::Value(item, Some(BorrowAccess::Exclusive)))) =
-            iterator
-        {
-            if let (true, Some(Ty::Struct(id)), Some(name)) = (
-                item == ty,
-                self.prelude_option_payload(ty),
-                self.simple_some_binding(pat),
-            ) {
-                if self.payload_used_by_fields(pat, &name, id) {
-                    if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
-                    {
-                        local.exclusive_payload = true;
-                    }
-                }
-            }
-        }
+        let holder = pat
+            .ancestors()
+            .find(|a| matches!(a.kind(), K::LET_COND | K::MATCH_EXPR));
+        let scrutinee = holder.and_then(|h| h.children().find(|c| is_expr(c.kind())));
+        self.mark_borrow_list(pat, scrutinee.as_ref());
         if let Some((pattern, item)) = projection {
             if let IteratorItem::Tuple(id, Some(access)) = item {
                 if pattern.kind() == K::WILDCARD_PAT
@@ -12314,11 +12204,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 string_item: None,
                 std_iter: false,
                 checked_callback_return: false,
-                callback_parameter: false,
-                unstable_callback_item: false,
-                owned_list: false,
-                exclusive_item: false,
-                exclusive_payload: false,
+                stored_item: false,
+                borrow_list: false,
                 hint: Hint::None,
             },
         );
@@ -13979,6 +13866,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .collect::<Vec<_>>()
         });
         let raw_params = named_sig.map_or_else(Vec::new, |s| s.params.clone());
+        let owned_result = named_sig.is_some_and(|s| self.owned_result(s.ret));
+        let view_ends = named_sig.is_some_and(|s| self.view_ends_with_call(s));
         let exclusive_source = named_sig.and_then(|s| s.exclusive_source);
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
@@ -14275,7 +14164,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             let signature = &self.method_signatures[index];
             let references = signature.args.param_references.clone();
             let params = signature.args.params.clone();
-            let plain = self.plain_result(signature.args.ret);
+            let view_ends = self.view_ends_with_call(&signature.args);
             for (&slot, value) in slots.iter().zip(&arg_tys) {
                 if let Some((found, value)) = value {
                     let reference = references[slot + 1].as_ref();
@@ -14287,8 +14176,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         self.reference_method_args
                             .insert(span(&Self::ungroup_expr(value)), *access);
                     }
-                    if plain {
-                        self.record_sequence_argument(reference, params[slot + 1], value);
+                    if view_ends {
+                        self.record_slice_view(reference, params[slot + 1], value);
                     }
                     self.record_owned_use(reference, params[slot + 1], *found, value);
                     self.check_reference(reference, *found, value);
@@ -14334,33 +14223,26 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         // An unmatched argument makes a missing-argument error noise.
         let mut bad_name = false;
         let complete_args = arg_tys.iter().all(Option::is_some);
-        let plain = self.plain_result(ret);
-        // `x: &T` lowers to an unknown type, so its `T` is in neither `ret`
-        // nor `foreign` when no other part of the signature names it.
-        let item_types = match &param_references {
-            Some(references) if complete_args && plain => {
+        let item_type = param_references
+            .as_ref()
+            .filter(|_| complete_args && owned_result)
+            .and_then(|references| {
                 let arguments: Option<Vec<_>> = args
                     .iter()
                     .zip(&arg_tys)
                     .enumerate()
                     .map(|(i, (a, value))| {
                         let (found, value) = value.clone()?;
-                        let slot =
-                            match first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT)) {
-                                Some(label) => names
-                                    .iter()
-                                    .position(|n| n.as_deref() == Some(label.text()))?,
-                                None => i,
-                            };
+                        let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
+                        let slot = label.map_or(Some(i), |label| {
+                            let mut names = names.iter();
+                            names.position(|n| n.as_deref() == Some(label.text()))
+                        })?;
                         Some((slot, found, value))
                     })
                     .collect();
-                arguments.map_or_else(Vec::new, |arguments| {
-                    self.item_type_arguments(&raw_params, references, &arguments)
-                })
-            }
-            _ => Vec::new(),
-        };
+                self.item_type_argument(&raw_params, references, &arguments?)
+            });
         for (a, ty) in args.iter().zip(arg_tys) {
             let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
             let slot = match &label {
@@ -14416,33 +14298,25 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             filled[slot] = Some(span(a));
             if let Some((t, v)) = ty {
-                let mut resolved = param_references
+                let mut reference = param_references
                     .as_ref()
                     .and_then(|refs| refs[slot].clone());
-                if let (
-                    Some(&(_, item)),
-                    Some(ReferenceExpectation::Direct {
-                        target: Some((_, pointee)),
-                        ..
-                    }),
-                ) = (
-                    item_types.iter().find(|(s, ..)| *s == slot),
-                    resolved.as_mut(),
-                ) {
-                    let actual = self.borrowed_item(&v).map(|(_, access)| access);
+                if let Some(ReferenceExpectation::Direct {
+                    target: Some((BorrowAccess::Shared, pointee @ Ty::Param(_))),
+                    ..
+                }) = reference.as_mut()
+                {
                     // Other bindings of a type parameter keep their own checks.
-                    let open = !matches!(item, Ty::Param(_))
-                        || matches!(self.param_values.get(&span(&v)), Some((_, None)));
-                    if open && !self.used_again_in_call(&v) {
+                    if let Some(item) =
+                        item_type.filter(|_| self.shared_item(&v).map(|(ty, _)| ty) == item_type)
+                    {
                         *pointee = item;
-                        if matches!(item, Ty::Param(_)) {
-                            self.param_values.insert(span(&v), (item, actual));
-                        }
+                        self.reference_parameter_item(&v);
                     }
                 }
-                let reference = resolved.as_ref();
-                if plain {
-                    self.record_sequence_argument(reference, params[slot], &v);
+                let reference = reference.as_ref();
+                if view_ends {
+                    self.record_slice_view(reference, params[slot], &v);
                 }
                 // A lowered List can also be an array inferred for a type parameter
                 // or a slice in a function value's signature.
@@ -14451,7 +14325,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if !erased_sequence {
                     self.record_owned_use(reference, params[slot], t, &v);
                 }
-                if !plain || !self.string_item_coerces(params[slot], t, &v) {
+                if !view_ends || !self.string_item_coerces(params[slot], t, &v) {
                     self.expect_reference(params[slot], reference, t, &v);
                 }
                 if let Some(shared_params) = &shared_params {
