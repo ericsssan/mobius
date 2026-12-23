@@ -645,6 +645,8 @@ const MAX_INSTANCES: usize = 10_000;
 /// Reference requirements that survive the value type checker's erasure.
 #[derive(Clone)]
 enum ReferenceExpectation {
+    // A written array or slice type whose owned uses keep their earlier checks.
+    ArrayOrSlice,
     Direct {
         written: String,
         target: Option<(BorrowAccess, Ty)>,
@@ -1129,6 +1131,7 @@ struct Checker<'a> {
     ret: Ty,
     return_reference: Option<ReferenceExpectation>,
     reference_values: HashSet<Span>,
+    noncopy_reference_pointees: HashMap<Span, Ty>,
     inferred_reference_bindings: HashSet<Span>,
     option_payload_values: HashMap<Span, SyntaxNode>,
     prelude_some_calls: HashSet<Span>,
@@ -1329,8 +1332,10 @@ pub struct Facts {
     pub(super) borrowed_pattern_slots: HashMap<Span, Storage>,
     /// Borrowed tuple patterns in matches and let conditions.
     pub(super) borrowed_match_tuples: HashMap<Span, BorrowAccess>,
-    /// Return expressions checked against an owned non-copy type.
+    /// Expressions checked against an owned non-copy type.
     pub(super) owned_value_uses: HashSet<Span>,
+    /// Checked pointees recorded before reference types are erased.
+    pub(super) noncopy_reference_pointees: HashMap<Span, Ty>,
     /// By-value reads of checked scalar referents.
     pub(super) scalar_reference_reads: HashSet<Span>,
     /// Expressions that refer to a checked copy scalar with exclusive access.
@@ -1434,6 +1439,7 @@ pub(crate) fn check_module(
         ret: Ty::Unknown,
         return_reference: None,
         reference_values: HashSet::new(),
+        noncopy_reference_pointees: HashMap::new(),
         inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
         prelude_some_calls: HashSet::new(),
@@ -1562,6 +1568,7 @@ pub(crate) fn check_module(
         borrowed_pattern_slots: c.borrowed_pattern_slots,
         borrowed_match_tuples: c.borrowed_match_tuples,
         owned_value_uses: c.owned_value_uses,
+        noncopy_reference_pointees: c.noncopy_reference_pointees,
         scalar_reference_reads: c.scalar_reference_reads,
         exclusive_scalar_referents: c.scalar_referents.into_keys().collect(),
         owned_pattern_bindings: c.owned_pattern_bindings,
@@ -3461,7 +3468,11 @@ impl Checker<'_> {
                     ));
                 }
                 params.push(ty);
-                param_references.push(written.as_ref().and_then(|t| self.reference_expectation(t)));
+                param_references.push(
+                    written
+                        .as_ref()
+                        .and_then(|t| self.destination_expectation(t)),
+                );
                 let pointee = if monomorphic && ty == Ty::Unknown {
                     self.deref_of(written.as_ref())
                 } else {
@@ -3627,7 +3638,11 @@ impl Checker<'_> {
         let args = self.signature(f);
         if reference.is_none()
             && args.param_references.iter().all(Option::is_none)
-            && !args.params.iter().any(|ty| matches!(ty, Ty::Func(_)))
+            && !args
+                .params
+                .iter()
+                .skip(1)
+                .any(|ty| matches!(ty, Ty::Func(_)) || self.is_noncopy_value_type(*ty))
         {
             return None;
         }
@@ -4086,7 +4101,7 @@ impl Checker<'_> {
         }
         self.prove_shared_list_parameters(f, &mut scope);
         self.scopes.push(scope);
-        self.return_reference = ret_type(f).and_then(|t| self.reference_expectation(&t));
+        self.return_reference = ret_type(f).and_then(|t| self.destination_expectation(&t));
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
@@ -4737,8 +4752,9 @@ impl Checker<'_> {
         let start_diags = self.diags.len();
         let written = s.children().find(|c| is_type(c.kind()));
         let declared = written.as_ref().map(|t| self.lower(t));
-        let mut reference_expectation =
-            written.as_ref().and_then(|t| self.reference_expectation(t));
+        let mut reference_expectation = written
+            .as_ref()
+            .and_then(|t| self.destination_expectation(t));
         let init = s.children().find(|c| is_expr(c.kind()));
         let found = init.as_ref().map_or(Ty::Unknown, |e| {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
@@ -4756,6 +4772,7 @@ impl Checker<'_> {
         };
         let ty = match (declared, &init) {
             (Some(d), Some(e)) => {
+                self.record_owned_use(reference_expectation.as_ref(), d, found, e);
                 self.expect_reference(d, reference_expectation.as_ref(), found, e);
                 d
             }
@@ -4786,7 +4803,8 @@ impl Checker<'_> {
                             else {
                                 return None;
                             };
-                            (Self::scalar_copies(ty) || ty == Ty::String).then_some((access, ty))
+                            (Self::scalar_copies(ty) || matches!(ty, Ty::String | Ty::List(_)))
+                                .then_some((access, ty))
                         })
                 },
             });
@@ -5694,6 +5712,14 @@ impl Checker<'_> {
         self.type_mismatch(expected, found, at);
     }
 
+    fn destination_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
+        if matches!(written.kind(), K::ARRAY_TYPE | K::SLICE_TYPE) {
+            Some(ReferenceExpectation::ArrayOrSlice)
+        } else {
+            self.reference_expectation(written)
+        }
+    }
+
     fn reference_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
         if written.kind() == K::REF_TYPE {
             return Some(ReferenceExpectation::Direct {
@@ -5724,7 +5750,14 @@ impl Checker<'_> {
                     .take_while(|n| n.kind() != K::FN_DECL)
                     .any(|n| n.kind() == K::DEFER_STMT)
         });
-        self.record_owned_use(reference.as_ref(), self.ret, found, value);
+        if matches!(reference, Some(ReferenceExpectation::ArrayOrSlice)) {
+            // Keep the existing move check for a return with a resolved sequence type.
+            if self.ret == found {
+                self.record_owned_use(None, self.ret, found, value);
+            }
+        } else {
+            self.record_owned_use(reference.as_ref(), self.ret, found, value);
+        }
         self.expect_reference(self.ret, reference.as_ref(), found, value);
     }
 
@@ -5735,6 +5768,7 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
+        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::ArrayOrSlice));
         if reference.is_none() && expected != Ty::Unknown {
             let mut results = Vec::new();
             tails(value, &mut results);
@@ -5818,6 +5852,7 @@ impl Checker<'_> {
         result: &SyntaxNode,
     ) -> Option<(Span, &'a str, String)> {
         match reference {
+            ReferenceExpectation::ArrayOrSlice => None,
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
                 let (actual, access) = self
@@ -6076,6 +6111,29 @@ impl Checker<'_> {
     }
 
     fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
+        if ty == Ty::Unknown {
+            let pointee = single_ident(e)
+                .filter(|_| e.kind() == K::PATH_EXPR)
+                .and_then(|name| self.lookup(name.text()))
+                .and_then(|local| match &local.reference_expectation {
+                    Some(ReferenceExpectation::Direct {
+                        target: Some((_, pointee)),
+                        ..
+                    }) => Some(*pointee),
+                    _ => None,
+                })
+                .or_else(|| match self.expression_item(e, ty) {
+                    Some(IteratorItem::Value(pointee, Some(_))) => Some(pointee),
+                    _ => None,
+                })
+                .or_else(|| match self.self_field_receiver(e) {
+                    Some((id, SelfMode::Shared | SelfMode::Mut)) => Some(Ty::Struct(id)),
+                    _ => None,
+                });
+            if let Some(pointee) = pointee.filter(|&ty| self.is_noncopy_value_type(ty)) {
+                self.noncopy_reference_pointees.insert(span(e), pointee);
+            }
+        }
         if (ty == Ty::Unknown || Self::scalar_copies(ty))
             && matches!(e.kind(), K::PATH_EXPR | K::CALL_EXPR | K::UNWRAP_EXPR)
         {
@@ -7629,7 +7687,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         let (args, had_errors) =
                             self.with_discarded_diagnostics(|c| c.signature(&trait_method));
                         self.cur = saved;
-                        if !had_errors && args.param_references.iter().any(Option::is_some) {
+                        if !had_errors
+                            && (args.param_references.iter().any(Option::is_some)
+                                || args
+                                    .params
+                                    .iter()
+                                    .skip(1)
+                                    .any(|&ty| self.is_noncopy_value_type(ty)))
+                        {
                             let index = self.method_signatures.len();
                             self.method_signatures.push(MethodSignature {
                                 mode,
@@ -13137,6 +13202,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         })
     }
 
+    fn is_noncopy_value_type(&self, ty: Ty) -> bool {
+        !matches!(ty, Ty::Param(_))
+            && (matches!(ty, Ty::List(_)) || self.copy_of(ty) == Some(false))
+    }
+
     fn record_owned_use(
         &mut self,
         reference: Option<&ReferenceExpectation>,
@@ -13144,15 +13214,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         found: Ty,
         value: &SyntaxNode,
     ) {
-        if reference.is_none()
-            && expected == found
-            && (matches!(expected, Ty::List(_)) || self.copy_of(expected) == Some(false))
-            && !matches!(expected, Ty::Param(_))
-        {
-            let mut values = Vec::new();
-            tails(value, &mut values);
-            self.owned_value_uses
-                .extend(values.iter().map(|value| span(&Self::ungroup_expr(value))));
+        if reference.is_some() || !self.is_noncopy_value_type(expected) {
+            return;
+        }
+        let mut values = Vec::new();
+        tails(value, &mut values);
+        for value in values {
+            let value = Self::ungroup_expr(&value);
+            if expected == found
+                || (found == Ty::Unknown
+                    && self.noncopy_reference_pointees.get(&span(&value)) == Some(&expected))
+            {
+                self.owned_value_uses.insert(span(&value));
+            }
         }
     }
 
@@ -13183,6 +13257,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let ret_access = named_sig.and_then(|s| s.ret_access);
         let ret_pointee = named_sig.map_or(Ty::Unknown, |s| s.ret_pointee);
         let param_references = named_sig.map(|s| s.param_references.clone());
+        let bare_generic_params = named_sig.map(|s| {
+            s.params
+                .iter()
+                .map(|ty| matches!(ty, Ty::Param(_)))
+                .collect::<Vec<_>>()
+        });
         let exclusive_source = named_sig.and_then(|s| s.exclusive_source);
         let shared_params = named_sig
             .filter(|_| args.iter().any(|a| first_token(a, K::COLON).is_some()))
@@ -13478,6 +13558,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if let Some((index, slots, infer_result)) = method {
             let signature = &self.method_signatures[index];
             let references = signature.args.param_references.clone();
+            let params = signature.args.params.clone();
             for (&slot, value) in slots.iter().zip(&arg_tys) {
                 if let Some((found, value)) = value {
                     let reference = references[slot + 1].as_ref();
@@ -13489,6 +13570,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         self.reference_method_args
                             .insert(span(&Self::ungroup_expr(value)), *access);
                     }
+                    self.record_owned_use(reference, params[slot + 1], *found, value);
                     self.check_reference(reference, *found, value);
                 }
             }
@@ -13590,6 +13672,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 let reference = param_references
                     .as_ref()
                     .and_then(|refs| refs[slot].as_ref());
+                // A lowered List can also be an array inferred for a type parameter
+                // or a slice in a function value's signature.
+                let erased_sequence = matches!(params[slot], Ty::List(_))
+                    && (is_value || bare_generic_params.as_ref().is_some_and(|p| p[slot]));
+                if !erased_sequence {
+                    self.record_owned_use(reference, params[slot], t, &v);
+                }
                 self.expect_reference(params[slot], reference, t, &v);
                 if let Some(shared_params) = &shared_params {
                     self.check_shared_argument(&shared_params[slot], &v);

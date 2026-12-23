@@ -6376,6 +6376,313 @@ fn zip_item_loans_survive_incomplete_item_types() {
 }
 
 #[test]
+fn borrowed_parameters_cannot_supply_owned_non_copy_values() {
+    for (parameter, expected, diagnostic) in [
+        ("&User", "User", &["E0702"][..]),
+        ("&mut User", "User", &["E0702"][..]),
+        ("&User", "&User", &NONE[..]),
+        ("&mut User", "&mut User", &NONE[..]),
+        ("User", "User", &NONE[..]),
+        ("i64", "i64", &NONE[..]),
+    ] {
+        for expr in ["x", "(x)", "alias"] {
+            let setup = if expr == "alias" {
+                "let alias = x\n"
+            } else {
+                ""
+            };
+            for (ret, action) in [
+                ("", format!("accept({expr})")),
+                ("", format!("accept(value: {expr})")),
+                ("", format!("let item: {expected} = {expr}")),
+                ("", format!("var item: {expected} = {expr}")),
+                (expected, format!("return {expr}")),
+                (expected, expr.to_owned()),
+            ] {
+                let source = format!(
+                    "fn accept(value: {expected}) {{}}\n fn f(x: {parameter}) {ret} {{ {setup}{action} }}"
+                );
+                assert_eq!(codes(&source), diagnostic, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn exclusive_scalar_borrows_do_not_satisfy_slice_destinations() {
+    for scalar in ["i64", "bool", "f64", "char", "Uid"] {
+        for (result, body) in [
+            ("", "accept(x)".into()),
+            ("", format!("let y: []{scalar} = x")),
+            ("return", "return x".into()),
+            ("return", "x".into()),
+        ] {
+            let result = if result.is_empty() {
+                String::new()
+            } else {
+                format!("[]{scalar}")
+            };
+            let source = format!(
+                "distinct Uid = i64
+                 fn accept(x: []{scalar}) {{}}
+                 fn f(x: &mut {scalar}) {result} {{ {body} }}"
+            );
+            assert_eq!(codes(&source), ["E0401"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_with_slice_item_still_reports_owned_use() {
+    let source = "fn accept(x: Option<[]i64>) {}
+                  fn f(xs: Iter<&Option<[]i64>>) {
+                      for x in xs { accept(x) }
+                  }";
+    assert_eq!(codes(source), ["E0702"]);
+}
+
+#[test]
+fn borrowed_fixed_arrays_keep_existing_diagnostics() {
+    for element in ["i64", "f32"] {
+        let ty = format!("[2]{element}");
+        for (result, body) in [
+            ("", "accept(x)".into()),
+            ("", format!("let y: {ty} = x")),
+            (ty.as_str(), "x".into()),
+        ] {
+            let source = format!("fn accept(x: {ty}) {{}}\nfn f(x: &{ty}) {result} {{ {body} }}");
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+
+    for (source, expected) in [
+        (
+            "fn f(xs: &List<[2]String>) [2]String = xs.first()!",
+            &["E0702"][..],
+        ),
+        (
+            "fn has<T>(x: [3]T, y: T) bool = true
+             fn f(x: &[3]i64, n: i64) bool = has(x, n)",
+            &NONE[..],
+        ),
+        (
+            "fn accept(x: Option<[2]i64>) {}
+             fn f(xs: &List<Option<[2]i64>>) { for x in xs.iter() { accept(x) } }",
+            &["E0702"][..],
+        ),
+        (
+            "fn f32() {}
+             fn accept(x: [2]f32) {}
+             fn f(x: &[2]f32) { accept(x) }",
+            &NONE[..],
+        ),
+        (
+            "fn accept(x: [2]&mut User) {}
+             fn f(t: &([2]&mut User, i64)) {
+                 accept(t.0)
+                 accept(t.0)
+             }",
+            &["E0702", "E0702"][..],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn unresolved_array_elements_do_not_suppress_borrowed_item_moves() {
+    for (element, declaration) in [
+        ("Names", "type Names = [2]String"),
+        ("Pair", "type Pair = (User, i64)"),
+        ("Values", "type Values = List<String>"),
+        ("Choice", "type Choice = Option<(User, i64)>"),
+        ("Mapping", "type Mapping = Map<i64, String>"),
+        ("Labels", "type Labels = Set<String>"),
+        ("Set<String>", ""),
+        ("Option<(User, i64)>", ""),
+        ("Option<Set<String>>", ""),
+        ("Arena<User>", ""),
+        ("Inbox<User>", ""),
+        ("Secret<String>", ""),
+        ("[3]Secret<String>", ""),
+        ("(Secret<String>, i64)", ""),
+    ] {
+        for body in [
+            "xs.first()!",
+            "xs.last()!",
+            "xs.get(0)!",
+            "for x in xs { return x }\ntodo()",
+            "if let Some(x) = xs.first() { return x }\ntodo()",
+        ] {
+            let source =
+                format!("{declaration}\nfn f(xs: &List<[2]{element}>) [2]{element} {{ {body} }}");
+            assert_eq!(codes(&source), ["E0702"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn dyn_array_tuple_fields_cannot_move_through_a_borrow() {
+    for body in ["accept(t.0)", "let owned: [2]dyn Tr = t.0"] {
+        let source = format!(
+            "trait Tr {{ fn f(self) }}
+             fn accept(x: [2]dyn Tr) {{}}
+             fn f(t: &([2]dyn Tr, i64)) {{ {body} }}"
+        );
+        assert_eq!(codes(&source), ["E0702"], "{source}");
+    }
+}
+
+#[test]
+fn generic_value_parameters_accept_array_items() {
+    for receiver in ["List<[3]i64>", "&List<[3]i64>", "&mut List<[3]i64>"] {
+        for (pattern, iterable) in [
+            ("x", "xs"),
+            ("x", "xs.iter()"),
+            ("(_, x)", "xs.iter().enumerate()"),
+        ] {
+            for action in ["let z = gen(x)", "let y = x\nlet z = gen(y)"] {
+                let source = format!(
+                    "fn gen<T>(x: T) T {{ return x }}
+                     fn f(xs: {receiver}) {{ for {pattern} in {iterable} {{ {action} }} }}"
+                );
+                assert_eq!(codes(&source), NONE, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn exclusive_list_parameter_iterators_preserve_existing_valid_uses() {
+    for method in ["iter", "iterMut"] {
+        for action in ["gr(t)", "let u: &T = t"] {
+            let source = format!(
+                "fn gr<T>(x: &T) {{}}
+                 fn f<T>(xs: &mut List<T>) {{ for t in xs.{method}() {{ {action} }} }}"
+            );
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+        for source in [
+            format!(
+                "fn gr<T>(x: &T) {{}}
+                 fn f(xs: &mut List<i64>) {{ for t in xs.{method}() {{ gr(t) }} }}"
+            ),
+            format!(
+                "fn f(xs: &mut List<String>) {{ for y in xs.{method}() {{ let z: &str = y }} }}"
+            ),
+        ] {
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+    for source in [
+        "fn f(xs: &mut List<User>) Option<&User> = xs.iter().find(x => true)",
+        "fn f(xs: &mut List<User>) Option<&User> = xs.iter().last()",
+        "fn f(xs: &mut List<Option<User>>) {
+             for x in xs.iterMut() { if let Some(u) = x { u.name = \"a\".toString() } }
+         }",
+        "fn accept(x: []i64) {}
+         fn f(xs: &mut List<(List<i64>, i64)>) {
+             for (x, _) in xs.iter() { accept(x) }
+         }",
+        "struct Row { pos: [3]i64 }
+         fn accept(x: [3]i64) {}
+         fn f(xs: &mut List<Row>) { xs.iter().forEach(x => accept(x.pos)) }",
+    ] {
+        assert_eq!(codes(source), NONE, "{source}");
+    }
+}
+
+#[test]
+fn inherent_borrowed_self_cannot_supply_owned_values() {
+    for (receiver, diagnostic) in [
+        ("&User", &["E0702"][..]),
+        ("&mut User", &["E0702"][..]),
+        ("User", &NONE[..]),
+    ] {
+        for (ret, action) in [
+            ("", "take(self)"),
+            ("", "let value: User = self"),
+            ("User", "self"),
+        ] {
+            let source = format!("impl User {{ fn f(self: {receiver}) {ret} {{ {action} }} }}");
+            assert_eq!(codes(&source), diagnostic, "{source}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_list_parameter_iterators_preserve_item_access() {
+    for (receiver, method, reborrow) in [
+        ("&List<User>", "iter", "show(x)"),
+        ("&mut List<User>", "iter", "show(x)"),
+        ("&mut List<User>", "iterMut", "bump(x)"),
+    ] {
+        for (ret, action, tail, diagnostic) in [
+            ("", "take(x)", "", &["E0702"][..]),
+            ("", "let value: User = x", "", &["E0702"][..]),
+            ("User", "return x", "panic(\"empty\")", &["E0702"][..]),
+            ("", reborrow, "", &NONE[..]),
+        ] {
+            let diagnostic = if receiver.starts_with("&mut") {
+                &NONE[..]
+            } else {
+                diagnostic
+            };
+            for (pattern, adapter) in [("x", ""), ("(_, x)", ".enumerate()")] {
+                let source = format!(
+                    "fn f(xs: {receiver}) {ret} {{
+                        for {pattern} in xs.{method}(){adapter} {{ {action} }}
+                        {tail}
+                    }}"
+                );
+                assert_eq!(codes(&source), diagnostic, "{source}");
+            }
+            let source = format!(
+                "fn f(xs: {receiver}) {ret} {{
+                    let it = xs.{method}()
+                    let x = it.next()!
+                    {action}
+                }}"
+            );
+            assert_eq!(codes(&source), diagnostic, "{source}");
+        }
+    }
+}
+
+#[test]
+fn owned_use_checks_preserve_reference_parameters() {
+    assert_eq!(codes("fn f(var u: &User) { take(u) }"), ["E0702"]);
+    assert_eq!(
+        codes(
+            "fn read(xs: []i64) {}
+               fn f(xs: &List<i64>) {
+                   let call = read
+                   read(xs)
+                   call(xs)
+               }"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn resolved_method_arguments_respect_owned_parameters() {
+    for (parameter, expected, diagnostic) in [
+        ("&User", "User", &["E0702"][..]),
+        ("&mut User", "User", &["E0702"][..]),
+        ("&User", "&User", &NONE[..]),
+        ("User", "User", &NONE[..]),
+    ] {
+        let source = format!(
+            "struct Acceptor {{}}\n
+             impl Acceptor {{ fn accept(self: &Acceptor, value: {expected}) {{}} }}\n
+             fn f(a: &Acceptor, u: {parameter}) {{ a.accept(value: u) }}"
+        );
+        assert_eq!(codes(&source), diagnostic, "{source}");
+    }
+}
+
+#[test]
 fn for_reference_items_keep_their_element_types() {
     let simple = [
         ("var xs = users()", "User"),
@@ -6388,7 +6695,9 @@ fn for_reference_items_keep_their_element_types() {
             ("xs.iter().enumerate()", "(_, x)"),
             ("xs.iter().filter(u => true)", "x"),
             ("xs.iterMut()", "x"),
+            ("xs.iterMut().enumerate()", "(_, x)"),
             ("&xs", "x"),
+            ("&mut xs", "x"),
         ]
         .map(|(iterable, pattern)| (setup, iterable, pattern, ty))
     });

@@ -1041,6 +1041,7 @@ impl Mover<'_> {
                         self.vars[id].mutable =
                             mode == Some(SelfMode::Mut) || first_token(&p, K::VAR_KW).is_some();
                         if borrow {
+                            self.set_storage(id, Storage::Reference);
                             let access = if mode == Some(SelfMode::Mut) {
                                 BorrowAccess::Exclusive
                             } else {
@@ -2848,10 +2849,10 @@ impl Mover<'_> {
             self.bw.next_acc = None;
             return;
         }
-        let scalar_read = self.facts.scalar_reference_reads.contains(&at)
+        let copy_read = self.facts.scalar_reference_reads.contains(&at)
             || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
-        let view = !scalar_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
-        let owned_use = !scalar_read
+        let view = !copy_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
+        let owned_use = !copy_read
             && !returned
             && self.facts.owned_value_uses.contains(&at)
             && (view
@@ -2862,13 +2863,15 @@ impl Mover<'_> {
                 || matches!(
                     self.expression_storage(e),
                     Storage::CheckedIteratorReference(_)
-                ));
+                )
+                || (self.facts.noncopy_reference_pointees.contains_key(&at)
+                    && self.expression_storage(e).is_reference()));
         if owned_use || (view && !returned && mode == Mode::Own) {
-            self.reject_iterator_view_move(e);
+            self.reject_iterator_view_move(&strip_parens(e));
         }
         self.expr_inner(
             e,
-            if returned || owned_use || view || scalar_read {
+            if returned || owned_use || view || copy_read {
                 Mode::Read
             } else {
                 mode
