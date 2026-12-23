@@ -1411,7 +1411,6 @@ fn inherent_method_result_keeps_unsupported_signatures_unknown() {
             "p.read(flag: true)",
         ),
         ("fn read(self: &Self) bool = true", "P", "p.read(...[])"),
-        ("fn read(self: Self) bool = true", "&P", "(p).read()"),
         ("fn read(self: &mut Self) bool = true", "&mut P", "p.read()"),
     ] {
         let param = if receiver == "var" {
@@ -1423,6 +1422,11 @@ fn inherent_method_result_keeps_unsupported_signatures_unknown() {
             format!("struct P {{ n: i64 }}\nimpl P {{ {method} }}\nfn f({param}) i64 = {call}\n");
         assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
     }
+    // The receiver is borrowed, so only the ownership error is reported.
+    let main = "struct P { n: i64 }
+        impl P { fn read(self: Self) bool = true }
+        fn f(p: &P) i64 = (p).read()";
+    assert_eq!(all(&[("app", "main", main)]), ["E0702"]);
 }
 
 #[test]

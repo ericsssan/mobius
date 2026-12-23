@@ -903,7 +903,7 @@ fn more_generic_code_is_typed() {
         "fn f<T>(o: Option<T>, d: T) T = o.unwrapOr(d)\n",
         "fn f<T>(x: T) T {\n    let y = loop {\n        break x\n    }\n    y\n}\n",
         "struct Box<T> { v: T }\nfn f<T>(b: Box<T>) T = b.v\n",
-        "fn f<K, V>(m: Map<K, V>, k: K, d: V) V {\n    match m.get(k) {\n        Some(v) => v,\n        None => d,\n    }\n}\n",
+        "fn f<K, V>(m: Map<K, V>, k: K, d: V) V {\n    match m.get(k) {\n        Some(v) => v.clone(),\n        None => d,\n    }\n}\n",
     ] {
         assert_eq!(codes(src), NONE, "{src}");
     }

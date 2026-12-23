@@ -2852,22 +2852,24 @@ impl Mover<'_> {
         let copy_read = self.facts.scalar_reference_reads.contains(&at)
             || (mode == Mode::Own && self.facts.exclusive_scalar_referents.contains(&at));
         let view = !copy_read && mode != Mode::Read && self.iterator_view_access(e).is_some();
-        let owned_use = !copy_read
-            && !returned
-            && self.facts.owned_value_uses.contains(&at)
-            && (view
-                || (self.facts.borrowed_option_reads.contains_key(&at)
-                    && self.place(e).is_some_and(|(v, fields)| {
-                        fields.is_empty() && self.checked_access(v).is_some()
-                    }))
-                || matches!(
-                    self.expression_storage(e),
-                    Storage::CheckedIteratorReference(_)
-                )
-                || (self.facts.noncopy_reference_pointees.contains_key(&at)
-                    && self.expression_storage(e).is_reference()));
-        if owned_use || (view && !returned && mode == Mode::Own) {
-            self.reject_iterator_view_move(&strip_parens(e));
+        let borrowed_use = !returned && self.facts.borrowed_owned_uses.contains_key(&at);
+        let owned_use = borrowed_use
+            || !copy_read
+                && !returned
+                && self.facts.owned_value_uses.contains(&at)
+                && (view
+                    || (self.facts.borrowed_option_reads.contains_key(&at)
+                        && self.place(e).is_some_and(|(v, fields)| {
+                            fields.is_empty() && self.checked_access(v).is_some()
+                        }))
+                    || matches!(
+                        self.expression_storage(e),
+                        Storage::CheckedIteratorReference(_)
+                    )
+                    || (self.facts.noncopy_reference_pointees.contains_key(&at)
+                        && self.expression_storage(e).is_reference()));
+        if !borrowed_use && (owned_use || (view && !returned && mode == Mode::Own)) {
+            self.reject_owned_use(&strip_parens(e));
         }
         self.expr_inner(
             e,
@@ -2877,6 +2879,15 @@ impl Mover<'_> {
                 mode
             },
         );
+        // A move inside the value, as in `o!`, is the same mistake.
+        if borrowed_use
+            && !self
+                .diags
+                .iter()
+                .any(|d| d.code == "E0702" && at.start <= d.span.start && d.span.end <= at.end)
+        {
+            self.reject_owned_use(&strip_parens(e));
+        }
         if is_return {
             self.check_return(e);
         }
@@ -3228,8 +3239,10 @@ impl Mover<'_> {
 
     fn shorthand(&mut self, c: &SyntaxNode, v: usize) {
         self.check_use(v, &[], c);
-        if matches!(self.vars[v].storage, Storage::IteratorView(_)) {
-            self.reject_iterator_view_move(c);
+        if matches!(self.vars[v].storage, Storage::IteratorView(_))
+            || self.facts.borrowed_owned_uses.contains_key(&span(c))
+        {
+            self.reject_owned_use(c);
             self.access(v, Vec::new(), Acc::Read, c);
             return;
         }
@@ -3296,12 +3309,44 @@ impl Mover<'_> {
         }
     }
 
-    fn reject_iterator_view_move(&mut self, expr: &SyntaxNode) {
-        self.push(Diagnostic::error(
+    /// Report a borrowed value given to a place that takes ownership.
+    fn reject_owned_use(&mut self, expr: &SyntaxNode) {
+        let at = span(expr);
+        let text = expr.text().to_string();
+        let text = text.trim();
+        // A field or an element is a part of the borrowed value.
+        if matches!(expr.kind(), K::FIELD_EXPR | K::INDEX_EXPR) {
+            self.push(Diagnostic::error(
+                "E0702",
+                format!("cannot move `{text}` out of a borrowed value"),
+                at,
+            ));
+            return;
+        }
+        let clones = self.facts.borrowed_owned_uses.get(&at) == Some(&true);
+        let mut d = Diagnostic::error(
             "E0702",
-            format!("cannot move `{}` out of a borrowed value", expr.text()),
-            span(expr),
-        ));
+            format!("`{text}` is a borrow, but an owned value is needed here"),
+            at.clone(),
+        )
+        .with_note("a borrow does not own its value, so it cannot give it away (spec §7.1)");
+        if clones {
+            // `Row { val }` names the field and the binding at once.
+            let replacement = if expr.kind() == K::FIELD_INIT {
+                format!(": {text}.clone()")
+            } else {
+                ".clone()".into()
+            };
+            d = d.with_fix(
+                "clone the value",
+                Applicability::MaybeIncorrect,
+                vec![Edit {
+                    span: at.end..at.end,
+                    replacement,
+                }],
+            );
+        }
+        self.push(d);
     }
 
     pub(super) fn iterator_view_access(&self, expr: &SyntaxNode) -> Option<BorrowAccess> {
@@ -3404,7 +3449,7 @@ impl Mover<'_> {
                             && !checked_string
                             && checked_collection.is_none()
                             && !self.facts.option_predicate_calls.contains(&span(e))
-                            && !self.facts.option_clone_calls.contains(&span(e))
+                            && !self.facts.shared_clone_calls.contains(&span(e))
                             && resolved.is_none()
                             && checked_std.map_or_else(
                                 || method.as_ref().is_none_or(|m| self.consumes(&recv, m)),
@@ -3474,7 +3519,7 @@ impl Mover<'_> {
                                 Storage::CheckedIteratorReference(_)
                             );
                         if moves_referent {
-                            self.reject_iterator_view_move(&recv);
+                            self.reject_owned_use(&recv);
                         }
                         self.expr(
                             &recv,
