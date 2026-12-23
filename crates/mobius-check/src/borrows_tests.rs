@@ -6409,6 +6409,39 @@ fn borrowed_parameters_cannot_supply_owned_non_copy_values() {
 }
 
 #[test]
+fn exclusive_scalar_borrows_do_not_satisfy_slice_destinations() {
+    for scalar in ["i64", "bool", "f64", "char", "Uid"] {
+        for (result, body) in [
+            ("", "accept(x)".into()),
+            ("", format!("let y: []{scalar} = x")),
+            ("return", "return x".into()),
+            ("return", "x".into()),
+        ] {
+            let result = if result.is_empty() {
+                String::new()
+            } else {
+                format!("[]{scalar}")
+            };
+            let source = format!(
+                "distinct Uid = i64
+                 fn accept(x: []{scalar}) {{}}
+                 fn f(x: &mut {scalar}) {result} {{ {body} }}"
+            );
+            assert_eq!(codes(&source), ["E0401"], "{source}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_option_with_slice_item_still_reports_owned_use() {
+    let source = "fn accept(x: Option<[]i64>) {}
+                  fn f(xs: Iter<&Option<[]i64>>) {
+                      for x in xs { accept(x) }
+                  }";
+    assert_eq!(codes(source), ["E0702"]);
+}
+
+#[test]
 fn borrowed_fixed_arrays_keep_existing_diagnostics() {
     for element in ["i64", "f32"] {
         let ty = format!("[2]{element}");

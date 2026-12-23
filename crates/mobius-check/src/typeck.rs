@@ -645,7 +645,8 @@ const MAX_INSTANCES: usize = 10_000;
 /// Reference requirements that survive the value type checker's erasure.
 #[derive(Clone)]
 enum ReferenceExpectation {
-    FixedArray,
+    // A written array or slice type whose owned uses keep their earlier checks.
+    ArrayOrSlice,
     Direct {
         written: String,
         target: Option<(BorrowAccess, Ty)>,
@@ -5712,15 +5713,15 @@ impl Checker<'_> {
     }
 
     fn destination_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
-        if written.kind() == K::ARRAY_TYPE {
-            Some(ReferenceExpectation::FixedArray)
+        if matches!(written.kind(), K::ARRAY_TYPE | K::SLICE_TYPE) {
+            Some(ReferenceExpectation::ArrayOrSlice)
         } else {
             self.reference_expectation(written)
         }
     }
 
     fn reference_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
-        if matches!(written.kind(), K::REF_TYPE | K::SLICE_TYPE) {
+        if written.kind() == K::REF_TYPE {
             return Some(ReferenceExpectation::Direct {
                 written: written.text().to_string().trim().into(),
                 target: ref_access(written).map(|access| (access, self.ref_pointee(written, None))),
@@ -5749,8 +5750,8 @@ impl Checker<'_> {
                     .take_while(|n| n.kind() != K::FN_DECL)
                     .any(|n| n.kind() == K::DEFER_STMT)
         });
-        if matches!(reference, Some(ReferenceExpectation::FixedArray)) {
-            // Keep the existing move check for a return with a resolved array type.
+        if matches!(reference, Some(ReferenceExpectation::ArrayOrSlice)) {
+            // Keep the existing move check for a return with a resolved sequence type.
             if self.ret == found {
                 self.record_owned_use(None, self.ret, found, value);
             }
@@ -5767,7 +5768,7 @@ impl Checker<'_> {
         found: Ty,
         value: &SyntaxNode,
     ) {
-        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::FixedArray));
+        let reference = reference.filter(|r| !matches!(r, ReferenceExpectation::ArrayOrSlice));
         if reference.is_none() && expected != Ty::Unknown {
             let mut results = Vec::new();
             tails(value, &mut results);
@@ -5851,7 +5852,7 @@ impl Checker<'_> {
         result: &SyntaxNode,
     ) -> Option<(Span, &'a str, String)> {
         match reference {
-            ReferenceExpectation::FixedArray => None,
+            ReferenceExpectation::ArrayOrSlice => None,
             ReferenceExpectation::Direct { written, target } => {
                 let at = span(result);
                 let (actual, access) = self
