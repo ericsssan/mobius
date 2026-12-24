@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 49;
+const REJECTED_COUNT: usize = 52;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 58;
+const STILL_ACCEPTED_COUNT: usize = 55;
 
 struct Case {
     name: &'static str,
@@ -129,6 +129,15 @@ const REJECTED: &[Case] = &[
     case("ref_literal_case_range", 152, "E0401", NONE,
         "fn val(o: &Option<u8>) {}\nfn f() { val(&Some(256)) }",
         "fn val(o: &Option<u8>) {}\nfn f() { val(&Some(255)) }"),
+    case("ref_assignment", 152, "E0401", REFS,
+        "fn f(o: &Other, u: &User) { var a: &Other = o\na = u }",
+        "fn f(o: &User, u: &User) { var a: &User = o\na = u }"),
+    case("ref_return", 152, "E0401", REFS,
+        "fn f(u: &User) &Other = u",
+        "fn f(u: &User) &User = u"),
+    case("ref_shared_scalar", 152, "E0401", NONE,
+        "fn k(a: &i64) {}\nfn f(b: &bool) { k(b) }",
+        "fn k(a: &bool) {}\nfn f(b: &bool) { k(b) }"),
 
     // #153
     case("owned_argument", 153, "E0702", OWN,
@@ -278,18 +287,9 @@ const STILL_ACCEPTED: &[Case] = &[
     case("ref_list_pointee", 152, "E0401", REFS,
         "fn k(xs: &List<Other>) {}\nfn f(xs: &List<User>) { k(xs) }",
         "fn k(xs: &List<User>) {}\nfn f(xs: &List<User>) { k(xs) }"),
-    case("ref_assignment", 152, "E0401", REFS,
-        "fn f(o: &Other, u: &User) { var a: &Other = o\na = u }",
-        "fn f(o: &User, u: &User) { var a: &User = o\na = u }"),
-    case("ref_return", 152, "E0401", REFS,
-        "fn f(u: &User) &Other = u",
-        "fn f(u: &User) &User = u"),
     case("ref_inside_option", 152, "E0401", REFS,
         "fn k(o: Option<&Other>) {}\nfn f(u: &User) { k(Some(u)) }",
         "fn k(o: Option<&User>) {}\nfn f(u: &User) { k(Some(u)) }"),
-    case("ref_shared_scalar", 152, "E0401", NONE,
-        "fn k(a: &i64) {}\nfn f(b: &bool) { k(b) }",
-        "fn k(a: &bool) {}\nfn f(b: &bool) { k(b) }"),
     case("ref_item_of_mut_list_iter", 152, "E0401", REFS,
         "fn f(xs: &mut List<User>) { for u in xs.iter() { h(u) } }",
         "fn f(xs: &mut List<User>) { for u in xs.iter() { g(u) } }"),

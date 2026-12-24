@@ -125,6 +125,11 @@ pub enum Ty {
     /// checker's table of (declaring function, name) (§13). It fits only
     /// itself; a call site substitutes it from the argument types.
     Param(u32),
+    /// `&T` or `&mut T`, by index into the checker's `refs` table: a
+    /// written parameter, binding or return type, or the value of `&x` or
+    /// `&mut x`. `fits` compares it with its pointee; other guards treat it
+    /// as `Unknown`.
+    Ref(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
 }
@@ -288,12 +293,26 @@ impl Ty {
             Ty::Caps => "Caps",
             Ty::Param(_) => "a type parameter",
             Ty::Map(_) => "a map",
+            Ty::Ref(_) => "_",
             Ty::Unknown => "_",
         }
     }
 
     fn is_int(self) -> bool {
         matches!(self, Ty::Int(_) | Ty::IntLit)
+    }
+
+    /// Unknown, or a reference, which only `fits` reads any further yet.
+    fn is_opaque(self) -> bool {
+        matches!(self, Ty::Unknown | Ty::Ref(_))
+    }
+
+    /// A type stored inside another type: no composite holds a reference.
+    fn erased(self) -> Ty {
+        match self {
+            Ty::Ref(_) => Ty::Unknown,
+            t => t,
+        }
     }
 
     /// A binding's type: an unfixed literal defaults to `int` (§1.5).
@@ -312,8 +331,9 @@ fn fits(expected: Ty, found: Ty) -> bool {
         // A type parameter fits only itself (unknown values are checked by
         // `expect`), and only an unknown expectation takes one.
         (Ty::Param(a), f) => f == Ty::Param(a) || f == Ty::Never,
-        (e, Ty::Param(_)) => e == Ty::Unknown,
-        (Ty::Unknown, _) | (_, Ty::Unknown | Ty::Never) => true,
+        (e, Ty::Param(_)) => e.is_opaque(),
+        // `Checker::fits` compares a reference with its pointee first.
+        (Ty::Unknown | Ty::Ref(_), _) | (_, Ty::Unknown | Ty::Ref(_) | Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
         (a, b) => a == b,
     }
@@ -327,7 +347,8 @@ fn join(a: Ty, b: Ty) -> Option<Ty> {
             Some(if a == Ty::Never { b } else { a })
         }
         (Ty::Param(_), _) | (_, Ty::Param(_)) => None,
-        (Ty::Unknown | Ty::List(_), _) | (_, Ty::Unknown | Ty::List(_)) => Some(Ty::Unknown),
+        (Ty::Unknown | Ty::Ref(_) | Ty::List(_), _)
+        | (_, Ty::Unknown | Ty::Ref(_) | Ty::List(_)) => Some(Ty::Unknown),
         (Ty::Never, t) | (t, Ty::Never) => Some(t),
         (Ty::IntLit, t) | (t, Ty::IntLit) if t.is_int() => Some(t),
         (a, b) if a == b => Some(a),
@@ -1272,6 +1293,8 @@ struct Checker<'a> {
     clashes: std::collections::HashSet<(String, String)>,
     /// Element types of `Ty::List`.
     lists: Vec<Ty>,
+    /// Mutability and pointee of `Ty::Ref`.
+    refs: Vec<(bool, Ty)>,
     /// Tuple element shapes that ordinary list type inference cannot represent.
     list_tuple_items: HashMap<u32, IteratorItem>,
     /// Nesting of lambda bodies being checked, so messages about `try`,
@@ -1582,6 +1605,7 @@ pub(crate) fn check_module(
         fn_tys: Vec::new(),
         fn_ty_ids: HashMap::new(),
         lists: Vec::new(),
+        refs: Vec::new(),
         list_tuple_items: HashMap::new(),
         methods: std::collections::HashSet::new(),
         clashes: std::collections::HashSet::new(),
@@ -1818,6 +1842,7 @@ impl Checker<'_> {
     }
 
     fn map_of(&mut self, key: Ty, value: Ty, tuple: Option<IteratorItem>) -> Ty {
+        let (key, value) = (key.erased(), value.erased());
         for (i, &types) in self.maps.iter().enumerate() {
             if types != (key, value) {
                 continue;
@@ -1843,6 +1868,7 @@ impl Checker<'_> {
     /// The instance of generic struct `name` with type arguments `args`:
     /// its fields with the parameters substituted (§13).
     fn struct_instance(&mut self, name: &str, args: Vec<Ty>) -> Option<u32> {
+        let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
         let key = (name.to_string(), args.clone());
         if let Some(&id) = self.struct_instances.get(&key) {
             return Some(id);
@@ -1881,6 +1907,7 @@ impl Checker<'_> {
 
     /// The list type with elements `el`.
     fn list_of(&mut self, el: Ty) -> Ty {
+        let el = el.erased();
         let i = match self
             .lists
             .iter()
@@ -1954,6 +1981,7 @@ impl Checker<'_> {
     fn mentions_params(&self, t: Ty, ps: &[u32]) -> bool {
         match t {
             Ty::Param(p) => ps.contains(&p),
+            Ty::Ref(r) => self.mentions_params(self.refs[r as usize].1, ps),
             Ty::Enum(i) => self.enums[i as usize]
                 .generic
                 .as_ref()
@@ -2023,12 +2051,17 @@ impl Checker<'_> {
         }
         match t {
             Ty::Param(p) => map.get(&p).copied().unwrap_or(Ty::Unknown),
+            Ty::Ref(r) => {
+                let (mutable, pointee) = self.refs[r as usize];
+                let pointee = self.subst(pointee, ps, map);
+                self.ref_of(mutable, pointee)
+            }
             Ty::Enum(i) => {
                 let Some((g, args)) = self.enums[i as usize].generic.clone() else {
                     return t;
                 };
                 let args: Vec<Ty> = args.into_iter().map(|a| self.subst(a, ps, map)).collect();
-                if args.contains(&Ty::Unknown) {
+                if args.iter().any(|a| a.is_opaque()) {
                     return Ty::Unknown;
                 }
                 self.instantiate(g, args).map_or(Ty::Unknown, Ty::Enum)
@@ -2072,7 +2105,7 @@ impl Checker<'_> {
                     return t;
                 };
                 let args: Vec<Ty> = args.into_iter().map(|a| self.subst(a, ps, map)).collect();
-                if args.contains(&Ty::Unknown) {
+                if args.iter().any(|a| a.is_opaque()) {
                     return Ty::Unknown;
                 }
                 self.struct_instance(&name, args)
@@ -2609,6 +2642,7 @@ impl Checker<'_> {
     /// The instance of generic enum `g` with type arguments `args`, created
     /// on first use. None when instances nest too deep.
     fn instantiate(&mut self, g: u32, args: Vec<Ty>) -> Option<u32> {
+        let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
         if let Some(&id) = self.instances.get(&(g, args.clone())) {
             return Some(id);
         }
@@ -2788,7 +2822,7 @@ impl Checker<'_> {
                         self.report_once(n, d);
                         return Ty::Unknown;
                     }
-                    if args.contains(&Ty::Unknown)
+                    if args.iter().any(|a| a.is_opaque())
                         && !matches!(
                             self.reference_expectation(n),
                             Some(ReferenceExpectation::Option(_))
@@ -2877,6 +2911,57 @@ impl Checker<'_> {
         }
     }
 
+    /// The type of a written parameter, binding or return type: `lower`,
+    /// except that `&T` and `&mut T` are references. No other place holds
+    /// a reference type yet.
+    fn lower_written(&mut self, n: &SyntaxNode) -> Ty {
+        let ty = self.lower(n);
+        if n.kind() != K::REF_TYPE || ty != Ty::Unknown {
+            return ty;
+        }
+        let Some(inner) = n.children().find(|c| is_type(c.kind())) else {
+            return ty;
+        };
+        let pointee = self.named_pointee(&inner);
+        self.ref_of(first_token(n, K::AMP_MUT).is_some(), pointee)
+    }
+
+    /// The pointee of `&T` when `T` is a plain name: a type parameter,
+    /// primitive, distinct type, struct or enum. It only looks the name up,
+    /// so writing `&T` reports nothing about `T`. Anything else, including
+    /// generic arguments, a path or an alias, is unknown.
+    fn named_pointee(&mut self, n: &SyntaxNode) -> Ty {
+        if n.kind() != K::PATH_TYPE || child(n, K::GENERIC_ARGS).is_some() {
+            return Ty::Unknown;
+        }
+        let Some(path) = child(n, K::PATH) else {
+            return Ty::Unknown;
+        };
+        let text = path.text().to_string();
+        let text = text.trim();
+        if text.contains('.') {
+            return Ty::Unknown;
+        }
+        if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
+            return t;
+        }
+        if let Some(t) = self.type_param(n, text) {
+            return t;
+        }
+        let key = self.qualify(self.scope_mod(), text);
+        if let Some(&t) = self.distinct_types.get(&key) {
+            return t;
+        }
+        let text = self.canon(text);
+        self.struct_ids
+            .get(&text)
+            .map(|&i| Ty::Struct(i))
+            .or_else(|| self.enum_ids.get(&text).map(|&i| Ty::Enum(i)))
+            .or_else(|| prim(&text))
+            .or_else(|| self.std_cap_type(n, &text))
+            .unwrap_or(Ty::Unknown)
+    }
+
     fn ungroup_union_payload(t: SyntaxNode) -> SyntaxNode {
         let inner: Vec<SyntaxNode> = t.children().filter(|c| is_type(c.kind())).collect();
         match inner.as_slice() {
@@ -2941,7 +3026,7 @@ impl Checker<'_> {
                         ids.push(id);
                     }
                 }
-                Ty::Unknown => {
+                Ty::Unknown | Ty::Ref(_) => {
                     known = false;
                     self.alias_before_bang(t);
                 }
@@ -3106,9 +3191,22 @@ impl Checker<'_> {
         )
     }
 
+    /// `have` is a borrowed `String` where `&str`, or an error union that
+    /// succeeds with `&str`, is expected (§4.3).
+    fn string_as_str(&self, want: Ty, have: Ty) -> bool {
+        let want = match want {
+            Ty::Union(u) => self.unions[u as usize].ok,
+            t => t,
+        };
+        (want, have) == (Ty::Str, Ty::String)
+    }
+
     /// The union with error set `set` and success type `ok`.
     fn union(&mut self, set: Option<Vec<u32>>, ok: Ty) -> u32 {
-        let def = UnionDef { set, ok };
+        let def = UnionDef {
+            set,
+            ok: ok.erased(),
+        };
         if let Some(&u) = self.union_ids.get(&def) {
             return u;
         }
@@ -3181,6 +3279,29 @@ impl Checker<'_> {
     /// (wrapped as success), a value of one of its error sets (an error
     /// return) or a union whose sets are a subset of its own.
     fn fits(&self, expected: Ty, found: Ty) -> bool {
+        match (expected, found) {
+            (_, Ty::Unknown | Ty::Never) | (Ty::Unknown, _) => {}
+            // A type parameter fits only itself.
+            (Ty::Param(_), Ty::Ref(_)) => {}
+            // `&mut` against `&` is left to the access checks. A value where
+            // a reference is wanted may come from a place that is not typed
+            // as a reference yet, so only its type is compared.
+            (Ty::Ref(_), _) => {
+                let (want, have) = (self.deref_ty(expected), self.deref_ty(found));
+                // `&String` coerces to `&str` (§4.3); a `str` value where
+                // `&String` is written is not reported.
+                return self.fits(want, have)
+                    || self.string_as_str(want, have)
+                    || matches!((want, have), (Ty::String, Ty::Str));
+            }
+            // Copy out of a reference. Moving a value out of one is E0702,
+            // which the ownership checks report.
+            (_, Ty::Ref(_)) => {
+                let have = self.deref_ty(found);
+                return self.fits(expected, have) || self.string_as_str(expected, have);
+            }
+            _ => {}
+        }
         // Two lists fit when their elements do, so a list of `Env` is not
         // a list of `Fs`.
         if let (Ty::List(a), Ty::List(b)) = (expected, found) {
@@ -3242,14 +3363,16 @@ impl Checker<'_> {
                 )?;
                 Some(self.list_of(item))
             }
-            (Ty::Unknown, t) | (t, Ty::Unknown)
+            (Ty::Unknown | Ty::Ref(_), t) | (t, Ty::Unknown | Ty::Ref(_))
                 if retain_known && !matches!(t, Ty::Param(_) | Ty::Never) =>
             {
                 Some(t)
             }
             (Ty::List(_), Ty::Never) => Some(a),
             (Ty::Never, Ty::List(_)) => Some(b),
-            (Ty::List(_), Ty::Unknown) | (Ty::Unknown, Ty::List(_)) => Some(Ty::Unknown),
+            (Ty::List(_), Ty::Unknown | Ty::Ref(_)) | (Ty::Unknown | Ty::Ref(_), Ty::List(_)) => {
+                Some(Ty::Unknown)
+            }
             (Ty::List(_), _) | (_, Ty::List(_)) => None,
             _ => join(a, b),
         }
@@ -3356,9 +3479,72 @@ impl Checker<'_> {
         format!("{set}!{payload}")
     }
 
+    /// `&pointee`, or unknown when the pointee is or has no type of its
+    /// own yet. A reference to a reference is one reference.
+    fn ref_of(&mut self, mutable: bool, pointee: Ty) -> Ty {
+        let pointee = self.deref_ty(pointee);
+        if matches!(pointee, Ty::Unknown | Ty::Never | Ty::Void | Ty::IntLit) {
+            return Ty::Unknown;
+        }
+        let key = (mutable, pointee);
+        let id = self.refs.iter().position(|&r| r == key).unwrap_or_else(|| {
+            self.refs.push(key);
+            self.refs.len() - 1
+        });
+        Ty::Ref(id as u32)
+    }
+
+    /// The type of `&value` or `&mut value`. It is unknown for a slice,
+    /// which is not typed yet (a range index has its element's type), and
+    /// for a list literal, whose integers have not taken their width.
+    fn borrow_ty(&mut self, mutable: bool, pointee: Ty, value: &SyntaxNode) -> Ty {
+        if self.is_slice_or_untyped_list(value) {
+            return Ty::Unknown;
+        }
+        self.ref_of(mutable, pointee)
+    }
+
+    /// Whether a result of `value` is a range index or a list literal with
+    /// an integer literal in it, directly or in an enum case.
+    fn is_slice_or_untyped_list(&self, value: &SyntaxNode) -> bool {
+        let mut results = Vec::new();
+        tails(value, &mut results);
+        results.iter().any(|result| {
+            let result = Self::ungroup_expr(result);
+            match result.kind() {
+                K::INDEX_EXPR => result.children().any(|c| c.kind() == K::RANGE_EXPR),
+                K::LIST_EXPR => result
+                    .descendants()
+                    .any(|d| mobius_syntax::integer_literal(&d).is_some()),
+                _ => self
+                    .inferred_cases
+                    .get(&span(&result))
+                    .is_some_and(|built| {
+                        built
+                            .args
+                            .iter()
+                            .any(|(.., arg)| self.is_slice_or_untyped_list(arg))
+                    }),
+            }
+        })
+    }
+
+    /// The pointee of a reference; any other type as it is.
+    fn deref_ty(&self, t: Ty) -> Ty {
+        match t {
+            Ty::Ref(r) => self.refs[r as usize].1,
+            t => t,
+        }
+    }
+
     /// A type's name for messages.
     fn tn(&self, t: Ty) -> String {
         match t {
+            Ty::Ref(r) => {
+                let (mutable, pointee) = self.refs[r as usize];
+                let prefix = if mutable { "&mut " } else { "&" };
+                format!("{prefix}{}", self.tn(pointee))
+            }
             Ty::Param(p) => self.tparams[p as usize].1.clone(),
             Ty::List(l) => format!("List<{}>", self.tn(self.lists[l as usize])),
             Ty::Map(m) => {
@@ -3398,6 +3584,9 @@ impl Checker<'_> {
     }
 
     fn intern_fn(&mut self, mut def: FnTy) -> Ty {
+        for ty in def.params.iter_mut().chain([&mut def.ret]) {
+            *ty = ty.erased();
+        }
         if def.items.iter().all(Option::is_none) {
             def.items.clear();
         }
@@ -3595,7 +3784,9 @@ impl Checker<'_> {
                 let written = (p.kind() == K::PARAM)
                     .then(|| p.children().find(|c| is_type(c.kind())))
                     .flatten();
-                let ty = written.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
+                let ty = written
+                    .as_ref()
+                    .map_or(Ty::Unknown, |t| self.lower_written(t));
                 if !monomorphic
                     && written.as_ref().is_some_and(|t| {
                         t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Exclusive)
@@ -3616,7 +3807,7 @@ impl Checker<'_> {
                         .as_ref()
                         .and_then(|t| self.destination_expectation(t)),
                 );
-                let pointee = if monomorphic && ty == Ty::Unknown {
+                let pointee = if monomorphic && ty.is_opaque() {
                     self.deref_of(written.as_ref())
                 } else {
                     Ty::Unknown
@@ -3632,11 +3823,11 @@ impl Checker<'_> {
         let exclusive_source = exclusive_source.filter(|_| {
             written_ret.as_ref().is_some_and(|t| {
                 ref_access(t) == Some(BorrowAccess::Exclusive)
-                    && self.concrete_ref_pointee(t, None) != Ty::Unknown
+                    && !self.concrete_ref_pointee(t, None).is_opaque()
             }) && check_signature(f).is_none()
         });
         let ret = match &written_ret {
-            Some(t) => self.lower(t),
+            Some(t) => self.lower_written(t),
             // A block body without a return type returns void (§3); an
             // `= expr` body may omit it and infer it (§4.8).
             None if child(f, K::BLOCK).is_some() => Ty::Void,
@@ -3826,7 +4017,7 @@ impl Checker<'_> {
         };
         if !generics.is_empty()
             && (access != BorrowAccess::Exclusive
-                || pointee == Ty::Unknown
+                || pointee.is_opaque()
                 || check_signature(f).is_some())
         {
             return None;
@@ -4100,7 +4291,7 @@ impl Checker<'_> {
                 };
                 // A `var` binding can be rebound to an unverified borrow.
                 let pointee = match written_ref {
-                    Some(AssignmentRef::Shared(t)) if !mutable && t != Ty::Unknown => {
+                    Some(AssignmentRef::Shared(t)) if !mutable && !t.is_opaque() => {
                         SharedPointee::Resolved(t)
                     }
                     _ => SharedPointee::Unknown,
@@ -4129,9 +4320,7 @@ impl Checker<'_> {
                     self.written_call_sequence(written.as_ref(), sequence_ty)
                 };
                 let hint = match &written {
-                    Some(w) if *ty == Ty::Unknown && idents_of_pat(&p).len() == 1 => {
-                        self.type_hints(w)
-                    }
+                    Some(w) if ty.is_opaque() && idents_of_pat(&p).len() == 1 => self.type_hints(w),
                     _ => Hint::None,
                 };
                 let option_reference = match reference_expectation.as_ref() {
@@ -4390,7 +4579,7 @@ impl Checker<'_> {
         let errdefer = kw.as_ref().is_some_and(|t| t.kind() == K::ERRDEFER_KW);
         let kw_span = kw.as_ref().map_or_else(|| span(s), tspan);
         let word = if errdefer { "errdefer" } else { "defer" };
-        if errdefer && !matches!(self.ret, Ty::Union(_) | Ty::Unknown) {
+        if errdefer && !matches!(self.ret, Ty::Union(_) | Ty::Unknown | Ty::Ref(_)) {
             let fname = self.fn_label(s);
             self.diags.push(
                 Diagnostic::error(
@@ -4436,7 +4625,7 @@ impl Checker<'_> {
                     },
                     _ => Ty::Unknown,
                 };
-                let untyped_err = ty == Ty::Unknown && matches!(self.ret, Ty::Union(_));
+                let untyped_err = ty.is_opaque() && matches!(self.ret, Ty::Union(_));
                 self.declare(
                     b.text(),
                     Local {
@@ -4584,7 +4773,7 @@ impl Checker<'_> {
             let written = lp.children().find(|c| is_type(c.kind()));
             let ty = match &written {
                 Some(t) => {
-                    let declared = self.lower(t);
+                    let declared = self.lower_written(t);
                     if !(self.fits(declared, from) && self.fits(from, declared)) {
                         self.diags.push(
                             Diagnostic::error(
@@ -4687,7 +4876,7 @@ impl Checker<'_> {
                     if matches!(
                         local.reference_expectation,
                         Some(ReferenceExpectation::Direct {
-                            target: Some((_, Ty::Unknown)),
+                            target: Some((_, Ty::Unknown | Ty::Ref(_))),
                             ..
                         })
                     ) {
@@ -4802,7 +4991,7 @@ impl Checker<'_> {
             }
         }
         self.scopes.pop();
-        if ret_want != Ty::Unknown
+        if !ret_want.is_opaque()
             || untyped_method
                 .as_ref()
                 .is_some_and(|c| self.has_std_iter_receiver(c))
@@ -4810,7 +4999,7 @@ impl Checker<'_> {
             self.contextual_lambda_bodies.insert(span(e), found);
         }
         let ret = match ret_want {
-            Ty::Unknown => found.defaulted(),
+            Ty::Unknown | Ty::Ref(_) => found.defaulted(),
             r => r,
         };
         let params = params.into_iter().map(Ty::defaulted).collect();
@@ -4930,7 +5119,7 @@ impl Checker<'_> {
     fn binding(&mut self, s: &SyntaxNode) {
         let start_diags = self.diags.len();
         let written = s.children().find(|c| is_type(c.kind()));
-        let declared = written.as_ref().map(|t| self.lower(t));
+        let declared = written.as_ref().map(|t| self.lower_written(t));
         let mut reference_expectation = written
             .as_ref()
             .and_then(|t| self.destination_expectation(t));
@@ -4938,7 +5127,7 @@ impl Checker<'_> {
         let found = init.as_ref().map_or(Ty::Unknown, |e| {
             self.expr_as(e, declared.unwrap_or(Ty::Unknown))
         });
-        let projected_param = if declared.is_none() && found == Ty::Unknown {
+        let projected_param = if declared.is_none() && found.is_opaque() {
             init.as_ref().and_then(|e| {
                 let mut results = Vec::new();
                 tails(e, &mut results);
@@ -5265,7 +5454,7 @@ impl Checker<'_> {
                 self.named_iter_value_has_evidence(e)
                     && declared.is_none_or(|d| {
                         (d == found || matches!((d, found), (Ty::Int(_), Ty::IntLit)))
-                            && found != Ty::Unknown
+                            && !found.is_opaque()
                             && self.written_call_sequence(written.as_ref(), d)
                                 == self.argument_call_sequence(e)
                     })
@@ -5295,7 +5484,7 @@ impl Checker<'_> {
                 .as_ref()
                 .is_some_and(|e| self.has_checked_callback_return(e));
         let mut hint = Hint::None;
-        if single && ty == Ty::Unknown {
+        if single && ty.is_opaque() {
             if let Some(w) = &written {
                 hint = self.type_hints(w);
             }
@@ -5677,7 +5866,7 @@ impl Checker<'_> {
                 }
             }
             let compound = op.is_some_and(|t| t.kind() != K::EQ);
-            if compound && !target_ty.is_int() && target_ty != Ty::Unknown {
+            if compound && !target_ty.is_int() && !target_ty.is_opaque() {
                 self.diags.push(Diagnostic::error(
                     "E0401",
                     format!(
@@ -5762,7 +5951,7 @@ impl Checker<'_> {
                 }
             }
             Some((AssignmentRef::Exclusive, _)) => "an exclusive reference".into(),
-            None if value_ty != Ty::Unknown => self.tn(value_ty),
+            None if !value_ty.is_opaque() => self.tn(value_ty),
             None if rhs.kind() == K::LIST_EXPR => "an owned list".into(),
             None => return,
         };
@@ -5781,7 +5970,7 @@ impl Checker<'_> {
             (Ty::List(a), Ty::List(b)) => {
                 self.shared_list_elements_match(self.lists[a as usize], self.lists[b as usize])
             }
-            (Ty::Unknown, _) | (_, Ty::Unknown) => true,
+            (Ty::Unknown | Ty::Ref(_), _) | (_, Ty::Unknown | Ty::Ref(_)) => true,
             // A reference cannot perform a value coercion on its elements.
             _ => expected == found,
         }
@@ -5838,7 +6027,7 @@ impl Checker<'_> {
                     return Some((reference, local.assignment_sequence.clone()));
                 }
                 let pointee = self.shared_pointee(&e);
-                (pointee != Ty::Unknown)
+                (!pointee.is_opaque())
                     .then_some((AssignmentRef::Shared(pointee), AssignmentSequence::Unknown))
             }
             K::PREFIX_EXPR if first_token(&e, K::AMP_MUT).is_some() => {
@@ -5905,6 +6094,11 @@ impl Checker<'_> {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
             }
+            return;
+        }
+        // Behind a borrow, a generic case's literals have not taken their
+        // type from the destination.
+        if matches!(found, Ty::Ref(_)) && self.literals_fit(self.deref_ty(expected), at) {
             return;
         }
         self.type_mismatch(expected, found, at);
@@ -5980,22 +6174,22 @@ impl Checker<'_> {
                 ReferenceExpectation::ArrayOrSlice | ReferenceExpectation::Tuple(_)
             )
         });
-        if reference.is_none() && expected != Ty::Unknown {
+        let before = self.diags.len();
+        if reference.is_none() && !expected.is_opaque() {
             let mut results = Vec::new();
             tails(value, &mut results);
             for result in results {
                 let result = Self::ungroup_expr(&result);
                 if let Some(&actual) = self.scalar_referents.get(&span(&result)) {
                     self.scalar_reference_reads.insert(span(&result));
-                    if !matches!(expected, Ty::Param(_))
-                        && (found == Ty::Unknown || found == expected)
+                    if !matches!(expected, Ty::Param(_)) && (found.is_opaque() || found == expected)
                     {
                         self.expect(expected, actual, &result);
                     }
                 } else if let Some(IteratorValue::Item(IteratorItem::Value(actual, Some(_)))) =
                     self.iterator_value(&result)
                 {
-                    if actual == Ty::Unknown || matches!(expected, Ty::Param(_)) {
+                    if actual.is_opaque() || matches!(expected, Ty::Param(_)) {
                         continue;
                     }
                     if Self::scalar_copies(actual) {
@@ -6003,7 +6197,7 @@ impl Checker<'_> {
                     } else if expected == actual && self.copy_of(actual) == Some(false) {
                         self.owned_value_uses.insert(span(&result));
                     }
-                    if found == Ty::Unknown {
+                    if found.is_opaque() {
                         self.expect(expected, actual, &result);
                     }
                 } else if let Some((id, binding, source)) = self.option_payload_view(&result) {
@@ -6017,7 +6211,10 @@ impl Checker<'_> {
                 }
             }
         }
-        if !self.check_reference(reference, found, value, check_pointee) {
+        // A mismatch of the value read through a reference is reported once.
+        if !self.check_reference(reference, found, value, check_pointee)
+            && self.diags.len() == before
+        {
             self.expect(expected, found, value);
         }
     }
@@ -6132,7 +6329,7 @@ impl Checker<'_> {
             Some(access)
                 if target.is_some_and(|(want_access, pointee)| {
                     (want_access == BorrowAccess::Exclusive && access != want_access)
-                        || (pointee != Ty::Unknown && !self.fits(pointee, actual))
+                        || (!pointee.is_opaque() && !self.fits(pointee, actual))
                 }) =>
             {
                 match access {
@@ -6142,7 +6339,7 @@ impl Checker<'_> {
             }
             _ => return None,
         };
-        Some(format!("{prefix}{}", self.tn(actual)))
+        Some(format!("{prefix}{}", self.tn(self.deref_ty(actual))))
     }
 
     /// A value whose access mode is not known, passed or bound as `&T`: its
@@ -6151,7 +6348,7 @@ impl Checker<'_> {
     /// types are not compared, nor are two instances of one generic type when
     /// a type argument is one of those.
     fn incompatible_pointee(&self, want: Ty, found: Ty, value: &SyntaxNode) -> Option<String> {
-        let have = self.pointee_of(value).unwrap_or(found);
+        let have = self.deref_ty(self.pointee_of(value).unwrap_or(found));
         let same_generic = self
             .generic_name(want)
             .is_some_and(|name| self.generic_name(have) == Some(name));
@@ -6419,7 +6616,7 @@ impl Checker<'_> {
                     item @ IteratorItem::Value(ty, Some(BorrowAccess::Shared)),
                 )) = self.iterator_value(&inner)
                 {
-                    if !matches!(ty, Ty::Unknown | Ty::Never | Ty::Param(_)) {
+                    if !matches!(ty, Ty::Unknown | Ty::Ref(_) | Ty::Never | Ty::Param(_)) {
                         self.checked_inner_items.insert(span(&inner), item);
                     }
                 }
@@ -6469,7 +6666,7 @@ impl Checker<'_> {
     fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
         let ownership = self.ownership(e, ty);
         self.ownerships.insert(span(e), ownership);
-        if ty == Ty::Unknown {
+        if ty.is_opaque() {
             let pointee = single_ident(e)
                 .filter(|_| e.kind() == K::PATH_EXPR)
                 .and_then(|name| self.lookup(name.text()))
@@ -6492,7 +6689,7 @@ impl Checker<'_> {
                 self.noncopy_reference_pointees.insert(span(e), pointee);
             }
         }
-        if (ty == Ty::Unknown || Self::scalar_copies(ty))
+        if (ty.is_opaque() || Self::scalar_copies(ty))
             && matches!(e.kind(), K::PATH_EXPR | K::CALL_EXPR | K::UNWRAP_EXPR)
         {
             let at = span(e);
@@ -6561,7 +6758,7 @@ impl Checker<'_> {
     }
 
     fn record_type(&mut self, at: Span, t: Ty) {
-        if self.record_types && t != Ty::Unknown {
+        if self.record_types && !t.is_opaque() {
             let name = self.tn(t);
             self.types.push((at, name));
         }
@@ -6606,7 +6803,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             Ty::String | Ty::Struct(_) | Ty::Enum(_) | Ty::Union(_) => Some(false),
             Ty::Cap(_) => Some(true),
             Ty::Caps | Ty::Param(_) | Ty::Map(_) | Ty::StrIter => Some(false),
-            Ty::List(_) | Ty::Unknown => None,
+            Ty::List(_) | Ty::Unknown | Ty::Ref(_) => None,
         }
     }
 
@@ -6650,7 +6847,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             self.expr_copy.insert(span(e), copy);
         }
         let owner = match t {
-            Ty::Unknown
+            Ty::Unknown | Ty::Ref(_)
                 if e.kind() == K::PATH_EXPR
                     && matches!(
                         self.expression_item(e, t),
@@ -6659,7 +6856,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             {
                 Some(Owner::Std)
             }
-            Ty::Unknown if matches!(self.iterator_value(e), Some(IteratorValue::Set(..))) => {
+            Ty::Unknown | Ty::Ref(_)
+                if matches!(self.iterator_value(e), Some(IteratorValue::Set(..))) =>
+            {
                 Some(Owner::Std)
             }
             Ty::Struct(id) => Some(Owner::Named(self.structs[id as usize].name.clone())),
@@ -6673,10 +6872,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 self.string_view_receivers.insert(span(e));
                 Some(Owner::StdIter)
             }
-            Ty::Unknown if e.kind() == K::PATH_EXPR => single_ident(e)
+            Ty::Unknown | Ty::Ref(_) if e.kind() == K::PATH_EXPR => single_ident(e)
                 .and_then(|name| self.lookup(name.text()))
                 .and_then(|local| local.std_iter.then_some(Owner::StdIter)),
-            Ty::Unknown if e.kind() == K::PAREN_EXPR => e
+            Ty::Unknown | Ty::Ref(_) if e.kind() == K::PAREN_EXPR => e
                 .children()
                 .find(|c| is_expr(c.kind()))
                 .and_then(|inner| self.expr_owner.get(&span(&inner)))
@@ -6801,7 +7000,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 if let Some(p) = self.checked_option_unwrap(e, &value, t) {
                     return p;
                 }
-                if !matches!(t, Ty::Unknown | Ty::Never) {
+                if !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never) {
                     self.diags.push(Diagnostic::error(
                         "E0401",
                         format!(
@@ -6824,8 +7023,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     Ty::Void
                 };
                 if self.lambdas > 0 {
-                    self.lambda_returns_fit &= self.ret != Ty::Unknown
-                        && self.result_operand_fits(self.ret, found, operand);
+                    self.lambda_returns_fit &=
+                        !self.ret.is_opaque() && self.result_operand_fits(self.ret, found, operand);
                 }
                 Ty::Never
             }
@@ -6896,7 +7095,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         }
                     }
                 }
-                let base = if base == Ty::Unknown && index.is_int() {
+                let base = if base.is_opaque() && index.is_int() {
                     self.shared_collection(&b)
                 } else {
                     base
@@ -6927,7 +7126,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                     if Self::scalar_copies(ty) || matches!(ty, Ty::String | Ty::Struct(_))
                             );
                         }
-                        if first == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
+                        if first.is_opaque() && !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never) {
                             first = t;
                         } else {
                             self.expect(first.defaulted(), t, &c);
@@ -6936,7 +7135,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         self.walk(&c);
                     }
                 }
-                if owned_items && late.is_empty() && first != Ty::Unknown {
+                if owned_items && late.is_empty() && !first.is_opaque() {
                     self.checked_inner_items
                         .insert(span(e), IteratorItem::Value(first.defaulted(), None));
                 }
@@ -6944,7 +7143,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     let t = self.deferred(&c, first);
                     self.expect(first.defaulted(), t, &c);
                 }
-                if first != Ty::Unknown {
+                if !first.is_opaque() {
                     self.list_of(first.defaulted())
                 } else {
                     let mut items = e.children().map(|c| self.iterator_value(&c));
@@ -7150,7 +7349,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     _ if iterable.kind() == K::RANGE_EXPR => Ty::Int(Int::I64),
                     _ => Ty::Unknown,
                 };
-                let hint = (el == Ty::Unknown).then(|| self.expr_elem(iterable));
+                let hint = (el.is_opaque()).then(|| self.expr_elem(iterable));
                 self.declare_pattern(&pat, el);
                 if let (Some(name), Some(hint)) = (single_ident(&pat), hint) {
                     if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
@@ -7220,7 +7419,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
     fn try_expr(&mut self, e: &SyntaxNode, t: Ty) -> Ty {
         let kw = first_token(e, K::TRY_KW).map_or_else(|| span(e), |t| tspan(&t));
         let ret = self.ret;
-        if self.lambdas > 0 && self.infer_ret && ret == Ty::Unknown {
+        if self.lambdas > 0 && self.infer_ret && ret.is_opaque() {
             self.diags.push(
                 Diagnostic::error(
                     "E0401",
@@ -7231,7 +7430,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             );
         }
         match ret {
-            Ty::Union(_) | Ty::Unknown => {}
+            Ty::Union(_) | Ty::Unknown | Ty::Ref(_) => {}
             other => {
                 let fname = self.fn_label(e);
                 self.diags.push(
@@ -7303,7 +7502,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 }
                 self.unions[u as usize].ok
             }
-            Ty::Unknown | Ty::Never => Ty::Unknown,
+            Ty::Unknown | Ty::Ref(_) | Ty::Never => Ty::Unknown,
             other => {
                 self.diags.push(Diagnostic::error(
                     "E0401",
@@ -7329,7 +7528,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         let lt = self.expr(left);
         let (ok, err, union) = match lt {
             Ty::Union(u) => (self.unions[u as usize].ok, self.error_ty(u), true),
-            Ty::Unknown | Ty::Never => (Ty::Unknown, Ty::Unknown, false),
+            Ty::Unknown | Ty::Ref(_) | Ty::Never => (Ty::Unknown, Ty::Unknown, false),
             other => {
                 let mut d = Diagnostic::error(
                     "E0805",
@@ -7426,7 +7625,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         let sets = match want {
             Ty::Union(u) => self.unions[u as usize].set.clone(),
             Ty::Enum(id) if self.enums[id as usize].error_set => Some(vec![id]),
-            Ty::Unknown | Ty::Never => None,
+            Ty::Unknown | Ty::Ref(_) | Ty::Never => None,
             other => {
                 self.walk(e);
                 self.diags.push(Diagnostic::error(
@@ -8018,7 +8217,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             (ty, access == BorrowAccess::Shared)
         } else if let Some(result) = reference_receiver {
             (result.pointee, result.access == BorrowAccess::Shared)
-        } else if rt != Ty::Unknown {
+        } else if !rt.is_opaque() {
             (rt, false)
         } else if callee {
             (
@@ -8038,7 +8237,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
         };
         if let Some(call) = call {
-            let argument_receiver = if rt == Ty::Unknown {
+            let argument_receiver = if rt.is_opaque() {
                 recv.as_ref().and_then(|r| self.method_argument_receiver(r))
             } else {
                 None
@@ -8088,7 +8287,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             // enabling ordinary result inference on previously untyped receivers.
             let borrowed_method_receiver = recv
                 .as_ref()
-                .filter(|_| rt == Ty::Unknown && reference_receiver.is_none())
+                .filter(|_| rt.is_opaque() && reference_receiver.is_none())
                 .and_then(|r| self.borrowed_struct_receiver(r))
                 .filter(|&(id, _)| {
                     self.user_method(id, tok.text())
@@ -8179,7 +8378,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             {
                 return Ty::Unknown;
             }
-            let rt = if rt == Ty::Unknown
+            let rt = if rt.is_opaque()
                 && (matches!(tok.text(), "contains" | "containsKey")
                     || (zero_args
                         && matches!(
@@ -8212,7 +8411,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             } else {
                 rt
             };
-            let (rt, through_shared) = if rt == Ty::Unknown
+            let (rt, through_shared) = if rt.is_opaque()
                 && matches!(tok.text(), "first" | "last" | "get" | "getMut")
             {
                 match recv.as_ref().and_then(|r| self.expression_item(r, rt)) {
@@ -8254,7 +8453,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     self.option_predicate_calls.insert(span(&call));
                 }
             }
-            if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Never) {
+            if tok.text() == "clone" && !matches!(rt, Ty::Unknown | Ty::Ref(_) | Ty::Never) {
                 if zero_arg_clone {
                     if projected.is_some() && self.is_prelude_option(rt) {
                         self.shared_clone_calls.insert(span(&call));
@@ -8297,7 +8496,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if matches!(rt, Ty::List(_)) {
                 self.method_recv.insert(span(e), rt);
             }
-            let string_receiver = if rt == Ty::Unknown {
+            let string_receiver = if rt.is_opaque() {
                 recv.as_ref().and_then(|receiver| {
                     let receiver = Self::ungroup_expr(receiver);
                     single_ident(&receiver)?;
@@ -8442,7 +8641,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             {
                 return Ty::Unknown;
             }
-            if matches!(ty, Ty::Func(_) | Ty::Unknown | Ty::List(_)) {
+            if matches!(ty, Ty::Func(_) | Ty::Unknown | Ty::Ref(_) | Ty::List(_)) {
                 return ty;
             }
             // Any other field, `Option<fn>` included, is not callable.
@@ -9074,11 +9273,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         argument: &SyntaxNode,
     ) {
         let expected = *expected;
-        if expected == Ty::Unknown {
+        if expected.is_opaque() {
             return;
         }
         let found = self.shared_pointee(argument);
-        if found == Ty::Unknown {
+        if found.is_opaque() {
             return;
         }
         let incompatible_shape = shape
@@ -9111,7 +9310,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
 
     fn shared_argument_pointees_fit(&self, expected: Ty, found: Ty) -> bool {
         match (expected, found) {
-            (Ty::Unknown | Ty::Param(_), _) | (_, Ty::Unknown | Ty::Param(_)) => true,
+            (Ty::Unknown | Ty::Ref(_) | Ty::Param(_), _)
+            | (_, Ty::Unknown | Ty::Ref(_) | Ty::Param(_)) => true,
             (Ty::List(a), Ty::List(b)) => {
                 self.shared_argument_pointees_fit(self.lists[a as usize], self.lists[b as usize])
             }
@@ -9259,7 +9459,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if !self.named_iter_value_has_evidence(arg) {
             return false;
         }
-        if *pointee != Ty::Unknown {
+        if !pointee.is_opaque() {
             return self.is_proven_iter_source(*pointee, shape)
                 && self.shared_pointee(arg) == *pointee
                 && self.argument_call_sequence(arg) == *shape;
@@ -9302,7 +9502,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             let item = items.next()?;
             if items.next().is_none() {
                 let ty = self.lower(&item);
-                return (ty != Ty::Unknown).then_some(IteratorValue::Set(ty, ref_access(written)));
+                return (!ty.is_opaque()).then_some(IteratorValue::Set(ty, ref_access(written)));
             }
         }
         if !self.is_written_std_iter(written) {
@@ -9331,7 +9531,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     }
 
     fn value_callback_item(ty: Ty) -> Option<IteratorItem> {
-        (ty != Ty::Unknown).then_some(IteratorItem::Value(
+        (!ty.is_opaque()).then_some(IteratorItem::Value(
             ty,
             (ty == Ty::Str).then_some(BorrowAccess::Shared),
         ))
@@ -9393,6 +9593,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         items: Vec<IteratorItem>,
         access: Option<BorrowAccess>,
     ) -> IteratorItem {
+        let items = items
+            .into_iter()
+            .map(|item| match item {
+                IteratorItem::Value(ty, access) => IteratorItem::Value(ty.erased(), access),
+                tuple => tuple,
+            })
+            .collect();
         let id = self.iterator_tuples.len();
         self.iterator_tuples.push(items);
         IteratorItem::Tuple(id, access)
@@ -9407,10 +9614,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         match item {
             IteratorItem::Value(ty, access) => {
                 let ty = self.subst(ty, ps, map);
-                (!matches!(ty, Ty::Unknown | Ty::Param(_))).then_some(IteratorItem::Value(
-                    ty,
-                    access.or((ty == Ty::Str).then_some(BorrowAccess::Shared)),
-                ))
+                (!matches!(ty, Ty::Unknown | Ty::Ref(_) | Ty::Param(_))).then_some(
+                    IteratorItem::Value(
+                        ty,
+                        access.or((ty == Ty::Str).then_some(BorrowAccess::Shared)),
+                    ),
+                )
             }
             IteratorItem::Tuple(id, access) => {
                 let slots = self.iterator_tuples[id].clone();
@@ -9494,7 +9703,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         }
                     } else if projection == IteratorProjection::Loop {
                         let storage = match item {
-                            IteratorItem::Value(ty, Some(access)) if ty != Ty::Unknown => {
+                            IteratorItem::Value(ty, Some(access)) if !ty.is_opaque() => {
                                 Some(Storage::CheckedIteratorReference(access))
                             }
                             _ if self.iterator_item_is_owned_copy(item) => Some(Storage::OwnedCopy),
@@ -9544,7 +9753,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
         };
         match item {
-            IteratorItem::Value(Ty::Unknown | Ty::Param(_), None) => item,
+            IteratorItem::Value(Ty::Unknown | Ty::Ref(_) | Ty::Param(_), None) => item,
             IteratorItem::Value(ty, inner) => IteratorItem::Value(ty, Some(reborrow(inner))),
             IteratorItem::Tuple(id, inner) => IteratorItem::Tuple(id, Some(reborrow(inner))),
         }
@@ -9587,7 +9796,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             Some(access == BorrowAccess::Shared)
         } else {
             local.ty = ty;
-            if ty == Ty::Unknown && self.inferred_reference_bindings.contains(&at) {
+            if ty.is_opaque() && self.inferred_reference_bindings.contains(&at) {
                 local.reference_expectation = Some(ReferenceExpectation::Direct {
                     written: "a reference".into(),
                     target: None,
@@ -9636,7 +9845,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             ..
                         }) => Some((*ty, *access)),
                         _ => match local.assignment_ref {
-                            Some(AssignmentRef::Shared(ty)) if ty != Ty::Unknown => {
+                            Some(AssignmentRef::Shared(ty)) if !ty.is_opaque() => {
                                 Some((ty, BorrowAccess::Shared))
                             }
                             _ => None,
@@ -9702,7 +9911,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         self.expr_copy.insert(at.clone(), Some(copy));
         match slot {
             IteratorItem::Value(ty, None) if access.is_none() || copy => ty,
-            IteratorItem::Value(ty, None) if !matches!(ty, Ty::Unknown | Ty::Param(_)) => {
+            IteratorItem::Value(ty, None)
+                if !matches!(ty, Ty::Unknown | Ty::Ref(_) | Ty::Param(_)) =>
+            {
                 if let Some(mode) = access {
                     self.tuple_field_storage
                         .insert(at.clone(), Storage::IteratorView(mode));
@@ -9765,7 +9976,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     }
 
     fn option_of(&mut self, t: Ty) -> Option<Ty> {
-        if t == Ty::Unknown {
+        if t.is_opaque() {
             return None;
         }
         let g = self.prelude_option_id()?;
@@ -9797,7 +10008,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     fn prelude_option_payload(&self, t: Ty) -> Option<Ty> {
         self.is_prelude_option(t)
             .then(|| self.option_payload(t))?
-            .filter(|&p| p != Ty::Unknown)
+            .filter(|&p| !p.is_opaque())
     }
 
     /// A string view retains its source even inside a prelude option.
@@ -9821,7 +10032,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// Result inference needs a known operand and, for integer literals,
     /// evidence that the literal fits its destination width.
     fn result_operand_fits(&self, mut want: Ty, found: Ty, operand: Option<SyntaxNode>) -> bool {
-        if found == Ty::Unknown || !self.fits(want, found) {
+        if found.is_opaque() || !self.fits(want, found) {
             return false;
         }
         if found != Ty::IntLit {
@@ -9860,7 +10071,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if let Some((Ty::List(list), _)) = self.std_callee(Some(callee)) {
             let ty = self.lists[list as usize];
             let item = item.or_else(|| self.list_tuple_items.get(&list).copied());
-            return (ty != Ty::Unknown || item.is_some()).then_some((ty, item));
+            return (!ty.is_opaque() || item.is_some()).then_some((ty, item));
         }
         let ty = match item? {
             IteratorItem::Value(ty, None) | IteratorItem::Value(ty @ Ty::Str, _) => ty,
@@ -9935,7 +10146,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     _ => None,
                 });
             let el = self.prelude_option_payload(rt).unwrap_or(Ty::Unknown);
-            if reference.is_none() && el == Ty::Unknown {
+            if reference.is_none() && el.is_opaque() {
                 return None;
             }
             match m {
@@ -9962,7 +10173,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return None;
         };
         let element = self.lists[list as usize];
-        (method == "map" && element != Ty::Unknown).then_some(element)
+        (method == "map" && !element.is_opaque()).then_some(element)
     }
 
     fn checked_list_map_result(&mut self, call: &SyntaxNode, element: Ty) -> Option<Ty> {
@@ -9976,7 +10187,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         };
         let callback = &self.fn_tys[*fun as usize];
         if callback.params.as_slice() != [element]
-            || matches!(callback.ret, Ty::Unknown | Ty::Never)
+            || matches!(callback.ret, Ty::Unknown | Ty::Ref(_) | Ty::Never)
         {
             return None;
         }
@@ -10001,7 +10212,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         };
                         let f = &self.fn_tys[*f as usize];
                         if !has_single_positional_arg(e)
-                            || el == Ty::Unknown
+                            || el.is_opaque()
                             || f.params.as_slice() != [el]
                         {
                             return None;
@@ -10020,7 +10231,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(Ty::Bool)
                     }
                     "any" | "all" | "position"
-                        if el != Ty::Unknown && has_single_positional_arg(e) =>
+                        if !el.is_opaque() && has_single_positional_arg(e) =>
                     {
                         let [Ty::Func(f)] = args.as_slice() else {
                             return None;
@@ -10038,7 +10249,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             Some(Ty::Bool)
                         }
                     }
-                    "reduce" if el != Ty::Unknown && has_single_positional_arg(e) => {
+                    "reduce" if !el.is_opaque() && has_single_positional_arg(e) => {
                         let [Ty::Func(f)] = args.as_slice() else {
                             return None;
                         };
@@ -10075,7 +10286,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 let argument = child(e, K::ARG_LIST)
                     .and_then(|list| child(&list, K::ARG))
                     .and_then(|arg| arg.children().find(|c| is_expr(c.kind())))?;
-                let pointee = if *arg == Ty::Unknown {
+                let pointee = if arg.is_opaque() {
                     self.shared_pointee(&argument)
                 } else {
                     Ty::Unknown
@@ -10086,7 +10297,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         self.split_calls.insert(span(e));
                         Some(Ty::StrIter)
                     } else {
-                        if pointee != Ty::Unknown {
+                        if !pointee.is_opaque() {
                             self.type_mismatch(Ty::Str, pointee, &argument);
                         } else {
                             self.expect(Ty::Str, *arg, &argument);
@@ -10152,7 +10363,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return Some(result);
         }
         let item = self.lists[list as usize];
-        if item == Ty::Unknown {
+        if item.is_opaque() {
             return None;
         }
         let option = self.prelude_option_id()?;
@@ -10199,7 +10410,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return match method {
                 "keys" | "values" if has_positional_args(call, 0) => {
                     let element = if method == "keys" { key } else { value };
-                    if element == Ty::Unknown {
+                    if element.is_opaque() {
                         return None;
                     }
                     self.checked_collection_receiver_access
@@ -10212,7 +10423,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         .insert(span(call), BorrowAccess::Shared);
                     Some(Ty::Bool)
                 }
-                "get" | "getMut" if key != Ty::Unknown && has_single_positional_arg(call) => {
+                "get" | "getMut" if !key.is_opaque() && has_single_positional_arg(call) => {
                     let [arg] = args else { return None };
                     if !self.result_operand_fits(key, *arg, first_call_argument(call)) {
                         return None;
@@ -10277,7 +10488,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     {
                         None
                     }
-                    "map" if ret != Ty::Unknown => self.option_of(ret),
+                    "map" if !ret.is_opaque() => self.option_of(ret),
                     "andThen" if self.prelude_option_payload(ret).is_some() => Some(ret),
                     "filter"
                         if matches!(ret, Ty::Bool | Ty::Never)
@@ -10438,10 +10649,12 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
         // Also through `Option<Fs>`, `E!Fs`, lists and struct fields; and
         // a type parameter, which nothing untyped may become (§13).
         let all: Vec<u32> = (0..self.tparams.len() as u32).collect();
-        if !self.holds_authority(expected) && !self.mentions_params(expected, &all) {
+        if matches!(expected, Ty::Ref(_))
+            || (!self.holds_authority(expected) && !self.mentions_params(expected, &all))
+        {
             return false;
         }
-        let coll = found == Ty::Unknown
+        let coll = found.is_opaque()
             && matches!(self.expr_hint(at), Hint::Coll(_) | Hint::Map | Hint::Str);
         if (matches!(found, Ty::List(_)) || coll) && !matches!(expected, Ty::List(_)) {
             // A list is never a capability: a plain mismatch.
@@ -10462,7 +10675,7 @@ capability as a parameter or store it in a struct value at run time (spec §10, 
         let untyped = match found {
             // A list of capabilities passed as one: checked by `fits`.
             Ty::List(_) => false,
-            Ty::Unknown => true,
+            Ty::Unknown | Ty::Ref(_) => true,
             Ty::Never => matches!(at.kind(), K::PATH_EXPR | K::FIELD_EXPR),
             _ => false,
         };
@@ -10561,8 +10774,10 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
                 (Ty::Int(i), Ty::Distinct(_, j), _) | (Ty::Distinct(_, i), Ty::Int(j), _)
                     if i == j => {}
                 (Ty::Never, _, _) => return Ty::Never,
-                (_, Ty::Unknown, _) => return Ty::Unknown,
-                (Ty::Unknown, _, _) if operand_reported || value.is_none() => return Ty::Unknown,
+                (_, Ty::Unknown | Ty::Ref(_), _) => return Ty::Unknown,
+                (Ty::Unknown | Ty::Ref(_), _, _) if operand_reported || value.is_none() => {
+                    return Ty::Unknown;
+                }
                 _ => {
                     self.diags.push(
                         Diagnostic::error(
@@ -10764,7 +10979,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         match t {
             Ty::Struct(id) => Hint::Struct(id),
             // A package enum may have methods of any name: not std.
-            Ty::Unknown | Ty::Never | Ty::Enum(_) | Ty::Param(_) => Hint::None,
+            Ty::Unknown | Ty::Ref(_) | Ty::Never | Ty::Enum(_) | Ty::Param(_) => Hint::None,
             // `String` is std only while no package item takes the name.
             Ty::String | Ty::Str if self.items.contains_key("String") => Hint::None,
             Ty::String | Ty::Str => Hint::Str,
@@ -10849,7 +11064,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if let Some(l) = self.lookup(t.text()) {
                 // Resolved locals carry receiver identity in their type.
                 // Hints remain only for constructs outside the typed subset.
-                if l.ty != Ty::Unknown {
+                if !l.ty.is_opaque() {
                     return self.hint_of_ty(l.ty);
                 }
                 return l.hint;
@@ -11046,7 +11261,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ));
                     t
                 }
-                Ty::Int(_) | Ty::IntLit | Ty::F64 | Ty::Unknown => t,
+                Ty::Int(_) | Ty::IntLit | Ty::F64 | Ty::Unknown | Ty::Ref(_) => t,
                 _ => {
                     self.expect(Ty::IntLit, t, &inner);
                     Ty::Unknown
@@ -11061,16 +11276,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .get(&span(&Self::ungroup_expr(&inner)))
                 .copied()
                 .unwrap_or(t);
-            self.shared_pointees.insert(span(e), pointee);
-            Ty::Unknown
+            self.shared_pointees.insert(span(e), pointee.erased());
+            self.borrow_ty(false, pointee, &inner)
         } else if first_token(e, K::AMP_MUT).is_some() {
             let pointee = self
                 .scalar_referents
                 .get(&span(&Self::ungroup_expr(&inner)))
                 .copied()
                 .unwrap_or(t);
-            self.exclusive_pointees.insert(span(e), pointee);
-            Ty::Unknown
+            self.exclusive_pointees.insert(span(e), pointee.erased());
+            self.borrow_ty(true, pointee, &inner)
         } else {
             Ty::Unknown
         }
@@ -11154,7 +11369,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             "+" | "-" | "*" | "/" | "%" | "+%" | "-%" | "*%" | "&" | "|" | "^" | "<<" | ">>" => {
                 for (t, n) in [(lt, l), (rt, r)] {
-                    if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Never) {
+                    if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never) {
                         let mut d = Diagnostic::error(
                             "E0401",
                             format!(
@@ -11234,11 +11449,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.expect(Ty::Bool, ct, cond);
         // With no expected type, a bare `None` branch takes the other's type.
         let (then, els) = match (parts.get(1), parts.get(2)) {
-            (Some(t), Some(b)) if want == Ty::Unknown && self.defers(t) && !self.defers(b) => {
+            (Some(t), Some(b)) if want.is_opaque() && self.defers(t) && !self.defers(b) => {
                 let et = self.expr(b);
                 (Some(self.deferred(t, et)), Some((et, b.clone())))
             }
-            (Some(t), Some(b)) if want == Ty::Unknown && self.defers(b) => {
+            (Some(t), Some(b)) if want.is_opaque() && self.defers(b) => {
                 let tt = self.expr_as(t, want);
                 let w = if self.defers(t) { Ty::Unknown } else { tt };
                 (Some(tt), Some((self.deferred(b, w), b.clone())))
@@ -11313,7 +11528,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let late: Vec<bool> = arms
             .iter()
             .map(|a| {
-                want == Ty::Unknown
+                want.is_opaque()
                     && a.children()
                         .filter(|c| is_expr(c.kind()))
                         .last()
@@ -11341,7 +11556,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         } else {
                             self.expr_as(&c, want)
                         };
-                        if first_known == Ty::Unknown && !matches!(t, Ty::Unknown | Ty::Never) {
+                        if first_known.is_opaque()
+                            && !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never)
+                        {
                             first_known = t;
                         }
                         bodies[i] = Some((t, c));
@@ -11362,7 +11579,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             // Patterns must still fit a known scrutinee type: a case
             // pattern cannot match an integer.
             let mut patterns_valid = true;
-            if scrut_ty != Ty::Unknown {
+            if !scrut_ty.is_opaque() {
                 for arm in &arms {
                     if let Some(p) = arm_pattern(arm) {
                         patterns_valid &= self.lower_pattern(&p, scrut_ty).is_some();
@@ -11415,7 +11632,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Some(IteratorValue::Item(item)) => Some((pat.clone(), item)),
             Some(IteratorValue::Payload(item))
                 if self.is_prelude_option(ty)
-                    || (ty == Ty::Unknown && self.prelude_option_id().is_some()) =>
+                    || (ty.is_opaque() && self.prelude_option_id().is_some()) =>
             {
                 self.some_payload_pattern(pat)
                     .map(|binding| (binding, item))
@@ -11528,7 +11745,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let prelude = self.is_prelude_option(ty);
         let iterator_payload = match self.iterator_value(receiver) {
             Some(IteratorValue::Payload(item))
-                if prelude || (ty == Ty::Unknown && self.prelude_option_id().is_some()) =>
+                if prelude || (ty.is_opaque() && self.prelude_option_id().is_some()) =>
             {
                 Some(item)
             }
@@ -11558,7 +11775,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             })
             .or(reference_payload.map(|(_, access)| access))
             .or_else(|| match iterator_payload {
-                Some(IteratorItem::Value(ty, access)) if ty != Ty::Unknown => access,
+                Some(IteratorItem::Value(ty, access)) if !ty.is_opaque() => access,
                 _ => None,
             });
         if let Some(access) = access {
@@ -11766,7 +11983,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             _ => {
                 if pat.kind() == K::STRUCT_PAT
-                    && !matches!(item, IteratorItem::Value(Ty::Unknown | Ty::Never, _))
+                    && !matches!(
+                        item,
+                        IteratorItem::Value(Ty::Unknown | Ty::Ref(_) | Ty::Never, _)
+                    )
                 {
                     self.diags.push(Diagnostic::error(
                         "E0401",
@@ -12208,7 +12428,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.literal_range(Int::I64, v);
                 }
                 match inferred[p] {
-                    None if !matches!(t, Ty::Unknown | Ty::Never) => {
+                    None if !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never) => {
                         inferred[p] = Some(t.defaulted());
                     }
                     Some(prev) => self.expect(prev, t, v),
@@ -12324,7 +12544,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// Type `e` where its siblings' first known type `want` is expected;
     /// with none known, it stays untyped without an error.
     fn deferred(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
-        if matches!(want, Ty::Unknown | Ty::Never) {
+        if matches!(want, Ty::Unknown | Ty::Ref(_) | Ty::Never) {
             self.loose += 1;
             let t = self.expr(e);
             self.loose -= 1;
@@ -12407,7 +12627,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     return None;
                 }
                 let Some(id) = on_enum else {
-                    if ty != Ty::Unknown && self.is_case_name(tok.text()) {
+                    if !ty.is_opaque() && self.is_case_name(tok.text()) {
                         self.case_on_non_enum(pat, tok.text(), ty);
                         return None;
                     }
@@ -12435,7 +12655,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 let fields = case_fields(pat);
                 let Some(id) = on_enum else {
-                    if ty != Ty::Unknown {
+                    if !ty.is_opaque() {
                         let name =
                             case_name(pat).map_or_else(String::new, |t| t.text().to_string());
                         self.case_on_non_enum(pat, &name, ty);
@@ -12546,7 +12766,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.bad_pattern(pat, "an error-union", id);
                     return None;
                 }
-                if ty != Ty::Unknown {
+                if !ty.is_opaque() {
                     self.diags.push(Diagnostic::error(
                         "E0501",
                         format!(
@@ -13049,7 +13269,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 self.iterator_values.insert(span(e), reference);
                 if let IteratorValue::Payload(IteratorItem::Value(ty, access)) = reference {
-                    if ty != Ty::Unknown
+                    if !ty.is_opaque()
                         && self.prelude_option_id().is_some()
                         && first_token(&c, K::IDENT).is_some_and(|m| m.text() == "next")
                     {
@@ -13178,7 +13398,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         .then(|| self.checked_list_lookup(e, &c, list, &method))
                         .flatten()
                         .unwrap_or(Ty::Unknown);
-                    if ret != Ty::Unknown {
+                    if !ret.is_opaque() {
                         let access = if method == "getMut" {
                             BorrowAccess::Exclusive
                         } else {
@@ -13234,7 +13454,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             else {
                 return None;
             };
-            if matches!(ty, Ty::Unknown | Ty::Never | Ty::Param(_))
+            if matches!(ty, Ty::Unknown | Ty::Ref(_) | Ty::Never | Ty::Param(_))
                 || item.is_some_and(|previous| !self.same_iterator_item(previous, candidate))
             {
                 return None;
@@ -13390,7 +13610,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             && method == "find"
             && one
             && (self.method_argument_receiver(&receiver).is_some()
-                || self.shared_pointee(&receiver) != Ty::Unknown)
+                || !self.shared_pointee(&receiver).is_opaque())
         {
             return Some(Payload(IteratorItem::Value(ty, Some(BorrowAccess::Shared))));
         }
@@ -13497,7 +13717,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     || {
                         self.fns
                             .get(name.text())
-                            .is_some_and(|sig| sig.ret != Ty::Unknown)
+                            .is_some_and(|sig| !sig.ret.is_opaque())
                     },
                     |local| local.checked_callback_return,
                 )
@@ -13505,7 +13725,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             K::FIELD_EXPR => self
                 .module_callee(e)
                 .and_then(|key| self.fns.get(&key))
-                .is_some_and(|sig| sig.ret != Ty::Unknown),
+                .is_some_and(|sig| !sig.ret.is_opaque()),
             _ => false,
         }
     }
@@ -13607,15 +13827,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                             Ty::Unknown
                         }
                     });
-                if found == Ty::Unknown || pointee == Ty::Unknown || !self.fits(pointee, found) {
+                if found.is_opaque() || pointee.is_opaque() || !self.fits(pointee, found) {
                     return None;
                 }
                 if !string_ref {
                     ref_args.push((span(&expr), access));
                 }
             } else if !method.bare_generic_params[slot]
-                && (expected == Ty::Unknown
-                    || *found == Ty::Unknown
+                && (expected.is_opaque()
+                    || found.is_opaque()
                     || !self.fits(expected, *found)
                     || matches!((expected, *found), (Ty::Int(int), Ty::IntLit)
                     if !literal_fits(int, Some(expr.clone()))))
@@ -13866,7 +14086,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// No part of the type was dropped when it was lowered.
     fn is_resolved(&self, ty: Ty) -> bool {
         match ty {
-            Ty::Unknown | Ty::Str => false,
+            Ty::Unknown | Ty::Ref(_) | Ty::Str => false,
             Ty::List(id) => self.is_resolved(self.lists[id as usize]),
             Ty::Map(id) => {
                 let (key, value) = self.maps[id as usize];
@@ -13896,7 +14116,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         // An item's type does not tell a list from a fixed array.
         if let Some(IteratorItem::Value(pointee, Some(_))) = self.expression_item(e, ty) {
-            if pointee != Ty::Unknown {
+            if !pointee.is_opaque() {
                 return Some(pointee).filter(|ty| moves(ty) && !matches!(ty, Ty::List(_)));
             }
         }
@@ -13921,7 +14141,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 let local = self.lookup(single_ident(&place)?.text())?;
                 match local.ownership.value {
                     Held::Borrowed(pointee) => pointee,
-                    _ => Some(local.ty).filter(|&ty| ty != Ty::Unknown),
+                    _ => Some(local.ty).filter(|&ty| !ty.is_opaque()),
                 }
             }
             K::FIELD_EXPR => {
@@ -13934,7 +14154,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 };
                 let def = &self.structs[owner as usize];
                 let field = def.fields.iter().find(|f| f.name == name.text())?;
-                (field.ty != Ty::Unknown && self.pkg.visible(self.me, def.module, field.vis))
+                (!field.ty.is_opaque() && self.pkg.visible(self.me, def.module, field.vis))
                     .then_some(field.ty)
             }
             _ => None,
@@ -13949,7 +14169,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
         let index = first_token(place, K::INT)?.text().parse::<usize>().ok()?;
         match self.iterator_tuples[id].get(index)? {
-            IteratorItem::Value(ty, None) if *ty != Ty::Unknown => Some(*ty),
+            IteratorItem::Value(ty, None) if !ty.is_opaque() => Some(*ty),
             _ => None,
         }
     }
@@ -14002,7 +14222,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn owned_place(&self, target: &SyntaxNode, ty: Ty) -> Ty {
         let place = Self::ungroup_expr(target);
         let known = |found: Option<Ty>| {
-            if ty == Ty::Unknown {
+            if ty.is_opaque() {
                 found.unwrap_or(Ty::Unknown)
             } else {
                 ty
@@ -14037,7 +14257,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Ty::Union(u) => self.unions[u as usize].ok,
             ty => ty,
         };
-        if expected == Ty::Unknown {
+        if expected.is_opaque() {
             return;
         }
         let mut values = Vec::new();
@@ -14372,7 +14592,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         for value in values {
             let value = Self::ungroup_expr(&value);
             if expected == found
-                || (found == Ty::Unknown
+                || (found.is_opaque()
                     && self.noncopy_reference_pointees.get(&span(&value)) == Some(&expected))
             {
                 self.owned_value_uses.insert(span(&value));
@@ -14438,7 +14658,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .collect::<Vec<_>>()
         });
         let ret_ownership = named_sig
-            .filter(|s| self.foreign_params(&[s.ret]).is_empty())
+            .filter(|s| s.ret.is_opaque() || self.foreign_params(&[s.ret]).is_empty())
             .map(|s| s.ret_ownership);
         // A call that returns its bare type parameter keeps its argument's loans.
         let raw_params = named_sig
@@ -14454,7 +14674,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     || s.shared_params.iter().all(|(_, shape)| shape.is_empty()))
         }) && shared_params
             .as_ref()
-            .is_some_and(|params| params.iter().filter(|(ty, _)| *ty != Ty::Unknown).count() == 1);
+            .is_some_and(|params| params.iter().filter(|(ty, _)| !ty.is_opaque()).count() == 1);
         let iterator_result = named_sig.and_then(|s| s.iterator_result);
         let mut sig = named_sig.map(|s| {
             (
@@ -14489,7 +14709,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         def.ret,
                     ));
                 }
-                Ty::Unknown | Ty::Never | Ty::Enum(_) => {}
+                Ty::Unknown | Ty::Ref(_) | Ty::Never | Ty::Enum(_) => {}
                 other => {
                     if let Some(c) = &callee {
                         self.diags.push(Diagnostic::error(
@@ -14598,7 +14818,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     } else if index == callback {
                         fold_callback = fold_element.and_then(|(element, storage)| {
                             let acc = arg_tys[seed].as_ref()?.0.defaulted();
-                            (acc != Ty::Unknown).then(|| {
+                            (!acc.is_opaque()).then(|| {
                                 self.intern_fn(FnTy {
                                     params: vec![acc, element],
                                     items: vec![None, storage],
@@ -14612,7 +14832,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         }
                     }
                 } else if index == 1
-                    && list_fold_element.is_some_and(|ty| ty != Ty::Unknown)
+                    && list_fold_element.is_some_and(|ty| !ty.is_opaque())
                     && v.clone()
                         .and_then(ungrouped_lambda)
                         .is_some_and(|l| lambda_arity(&l) == 2)
@@ -14621,7 +14841,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     // lambda's result with the first explicit argument.
                     // Neither callback parameter has a resolved slot here.
                     if let Some((seed, _)) = &arg_tys[0] {
-                        if *seed != Ty::Unknown {
+                        if !seed.is_opaque() {
                             want = self.fn_ty(vec![Ty::Unknown; 2], seed.defaulted(), false);
                         }
                     }
@@ -14641,7 +14861,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 (found, v.clone())
             });
             if let (Some(callback), Some((found, at))) = (fold_callback, &t) {
-                if *found != Ty::Unknown {
+                if !found.is_opaque() {
                     self.expect(callback, *found, at);
                 }
             }
@@ -14657,7 +14877,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .map(|t| t.as_ref().map_or(Ty::Unknown, |x| x.0))
                 .collect(),
         );
+        // Parameters built from a type parameter, such as `&T` or `[]T`,
+        // are not compared with a reference.
+        let mut generic_slots = Vec::new();
         if !foreign.is_empty() {
+            if let Some((params, _, _, _, ret)) = sig.as_mut() {
+                generic_slots = params
+                    .iter()
+                    .map(|&p| self.mentions_params(p, &foreign))
+                    .collect();
+                if matches!(ret, Ty::Ref(_)) && self.mentions_params(*ret, &foreign) {
+                    *ret = Ty::Unknown;
+                }
+            }
             let mut map: HashMap<u32, Ty> = HashMap::new();
             let mut poisoned = Vec::new();
             for &(p, t) in &slots {
@@ -14665,7 +14897,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     continue;
                 }
                 match t {
-                    Ty::Unknown => poisoned.push(p),
+                    Ty::Unknown | Ty::Ref(_) => poisoned.push(p),
                     Ty::Never => {}
                     t => {
                         map.entry(p).or_insert(t.defaulted());
@@ -14885,7 +15117,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if let Some(raw) = raw_params.as_ref().map(|p| p[slot]) {
                     self.record_generic_use(raw, reference, &v);
                 }
-                self.expect_reference(params[slot], reference, t, &v, true);
+                let (mut want, mut found) = (params[slot], t);
+                if generic_slots.get(slot) == Some(&true) {
+                    if matches!(want, Ty::Ref(_)) {
+                        want = Ty::Unknown;
+                    } else if matches!(found, Ty::Ref(_)) {
+                        found = Ty::Unknown;
+                    }
+                }
+                self.expect_reference(want, reference, found, &v, true);
                 if let Some(shared_params) = &shared_params {
                     self.check_shared_argument(&shared_params[slot], &v);
                     if named_iter {
@@ -15178,7 +15418,7 @@ fn has_matching_positional_arg(call: &SyntaxNode, args: &[Ty], want: Ty) -> bool
     if want == Ty::F64 {
         return false;
     }
-    want != Ty::Unknown
+    !want.is_opaque()
         && matches!(args, [arg] if arg.defaulted() == want)
         && has_single_positional_arg(call)
         && (args[0] != Ty::IntLit || literal_fits(Int::I64, first_call_argument(call)))
