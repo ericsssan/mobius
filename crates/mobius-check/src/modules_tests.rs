@@ -6378,3 +6378,11 @@ fn enum_case_referencing_a_private_type_of_another_module_is_accepted() {
     ]);
     assert_eq!(result, vec![Vec::<&str>::new(); 2]);
 }
+
+#[test]
+fn generic_call_across_modules_does_not_compare_type_parameters_with_references() {
+    let library = "pub fn g<T>(a: &T, b: T) {}\npub fn h<T>(a: []T, b: T) {}\n";
+    let main = "import app.lib
+fn f(x: &u8, bytes: List<u8>) { lib.g(x, 1)\nlib.h(&bytes, 1) }\n";
+    assert_eq!(all(&[("app", "lib", library), ("app", "main", main)]), NONE);
+}

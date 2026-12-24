@@ -3255,3 +3255,104 @@ fn reference_inside_another_type_is_not_compared() {
         assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
     }
 }
+
+fn assert_accepted(prelude: &str, sources: &[&str]) {
+    for src in sources {
+        let src = format!("{prelude}{src}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+    }
+}
+
+#[test]
+fn borrowed_slice_is_not_typed_as_its_element() {
+    assert_accepted(
+        "struct User { age: i64 }\nfn acc(a: []i64) {}\n",
+        &[
+            "fn f(xs: []i64) { acc(&xs[0..1])\nacc(&xs[1..])\nacc(&xs[..1])\nacc(&xs[0..=1]) }",
+            "fn f() { let xs = [1, 2, 3]\nacc(&xs[0..2]) }",
+            "fn f(xs: []i64) []i64 = &xs[0..1]",
+            "fn f(xs: []i64) { let s: []i64 = &xs[0..1]\nacc(s) }",
+            "fn f(xs: []i64) { let s = &xs[0..1]\nacc(s)\nacc(&s[0..1]) }",
+            "fn f(xs: []i64) { var s: []i64 = &xs[0..]\ns = &xs[1..]\nacc(s) }",
+            "fn r(a: []i64) i64 = if a.len() == 0 { 0 } else { r(&a[1..]) }",
+            "fn f(xs: []i64, c: bool) { acc(&(if c { xs[0..1] } else { xs[1..] })) }",
+            "fn g(a: []User) {}\nfn f(xs: []User) { g(&xs[0..1]) }",
+            "fn g<T>(a: []T) {}\nfn f(xs: []i64) { g(&xs[0..1]) }",
+            "fn g(a: Option<[]i64>) {}\nfn f(xs: []i64) { g(Some(&xs[0..1])) }",
+        ],
+    );
+}
+
+#[test]
+fn borrowed_list_literal_takes_its_expected_width() {
+    assert_accepted(
+        "fn acc(a: []u8) {}\n",
+        &[
+            "fn f() { acc(&[1, 2]) }",
+            "fn f() { acc(&[1 + 2, -(3)]) }",
+            "fn f(x: u8) { acc(&[x, 1]) }",
+            "fn f(c: bool) { acc(if c { (&[1]) } else { (&[]) }) }",
+            "fn f() { let k = acc\nk(&[1]) }",
+            "fn g(a: []i8) {}\nfn f() { g(&[-1, 2]) }",
+            "fn g(a: []Option<u8>) {}\nfn f() { g(&[Some(1), None]) }",
+            "fn g(a: []List<u8>) {}\nfn f() { g(&[[1], []]) }",
+            "fn g(a: &Option<List<u8>>) {}\nfn f() { g(&Some([1])) }",
+            "fn g(a: &mut List<u8>) {}\nfn f() { g(&mut [1]) }",
+            "fn f(x: &List<u8>) { var a = x\na = &[1, 2] }",
+        ],
+    );
+}
+
+#[test]
+fn direct_call_does_not_compare_type_parameters_with_references() {
+    assert_accepted(
+        "",
+        &[
+            "fn g<T>(a: &T, b: T) {}\nfn f(x: &u8) { g(x, 1)\ng(b: 1, a: x) }",
+            "fn g<T>(b: T, a: &T) {}\nfn f(x: &u8) { g(1, x) }",
+            "fn g<T>(a: &T, b: T) &T = a\nfn f(x: &u8) { let y: u8 = g(x, 1) }",
+            "fn g<T>(a: []T, b: T) {}\nfn f(bytes: List<u8>) { g(&bytes, 1) }",
+            "fn g<T>(a: []T, b: T) {}\nfn f(x: u8) { g(&[1], x) }",
+            "fn g<T>(a: Option<T>, b: T) {}\nfn f(x: u8) { g(&Some(x), 1) }",
+        ],
+    );
+}
+
+#[test]
+fn borrowed_string_is_an_error_union_str_success() {
+    assert_accepted(
+        "error E { Bad }\n",
+        &[
+            "fn f(s: &String) E!&str = s",
+            "fn f(s: &String) !&str { return s }",
+            "fn f(s: &mut String) E!str = s",
+            "fn f(s: &String, c: bool) E!&str = if c { s } else { \"x\" }",
+            "fn f(s: &String, c: bool) E!&str { if c { return s }\nreturn E.Bad }",
+            "fn f(s: &String) { let r: E!&str = s }",
+            "fn f(s: &String) { var r: E!&str = \"a\"\nr = s }",
+            "fn g(a: E!&str) {}\nfn f(s: String) { g(&s) }",
+        ],
+    );
+    assert_eq!(
+        codes("error E { Bad }\nfn f(n: &i64) E!&str = n"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn exclusive_borrow_is_compared_with_its_pointee() {
+    let src = "fn f(n: i64) { var m = n\nlet b: bool = &mut m }";
+    assert_eq!(codes(src), ["E0401"]);
+}
+
+#[test]
+fn borrowed_str_and_string_are_compared_as_one_pointee() {
+    assert_accepted(
+        "",
+        &[
+            "fn f(s: &str) &String = s",
+            "fn f(s: String) { var a = &\"x\"\na = &s }",
+            "fn f(s: &String) { var a: &String = s\na = &\"x\" }",
+        ],
+    );
+}

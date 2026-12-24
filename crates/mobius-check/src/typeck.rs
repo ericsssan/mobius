@@ -3191,6 +3191,16 @@ impl Checker<'_> {
         )
     }
 
+    /// `have` is a borrowed `String` where `&str`, or an error union that
+    /// succeeds with `&str`, is expected (§4.3).
+    fn string_as_str(&self, want: Ty, have: Ty) -> bool {
+        let want = match want {
+            Ty::Union(u) => self.unions[u as usize].ok,
+            t => t,
+        };
+        (want, have) == (Ty::Str, Ty::String)
+    }
+
     /// The union with error set `set` and success type `ok`.
     fn union(&mut self, set: Option<Vec<u32>>, ok: Ty) -> u32 {
         let def = UnionDef {
@@ -3281,13 +3291,14 @@ impl Checker<'_> {
                 // `&String` coerces to `&str` (§4.3); a `str` value where
                 // `&String` is written is not reported.
                 return self.fits(want, have)
-                    || matches!((want, have), (Ty::Str, Ty::String) | (Ty::String, Ty::Str));
+                    || self.string_as_str(want, have)
+                    || matches!((want, have), (Ty::String, Ty::Str));
             }
             // Copy out of a reference. Moving a value out of one is E0702,
             // which the ownership checks report.
             (_, Ty::Ref(_)) => {
                 let have = self.deref_ty(found);
-                return self.fits(expected, have) || (expected, have) == (Ty::Str, Ty::String);
+                return self.fits(expected, have) || self.string_as_str(expected, have);
             }
             _ => {}
         }
@@ -3481,6 +3492,41 @@ impl Checker<'_> {
             self.refs.len() - 1
         });
         Ty::Ref(id as u32)
+    }
+
+    /// The type of `&value` or `&mut value`. It is unknown for a slice,
+    /// which is not typed yet (a range index has its element's type), and
+    /// for a list literal, whose integers have not taken their width.
+    fn borrow_ty(&mut self, mutable: bool, pointee: Ty, value: &SyntaxNode) -> Ty {
+        if self.is_slice_or_untyped_list(value) {
+            return Ty::Unknown;
+        }
+        self.ref_of(mutable, pointee)
+    }
+
+    /// Whether a result of `value` is a range index or a list literal with
+    /// an integer literal in it, directly or in an enum case.
+    fn is_slice_or_untyped_list(&self, value: &SyntaxNode) -> bool {
+        let mut results = Vec::new();
+        tails(value, &mut results);
+        results.iter().any(|result| {
+            let result = Self::ungroup_expr(result);
+            match result.kind() {
+                K::INDEX_EXPR => result.children().any(|c| c.kind() == K::RANGE_EXPR),
+                K::LIST_EXPR => result
+                    .descendants()
+                    .any(|d| mobius_syntax::integer_literal(&d).is_some()),
+                _ => self
+                    .inferred_cases
+                    .get(&span(&result))
+                    .is_some_and(|built| {
+                        built
+                            .args
+                            .iter()
+                            .any(|(.., arg)| self.is_slice_or_untyped_list(arg))
+                    }),
+            }
+        })
     }
 
     /// The pointee of a reference; any other type as it is.
@@ -11231,7 +11277,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .copied()
                 .unwrap_or(t);
             self.shared_pointees.insert(span(e), pointee.erased());
-            self.ref_of(false, pointee)
+            self.borrow_ty(false, pointee, &inner)
         } else if first_token(e, K::AMP_MUT).is_some() {
             let pointee = self
                 .scalar_referents
@@ -11239,7 +11285,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .copied()
                 .unwrap_or(t);
             self.exclusive_pointees.insert(span(e), pointee.erased());
-            self.ref_of(true, pointee)
+            self.borrow_ty(true, pointee, &inner)
         } else {
             Ty::Unknown
         }
@@ -14831,7 +14877,19 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .map(|t| t.as_ref().map_or(Ty::Unknown, |x| x.0))
                 .collect(),
         );
+        // Parameters built from a type parameter, such as `&T` or `[]T`,
+        // are not compared with a reference.
+        let mut generic_slots = Vec::new();
         if !foreign.is_empty() {
+            if let Some((params, _, _, _, ret)) = sig.as_mut() {
+                generic_slots = params
+                    .iter()
+                    .map(|&p| self.mentions_params(p, &foreign))
+                    .collect();
+                if matches!(ret, Ty::Ref(_)) && self.mentions_params(*ret, &foreign) {
+                    *ret = Ty::Unknown;
+                }
+            }
             let mut map: HashMap<u32, Ty> = HashMap::new();
             let mut poisoned = Vec::new();
             for &(p, t) in &slots {
@@ -15059,7 +15117,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if let Some(raw) = raw_params.as_ref().map(|p| p[slot]) {
                     self.record_generic_use(raw, reference, &v);
                 }
-                self.expect_reference(params[slot], reference, t, &v, true);
+                let (mut want, mut found) = (params[slot], t);
+                if generic_slots.get(slot) == Some(&true) {
+                    if matches!(want, Ty::Ref(_)) {
+                        want = Ty::Unknown;
+                    } else if matches!(found, Ty::Ref(_)) {
+                        found = Ty::Unknown;
+                    }
+                }
+                self.expect_reference(want, reference, found, &v, true);
                 if let Some(shared_params) = &shared_params {
                     self.check_shared_argument(&shared_params[slot], &v);
                     if named_iter {
