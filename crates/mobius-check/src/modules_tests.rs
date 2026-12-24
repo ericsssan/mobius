@@ -6365,3 +6365,16 @@ fn checked_option_predicates_and_collection_clone_use_proved_pointees() {
         assert_eq!(all(&[("app", "main", &source)]), NONE, "{source}");
     }
 }
+
+#[test]
+fn enum_case_referencing_a_private_type_of_another_module_is_accepted() {
+    let result = codes(&[
+        (
+            "app",
+            "main",
+            "import app.geo\nenum E { A(x: &geo.Priv) }\n",
+        ),
+        ("app", "geo", "struct Priv { n: i64 }\n"),
+    ]);
+    assert_eq!(result, vec![Vec::<&str>::new(); 2]);
+}

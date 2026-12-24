@@ -291,7 +291,7 @@ impl Ty {
             Ty::Caps => "Caps",
             Ty::Param(_) => "a type parameter",
             Ty::Map(_) => "a map",
-            Ty::Ref(_) => "a reference",
+            Ty::Ref(_) => "_",
             Ty::Unknown => "_",
         }
     }
@@ -2861,7 +2861,7 @@ impl Checker<'_> {
                 match inner {
                     Some(i) if !mutable && i.text().to_string().trim() == "str" => Ty::Str,
                     Some(i) => {
-                        let pointee = self.lower(&i);
+                        let pointee = self.named_pointee(&i);
                         self.ref_of(mutable, pointee)
                     }
                     None => Ty::Unknown,
@@ -2899,6 +2899,42 @@ impl Checker<'_> {
             }
             _ => Ty::Unknown,
         }
+    }
+
+    /// The pointee of `&T` when `T` is a plain name: a type parameter,
+    /// primitive, distinct type, struct or enum. It only looks the name up,
+    /// so writing `&T` reports nothing about `T`. Anything else, including
+    /// generic arguments, a path or an alias, is unknown.
+    fn named_pointee(&mut self, n: &SyntaxNode) -> Ty {
+        if n.kind() != K::PATH_TYPE || child(n, K::GENERIC_ARGS).is_some() {
+            return Ty::Unknown;
+        }
+        let Some(path) = child(n, K::PATH) else {
+            return Ty::Unknown;
+        };
+        let text = path.text().to_string();
+        let text = text.trim();
+        if text.contains('.') {
+            return Ty::Unknown;
+        }
+        if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
+            return t;
+        }
+        if let Some(t) = self.type_param(n, text) {
+            return t;
+        }
+        let key = self.qualify(self.scope_mod(), text);
+        if let Some(&t) = self.distinct_types.get(&key) {
+            return t;
+        }
+        let text = self.canon(text);
+        self.struct_ids
+            .get(&text)
+            .map(|&i| Ty::Struct(i))
+            .or_else(|| self.enum_ids.get(&text).map(|&i| Ty::Enum(i)))
+            .or_else(|| prim(&text))
+            .or_else(|| self.std_cap_type(n, &text))
+            .unwrap_or(Ty::Unknown)
     }
 
     /// A type written inside another, such as a list element or a type
@@ -3408,11 +3444,7 @@ impl Checker<'_> {
     /// A type's name for messages.
     fn tn(&self, t: Ty) -> String {
         match t {
-            Ty::Ref(r) => {
-                let (mutable, pointee) = self.refs[r as usize];
-                let access = if mutable { "mut " } else { "" };
-                format!("&{access}{}", self.tn(pointee))
-            }
+            Ty::Ref(_) => "_".into(),
             Ty::Param(p) => self.tparams[p as usize].1.clone(),
             Ty::List(l) => format!("List<{}>", self.tn(self.lists[l as usize])),
             Ty::Map(m) => {
@@ -3452,6 +3484,13 @@ impl Checker<'_> {
     }
 
     fn intern_fn(&mut self, mut def: FnTy) -> Ty {
+        // A function type holds no reference, whether written or taken from a
+        // signature or lambda, so the two compare equal.
+        for ty in def.params.iter_mut().chain([&mut def.ret]) {
+            if matches!(ty, Ty::Ref(_)) {
+                *ty = Ty::Unknown;
+            }
+        }
         if def.items.iter().all(Option::is_none) {
             def.items.clear();
         }
