@@ -125,8 +125,10 @@ pub enum Ty {
     /// checker's table of (declaring function, name) (§13). It fits only
     /// itself; a call site substitutes it from the argument types.
     Param(u32),
-    /// `&T` or `&mut T` as written, by index into the checker's `refs`
-    /// table. Guards and matching treat it as `Unknown` for now.
+    /// `&T` or `&mut T`, by index into the checker's `refs` table: a
+    /// written parameter, binding or return type, or the value of `&x` or
+    /// `&mut x`. `fits` compares it with its pointee; other guards treat it
+    /// as `Unknown`.
     Ref(u32),
     /// Outside the typed subset; compatible with everything.
     Unknown,
@@ -300,9 +302,17 @@ impl Ty {
         matches!(self, Ty::Int(_) | Ty::IntLit)
     }
 
-    /// Unknown, or a reference, which no guard reads any further yet.
+    /// Unknown, or a reference, which only `fits` reads any further yet.
     fn is_opaque(self) -> bool {
         matches!(self, Ty::Unknown | Ty::Ref(_))
+    }
+
+    /// A type stored inside another type: no composite holds a reference.
+    fn erased(self) -> Ty {
+        match self {
+            Ty::Ref(_) => Ty::Unknown,
+            t => t,
+        }
     }
 
     /// A binding's type: an unfixed literal defaults to `int` (§1.5).
@@ -322,7 +332,7 @@ fn fits(expected: Ty, found: Ty) -> bool {
         // `expect`), and only an unknown expectation takes one.
         (Ty::Param(a), f) => f == Ty::Param(a) || f == Ty::Never,
         (e, Ty::Param(_)) => e.is_opaque(),
-        // A reference is not compared with its pointee yet.
+        // `Checker::fits` compares a reference with its pointee first.
         (Ty::Unknown | Ty::Ref(_), _) | (_, Ty::Unknown | Ty::Ref(_) | Ty::Never) => true,
         (Ty::Int(_), Ty::IntLit) | (Ty::IntLit, Ty::Int(_)) => true,
         (a, b) => a == b,
@@ -1825,13 +1835,14 @@ impl Checker<'_> {
         let [k, v] = args.as_slice() else {
             return None;
         };
-        let key = self.lower_nested(k);
+        let key = self.lower(k);
         let tuple = self.written_tuple_value(v);
-        let value = self.lower_nested(v);
+        let value = self.lower(v);
         Some(self.map_of(key, value, tuple))
     }
 
     fn map_of(&mut self, key: Ty, value: Ty, tuple: Option<IteratorItem>) -> Ty {
+        let (key, value) = (key.erased(), value.erased());
         for (i, &types) in self.maps.iter().enumerate() {
             if types != (key, value) {
                 continue;
@@ -1857,6 +1868,7 @@ impl Checker<'_> {
     /// The instance of generic struct `name` with type arguments `args`:
     /// its fields with the parameters substituted (§13).
     fn struct_instance(&mut self, name: &str, args: Vec<Ty>) -> Option<u32> {
+        let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
         let key = (name.to_string(), args.clone());
         if let Some(&id) = self.struct_instances.get(&key) {
             return Some(id);
@@ -1895,6 +1907,7 @@ impl Checker<'_> {
 
     /// The list type with elements `el`.
     fn list_of(&mut self, el: Ty) -> Ty {
+        let el = el.erased();
         let i = match self
             .lists
             .iter()
@@ -1960,7 +1973,7 @@ impl Checker<'_> {
         if let Some(item @ IteratorItem::Tuple(_, None)) = self.written_tuple_value(a) {
             return Some(self.list_of_tuple(item));
         }
-        let el = self.lower_nested(a);
+        let el = self.lower(a);
         Some(self.list_of(el))
     }
 
@@ -2629,6 +2642,7 @@ impl Checker<'_> {
     /// The instance of generic enum `g` with type arguments `args`, created
     /// on first use. None when instances nest too deep.
     fn instantiate(&mut self, g: u32, args: Vec<Ty>) -> Option<u32> {
+        let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
         if let Some(&id) = self.instances.get(&(g, args.clone())) {
             return Some(id);
         }
@@ -2780,7 +2794,7 @@ impl Checker<'_> {
                         let args: Vec<Ty> = ga
                             .children()
                             .filter(|c| is_type(c.kind()))
-                            .map(|a| self.lower_nested(&a))
+                            .map(|a| self.lower(&a))
                             .collect();
                         return self
                             .struct_instance(text, args)
@@ -2792,7 +2806,7 @@ impl Checker<'_> {
                     let args: Vec<Ty> = ga
                         .children()
                         .filter(|c| is_type(c.kind()))
-                        .map(|a| self.lower_nested(&a))
+                        .map(|a| self.lower(&a))
                         .collect();
                     let want = self.generics[g as usize].params.len();
                     if args.len() != want {
@@ -2860,11 +2874,7 @@ impl Checker<'_> {
                     .any(|e| matches!(e.kind(), K::AMP_MUT));
                 match inner {
                     Some(i) if !mutable && i.text().to_string().trim() == "str" => Ty::Str,
-                    Some(i) => {
-                        let pointee = self.named_pointee(&i);
-                        self.ref_of(mutable, pointee)
-                    }
-                    None => Ty::Unknown,
+                    _ => Ty::Unknown,
                 }
             }
             K::ERROR_UNION_TYPE => self.lower_union(n),
@@ -2872,14 +2882,14 @@ impl Checker<'_> {
                 let mut params = Vec::new();
                 let mut items = Vec::new();
                 for t in n.children().filter(|c| is_type(c.kind())) {
-                    params.push(self.lower_nested(&t));
+                    params.push(self.lower(&t));
                     items.push(self.callback_parameter_item(&t));
                 }
                 let ret = match child(n, K::RET_TYPE) {
                     Some(r) => r
                         .children()
                         .find(|c| is_type(c.kind()))
-                        .map_or(Ty::Unknown, |t| self.lower_nested(&t)),
+                        .map_or(Ty::Unknown, |t| self.lower(&t)),
                     None => Ty::Void,
                 };
                 let escaping = first_token(n, K::ESCAPING_KW).is_some();
@@ -2894,11 +2904,26 @@ impl Checker<'_> {
                 let el = n
                     .children()
                     .find(|c| is_type(c.kind()))
-                    .map_or(Ty::Unknown, |t| self.lower_nested(&t));
+                    .map_or(Ty::Unknown, |t| self.lower(&t));
                 self.list_of(el)
             }
             _ => Ty::Unknown,
         }
+    }
+
+    /// The type of a written parameter, binding or return type: `lower`,
+    /// except that `&T` and `&mut T` are references. No other place holds
+    /// a reference type yet.
+    fn lower_written(&mut self, n: &SyntaxNode) -> Ty {
+        let ty = self.lower(n);
+        if n.kind() != K::REF_TYPE || ty != Ty::Unknown {
+            return ty;
+        }
+        let Some(inner) = n.children().find(|c| is_type(c.kind())) else {
+            return ty;
+        };
+        let pointee = self.named_pointee(&inner);
+        self.ref_of(first_token(n, K::AMP_MUT).is_some(), pointee)
     }
 
     /// The pointee of `&T` when `T` is a plain name: a type parameter,
@@ -2937,16 +2962,6 @@ impl Checker<'_> {
             .unwrap_or(Ty::Unknown)
     }
 
-    /// A type written inside another, such as a list element or a type
-    /// argument. No type holds a reference yet, so `Option<&T>` has an
-    /// unknown payload.
-    fn lower_nested(&mut self, n: &SyntaxNode) -> Ty {
-        match self.lower(n) {
-            Ty::Ref(_) => Ty::Unknown,
-            t => t,
-        }
-    }
-
     fn ungroup_union_payload(t: SyntaxNode) -> SyntaxNode {
         let inner: Vec<SyntaxNode> = t.children().filter(|c| is_type(c.kind())).collect();
         match inner.as_slice() {
@@ -2973,7 +2988,7 @@ impl Checker<'_> {
         let ok = ok.map(Self::ungroup_union_payload);
         let ok = match ok {
             Some(t) => {
-                let ty = self.lower_nested(&t);
+                let ty = self.lower(&t);
                 let bad = match ty {
                     Ty::Union(_) => Some("an error union"),
                     Ty::Enum(id) if self.enums[id as usize].error_set => Some("an error set"),
@@ -3178,7 +3193,10 @@ impl Checker<'_> {
 
     /// The union with error set `set` and success type `ok`.
     fn union(&mut self, set: Option<Vec<u32>>, ok: Ty) -> u32 {
-        let def = UnionDef { set, ok };
+        let def = UnionDef {
+            set,
+            ok: ok.erased(),
+        };
         if let Some(&u) = self.union_ids.get(&def) {
             return u;
         }
@@ -3251,6 +3269,28 @@ impl Checker<'_> {
     /// (wrapped as success), a value of one of its error sets (an error
     /// return) or a union whose sets are a subset of its own.
     fn fits(&self, expected: Ty, found: Ty) -> bool {
+        match (expected, found) {
+            (_, Ty::Unknown | Ty::Never) | (Ty::Unknown, _) => {}
+            // A type parameter fits only itself.
+            (Ty::Param(_), Ty::Ref(_)) => {}
+            // `&mut` against `&` is left to the access checks. A value where
+            // a reference is wanted may come from a place that is not typed
+            // as a reference yet, so only its type is compared.
+            (Ty::Ref(_), _) => {
+                let (want, have) = (self.deref_ty(expected), self.deref_ty(found));
+                // `&String` coerces to `&str` (§4.3); a `str` value where
+                // `&String` is written is not reported.
+                return self.fits(want, have)
+                    || matches!((want, have), (Ty::Str, Ty::String) | (Ty::String, Ty::Str));
+            }
+            // Copy out of a reference. Moving a value out of one is E0702,
+            // which the ownership checks report.
+            (_, Ty::Ref(_)) => {
+                let have = self.deref_ty(found);
+                return self.fits(expected, have) || (expected, have) == (Ty::Str, Ty::String);
+            }
+            _ => {}
+        }
         // Two lists fit when their elements do, so a list of `Env` is not
         // a list of `Fs`.
         if let (Ty::List(a), Ty::List(b)) = (expected, found) {
@@ -3428,9 +3468,11 @@ impl Checker<'_> {
         format!("{set}!{payload}")
     }
 
-    /// `&pointee`, or unknown when the pointee is.
+    /// `&pointee`, or unknown when the pointee is or has no type of its
+    /// own yet. A reference to a reference is one reference.
     fn ref_of(&mut self, mutable: bool, pointee: Ty) -> Ty {
-        if pointee == Ty::Unknown {
+        let pointee = self.deref_ty(pointee);
+        if matches!(pointee, Ty::Unknown | Ty::Never | Ty::Void | Ty::IntLit) {
             return Ty::Unknown;
         }
         let key = (mutable, pointee);
@@ -3441,10 +3483,22 @@ impl Checker<'_> {
         Ty::Ref(id as u32)
     }
 
+    /// The pointee of a reference; any other type as it is.
+    fn deref_ty(&self, t: Ty) -> Ty {
+        match t {
+            Ty::Ref(r) => self.refs[r as usize].1,
+            t => t,
+        }
+    }
+
     /// A type's name for messages.
     fn tn(&self, t: Ty) -> String {
         match t {
-            Ty::Ref(_) => "_".into(),
+            Ty::Ref(r) => {
+                let (mutable, pointee) = self.refs[r as usize];
+                let prefix = if mutable { "&mut " } else { "&" };
+                format!("{prefix}{}", self.tn(pointee))
+            }
             Ty::Param(p) => self.tparams[p as usize].1.clone(),
             Ty::List(l) => format!("List<{}>", self.tn(self.lists[l as usize])),
             Ty::Map(m) => {
@@ -3484,12 +3538,8 @@ impl Checker<'_> {
     }
 
     fn intern_fn(&mut self, mut def: FnTy) -> Ty {
-        // A function type holds no reference, whether written or taken from a
-        // signature or lambda, so the two compare equal.
         for ty in def.params.iter_mut().chain([&mut def.ret]) {
-            if matches!(ty, Ty::Ref(_)) {
-                *ty = Ty::Unknown;
-            }
+            *ty = ty.erased();
         }
         if def.items.iter().all(Option::is_none) {
             def.items.clear();
@@ -3688,7 +3738,9 @@ impl Checker<'_> {
                 let written = (p.kind() == K::PARAM)
                     .then(|| p.children().find(|c| is_type(c.kind())))
                     .flatten();
-                let ty = written.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
+                let ty = written
+                    .as_ref()
+                    .map_or(Ty::Unknown, |t| self.lower_written(t));
                 if !monomorphic
                     && written.as_ref().is_some_and(|t| {
                         t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Exclusive)
@@ -3729,7 +3781,7 @@ impl Checker<'_> {
             }) && check_signature(f).is_none()
         });
         let ret = match &written_ret {
-            Some(t) => self.lower(t),
+            Some(t) => self.lower_written(t),
             // A block body without a return type returns void (§3); an
             // `= expr` body may omit it and infer it (§4.8).
             None if child(f, K::BLOCK).is_some() => Ty::Void,
@@ -4675,7 +4727,7 @@ impl Checker<'_> {
             let written = lp.children().find(|c| is_type(c.kind()));
             let ty = match &written {
                 Some(t) => {
-                    let declared = self.lower(t);
+                    let declared = self.lower_written(t);
                     if !(self.fits(declared, from) && self.fits(from, declared)) {
                         self.diags.push(
                             Diagnostic::error(
@@ -5021,7 +5073,7 @@ impl Checker<'_> {
     fn binding(&mut self, s: &SyntaxNode) {
         let start_diags = self.diags.len();
         let written = s.children().find(|c| is_type(c.kind()));
-        let declared = written.as_ref().map(|t| self.lower(t));
+        let declared = written.as_ref().map(|t| self.lower_written(t));
         let mut reference_expectation = written
             .as_ref()
             .and_then(|t| self.destination_expectation(t));
@@ -5998,6 +6050,11 @@ impl Checker<'_> {
             }
             return;
         }
+        // Behind a borrow, a generic case's literals have not taken their
+        // type from the destination.
+        if matches!(found, Ty::Ref(_)) && self.literals_fit(self.deref_ty(expected), at) {
+            return;
+        }
         self.type_mismatch(expected, found, at);
     }
 
@@ -6071,6 +6128,7 @@ impl Checker<'_> {
                 ReferenceExpectation::ArrayOrSlice | ReferenceExpectation::Tuple(_)
             )
         });
+        let before = self.diags.len();
         if reference.is_none() && !expected.is_opaque() {
             let mut results = Vec::new();
             tails(value, &mut results);
@@ -6107,7 +6165,10 @@ impl Checker<'_> {
                 }
             }
         }
-        if !self.check_reference(reference, found, value, check_pointee) {
+        // A mismatch of the value read through a reference is reported once.
+        if !self.check_reference(reference, found, value, check_pointee)
+            && self.diags.len() == before
+        {
             self.expect(expected, found, value);
         }
     }
@@ -6232,7 +6293,7 @@ impl Checker<'_> {
             }
             _ => return None,
         };
-        Some(format!("{prefix}{}", self.tn(actual)))
+        Some(format!("{prefix}{}", self.tn(self.deref_ty(actual))))
     }
 
     /// A value whose access mode is not known, passed or bound as `&T`: its
@@ -6241,7 +6302,7 @@ impl Checker<'_> {
     /// types are not compared, nor are two instances of one generic type when
     /// a type argument is one of those.
     fn incompatible_pointee(&self, want: Ty, found: Ty, value: &SyntaxNode) -> Option<String> {
-        let have = self.pointee_of(value).unwrap_or(found);
+        let have = self.deref_ty(self.pointee_of(value).unwrap_or(found));
         let same_generic = self
             .generic_name(want)
             .is_some_and(|name| self.generic_name(have) == Some(name));
@@ -9486,6 +9547,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         items: Vec<IteratorItem>,
         access: Option<BorrowAccess>,
     ) -> IteratorItem {
+        let items = items
+            .into_iter()
+            .map(|item| match item {
+                IteratorItem::Value(ty, access) => IteratorItem::Value(ty.erased(), access),
+                tuple => tuple,
+            })
+            .collect();
         let id = self.iterator_tuples.len();
         self.iterator_tuples.push(items);
         IteratorItem::Tuple(id, access)
@@ -11162,16 +11230,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .get(&span(&Self::ungroup_expr(&inner)))
                 .copied()
                 .unwrap_or(t);
-            self.shared_pointees.insert(span(e), pointee);
-            Ty::Unknown
+            self.shared_pointees.insert(span(e), pointee.erased());
+            self.ref_of(false, pointee)
         } else if first_token(e, K::AMP_MUT).is_some() {
             let pointee = self
                 .scalar_referents
                 .get(&span(&Self::ungroup_expr(&inner)))
                 .copied()
                 .unwrap_or(t);
-            self.exclusive_pointees.insert(span(e), pointee);
-            Ty::Unknown
+            self.exclusive_pointees.insert(span(e), pointee.erased());
+            self.ref_of(true, pointee)
         } else {
             Ty::Unknown
         }

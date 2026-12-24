@@ -530,7 +530,9 @@ fn generic_method_arguments_use_checked_receiver_evidence() {
             let src = format!(
                 "{declarations}\nfn call<{generics}, T>({receiver}, x: T, u: &mut User) {{ {body} }}"
             );
-            let expected: &[&str] = if reject && value == "x" {
+            // `alias = other` assigns a `&mut Other` to a `&mut Host`.
+            let assigns_other = body.contains("\n alias = other");
+            let expected: &[&str] = if (reject && value == "x") || assigns_other {
                 &["E0401"]
             } else {
                 &[]
@@ -3147,9 +3149,9 @@ fn borrow_field_and_element_diagnostics_stand_alone() {
 }
 
 #[test]
-fn messages_print_a_reference_as_an_underscore() {
+fn messages_name_a_reference_outside_function_types() {
     for (src, code, found) in [
-        ("pub fn main(caps: &Caps) {}", "E1002", "found (_)"),
+        ("pub fn main(caps: &Caps) {}", "E1002", "found (&Caps)"),
         (
             "fn g(a: &i64) &i64 = a\nfn f() { let n: bool = g }",
             "E0401",
@@ -3160,5 +3162,96 @@ fn messages_print_a_reference_as_an_underscore() {
         assert_eq!(codes(src), [code]);
         let message = &r.diagnostics[0].message;
         assert!(message.ends_with(found), "{message}");
+    }
+}
+
+const REFERENCE_VALUES: &str = "struct User { age: i64 }
+struct Other { k: i64 }
+";
+
+#[test]
+fn reference_is_compared_with_its_pointee() {
+    for src in [
+        "fn f(u: &User) { let n: i64 = u }",
+        "fn f(u: &User) i64 = u",
+        "fn f(u: User) { let n: bool = &u }",
+        "fn f(u: User) { var n: bool = false\nn = &u }",
+        "fn f(u: &User) &Other = u",
+        "fn f(u: &User) &Other = &u",
+        "fn f(o: &Other, u: &User) { var a: &Other = o\na = u }",
+        "fn f(o: &Other, u: User) { var a: &Other = o\na = &u }",
+        "fn f(b: &bool) { let n: &i64 = b }",
+        "fn f(n: &i64) i32 = n",
+        "fn f(u: &User) { let a = u\nlet o: Other = a }",
+    ] {
+        let src = format!("{REFERENCE_VALUES}{src}");
+        assert_eq!(codes(&src), ["E0401"], "{src}");
+    }
+}
+
+#[test]
+fn reference_is_accepted_where_its_pointee_fits() {
+    for src in [
+        // Copy out.
+        "fn f(n: &i64) i64 = n",
+        "fn f(n: i64) { let m: i64 = &n }",
+        "fn f(n: &mut i64) { let m: i64 = n }",
+        // `&String` to `&str`.
+        "fn f(s: &String) &str = s",
+        "fn f(s: String) { let a: &str = &s }",
+        "fn g(a: &str) {}\nfn f(s: &mut String) { g(s) }",
+        // `&mut` where `&` is written, and reborrows.
+        "fn f(u: &mut User) &User = u",
+        "fn g(u: &User) {}\nfn f(u: &mut User) { g(u)\ng(u) }",
+        "fn g(u: &mut User) {}\nfn f(u: &mut User) { let a = u\ng(a)\ng(a) }",
+        // A borrow of a reference borrows the same pointee.
+        "fn g(u: &User) {}\nfn f(u: &User) { g(&u)\nlet a = &u\ng(a) }",
+        // Literals in a borrowed generic case take any width that holds them.
+        "enum T<V> { Leaf(v: V) }\nfn walk(t: &T<u8>) {}\nfn f() { var t: &T<u8> = &Leaf(1)\nt = &Leaf(2) }",
+        // A field through a reference.
+        "fn f(u: &User) i64 = u.age",
+        "fn f(u: User) i64 = (&u).age",
+    ] {
+        let src = format!("{REFERENCE_VALUES}{src}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+    }
+}
+
+#[test]
+fn reference_mismatch_names_both_references_once() {
+    for (src, message) in [
+        (
+            "fn f(u: &User) &Other = u",
+            "mismatched types: expected &Other, found &User",
+        ),
+        (
+            "fn f(u: &mut User) { let n: i64 = u }",
+            "mismatched types: expected i64, found &mut User",
+        ),
+        (
+            "fn accept(x: []i64) {}\nfn f(x: &mut i64) { accept(x) }",
+            "mismatched types: expected List<i64>, found i64",
+        ),
+    ] {
+        let src = format!("{REFERENCE_VALUES}{src}");
+        let found: Vec<_> = check_source(&src)
+            .diagnostics
+            .iter()
+            .map(|d| d.message.clone())
+            .collect();
+        assert_eq!(found, [message], "{src}");
+    }
+}
+
+#[test]
+fn reference_inside_another_type_is_not_compared() {
+    for src in [
+        "fn f(a: &User, b: &Other) { let xs = [a, b] }",
+        "fn f(a: User, b: Other) { let xs = [&a, &b] }",
+        "fn h(o: &Other) {}\nfn f(u: &User) { let k = h\nk(u) }",
+        "fn k(o: Option<&Other>) {}\nfn f(u: &User) { k(Some(u)) }",
+    ] {
+        let src = format!("{REFERENCE_VALUES}{src}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
     }
 }
