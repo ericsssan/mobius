@@ -3075,3 +3075,90 @@ fn reference_pointee_check_ignores_branches_that_never_return() {
         assert_eq!(codes(&src), ["E0401"], "{src}");
     }
 }
+
+const REFERENCE_PARAMETER_FNS: &str = "struct User { name: String }
+struct Other { n: int }
+fn show(u: &User) {}
+fn shown(u: &Other) {}
+";
+
+#[test]
+fn if_branches_accept_functions_with_different_reference_parameters() {
+    let src = format!(
+        "{REFERENCE_PARAMETER_FNS}fn f(c: bool) {{ let x = if c {{ show }} else {{ shown }} }}\n"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new());
+}
+
+#[test]
+fn map_callback_with_a_written_reference_parameter_keeps_its_result_type() {
+    let src = format!(
+        "{REFERENCE_PARAMETER_FNS}fn mk() User = User {{ name: \"a\".toString() }}
+fn eat(u: User) {{}}
+fn f() {{
+    let xs = [(u: &User) => {{}}]
+    let r = xs.map((g: fn(&User)) => mk())
+    for u in &r {{ eat(u) }}
+}}
+"
+    );
+    assert_eq!(codes(&src), ["E0702"]);
+}
+
+#[test]
+fn function_with_a_written_reference_parameter_joins_a_lambda() {
+    let src = "struct P { n: i64 }
+fn pick(c: bool, f: fn(&P) i64) i64 {
+    let g = (x: &P) => x.n + 1
+    let h = if c { f } else { g }
+    h(&P { n: 3 })
+}
+";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn enum_case_holding_a_reference_reports_nothing_about_its_pointee() {
+    let growing_enum = "enum E<T> { A(a: &E<Option<T>>), B }\nfn f(e: E<i64>) {}";
+    let growing_struct = "struct N<T> { v: T, next: List<N<Option<T>>> }
+enum E { A(x: &N<i64>) }
+fn f(e: E) {}";
+    assert_eq!(codes(growing_enum), Vec::<&str>::new());
+    assert_eq!(codes(growing_struct), Vec::<&str>::new());
+    for pointee in [
+        "Option<i64, i64>",
+        "Id<i64>",
+        "List<i64!i64>",
+        "Option<i64!i64>",
+        "Map<i64!i64, i64>",
+    ] {
+        let src = format!("distinct Id = i64\nenum E {{ A(x: &{pointee}) }}\nfn f(e: E) {{}}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+    }
+}
+
+#[test]
+fn borrow_field_and_element_diagnostics_stand_alone() {
+    for pointee in ["Option<i64, i64>", "Id<i64>", "List<i64!i64>"] {
+        let src = format!("distinct Id = i64\nfn f(x: List<&{pointee}>) {{}}");
+        assert_eq!(codes(&src), ["E0703"], "{src}");
+    }
+    assert_eq!(codes("struct S { x: &Map<i64!i64, i64> }"), ["E0703"]);
+}
+
+#[test]
+fn messages_print_a_reference_as_an_underscore() {
+    for (src, code, found) in [
+        ("pub fn main(caps: &Caps) {}", "E1002", "found (_)"),
+        (
+            "fn g(a: &i64) &i64 = a\nfn f() { let n: bool = g }",
+            "E0401",
+            "found fn(_) _",
+        ),
+    ] {
+        let r = check_source(src);
+        assert_eq!(codes(src), [code]);
+        let message = &r.diagnostics[0].message;
+        assert!(message.ends_with(found), "{message}");
+    }
+}
