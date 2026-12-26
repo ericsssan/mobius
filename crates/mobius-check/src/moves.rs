@@ -2292,13 +2292,9 @@ impl Mover<'_> {
         if matches!(expr.kind(), K::CAST_EXPR | K::UNWRAP_EXPR)
             || (expr.kind() == K::PREFIX_EXPR && first_token(&expr, K::TRY_KW).is_some())
         {
-            // A cast to a value type gives a new value.
-            if expr.kind() == K::CAST_EXPR
-                && expr
-                    .children()
-                    .find(|c| is_type(c.kind()))
-                    .is_some_and(|ty| !borrows::carrying(&ty))
-            {
+            // A cast to a scalar gives a new value. Any other target can
+            // still be the reference, through a struct name or an alias.
+            if self.facts.scalar_casts.contains(&span(&expr)) {
                 return None;
             }
             let source = self.borrow_value(&exprs(&expr).next()?)?;

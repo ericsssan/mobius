@@ -3428,6 +3428,11 @@ fn read_only_reference_for_a_mutable_one_is_reported() {
         ("fn f(b: &B) { b.inner.set() }", "E0301"),
         ("fn f(r: &S) { r.view().set() }", "E0301"),
         ("fn f(xs: &List<i64>) { xs.push(1) }", "E0301"),
+        // A cast to anything but a scalar can still be the reference.
+        ("fn f(r: &S) { w(r as S) }", "E0401"),
+        ("fn f(r: &S) &mut S = r as S", "E0401"),
+        ("type R = &S\nfn f(r: &S) &mut S = r as R", "E0401"),
+        ("fn f(o: Option<&S>) { let a = o! as S\nw(a) }", "E0301"),
     ] {
         let src = format!("{MODES}{program}\n");
         assert_eq!(codes(&src), [code], "{program}");
@@ -3461,9 +3466,12 @@ fn mutable_references_and_copies_stay_accepted() {
         // A local hides the top-level function of its name.
         "fn f(get: fn(&mut S) &mut S, s: &mut S) { w(get(s)) }",
         "fn f(s: &mut S) { let get = (x: &mut S) => x\nw(get(s)) }",
-        // A cast to a value type gives a new value.
+        // A cast to a number, bool or char gives a new value.
         "fn f(x: &i64) { var n = x as i64\nnum(&mut n) }",
         "fn f(x: &i64) { var n = 0\nn = x as i64\nnum(&mut n) }",
+        "type M = i64\ntype N = M\nfn f(x: &i64) { var n = x as N\nnum(&mut n) }",
+        "fn b(x: &mut bool) {}\nfn f(x: &bool) { var n = x as bool\nb(&mut n) }",
+        "fn c(x: &mut char) {}\nfn f(x: &char) { var n = x as char\nc(&mut n) }",
     ] {
         let src = format!("{MODES}{program}\n");
         assert_eq!(codes(&src), Vec::<&str>::new(), "{program}");

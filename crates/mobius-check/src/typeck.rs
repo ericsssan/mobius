@@ -1349,6 +1349,7 @@ struct Checker<'a> {
     tuple_field_storage: HashMap<Span, Storage>,
     reported_receivers: HashSet<Span>,
     exclusive_values: HashSet<Span>,
+    scalar_casts: HashSet<Span>,
     reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
     checked_string_results: HashMap<Span, Option<BorrowAccess>>,
@@ -1482,6 +1483,8 @@ pub struct Facts {
     pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
     /// Values given where `&mut T` is declared.
     pub(crate) exclusive_values: HashSet<Span>,
+    /// Casts to a number, `bool` or `char`, which give a new value.
+    pub(crate) scalar_casts: HashSet<Span>,
     /// Method receivers already reported as shared.
     pub(crate) reported_receivers: HashSet<Span>,
     pub(crate) shared_clone_calls: HashSet<Span>,
@@ -1660,6 +1663,7 @@ pub(crate) fn check_module(
         reference_method_args: HashMap::new(),
         exclusive_values: HashSet::new(),
         reported_receivers: HashSet::new(),
+        scalar_casts: HashSet::new(),
         owned_call_results: HashSet::new(),
         checked_string_results: HashMap::new(),
         method_ref_results: HashMap::new(),
@@ -1751,6 +1755,7 @@ pub(crate) fn check_module(
         reference_method_args: c.reference_method_args,
         exclusive_values: c.exclusive_values,
         reported_receivers: c.reported_receivers,
+        scalar_casts: c.scalar_casts,
         shared_clone_calls: c.shared_clone_calls,
         owned_call_results: c.owned_call_results,
         checked_string_results: c.checked_string_results,
@@ -10922,13 +10927,17 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
         let before = self.diags.len();
         let from = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
         let operand_reported = self.diags.len() != before;
-        let to = match e.children().find(|c| is_type(c.kind())) {
+        let target = e.children().find(|c| is_type(c.kind()));
+        let to = match &target {
             Some(t) => {
-                self.walk(&t);
-                self.lower(&t)
+                self.walk(t);
+                self.lower(t)
             }
             None => Ty::Unknown,
         };
+        if !matches!(to, Ty::Param(_)) && target.is_some_and(|t| self.names_scalar(&t)) {
+            self.scalar_casts.insert(span(e));
+        }
         if matches!(from, Ty::Distinct(..)) || matches!(to, Ty::Distinct(..)) {
             let literal = value.as_ref().and_then(|v| {
                 mobius_syntax::integer_literal(v).map(|(negative, token)| (v, negative, token))
@@ -10975,6 +10984,40 @@ another type (spec §10)",
             return if cap(to) { Ty::Unknown } else { to };
         }
         to
+    }
+
+    /// Whether a written type names a number, `bool` or `char`, directly or
+    /// through aliases, which `lower` does not follow to a primitive.
+    fn names_scalar(&self, t: &SyntaxNode) -> bool {
+        let mut node = t.clone();
+        let mut scope = self.scope_mod();
+        for _ in 0..=33 {
+            if node.kind() != K::PATH_TYPE {
+                break;
+            }
+            let (module, name) = match path_idents(&node).as_slice() {
+                [name] => (scope, name.text().to_string()),
+                [alias, name] => match self.pkg.mods[scope].aliases.get(alias.text()) {
+                    Some(&module) => (module, name.text().to_string()),
+                    None => break,
+                },
+                _ => break,
+            };
+            if name == "f32"
+                || matches!(
+                    prim(&name),
+                    Some(Ty::Int(_) | Ty::F64 | Ty::Bool | Ty::Char)
+                )
+            {
+                return true;
+            }
+            let Some(next) = self.transparent_aliases.get(&self.qualify(module, &name)) else {
+                break;
+            };
+            node = next.clone();
+            scope = module;
+        }
+        false
     }
 
     /// `alias.member` for an import of std module `m` used as a value. The
