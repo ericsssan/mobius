@@ -257,6 +257,15 @@ struct State {
     condition_accesses: HashSet<usize>,
 }
 
+/// How a call's result can carry one of its arguments.
+#[derive(Clone, Copy, PartialEq)]
+enum Holds {
+    /// A generic function that returns what it was given.
+    Argument,
+    /// An enum case around it.
+    Case,
+}
+
 #[derive(Clone, Copy, Default)]
 struct BorrowValue {
     access: Option<BorrowAccess>,
@@ -270,6 +279,9 @@ struct BorrowValue {
     /// The value is a `&T`. Unlike `access`, a call result has it only
     /// when the callee returns a reference, not when an argument is one.
     read_only: bool,
+    /// `read_only` because a case such as `Some(x)` holds a `&T`; the
+    /// value itself is not one, so `&mut` of its binding is exclusive.
+    wrapped: bool,
 }
 
 impl BorrowValue {
@@ -302,8 +314,13 @@ impl BorrowValue {
                 value.is_some_and(|v| v.string_reference || v.opaque_string_reference)
             });
         let read_only = a.is_some_and(|v| v.read_only) || b.is_some_and(|v| v.read_only);
+        let wrapped = read_only
+            && [a, b]
+                .into_iter()
+                .all(|value| value.is_none_or(|v| v.wrapped || !v.read_only));
         (access.is_some() || checked || shared_projection || read_only).then_some(Self {
             read_only,
+            wrapped,
             access,
             checked,
             shared_projection,
@@ -2221,7 +2238,7 @@ impl Mover<'_> {
                     },
                     checked: source.is_some_and(|v| v.checked),
                     read_only: access == BorrowAccess::Shared
-                        || source.is_some_and(|v| v.read_only),
+                        || source.is_some_and(|v| v.read_only && !v.wrapped),
                     string_reference: self.facts.string_local_borrows.contains(&span(&expr)),
                     ..BorrowValue::default()
                 });
@@ -2275,6 +2292,15 @@ impl Mover<'_> {
         if matches!(expr.kind(), K::CAST_EXPR | K::UNWRAP_EXPR)
             || (expr.kind() == K::PREFIX_EXPR && first_token(&expr, K::TRY_KW).is_some())
         {
+            // A cast to a value type gives a new value.
+            if expr.kind() == K::CAST_EXPR
+                && expr
+                    .children()
+                    .find(|c| is_type(c.kind()))
+                    .is_some_and(|ty| !borrows::carrying(&ty))
+            {
+                return None;
+            }
             let source = self.borrow_value(&exprs(&expr).next()?)?;
             return Some(BorrowValue {
                 access: source.access.filter(|a| *a == BorrowAccess::Shared),
@@ -2330,15 +2356,21 @@ impl Mover<'_> {
     }
 
     fn call_borrow_value(&self, expr: &SyntaxNode) -> BorrowValue {
+        // Each argument is read once below: reading it again for this would
+        // double the work at every level of nested calls.
+        let (returns_shared, holds_arguments) = self.result_read_only(expr);
         let mut value = BorrowValue {
-            read_only: self.returns_read_only(expr),
+            read_only: returns_shared,
             ..BorrowValue::default()
         };
+        let case = holds_arguments == Some(Holds::Case);
         if let Some(result) = self.facts.option_call_results.get(&span(expr)) {
             value.access = Some(result.access());
             let source = result
                 .source_arg(expr)
                 .and_then(|arg| self.borrow_value(&arg));
+            value.read_only |= holds_arguments.is_some() && source.is_some_and(|v| v.read_only);
+            value.wrapped = case && !returns_shared && value.read_only;
             value.restrict(source);
             return value;
         }
@@ -2416,6 +2448,9 @@ impl Mover<'_> {
                 {
                     compatible &= source.is_some_and(|v| v.access == Some(BorrowAccess::Exclusive));
                 }
+                // Only what the argument is: a field or index read here is
+                // copied or moved into the result.
+                value.read_only |= holds_arguments.is_some() && source.is_some_and(|v| v.read_only);
                 value.restrict(source);
             }
         }
@@ -2431,47 +2466,40 @@ impl Mover<'_> {
                 value.access = Some(result.access);
             }
         }
+        value.wrapped = case && !returns_shared && value.read_only;
         value
     }
 
-    /// Whether a call gives a `&T`: the callee returns one, or the call
-    /// only wraps or passes through an argument that is one.
-    fn returns_read_only(&self, call: &SyntaxNode) -> bool {
+    /// Whether the callee returns a `&T`, and whether its result can instead
+    /// be one of the arguments or hold them.
+    fn result_read_only(&self, call: &SyntaxNode) -> (bool, Option<Holds>) {
         let at = span(call);
         let declared = [
             self.facts.option_call_results.get(&at).map(|r| r.access()),
             self.facts.call_ref_access.get(&at).map(|r| r.access),
             self.facts.method_ref_results.get(&at).map(|r| r.access),
         ];
-        if declared.contains(&Some(BorrowAccess::Shared)) {
-            return true;
-        }
+        let shared = declared.contains(&Some(BorrowAccess::Shared));
         let Some(callee) = exprs(call).next().map(|c| strip_parens(&c)) else {
-            return false;
+            return (shared, None);
         };
-        let text = callee.text().to_string();
         let name = if callee.kind() == K::PATH_EXPR {
-            Some(text.trim().to_string())
+            // A local of the same name hides the top-level function.
+            self.place(&callee)
+                .is_none()
+                .then(|| callee.text().to_string().trim().to_string())
         } else {
             self.module_fn(&callee)
         };
         let Some(name) = name else {
-            return false;
+            return (shared, None);
         };
-        let arguments = child(call, K::ARG_LIST)
-            .into_iter()
-            .flat_map(|list| list.children().filter(|a| a.kind() == K::ARG))
-            .filter_map(|arg| exprs(&arg).next());
         match self.sigs.get(&name) {
-            Some(sig) if sig.generic_identity => {
-                arguments.into_iter().any(|arg| self.is_read_only(&arg))
-            }
-            Some(sig) => sig.shared_result,
+            Some(sig) if sig.generic_identity => (shared, Some(Holds::Argument)),
+            Some(sig) => (shared || sig.shared_result, None),
             // A case such as `Some(x)` holds what it is given.
-            None if name.starts_with(char::is_uppercase) => {
-                arguments.into_iter().any(|arg| self.is_read_only(&arg))
-            }
-            None => false,
+            None if name.starts_with(char::is_uppercase) => (shared, Some(Holds::Case)),
+            None => (shared, None),
         }
     }
 

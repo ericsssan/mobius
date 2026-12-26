@@ -3373,6 +3373,10 @@ fn get(r: &S) &S = r
 fn gen<T>(x: &mut T) {}
 fn opt(x: Option<&mut S>) {}
 fn pair(t: (&mut S, i64)) {}
+fn hold(o: &mut Option<i64>) {}
+fn holds(o: &mut Option<&S>) {}
+enum E { A(n: i64), N }
+fn he(e: &mut E) {}
 ";
 
 #[test]
@@ -3447,8 +3451,35 @@ fn mutable_references_and_copies_stay_accepted() {
         "fn f(r: &S) { var s = S{n: r.n}\ns.set() }",
         "fn f() { let g: fn(&mut S) void = w\nlet h: fn(&S) void = rd }",
         "fn run(g: fn(&mut S) void) {}\nfn f() { run(w) }",
+        // A case holds a copy of the field or element it is given.
+        "fn f(xs: &List<i64>) { var best = Some(xs[0])\nhold(&mut best) }",
+        "fn f(r: &S) { var best = A(r.n)\nhe(&mut best) }",
+        "impl S { fn m(self: &Self) { var best = Some(self.n)\nhold(&mut best) } }",
+        "fn f(xs: &List<i64>, c: bool) { var best = if c { Some(xs[0]) } else { None }\nhold(&mut best) }",
+        "fn f(r: &S, c: bool) { var best = match c { true => Some(r.n)\nfalse => None }\nhold(&mut best) }",
+        "fn f(r: &S) { var best = Some(r)\nholds(&mut best) }",
+        // A local hides the top-level function of its name.
+        "fn f(get: fn(&mut S) &mut S, s: &mut S) { w(get(s)) }",
+        "fn f(s: &mut S) { let get = (x: &mut S) => x\nw(get(s)) }",
+        // A cast to a value type gives a new value.
+        "fn f(x: &i64) { var n = x as i64\nnum(&mut n) }",
+        "fn f(x: &i64) { var n = 0\nn = x as i64\nnum(&mut n) }",
     ] {
         let src = format!("{MODES}{program}\n");
         assert_eq!(codes(&src), Vec::<&str>::new(), "{program}");
     }
+}
+
+/// Each constructor is read once, however deep it is nested.
+#[test]
+fn deeply_nested_constructors_bound_by_let_check_quickly() {
+    // As deep as the parser accepts, give or take: reading each level twice
+    // does a million times the work at this depth.
+    let value = (0..20)
+        .rev()
+        .fold("End".to_string(), |tail, i| format!("Cons({i}, {tail})"));
+    let src = format!("enum L {{ Cons(head: i64, tail: L), End }}\nfn f() {{ let v = {value} }}\n");
+    let start = std::time::Instant::now();
+    assert_eq!(codes(&src), Vec::<&str>::new());
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }
