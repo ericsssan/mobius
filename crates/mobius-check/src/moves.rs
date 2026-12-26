@@ -267,6 +267,9 @@ struct BorrowValue {
     string_reference: bool,
     /// A compatible reference result whose source is tracked by the call rules.
     opaque_string_reference: bool,
+    /// The value is a `&T`. Unlike `access`, a call result has it only
+    /// when the callee returns a reference, not when an argument is one.
+    read_only: bool,
 }
 
 impl BorrowValue {
@@ -298,7 +301,9 @@ impl BorrowValue {
             && [a, b].into_iter().all(|value| {
                 value.is_some_and(|v| v.string_reference || v.opaque_string_reference)
             });
-        (access.is_some() || checked || shared_projection).then_some(Self {
+        let read_only = a.is_some_and(|v| v.read_only) || b.is_some_and(|v| v.read_only);
+        (access.is_some() || checked || shared_projection || read_only).then_some(Self {
+            read_only,
             access,
             checked,
             shared_projection,
@@ -814,6 +819,11 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
     (m.diags, checked_reads)
 }
 
+/// Whether a written type is `&T`.
+fn written_shared(t: &SyntaxNode) -> bool {
+    t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Shared)
+}
+
 fn param_type(p: &SyntaxNode) -> Option<SyntaxNode> {
     p.children().find(|c| is_type(c.kind()))
 }
@@ -1051,6 +1061,7 @@ impl Mover<'_> {
                                 id,
                                 BorrowValue {
                                     access: Some(access),
+                                    read_only: access == BorrowAccess::Shared,
                                     ..BorrowValue::default()
                                 },
                             );
@@ -1076,6 +1087,13 @@ impl Mover<'_> {
                 }
                 for v in &mut self.vars[first..] {
                     v.param = true;
+                }
+                if param_type(&p).as_ref().is_some_and(written_shared) {
+                    for id in first..self.vars.len() {
+                        let value = self.state.borrow_values.entry(id).or_default();
+                        value.access = Some(BorrowAccess::Shared);
+                        value.read_only = true;
+                    }
                 }
                 for id in first..self.vars.len() {
                     let at = self.vars[id].decl.clone();
@@ -1431,6 +1449,7 @@ impl Mover<'_> {
                 BorrowValue {
                     access: Some(access),
                     checked: true,
+                    read_only: access == BorrowAccess::Shared,
                     ..BorrowValue::default()
                 },
             );
@@ -1976,8 +1995,12 @@ impl Mover<'_> {
                         self.local_storage_writes
                             .insert(id, std::mem::take(&mut storage_writes));
                     }
-                    if let Some(value) = borrow_value {
+                    if let Some(mut value) = borrow_value {
+                        // A written value type copies out of a reference.
+                        value.read_only &= ty.as_ref().is_none_or(borrows::carrying);
                         self.set_borrow_value(id, value);
+                    } else if ty.as_ref().is_some_and(written_shared) {
+                        self.set_borrow_value(id, BorrowValue::default());
                     }
                     if ty.is_none() {
                         self.vars[id].std = collection_alias_of.is_some()
@@ -2136,6 +2159,7 @@ impl Mover<'_> {
             ty.kind() == K::REF_TYPE && ref_access(ty) == Some(BorrowAccess::Shared)
         }) {
             value.access = Some(BorrowAccess::Shared);
+            value.read_only = true;
         }
         self.state.borrow_values.insert(v, value);
     }
@@ -2150,6 +2174,7 @@ impl Mover<'_> {
         {
             return Some(BorrowValue {
                 access: Some(*access),
+                read_only: *access == BorrowAccess::Shared,
                 checked: true,
                 ..BorrowValue::default()
             });
@@ -2157,6 +2182,7 @@ impl Mover<'_> {
         if let Some(&access) = self.facts.option_unwrap_access.get(&span(&expr)) {
             let mut value = BorrowValue {
                 access: Some(access),
+                read_only: access == BorrowAccess::Shared,
                 checked: true,
                 ..BorrowValue::default()
             };
@@ -2167,6 +2193,7 @@ impl Mover<'_> {
             } else {
                 self.borrow_value(&inner)
             };
+            value.read_only |= source.is_some_and(|v| v.read_only);
             value.restrict(source);
             return Some(value);
         }
@@ -2193,6 +2220,8 @@ impl Mover<'_> {
                             .then_some(BorrowAccess::Exclusive)
                     },
                     checked: source.is_some_and(|v| v.checked),
+                    read_only: access == BorrowAccess::Shared
+                        || source.is_some_and(|v| v.read_only),
                     string_reference: self.facts.string_local_borrows.contains(&span(&expr)),
                     ..BorrowValue::default()
                 });
@@ -2200,11 +2229,11 @@ impl Mover<'_> {
         }
         if matches!(expr.kind(), K::FIELD_EXPR | K::INDEX_EXPR) {
             let base = self.borrow_value(&exprs(&expr).next()?)?;
-            return (base.access == Some(BorrowAccess::Shared) || base.shared_projection)
-                .then_some(BorrowValue {
-                    shared_projection: true,
-                    ..BorrowValue::default()
-                });
+            let projected = base.access == Some(BorrowAccess::Shared) || base.shared_projection;
+            return (projected || base.read_only).then_some(BorrowValue {
+                shared_projection: true,
+                ..BorrowValue::default()
+            });
         }
         if let Some((v, _)) = self.place(&expr) {
             return self.binding_borrow_value(v);
@@ -2250,6 +2279,7 @@ impl Mover<'_> {
             return Some(BorrowValue {
                 access: source.access.filter(|a| *a == BorrowAccess::Shared),
                 checked: source.checked,
+                read_only: source.read_only,
                 ..BorrowValue::default()
             });
         }
@@ -2300,7 +2330,10 @@ impl Mover<'_> {
     }
 
     fn call_borrow_value(&self, expr: &SyntaxNode) -> BorrowValue {
-        let mut value = BorrowValue::default();
+        let mut value = BorrowValue {
+            read_only: self.returns_read_only(expr),
+            ..BorrowValue::default()
+        };
         if let Some(result) = self.facts.option_call_results.get(&span(expr)) {
             value.access = Some(result.access());
             let source = result
@@ -2401,6 +2434,47 @@ impl Mover<'_> {
         value
     }
 
+    /// Whether a call gives a `&T`: the callee returns one, or the call
+    /// only wraps or passes through an argument that is one.
+    fn returns_read_only(&self, call: &SyntaxNode) -> bool {
+        let at = span(call);
+        let declared = [
+            self.facts.option_call_results.get(&at).map(|r| r.access()),
+            self.facts.call_ref_access.get(&at).map(|r| r.access),
+            self.facts.method_ref_results.get(&at).map(|r| r.access),
+        ];
+        if declared.contains(&Some(BorrowAccess::Shared)) {
+            return true;
+        }
+        let Some(callee) = exprs(call).next().map(|c| strip_parens(&c)) else {
+            return false;
+        };
+        let text = callee.text().to_string();
+        let name = if callee.kind() == K::PATH_EXPR {
+            Some(text.trim().to_string())
+        } else {
+            self.module_fn(&callee)
+        };
+        let Some(name) = name else {
+            return false;
+        };
+        let arguments = child(call, K::ARG_LIST)
+            .into_iter()
+            .flat_map(|list| list.children().filter(|a| a.kind() == K::ARG))
+            .filter_map(|arg| exprs(&arg).next());
+        match self.sigs.get(&name) {
+            Some(sig) if sig.generic_identity => {
+                arguments.into_iter().any(|arg| self.is_read_only(&arg))
+            }
+            Some(sig) => sig.shared_result,
+            // A case such as `Some(x)` holds what it is given.
+            None if name.starts_with(char::is_uppercase) => {
+                arguments.into_iter().any(|arg| self.is_read_only(&arg))
+            }
+            None => false,
+        }
+    }
+
     fn exclusive_receiver(&self, receiver: &SyntaxNode, source: Option<BorrowValue>) -> bool {
         source.is_some_and(|v| v.access == Some(BorrowAccess::Exclusive))
             || (source.is_none_or(|v| v.access.is_none() && !v.checked)
@@ -2468,6 +2542,8 @@ impl Mover<'_> {
                         self.facts.string_reference_replacements.contains(&span(s))
                             && rhs.access.is_some();
                     rhs.checked |= checked;
+                    // A binding that holds a value copies out of a reference.
+                    rhs.read_only &= self.vars[v].borrow;
                     self.set_borrow_value(v, rhs);
                     if !self.captured(v) || self.state.storage.contains_key(&v) {
                         if let Some(e) = value.as_ref().filter(|_| rhs.checked) {
@@ -2891,6 +2967,39 @@ impl Mover<'_> {
         if is_return {
             self.check_return(e);
         }
+        if self.facts.exclusive_values.contains(&span(e)) {
+            self.check_exclusive(e);
+        }
+    }
+
+    /// A read-only reference is not accepted where `&mut T` is declared.
+    fn check_exclusive(&mut self, e: &SyntaxNode) {
+        let e = strip_parens(e);
+        let at = span(&e);
+        if self.is_read_only(&e)
+            && !self
+                .diags
+                .iter()
+                .any(|d| d.span.start >= at.start && d.span.end <= at.end)
+        {
+            self.push(Diagnostic::error(
+                "E0401",
+                "mismatched types: expected a mutable reference, found a shared reference",
+                at,
+            ));
+        }
+    }
+
+    fn is_read_only(&self, e: &SyntaxNode) -> bool {
+        let e = strip_parens(e);
+        // A function named as a value is not a reference.
+        if e.kind() == K::LAMBDA {
+            return false;
+        }
+        // A binding that copied a field of a read-only value owns the copy.
+        let projection = matches!(e.kind(), K::FIELD_EXPR | K::INDEX_EXPR);
+        self.borrow_value(&e)
+            .is_some_and(|v| v.read_only || (projection && v.shared_projection))
     }
 
     fn expr_inner(&mut self, e: &SyntaxNode, mode: Mode) {
@@ -3411,6 +3520,7 @@ impl Mover<'_> {
         let mut storage_writes = None;
         let mut fn_name = None;
         let mut fn_arg_access = Vec::new();
+        let mut read_only_receiver = None;
         if let Some(c) = &callee {
             let c = strip_parens(c);
             match c.kind() {
@@ -3474,6 +3584,12 @@ impl Mover<'_> {
                                 },
                                 |access| access == BorrowAccess::Exclusive,
                             );
+                        if !consuming && mutates && !advances_iterator {
+                            // After the checks below, which say more.
+                            read_only_receiver = self
+                                .is_read_only(&recv)
+                                .then(|| (strip_parens(&recv), method.clone()));
+                        }
                         if advances_iterator {
                             // Advancing changes the cursor, even in a let binding.
                             if self.place(&recv).is_some() {
@@ -3537,6 +3653,24 @@ impl Mover<'_> {
                     }
                 }
                 _ => self.expr(&c, Mode::Move),
+            }
+        }
+        if let Some((recv, method)) = read_only_receiver {
+            let at = span(&recv);
+            if !self.facts.reported_receivers.contains(&at)
+                && !self
+                    .diags
+                    .iter()
+                    .any(|d| d.span.start >= at.start && d.span.end <= at.end)
+            {
+                self.push(Diagnostic::error(
+                    "E0301",
+                    format!(
+                        "cannot call `{}` through a shared borrow: it takes `&mut self`",
+                        method.unwrap_or_default()
+                    ),
+                    at,
+                ));
             }
         }
         self.view_callback_sources.remove(&span(e));
@@ -3674,8 +3808,11 @@ impl Mover<'_> {
                     },
                 );
                 self.bw.next_acc = None;
-                if requires_mut && self.place(&x).is_none() {
-                    self.check_shared_mut_arg(&x);
+                if requires_mut {
+                    if self.place(&x).is_none() {
+                        self.check_shared_mut_arg(&x);
+                    }
+                    self.check_exclusive(&x);
                 }
             }
         }
@@ -4372,6 +4509,7 @@ impl Mover<'_> {
                     id,
                     BorrowValue {
                         access: Some(binding.access),
+                        read_only: binding.access == BorrowAccess::Shared,
                         checked: true,
                         ..BorrowValue::default()
                     },

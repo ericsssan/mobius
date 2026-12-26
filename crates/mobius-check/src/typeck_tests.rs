@@ -3356,3 +3356,99 @@ fn borrowed_str_and_string_are_compared_as_one_pointee() {
         ],
     );
 }
+
+/// Declarations shared by the `&T` for `&mut T` tests.
+const MODES: &str = "struct S { n: i64 }
+struct B { inner: S }
+impl S {
+    fn set(self: &mut Self) { self.n = 2 }
+    fn view(self: &Self) &Self = self
+    fn take(self: &Self, other: &mut S) {}
+}
+impl B { fn peek(self: &Self) &S = self.inner }
+fn w(s: &mut S) {}
+fn rd(s: &S) {}
+fn num(x: &mut i64) {}
+fn get(r: &S) &S = r
+fn gen<T>(x: &mut T) {}
+fn opt(x: Option<&mut S>) {}
+fn pair(t: (&mut S, i64)) {}
+";
+
+#[test]
+fn read_only_reference_for_a_mutable_one_is_reported() {
+    for (program, code) in [
+        ("fn f(r: &S) { w(r) }", "E0401"),
+        ("fn f(r: &S) { w(s: r) }", "E0401"),
+        ("fn f(r: &S) { gen(r) }", "E0401"),
+        ("fn f(r: &S, s: S) { s.take(r) }", "E0401"),
+        ("fn f() { var s = S{n: 0}\nw(&s) }", "E0401"),
+        ("fn f(r: &S) { let a = r\nw(a) }", "E0401"),
+        ("fn f() { var s = S{n: 0}\nlet a = &s\nw(a) }", "E0401"),
+        ("fn f(r: &S) { w(get(r)) }", "E0401"),
+        ("fn f(b: &B) { w(b.peek()) }", "E0401"),
+        ("fn f(r: &S) { let m: &mut S = r }", "E0401"),
+        (
+            "fn f(r: &S, b: &mut S) { var m: &mut S = b\nm = r }",
+            "E0401",
+        ),
+        ("fn f(r: &S) &mut S = r", "E0401"),
+        ("fn f(r: &S) &mut S { return r }", "E0401"),
+        ("fn f(r: &S) Option<&mut S> = Some(r)", "E0401"),
+        ("fn f(r: &S) { opt(Some(r)) }", "E0401"),
+        ("fn f(r: &S) (&mut S, i64) = (r, 1)", "E0401"),
+        ("fn f(r: &S) { pair((r, 1)) }", "E0401"),
+        (
+            "fn f(r: &S) { let t = (r, 1)\nlet u: (&mut S, i64) = t }",
+            "E0401",
+        ),
+        (
+            "fn f(r: &S, b: &mut S, c: bool) { w(if c { b } else { r }) }",
+            "E0401",
+        ),
+        (
+            "fn f(r: &S, b: &mut S, c: bool) { w(match c { true => b\nfalse => r }) }",
+            "E0401",
+        ),
+        ("fn f(r: &S) { w(loop { break r }) }", "E0401"),
+        ("fn f(r: &S) { let g = () => { w(r) } }", "E0401"),
+        (
+            "fn f(r: &S) { let g: fn(&S) &mut S = (x: &S) => x }",
+            "E0401",
+        ),
+        ("fn f(r: &S) { let g: fn(&S) void = w }", "E0401"),
+        ("fn run(g: fn(&S) void) {}\nfn f() { run(w) }", "E0401"),
+        ("fn f(r: &S) { let g: fn(&mut S) void = w\ng(r) }", "E0401"),
+        ("fn f(x: &i64) { num(x) }", "E0401"),
+        ("fn f(r: &S) { r.set() }", "E0301"),
+        ("fn f(b: &B) { b.inner.set() }", "E0301"),
+        ("fn f(r: &S) { r.view().set() }", "E0301"),
+        ("fn f(xs: &List<i64>) { xs.push(1) }", "E0301"),
+    ] {
+        let src = format!("{MODES}{program}\n");
+        assert_eq!(codes(&src), [code], "{program}");
+    }
+}
+
+#[test]
+fn mutable_references_and_copies_stay_accepted() {
+    for program in [
+        "fn f(r: &mut S) { w(r)\nrd(r)\nr.set() }",
+        "fn f(r: &mut S) { let a = r\nw(a) }",
+        "fn f() { var s = S{n: 0}\nw(&mut s)\nrd(&s)\ns.set() }",
+        "fn f(r: &mut S) &S = r",
+        "fn f(r: &mut S) Option<&mut S> = Some(r)",
+        "fn f(r: &mut S) { pair((r, 1)) }",
+        "fn f(a: &mut S, b: &mut S, c: bool) { w(if c { a } else { b }) }",
+        "fn f(x: &i64) { var n: i64 = x\nnum(&mut n) }",
+        "fn f(x: &i64) { var n = 0\nn = x\nnum(&mut n) }",
+        "fn f(r: &S) { var n = r.n\nnum(&mut n) }",
+        "fn f(xs: &List<i64>) { var n = xs[0]\nnum(&mut n) }",
+        "fn f(r: &S) { var s = S{n: r.n}\ns.set() }",
+        "fn f() { let g: fn(&mut S) void = w\nlet h: fn(&S) void = rd }",
+        "fn run(g: fn(&mut S) void) {}\nfn f() { run(w) }",
+    ] {
+        let src = format!("{MODES}{program}\n");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{program}");
+    }
+}

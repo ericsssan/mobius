@@ -1742,6 +1742,9 @@ impl Mover<'_> {
             .borrow_value(x)
             .is_some_and(|value| value.checked && value.access == Some(BorrowAccess::Shared))
         {
+            // This says more than the type mismatch at the same argument.
+            self.diags
+                .retain(|d| d.code != "E0401" || d.span != span(x));
             self.push(Diagnostic::error(
                 "E0301",
                 "cannot pass a shared borrow to a mutable reference parameter",
