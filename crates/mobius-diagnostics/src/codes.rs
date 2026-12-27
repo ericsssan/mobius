@@ -183,11 +183,12 @@ or a struct literal names the same field twice (spec §3, §4.5). Remove one of 
     },
     CodeInfo {
         code: "E0311",
-        title: "generic enum type too large",
+        title: "generic type too large",
         explain: "Each use of a generic enum with new type arguments makes a new type. A type that \
 nests more than 32 deep, or a file that needs more than 10,000 such types, is rejected: usually an \
 enum whose cases grow their own type arguments, such as `enum E<T> { A(a: E<Option<T>>) }`, which \
-has no finite set of types (spec §4.6).",
+has no finite set of types. Generic struct fields that name generic structs more than 32 deep \
+are rejected the same way (spec §4.6).",
     },
     CodeInfo {
         code: "E0401",

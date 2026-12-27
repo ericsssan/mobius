@@ -663,8 +663,8 @@ fn is_expr(k: K) -> bool {
 /// The prelude's generic enums, usable without an import (spec §9).
 const PRELUDE: &str = "pub enum Option<T> { Some(value: T), None }\n";
 
-/// How deep generic enum instances may nest (`Option<Option<...>>`); deeper
-/// types, such as a recursive enum that grows its argument, stay unknown.
+/// How deep generic instances may nest (`Option<Option<...>>`); deeper types,
+/// such as a recursive enum or struct that grows its argument, stay unknown.
 const MAX_INSTANCE_DEPTH: usize = 32;
 
 /// How many generic enum instances one file may create in all; past it a
@@ -1211,6 +1211,12 @@ struct Checker<'a> {
     /// Type parameters bound while lowering a generic enum's payload types.
     env: Vec<(String, Ty)>,
     depth: usize,
+    /// Set while a generic struct's declaration is checked: its field types
+    /// report on their arguments but create no struct or enum instances.
+    declaring: bool,
+    /// Set when `struct_instance` stops at `MAX_INSTANCE_DEPTH`, until the
+    /// outermost written type reports it.
+    struct_too_deep: bool,
     /// Instances created so far, against `MAX_INSTANCES`.
     instance_count: usize,
     /// Inside a construct the checker does not type (`for`,
@@ -1559,6 +1565,8 @@ pub(crate) fn check_module(
         instances: HashMap::new(),
         env: Vec::new(),
         depth: 0,
+        declaring: false,
+        struct_too_deep: false,
         instance_count: 0,
         loose: 0,
         reported: std::collections::HashSet::new(),
@@ -1881,6 +1889,10 @@ impl Checker<'_> {
         if params.len() != args.len() || self.structs.len() > MAX_INSTANCES {
             return None;
         }
+        if self.depth >= MAX_INSTANCE_DEPTH {
+            self.struct_too_deep = true;
+            return None;
+        }
         let (decl, params, module) = (decl.clone(), params.clone(), *module);
         let id = self.structs.len() as u32;
         self.structs.push(StructDef {
@@ -1899,7 +1911,9 @@ impl Checker<'_> {
         // types belong to the declaration, just like those of a plain struct.
         let saved_cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
         // Declaration errors are reported once, not per instance.
+        self.depth += 1;
         let (fields, _) = self.with_discarded_diagnostics(|c| c.struct_fields(&decl));
+        self.depth -= 1;
         self.structs[id as usize].fields = fields;
         self.cur = saved_cur;
         self.env = saved;
@@ -2524,7 +2538,9 @@ impl Checker<'_> {
                             &mut self.env,
                             params.into_iter().map(|p| (p, Ty::Unknown)).collect(),
                         );
+                        self.declaring = true;
                         self.struct_fields(&item);
+                        self.declaring = false;
                         self.env = saved;
                     }
                 }
@@ -2808,9 +2824,26 @@ impl Checker<'_> {
                             .filter(|c| is_type(c.kind()))
                             .map(|a| self.lower(&a))
                             .collect();
-                        return self
-                            .struct_instance(text, args)
-                            .map_or(Ty::Unknown, Ty::Struct);
+                        if self.declaring {
+                            return Ty::Unknown;
+                        }
+                        if self.depth == 0 {
+                            self.struct_too_deep = false;
+                        }
+                        let id = self.struct_instance(text, args);
+                        if self.depth == 0 && std::mem::take(&mut self.struct_too_deep) {
+                            let d = Diagnostic::error(
+                                "E0311",
+                                format!(
+                                    "type `{}` is too large: generic struct types nest more than {MAX_INSTANCE_DEPTH} deep",
+                                    n.text().to_string().trim()
+                                ),
+                                span(n),
+                            )
+                            .with_note("a generic struct whose fields grow its own type arguments, such as `struct S<T> { next: List<S<List<T>>> }`, has no finite set of types");
+                            self.report_once(n, d);
+                        }
+                        return id.map_or(Ty::Unknown, Ty::Struct);
                     }
                     let Some(&g) = self.generic_ids.get(text) else {
                         return Ty::Unknown;
@@ -2832,6 +2865,9 @@ impl Checker<'_> {
                             span(&ga),
                         );
                         self.report_once(n, d);
+                        return Ty::Unknown;
+                    }
+                    if self.declaring {
                         return Ty::Unknown;
                     }
                     if args.iter().any(|a| a.is_opaque())
@@ -3132,6 +3168,10 @@ impl Checker<'_> {
         let Some(name) = child(t, K::PATH).and_then(|p| single_ident(&p)) else {
             return;
         };
+        // A type parameter shadows an alias of the same name.
+        if self.env.iter().any(|(p, _)| p == name.text()) {
+            return;
+        }
         let Some(root) = t.ancestors().last() else {
             return;
         };

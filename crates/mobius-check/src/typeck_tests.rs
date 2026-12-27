@@ -591,6 +591,83 @@ fn generic_struct_field_types_are_checked_once_at_declaration() {
 }
 
 #[test]
+fn unused_recursive_generic_structs_check() {
+    for src in [
+        "struct A<T> { n: Option<A<List<T>>> }",
+        "struct A<T> { n: List<A<List<T>>> }",
+        "struct A<T> { n: List<B<List<T>>> }\nstruct B<T> { a: List<A<T>> }",
+        "struct A<T> { m: Map<i64, A<Map<i64, T>>> }",
+    ] {
+        assert!(codes(src).is_empty(), "{src}");
+    }
+    let chain: String = (0..2000)
+        .map(|i| format!("struct S{i}<T> {{ n: S{}<T> }}\n", i + 1))
+        .collect();
+    assert!(codes(&format!("{chain}struct S2000<T> {{ v: T }}")).is_empty());
+}
+
+#[test]
+fn used_recursive_generic_structs_are_capped() {
+    for decls in [
+        "struct A<T> { n: Option<A<List<T>>> }",
+        "struct A<T> { n: List<A<List<T>>> }",
+        "struct A<T> { n: List<B<List<T>>> }\nstruct B<T> { a: List<A<T>> }",
+        "struct A<T> { m: Map<i64, A<Map<i64, T>>> }",
+    ] {
+        let src = format!("{decls}\nfn f(a: A<i64>) {{}}");
+        assert_eq!(codes(&src), ["E0311"], "{src}");
+    }
+    let chain: String = (0..2000)
+        .map(|i| format!("struct S{i}<T> {{ n: S{}<T> }}\n", i + 1))
+        .collect();
+    let src = format!("{chain}struct S2000<T> {{ v: T }}\nfn f(a: S0<i64>) {{}}");
+    assert_eq!(codes(&src), ["E0311"]);
+}
+
+#[test]
+fn unused_generic_structs_add_no_field_candidates() {
+    let decls = "struct S { val: i64 }
+struct Box<V> { val: V }
+struct W<U> { b: Box<String>, u: U }
+type R = &S
+fn take(x: i64) {}";
+    for body in [
+        "fn f(r: R) {\n    take(r.val)\n    take(r.val)\n}",
+        "fn f(r: R) {\n    let g = () => r.val\n    take(r.val)\n}",
+    ] {
+        let src = format!("{decls}\n{body}");
+        assert!(codes(&src).is_empty(), "{src}: {:?}", codes(&src));
+    }
+}
+
+#[test]
+fn unused_generic_structs_hide_no_diagnostics() {
+    // A second instance of `Box` would make the receiver of `.v` ambiguous.
+    for body in [
+        "fn take(s: String) {}\nfn f(b: &Box<String>) {\n    take(b.v)\n}",
+        "fn take(s: String) {}\nfn f(b: &Box<String>) {\n    let g = fn() { take(b.v) }\n}",
+    ] {
+        let src = format!("struct Box<V> {{ v: V }}\n{body}");
+        let with_unused = format!("{src}\nstruct W<U> {{ b: Box<i64>, u: U }}");
+        assert!(!codes(&src).is_empty(), "{src}");
+        assert_eq!(codes(&with_unused), codes(&src), "{with_unused}");
+    }
+    // Unused declarations do not count against the instance limit.
+    let grows = "enum E<T> { A(a: E<Option<T>>), B(b: E<E<T>>) }\n";
+    let unused: String = (0..400)
+        .map(|i| format!("struct W{i}<U> {{ e: E<i64>, u: U }}\n"))
+        .collect();
+    let src = format!("{grows}{unused}fn f() {{ let x: i64 = true }}");
+    assert_eq!(codes(&src), ["E0401"]);
+}
+
+#[test]
+fn generic_struct_parameter_shadows_alias_in_error_union() {
+    let src = "type T = Oops\nstruct S<T> { r: fn() T!i64, v: T }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
+
+#[test]
 fn generic_method_arguments_do_not_select_ambiguous_trait_methods() {
     for (first, second) in [("&mut User", "i64"), ("i64", "&mut User")] {
         let src = format!(
