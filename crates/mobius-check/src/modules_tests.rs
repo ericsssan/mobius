@@ -6386,3 +6386,33 @@ fn generic_call_across_modules_does_not_compare_type_parameters_with_references(
 fn f(x: &u8, bytes: List<u8>) { lib.g(x, 1)\nlib.h(&bytes, 1) }\n";
     assert_eq!(all(&[("app", "lib", library), ("app", "main", main)]), NONE);
 }
+
+#[test]
+fn unused_generic_struct_leaves_private_field_lookup_alone() {
+    let library = "pub struct Box<V> { val: V }";
+    let main = "import app.lib
+struct S { val: i64 }
+struct W<U> { b: lib.Box<String>, u: U }
+type R = &S
+fn take(x: i64) {}
+fn f(r: R) {
+    take(r.val)
+}";
+    let files = [("app", "lib", library), ("app", "main", main)];
+    assert_eq!(all(&files), NONE);
+}
+
+#[test]
+fn recursive_generic_struct_in_imported_module() {
+    let library = "pub struct A<T> { n: List<A<List<T>>> }";
+    let unused = "import app.lib\nfn f() {}";
+    assert_eq!(
+        all(&[("app", "lib", library), ("app", "main", unused)]),
+        NONE
+    );
+    let used = "import app.lib\nfn f(a: lib.A<i64>) {}";
+    assert_eq!(
+        all(&[("app", "lib", library), ("app", "main", used)]),
+        ["E0311"]
+    );
+}
