@@ -6416,3 +6416,16 @@ fn recursive_generic_struct_in_imported_module() {
         ["E0311"]
     );
 }
+
+#[test]
+fn foreign_type_argument_counts() {
+    let m = "pub struct B<T> { pub v: T }\npub struct P { pub n: i64 }\n";
+    for main in [
+        "import app.m\nfn f(p: m.B<i64, i64>) {}\n",
+        "import app.m\nfn f(p: m.P<i64>) {}\n",
+        "import app.m\nfn f() { let x = m.P<i64> { n: 1 } }\n",
+    ] {
+        let found = all(&[("app", "main", main), ("app", "m", m)]);
+        assert!(found.contains(&"E0309"), "{main}{found:?}");
+    }
+}

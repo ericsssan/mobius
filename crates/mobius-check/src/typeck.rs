@@ -1727,6 +1727,7 @@ pub(crate) fn check_module(
     c.reported.clear();
     c.collect_types(root);
     c.type_names(root);
+    c.check_types(root);
     c.leaks(root);
     c.inferred_sets(root);
     for item in root.children() {
@@ -2806,13 +2807,7 @@ impl Checker<'_> {
                         self.module_member(module, &name)?;
                     }
                 }
-                if let Some(args) = child(n, K::GENERIC_ARGS) {
-                    let d = Diagnostic::error(
-                        "E0309",
-                        format!("{} takes no type arguments", self.tn(ty)),
-                        span(&args),
-                    );
-                    self.report_once(n, d);
+                if child(n, K::GENERIC_ARGS).is_some() {
                     return Some(Ty::Unknown);
                 }
                 return Some(ty);
@@ -2829,6 +2824,7 @@ impl Checker<'_> {
     fn lower(&mut self, n: &SyntaxNode) -> Ty {
         match n.kind() {
             K::PATH_TYPE => {
+                self.check_type_args(n);
                 let text = child(n, K::PATH).map_or_else(String::new, |p| p.text().to_string());
                 let text = text.trim();
                 if text == "Self" {
@@ -2904,18 +2900,7 @@ impl Checker<'_> {
                         .filter(|c| is_type(c.kind()))
                         .map(|a| self.lower(&a))
                         .collect();
-                    let want = self.generics[g as usize].params.len();
-                    if args.len() != want {
-                        let s = if want == 1 { "" } else { "s" };
-                        let d = Diagnostic::error(
-                            "E0309",
-                            format!(
-                                "`{text}` takes {want} type argument{s}, found {}",
-                                args.len()
-                            ),
-                            span(&ga),
-                        );
-                        self.report_once(n, d);
+                    if args.len() != self.generics[g as usize].params.len() {
                         return Ty::Unknown;
                     }
                     if self.declaring {
@@ -3864,6 +3849,81 @@ impl Checker<'_> {
                 );
             }
             self.diags.push(d);
+        }
+    }
+
+    /// Check every written type and type name in an expression, whether or
+    /// not anything lowers it. No instance is built.
+    fn check_types(&mut self, root: &SyntaxNode) {
+        for n in root.descendants() {
+            self.check_type_args(&n);
+        }
+    }
+
+    /// E0309 when `n` names a type with the wrong number of type arguments.
+    fn check_type_args(&mut self, n: &SyntaxNode) {
+        let Some(args) = child(n, K::GENERIC_ARGS) else {
+            return;
+        };
+        let written = match n.kind() {
+            K::PATH_TYPE => child(n, K::PATH).map(|p| p.text().to_string()),
+            K::PATH_EXPR => first_token(n, K::IDENT).map(|t| t.text().to_string()),
+            // `alias.Name<..>`; any other `x.name<..>` is a method.
+            K::FIELD_EXPR => n
+                .children()
+                .find(|c| c.kind() == K::PATH_EXPR)
+                .and_then(|head| single_ident(&head))
+                .filter(|head| self.module_alias(head.text()).is_some())
+                .zip(first_token(n, K::IDENT))
+                .map(|(head, name)| format!("{}.{}", head.text(), name.text())),
+            _ => None,
+        };
+        let Some(written) = written else { return };
+        let written = written.trim();
+        let name = self.canon(written);
+        let Some(want) = self.declared_arity(&name) else {
+            return;
+        };
+        let found = args.children().filter(|c| is_type(c.kind())).count();
+        // A type parameter hides a declaration of the same name.
+        if found == want
+            || n.ancestors()
+                .any(|a| own_generics(&a).iter().any(|g| g == written))
+        {
+            return;
+        }
+        let takes = match want {
+            0 => "no type arguments".to_string(),
+            1 => format!("1 type argument, found {found}"),
+            _ => format!("{want} type arguments, found {found}"),
+        };
+        let d = Diagnostic::error("E0309", format!("`{name}` takes {takes}"), span(&args));
+        self.report_once(n, d);
+    }
+
+    /// How many type arguments the type named `name` declares; None when
+    /// `name` is not a type whose count is known.
+    fn declared_arity(&self, name: &str) -> Option<usize> {
+        if let Some(&g) = self.generic_ids.get(name) {
+            return Some(self.generics[g as usize].params.len());
+        }
+        if let Some(s) = self.generic_structs.get(name) {
+            return Some(s.params.len());
+        }
+        if self.struct_ids.contains_key(name)
+            || self.enum_ids.contains_key(name)
+            || self.distinct_types.contains_key(name)
+            || self.transparent_aliases.contains_key(name)
+        {
+            return Some(0);
+        }
+        if !self.prelude_name_unshadowed(name) {
+            return None;
+        }
+        match name {
+            "List" | "Set" => Some(1),
+            "Map" => Some(2),
+            _ => PRIM_NAMES.contains(&name).then_some(0),
         }
     }
 
