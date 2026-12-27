@@ -414,6 +414,35 @@ fn names_trait(n: &SyntaxNode) -> bool {
     })
 }
 
+/// Whether `name` is a `comptime` value parameter or a local `const` in
+/// scope at `n`, which a generic argument may name.
+fn names_value(n: &SyntaxNode, name: &str) -> bool {
+    let start = n.text_range().start();
+    let is_name = |d: &SyntaxNode| first_token(d, K::IDENT).is_some_and(|t| t.text() == name);
+    n.ancestors().any(|a| {
+        a.children()
+            .any(|c| c.kind() == K::CONST_DECL && c.text_range().end() <= start && is_name(&c))
+            || child(&a, K::PARAM_LIST).is_some_and(|l| {
+                l.children().any(|p| {
+                    first_token(&p, K::COMPTIME_KW).is_some()
+                        && child(&p, K::IDENT_PAT).is_some_and(|i| is_name(&i))
+                })
+            })
+    })
+}
+
+/// Whether a type or trait named `name` is declared inside a body around `n`.
+fn declared_locally(n: &SyntaxNode, name: &str) -> bool {
+    n.ancestors().filter(|a| a.kind() == K::BLOCK).any(|a| {
+        a.children().any(|c| {
+            matches!(
+                c.kind(),
+                K::STRUCT_DECL | K::ENUM_DECL | K::ERROR_DECL | K::TRAIT_DECL | K::TYPE_ALIAS
+            ) && first_token(&c, K::IDENT).is_some_and(|t| t.text() == name)
+        })
+    })
+}
+
 /// The type parameter names a declaration introduces itself.
 fn own_generics(f: &SyntaxNode) -> Vec<String> {
     child(f, K::GENERIC_PARAMS)
@@ -3846,7 +3875,29 @@ impl Checker<'_> {
             || self.generic_ids.contains_key(name)
             || n.ancestors()
                 .any(|a| own_generics(&a).iter().any(|g| g == name))
+            || n.parent().is_some_and(|p| p.kind() == K::GENERIC_ARGS) && names_value(n, name)
             || names_trait(n) && (BUILTIN_TRAITS.contains(&name) || AUTHORITY_TYPES.contains(&name))
+    }
+
+    /// Whether a locally declared type named at `n` is refused: as the type
+    /// of a parameter, result, binding, cast or field, outside the arguments
+    /// of anything but a generic enum. Local declarations are not typed yet.
+    fn local_type_is_refused(&self, n: &SyntaxNode) -> bool {
+        for a in n.ancestors().skip(1) {
+            if a.kind() == K::GENERIC_ARGS {
+                let base = a.parent().and_then(|p| child(&p, K::PATH));
+                let name = base.map(|b| b.text().to_string());
+                if !name.is_some_and(|n| self.generic_ids.contains_key(n.trim())) {
+                    return false;
+                }
+            } else if !is_type(a.kind()) {
+                return matches!(
+                    a.kind(),
+                    K::PARAM | K::RET_TYPE | K::LET_STMT | K::VAR_STMT | K::CAST_EXPR | K::FIELD
+                );
+            }
+        }
+        false
     }
 
     /// E0308 for a written type name that nothing declares.
@@ -3885,7 +3936,10 @@ impl Checker<'_> {
                 return;
             }
         }
-        if self.known_type_name(n, name) || !self.reported.insert(("E0308", tspan(head))) {
+        if self.known_type_name(n, name)
+            || declared_locally(n, name) && !self.local_type_is_refused(n)
+            || !self.reported.insert(("E0308", tspan(head)))
+        {
             return;
         }
         let mut d = Diagnostic::error(
@@ -3908,7 +3962,9 @@ impl Checker<'_> {
             .map(|c| (edit_distance(name, c), c))
             .filter(|&(d, _)| d <= limit)
             .min()
-            .map(|(_, c)| c.to_string());
+            .map(|(_, c)| c.to_string())
+            // The first part of a qualified name is a module, not a type.
+            .filter(|_| parts.len() == 1);
         if let Some(best) = best {
             d = d.with_fix(
                 format!("did you mean `{best}`?"),

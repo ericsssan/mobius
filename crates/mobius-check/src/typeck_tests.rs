@@ -3807,3 +3807,55 @@ fn union_sets_are_checked_in_every_position() {
         assert_eq!(codes(src), ["E0401"], "{src}");
     }
 }
+
+#[test]
+fn compile_time_values_are_known_as_generic_arguments() {
+    const B: &str = "struct B<comptime N: usize> { d: [N]u8 }\n";
+    for src in [
+        "fn mk(comptime n: usize, b: &B<n>) void {}",
+        "fn mk(comptime n: usize) B<n> { todo() }",
+        "fn mk(comptime n: usize) void {\n    let a: List<B<n>> = []\n}",
+        "fn g<comptime K: usize>() void {}\nfn f(comptime n: usize) {\n    g<n>()\n}",
+        "fn g<comptime K: usize>() void {}\nfn f() {\n    const M = 4\n    g<M>()\n}",
+    ] {
+        let src = format!("{B}{src}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+    }
+    for src in [
+        "fn mk(comptime n: usize, b: &B<zz>) void {}",
+        "fn mk(comptime n: usize) B<zz> { todo() }",
+        "fn mk(comptime n: usize) void {\n    let a: List<B<zz>> = []\n}",
+        "fn g<comptime K: usize>() void {}\nfn f(comptime n: usize) {\n    g<zz>()\n}",
+        "fn g<comptime K: usize>() void {}\nfn f() {\n    g<M>()\n    const M = 4\n}",
+        // A value is not a type.
+        "fn mk(comptime n: usize, x: n) void {}",
+        "fn mk(n: usize, b: &B<n>) void {}",
+    ] {
+        let src = format!("{B}{src}");
+        assert_eq!(codes(&src), ["E0308"], "{src}");
+    }
+}
+
+#[test]
+fn local_types_are_known_as_generic_arguments() {
+    for src in [
+        "fn f() {\n    struct P {}\n    let a: List<P> = []\n}",
+        "fn f() {\n    struct P {}\n    let a: List<(P, i64)> = []\n}",
+    ] {
+        assert_eq!(codes(src), Vec::<&str>::new(), "{src}");
+    }
+    for src in [
+        "fn f() {\n    struct P {}\n    let a: List<Zzz> = []\n}",
+        "fn f() {\n    struct P {}\n    let a: P = todo()\n}",
+        "fn f() {\n    struct P {}\n}\nfn g(a: List<P>) {}",
+    ] {
+        assert_eq!(codes(src), ["E0308"], "{src}");
+    }
+}
+
+#[test]
+fn unknown_qualified_type_name_has_no_fix() {
+    let r = check_source("import std.fs\nfn f(a: fz.File) {}");
+    assert_eq!(r.diagnostics.len(), 1);
+    assert!(r.diagnostics[0].fixes.is_empty(), "{:?}", r.diagnostics[0]);
+}
