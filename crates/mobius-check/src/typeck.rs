@@ -397,6 +397,23 @@ const STD_TYPES: &[&str] = &[
     "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set", "Iter",
 ];
 
+/// The built-in traits (spec §6.3 to §6.5): known where a trait is named.
+const BUILTIN_TRAITS: &[&str] = &[
+    "Clone", "Eq", "Ord", "Hash", "Debug", "Display", "Drop", "Iterator", "Add", "Sub", "Mul",
+    "Div", "Rem", "Neg", "Index", "Sendable",
+];
+
+/// Whether `n` is written where a trait is named: a bound, `dyn`, or the
+/// trait of `impl Trait for Type`.
+fn names_trait(n: &SyntaxNode) -> bool {
+    n.parent().is_some_and(|p| match p.kind() {
+        K::BOUND | K::DYN_TYPE => true,
+        K::IMPL_DECL => first_token(&p, K::FOR_KW)
+            .is_some_and(|f| n.text_range().end() <= f.text_range().start()),
+        _ => false,
+    })
+}
+
 /// The type parameter names a declaration introduces itself.
 fn own_generics(f: &SyntaxNode) -> Vec<String> {
     child(f, K::GENERIC_PARAMS)
@@ -1767,13 +1784,13 @@ pub(crate) fn check_module(
     }
     c.reported.clear();
     c.collect_types(root);
-    c.type_names(root);
-    c.check_types(root);
     c.leaks(root);
     c.inferred_sets(root);
     for item in root.children() {
         c.item(&item);
     }
+    // After the items: a lowered union words its sets from the resolved type.
+    c.check_types(root);
     // A mismatched type is already reported where the value is used.
     let diags = &c.diags;
     c.borrowed_owned_uses.retain(|at, _| {
@@ -3159,16 +3176,8 @@ impl Checker<'_> {
                     self.alias_before_bang(t);
                 }
                 other => {
-                    let d = Diagnostic::error(
-                        "E0401",
-                        format!(
-                            "mismatched types: expected an error set before `!`, found {}",
-                            self.tn(other)
-                        ),
-                        span(t),
-                    )
-                    .with_note("an error set is declared with `error Name { ... }` (spec §8.1)");
-                    self.report_once(t, d);
+                    let found = self.tn(other).to_string();
+                    self.not_an_error_set(t, &found);
                     known = false;
                 }
             }
@@ -3814,94 +3823,161 @@ impl Checker<'_> {
         })
     }
 
-    /// E0308 for a single-segment type name that is not a primitive, an item,
-    /// an import, a generic parameter in scope or a std prelude type. Paths
-    /// with generic arguments or several segments, and types inside generic
-    /// arguments, are left to the generics and modules slices.
-    fn type_names(&mut self, root: &SyntaxNode) {
-        for t in root.descendants().filter(|n| n.kind() == K::PATH_TYPE) {
-            // Look through the arguments of generic enums (`Option<Fooo>`);
-            // the arguments of std generics are left to their slices.
-            let mut owner = None;
-            for a in t.ancestors().skip(1) {
-                if a.kind() == K::GENERIC_ARGS {
-                    let base = a.parent().and_then(|p| child(&p, K::PATH));
-                    let name = base.map(|b| b.text().to_string());
-                    if !name.is_some_and(|n| self.generic_ids.contains_key(n.trim())) {
-                        break;
-                    }
-                } else if !is_type(a.kind()) {
-                    owner = Some(a);
-                    break;
-                }
-            }
-            if !owner.is_some_and(|o| {
-                matches!(
-                    o.kind(),
-                    K::PARAM | K::RET_TYPE | K::LET_STMT | K::VAR_STMT | K::CAST_EXPR | K::FIELD
-                )
-            }) {
-                continue;
-            }
-            let Some(path) = child(&t, K::PATH) else {
-                continue;
-            };
-            if child(&path, K::GENERIC_ARGS).is_some() {
-                continue;
-            }
-            let Some(tok) = single_ident(&path) else {
-                continue;
-            };
-            let name = tok.text();
-            if prim(name).is_some()
-                || self.items.contains_key(name)
-                || STD_TYPES.contains(&name)
-                || self.generic_ids.contains_key(name)
-                || generic_in_scope(&t, name)
-            {
-                continue;
-            }
-            let mut d = Diagnostic::error(
-                "E0308",
-                format!("cannot find type `{name}` in this scope"),
-                tspan(&tok),
-            );
-            let len = name.chars().count();
-            let limit = if len < 4 { 1 } else { (len / 3).max(2) };
-            let best = PRIM_NAMES
-                .iter()
-                .copied()
-                .chain(STD_TYPES.iter().copied())
-                .chain(
-                    self.items
-                        .keys()
-                        .filter(|k| !k.contains('.'))
-                        .map(String::as_str),
-                )
-                .map(|c| (edit_distance(name, c), c))
-                .filter(|&(d, _)| d <= limit)
-                .min()
-                .map(|(_, c)| c.to_string());
-            if let Some(best) = best {
-                d = d.with_fix(
-                    format!("did you mean `{best}`?"),
-                    Applicability::MaybeIncorrect,
-                    vec![Edit {
-                        span: tspan(&tok),
-                        replacement: best,
-                    }],
-                );
-            }
-            self.diags.push(d);
-        }
-    }
-
     /// Check every written type and type name in an expression, whether or
-    /// not anything lowers it. No instance is built.
+    /// not anything lowers it: unknown names (E0308), type argument counts
+    /// (E0309) and the sets of an error union (E0401). No instance is built.
     fn check_types(&mut self, root: &SyntaxNode) {
         for n in root.descendants() {
             self.check_type_args(&n);
+            match n.kind() {
+                K::PATH_TYPE => self.check_type_name(&n),
+                K::ERROR_UNION_TYPE => self.check_union_sets(&n),
+                _ => {}
+            }
         }
+    }
+
+    /// Whether the single name `name`, written at `n`, is a type, a trait or
+    /// anything else declared or built in.
+    fn known_type_name(&self, n: &SyntaxNode, name: &str) -> bool {
+        prim(name).is_some()
+            || self.items.contains_key(name)
+            || STD_TYPES.contains(&name)
+            || self.generic_ids.contains_key(name)
+            || n.ancestors()
+                .any(|a| own_generics(&a).iter().any(|g| g == name))
+            || names_trait(n) && (BUILTIN_TRAITS.contains(&name) || AUTHORITY_TYPES.contains(&name))
+    }
+
+    /// E0308 for a written type name that nothing declares.
+    fn check_type_name(&mut self, n: &SyntaxNode) {
+        let Some(path) = child(n, K::PATH) else {
+            return;
+        };
+        // `Self` is a keyword, so it is not among the identifiers.
+        if first_token(&path, K::SELF_TYPE_KW).is_some() {
+            return;
+        }
+        let parts = path_idents(n);
+        let Some(head) = parts.first() else { return };
+        let name = head.text();
+        if let Some(member) = parts.get(1) {
+            if let Some(&t) = self.pkg.mods[self.me].aliases.get(name) {
+                // Visibility is checked where the type is used.
+                if self.pkg.item(t, member.text()).is_none() {
+                    self.module_member(t, member);
+                }
+                return;
+            }
+            if let Some(module) = self.std_alias(name) {
+                // The other std modules' types are not listed yet.
+                if std_io_members(module).is_some_and(|m| !m.contains(&member.text())) {
+                    let message = format!("module `std.{module}` has no item `{}`", member.text());
+                    if self.reported.insert(("E0308", tspan(member))) {
+                        self.diags
+                            .push(Diagnostic::error("E0308", message, tspan(member)));
+                    }
+                }
+                return;
+            }
+            // `prev.State` names the previous build's type (§12.5).
+            if name == "prev" {
+                return;
+            }
+        }
+        if self.known_type_name(n, name) || !self.reported.insert(("E0308", tspan(head))) {
+            return;
+        }
+        let mut d = Diagnostic::error(
+            "E0308",
+            format!("cannot find type `{name}` in this scope"),
+            tspan(head),
+        );
+        let len = name.chars().count();
+        let limit = if len < 4 { 1 } else { (len / 3).max(2) };
+        let best = PRIM_NAMES
+            .iter()
+            .copied()
+            .chain(STD_TYPES.iter().copied())
+            .chain(
+                self.items
+                    .keys()
+                    .filter(|k| !k.contains('.'))
+                    .map(String::as_str),
+            )
+            .map(|c| (edit_distance(name, c), c))
+            .filter(|&(d, _)| d <= limit)
+            .min()
+            .map(|(_, c)| c.to_string());
+        if let Some(best) = best {
+            d = d.with_fix(
+                format!("did you mean `{best}`?"),
+                Applicability::MaybeIncorrect,
+                vec![Edit {
+                    span: tspan(head),
+                    replacement: best,
+                }],
+            );
+        }
+        self.diags.push(d);
+    }
+
+    /// E0401 for each set of an error union that is not an error set. A
+    /// union that was lowered has reported its sets already.
+    fn check_union_sets(&mut self, n: &SyntaxNode) {
+        let Some(bang) = first_token(n, K::BANG).map(|t| tspan(&t).start) else {
+            return;
+        };
+        for t in n
+            .children()
+            .filter(|c| is_type(c.kind()) && span(c).start < bang)
+        {
+            let written = t.text().to_string().trim().to_string();
+            match t.kind() {
+                K::SLICE_TYPE | K::ARRAY_TYPE | K::FN_TYPE => self.not_an_error_set(&t, &written),
+                K::PATH_TYPE => {
+                    if let Some(args) = child(&t, K::GENERIC_ARGS) {
+                        let Some(path) = child(&t, K::PATH) else {
+                            continue;
+                        };
+                        let name = self.canon(path.text().to_string().trim());
+                        let found = args.children().filter(|c| is_type(c.kind())).count();
+                        // A wrong count is E0309 alone.
+                        if self.declared_arity(&name, found) == Some(found) {
+                            self.not_an_error_set(&t, &written);
+                        }
+                    } else if let Some(owner) =
+                        t.ancestors().find(|a| own_generics(a).contains(&written))
+                    {
+                        // A type's own parameter may stand for an error set.
+                        if matches!(owner.kind(), K::FN_DECL | K::IMPL_DECL) {
+                            self.not_an_error_set(&t, &written);
+                        }
+                    } else {
+                        // A plain name, so lowering it builds no instance.
+                        match self.lower(&t) {
+                            Ty::Enum(id) if self.enums[id as usize].error_set => {}
+                            Ty::Unknown | Ty::Ref(_) => self.alias_before_bang(&t),
+                            other => {
+                                let found = self.tn(other).to_string();
+                                self.not_an_error_set(&t, &found);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn not_an_error_set(&mut self, t: &SyntaxNode, found: &str) {
+        let d = Diagnostic::error(
+            "E0401",
+            format!("mismatched types: expected an error set before `!`, found {found}"),
+            span(t),
+        )
+        .with_note("an error set is declared with `error Name { ... }` (spec §8.1)");
+        self.report_once(t, d);
     }
 
     /// E0309 when `n` names a type with the wrong number of type arguments.

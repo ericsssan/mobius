@@ -1,3 +1,8 @@
+struct Item {
+    price: f64
+    qty: i64
+}
+
 fn invoiceTotal(items: &List<Item>, taxRate: f64) f64 {
     let subtotal = items.iter()
         .map(i => i.price * (i.qty as f64))
