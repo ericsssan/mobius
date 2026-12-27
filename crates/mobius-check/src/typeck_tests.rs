@@ -700,7 +700,8 @@ fn unused_generic_structs_hide_no_diagnostics() {
 #[test]
 fn generic_struct_parameter_shadows_alias_in_error_union() {
     let src = "type T = Oops\nstruct S<T> { r: fn() T!i64, v: T }";
-    assert!(codes(src).is_empty(), "{:?}", codes(src));
+    // Only the alias's target is unknown.
+    assert_eq!(codes(src), ["E0308"]);
 }
 
 #[test]
@@ -3266,9 +3267,9 @@ fn f(e: E) {}";
     for (pointee, expected) in [
         ("Option<i64, i64>", &["E0309"][..]),
         ("Id<i64>", &["E0309"]),
-        ("List<i64!i64>", &[]),
-        ("Option<i64!i64>", &[]),
-        ("Map<i64!i64, i64>", &[]),
+        ("List<i64!i64>", &["E0401"]),
+        ("Option<i64!i64>", &["E0401"]),
+        ("Map<i64!i64, i64>", &["E0401"]),
     ] {
         let src = format!("distinct Id = i64\nenum E {{ A(x: &{pointee}) }}\nfn f(e: E) {{}}");
         assert_eq!(codes(&src), expected, "{src}");
@@ -3280,12 +3281,15 @@ fn borrow_field_and_element_diagnostics_stand_alone() {
     for (pointee, expected) in [
         ("Option<i64, i64>", &["E0703", "E0309"][..]),
         ("Id<i64>", &["E0703", "E0309"]),
-        ("List<i64!i64>", &["E0703"]),
+        ("List<i64!i64>", &["E0703", "E0401"]),
     ] {
         let src = format!("distinct Id = i64\nfn f(x: List<&{pointee}>) {{}}");
         assert_eq!(codes(&src), expected, "{src}");
     }
-    assert_eq!(codes("struct S { x: &Map<i64!i64, i64> }"), ["E0703"]);
+    assert_eq!(
+        codes("struct S { x: &Map<i64!i64, i64> }"),
+        ["E0703", "E0401"]
+    );
 }
 
 #[test]
@@ -3739,4 +3743,119 @@ fn matching_type_argument_counts_and_shadowed_names_pass() {
     ] {
         assert!(!codes(src).contains(&"E0309"), "{src}{:?}", codes(src));
     }
+}
+
+#[test]
+fn unknown_type_names_are_reported_in_every_position() {
+    for src in [
+        "const C: Zzz = 1",
+        "type A = Zzz",
+        "fn f() {\n    let g = (x: Zzz) => 1\n}",
+        "struct S {}\nimpl S { fn m(self: Zzz) {} }",
+        "impl Zzz {}",
+        "struct S {}\nimpl Zzz for S {}",
+        "fn f<T: Zzz>(x: T) {}",
+        "fn f() {\n    let x = Option<Zzz>.None\n}",
+        "fn g<T>() {}\nfn f() {\n    g<Zzz>()\n}",
+        "fn f(a: List<Zzz>) {}",
+        "fn f(a: Set<Zzz>) {}",
+        "fn f(a: Map<i64, Zzz>) {}",
+        "fn f(a: (i64, Zzz)) {}",
+        "fn f(a: &Zzz) {}",
+        "fn f(a: fn(i64) Zzz) {}",
+        "fn f(a: []Zzz) {}",
+        "fn f(a: dyn Zzz) {}",
+        "fn f(a: Zzz<i64>) {}",
+        "struct W<T> { a: T }\nfn f(a: W<Zzz>) {}",
+        "fn f(a: Zzz.T) {}",
+        "import std.fs\nfn f(a: List<fs.Zzz>) {}",
+        "fn f(a: Display) {}",
+    ] {
+        assert_eq!(codes(src), ["E0308"], "{src}");
+    }
+}
+
+#[test]
+fn built_in_and_declared_type_names_are_known() {
+    let src = "import std.fs
+import std.json
+error E { A }
+struct S {}
+trait Tr { fn m(self) void }
+impl Display for S {}
+impl Add for &S {}
+impl Tr for S { fn m(self: Self) {} }
+type P<T> = (T, T)
+struct G<T> { a: List<T>, b: Option<G<T>>, c: fn() T!i64 }
+fn g<T: Ord + Clone + Tr, comptime N: usize>(x: dyn Display + Sendable, y: List<T>) {}
+fn h(z: Set<E!i64>, a: fs.File, b: json.Value) {}";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
+#[test]
+fn union_sets_are_checked_in_every_position() {
+    for src in [
+        "type A = i64!i64",
+        "struct S {}\nfn f(a: List<S!i64>) {}",
+        "fn f(a: Set<Option<i64>!i64>) {}",
+        "fn f(a: (i64, i64!i64)) {}",
+        "fn f(a: &List<List<i64>!i64>) {}",
+        "fn f<E>(a: List<E!i64>) {}",
+        "fn f<T: Add<i64!i64>>(a: T) {}",
+        "fn f() {\n    let g = (x: Set<i64!i64>) => 1\n}",
+    ] {
+        assert_eq!(codes(src), ["E0401"], "{src}");
+    }
+}
+
+#[test]
+fn compile_time_values_are_known_as_generic_arguments() {
+    const B: &str = "struct B<comptime N: usize> { d: [N]u8 }\n";
+    for src in [
+        "fn mk(comptime n: usize, b: &B<n>) void {}",
+        "fn mk(comptime n: usize) B<n> { todo() }",
+        "fn mk(comptime n: usize) void {\n    let a: List<B<n>> = []\n}",
+        "fn g<comptime K: usize>() void {}\nfn f(comptime n: usize) {\n    g<n>()\n}",
+        "fn g<comptime K: usize>() void {}\nfn f() {\n    const M = 4\n    g<M>()\n}",
+    ] {
+        let src = format!("{B}{src}");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+    }
+    for src in [
+        "fn mk(comptime n: usize, b: &B<zz>) void {}",
+        "fn mk(comptime n: usize) B<zz> { todo() }",
+        "fn mk(comptime n: usize) void {\n    let a: List<B<zz>> = []\n}",
+        "fn g<comptime K: usize>() void {}\nfn f(comptime n: usize) {\n    g<zz>()\n}",
+        "fn g<comptime K: usize>() void {}\nfn f() {\n    g<M>()\n    const M = 4\n}",
+        // A value is not a type.
+        "fn mk(comptime n: usize, x: n) void {}",
+        "fn mk(n: usize, b: &B<n>) void {}",
+    ] {
+        let src = format!("{B}{src}");
+        assert_eq!(codes(&src), ["E0308"], "{src}");
+    }
+}
+
+#[test]
+fn local_types_are_known_as_generic_arguments() {
+    for src in [
+        "fn f() {\n    struct P {}\n    let a: List<P> = []\n}",
+        "fn f() {\n    struct P {}\n    let a: List<(P, i64)> = []\n}",
+    ] {
+        assert_eq!(codes(src), Vec::<&str>::new(), "{src}");
+    }
+    for src in [
+        "fn f() {\n    struct P {}\n    let a: List<Zzz> = []\n}",
+        "fn f() {\n    struct P {}\n    let a: P = todo()\n}",
+        "fn f() {\n    struct P {}\n}\nfn g(a: List<P>) {}",
+    ] {
+        assert_eq!(codes(src), ["E0308"], "{src}");
+    }
+}
+
+#[test]
+fn unknown_qualified_type_name_has_no_fix() {
+    let r = check_source("import std.fs\nfn f(a: fz.File) {}");
+    assert_eq!(r.diagnostics.len(), 1);
+    assert!(r.diagnostics[0].fixes.is_empty(), "{:?}", r.diagnostics[0]);
 }
