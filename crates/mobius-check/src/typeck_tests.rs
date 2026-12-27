@@ -3627,3 +3627,22 @@ fn deeply_nested_constructors_bound_by_let_check_quickly() {
     assert_eq!(codes(&src), Vec::<&str>::new());
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }
+
+#[test]
+fn type_names_in_messages_are_written_in_full_up_to_a_limit() {
+    let message = |ty: &str| {
+        let src = format!("fn f(a: {ty}) {{\n    let b: bool = a\n}}\n");
+        let r = check_source(&src);
+        assert_eq!(r.diagnostics.len(), 1, "{src}");
+        r.diagnostics[0].message.clone()
+    };
+    for ty in [
+        "Map<List<i64>, Option<String>>",
+        "fn(i64, List<bool>) Map<i64, i64>",
+    ] {
+        assert!(message(ty).contains(ty), "{}", message(ty));
+    }
+    let long = format!("fn({}) i64", vec!["i64"; 400].join(", "));
+    let shown = message(&long);
+    assert!(shown.contains(&format!("{}...", &long[..1000])), "{shown}");
+}
