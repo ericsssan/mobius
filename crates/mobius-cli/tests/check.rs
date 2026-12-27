@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 fn mobius(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_mobius"))
@@ -409,4 +410,55 @@ fn package_without_manifest_exits_two() {
     let dir = package("pkg-none", &[("src/main.mob", "pub fn main() {}\n")]);
     let out = mobius(&dir, &["check", "."]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// A generic type that doubles its argument at each level is rejected within
+/// 30 seconds and, on Linux, within 1 GB of address space.
+#[test]
+fn doubling_generic_types_are_rejected_in_bounded_time_and_memory() {
+    let script = if cfg!(target_os = "linux") {
+        r#"ulimit -v 1048576 && exec "$0" check --json "$1""#
+    } else {
+        r#"exec "$0" check --json "$1""#
+    };
+    for (name, src) in [
+        (
+            "doubling_struct.mob",
+            "struct A<T> { n: List<A<Map<T, T>>> }\nfn f(a: A<i64>) {}\n",
+        ),
+        (
+            "doubling_enum.mob",
+            "enum E<T> { A(a: E<Map<T, T>>), B }\nfn f(e: E<i64>) {}\n",
+        ),
+        (
+            "doubling_fn.mob",
+            "struct A<T> { n: List<A<fn(T, T) T>> }\nfn f(a: A<i64>) {}\n",
+        ),
+    ] {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::write(dir.join(name), src).unwrap();
+        let mut child = Command::new("sh")
+            .current_dir(dir)
+            .args(["-c", script, env!("CARGO_BIN_EXE_mobius"), name])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("run mobius");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{name}: still running after 30 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("\"E0311\""), "{name}: {stdout}");
+        assert!(
+            stdout.contains("\"summary\":{\"errors\":1,"),
+            "{name}: {stdout}"
+        );
+    }
 }

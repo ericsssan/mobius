@@ -671,6 +671,22 @@ const MAX_INSTANCE_DEPTH: usize = 32;
 /// type is E0311 instead of growing without bound.
 const MAX_INSTANCES: usize = 10_000;
 
+/// A longer type name is cut and ends in `...`. A generic type that repeats
+/// its argument (`A<Map<T, T>>`) doubles the name at each level.
+const MAX_TYPE_NAME: usize = 1000;
+
+fn cut_type_name(mut name: String) -> String {
+    if name.len() > MAX_TYPE_NAME {
+        let mut end = MAX_TYPE_NAME;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+        name.push_str("...");
+    }
+    name
+}
+
 /// Reference requirements that survive the value type checker's erasure.
 #[derive(Clone)]
 enum ReferenceExpectation {
@@ -1941,9 +1957,8 @@ impl Checker<'_> {
             module,
         });
         self.struct_instances.insert(key, id);
-        let shown: Vec<String> = args.iter().map(|&a| self.tn(a)).collect();
-        self.struct_display
-            .insert(id, format!("{name}<{}>", shown.join(", ")));
+        let display = self.instance_name(name, &args);
+        self.struct_display.insert(id, display);
         self.instance_of.insert(id, name.to_string());
         let env = params.into_iter().zip(args).collect();
         let saved = std::mem::replace(&mut self.env, env);
@@ -2728,13 +2743,9 @@ impl Checker<'_> {
             .cloned()
             .zip(args.iter().copied())
             .collect();
-        let shown = args
-            .iter()
-            .map(|&a| self.tn(a))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let display = self.instance_name(&name, &args);
         self.enums.push(EnumDef {
-            display: format!("{name}<{shown}>"),
+            display,
             name,
             name_span,
             cases: Vec::new(),
@@ -3630,39 +3641,78 @@ impl Checker<'_> {
         }
     }
 
-    /// A type's name for messages.
+    /// A type's name for messages. Not an identity: long names are cut.
     fn tn(&self, t: Ty) -> String {
+        let mut out = String::new();
+        self.write_tn(t, &mut out);
+        cut_type_name(out)
+    }
+
+    /// The name of an instance of the generic type `name`.
+    fn instance_name(&self, name: &str, args: &[Ty]) -> String {
+        let mut out = format!("{name}<");
+        self.write_tns(args, &mut out);
+        out.push('>');
+        cut_type_name(out)
+    }
+
+    fn write_tns(&self, ts: &[Ty], out: &mut String) {
+        for (i, &t) in ts.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            self.write_tn(t, out);
+        }
+    }
+
+    /// Appends the name of `t`, until `out` is over `MAX_TYPE_NAME`. Each
+    /// type writes before it recurses, so this bounds the walk too.
+    fn write_tn(&self, t: Ty, out: &mut String) {
+        if out.len() > MAX_TYPE_NAME {
+            return;
+        }
         match t {
             Ty::Ref(r) => {
                 let (mutable, pointee) = self.refs[r as usize];
-                let prefix = if mutable { "&mut " } else { "&" };
-                format!("{prefix}{}", self.tn(pointee))
+                out.push_str(if mutable { "&mut " } else { "&" });
+                self.write_tn(pointee, out);
             }
-            Ty::Param(p) => self.tparams[p as usize].1.clone(),
-            Ty::List(l) => format!("List<{}>", self.tn(self.lists[l as usize])),
+            Ty::Param(p) => out.push_str(&self.tparams[p as usize].1),
+            Ty::List(l) => {
+                out.push_str("List<");
+                self.write_tn(self.lists[l as usize], out);
+                out.push('>');
+            }
             Ty::Map(m) => {
                 let (k, v) = self.maps[m as usize];
-                format!("Map<{}, {}>", self.tn(k), self.tn(v))
+                out.push_str("Map<");
+                self.write_tns(&[k, v], out);
+                out.push('>');
             }
             Ty::Struct(i) if self.struct_display.contains_key(&i) => {
-                self.struct_display[&i].clone()
+                out.push_str(&self.struct_display[&i]);
             }
-            Ty::Struct(i) => self.structs[i as usize].name.clone(),
-            Ty::Enum(i) => self.enums[i as usize].display.clone(),
-            Ty::Distinct(i, _) => self.distinct_names[i as usize].clone(),
-            Ty::Union(u) => self.union_type_name(u, &self.tn(self.unions[u as usize].ok)),
+            Ty::Struct(i) => out.push_str(&self.structs[i as usize].name),
+            Ty::Enum(i) => out.push_str(&self.enums[i as usize].display),
+            Ty::Distinct(i, _) => out.push_str(&self.distinct_names[i as usize]),
+            Ty::Union(u) => {
+                out.push_str(&self.union_type_name(u, ""));
+                self.write_tn(self.unions[u as usize].ok, out);
+            }
             Ty::Func(f) => {
                 let def = &self.fn_tys[f as usize];
-                let params: Vec<String> = def.params.iter().map(|&p| self.tn(p)).collect();
-                let ret = if def.ret == Ty::Void {
-                    String::new()
-                } else {
-                    format!(" {}", self.tn(def.ret))
-                };
-                let esc = if def.escaping { "escaping " } else { "" };
-                format!("{esc}fn({}){ret}", params.join(", "))
+                if def.escaping {
+                    out.push_str("escaping ");
+                }
+                out.push_str("fn(");
+                self.write_tns(&def.params, out);
+                out.push(')');
+                if def.ret != Ty::Void {
+                    out.push(' ');
+                    self.write_tn(def.ret, out);
+                }
             }
-            t => t.name().to_string(),
+            t => out.push_str(t.name()),
         }
     }
 
