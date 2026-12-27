@@ -1899,7 +1899,8 @@ impl Checker<'_> {
         // types belong to the declaration, just like those of a plain struct.
         let saved_cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
         // Declaration errors are reported once, not per instance.
-        self.with_discarded_diagnostics(|c| c.struct_fields(&decl, id));
+        let (fields, _) = self.with_discarded_diagnostics(|c| c.struct_fields(&decl));
+        self.structs[id as usize].fields = fields;
         self.cur = saved_cur;
         self.env = saved;
         Some(id)
@@ -2510,10 +2511,21 @@ impl Checker<'_> {
                     self.fns.insert(key, sig);
                 }
                 K::STRUCT_DECL => {
+                    if self.items.get(&key) != Some(&tspan(&name)) {
+                        continue;
+                    }
                     if let Some(&id) = self.struct_ids.get(&key) {
-                        if self.items.get(&key) == Some(&tspan(&name)) {
-                            self.struct_fields(&item, id);
-                        }
+                        self.structs[id as usize].fields = self.struct_fields(&item);
+                    } else if self.cur.is_none() {
+                        // A generic struct's instances report nothing, so
+                        // its field types are checked here, once.
+                        let params = own_generics(&item);
+                        let saved = std::mem::replace(
+                            &mut self.env,
+                            params.into_iter().map(|p| (p, Ty::Unknown)).collect(),
+                        );
+                        self.struct_fields(&item);
+                        self.env = saved;
                     }
                 }
                 K::ENUM_DECL | K::ERROR_DECL => {
@@ -2538,13 +2550,13 @@ impl Checker<'_> {
         }
     }
 
-    /// Record a struct's fields: E0302 for a repeated field name, E0703 for
-    /// a borrow-carrying field type (§7.2).
-    fn struct_fields(&mut self, decl: &SyntaxNode, id: u32) {
+    /// A struct's fields, with types lowered under `self.env`: E0302 for a
+    /// repeated field name, E0703 for a borrow-carrying field type (§7.2).
+    fn struct_fields(&mut self, decl: &SyntaxNode) -> Vec<Field> {
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut fields = Vec::new();
         let Some(list) = child(decl, K::FIELD_LIST) else {
-            return;
+            return fields;
         };
         for f in list.children().filter(|c| c.kind() == K::FIELD) {
             let Some(name) = first_token(&f, K::IDENT) else {
@@ -2594,7 +2606,7 @@ impl Checker<'_> {
                 vis: vis_of(&f),
             });
         }
-        self.structs[id as usize].fields = fields;
+        fields
     }
 
     /// Register a generic enum declaration.

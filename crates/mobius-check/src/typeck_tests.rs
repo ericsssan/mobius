@@ -568,6 +568,29 @@ fn generic_method_arguments_keep_trait_signature_diagnostics() {
 }
 
 #[test]
+fn generic_struct_field_types_are_checked_once_at_declaration() {
+    let uses = [
+        "",
+        "fn one(a: Box<i64>) {}",
+        "fn many(a: Box<i64>, b: Box<i64>, c: Box<String>) {}",
+    ];
+    for (field, expected) in [
+        ("v: Option<i64, i64>", &["E0309"][..]),
+        ("v: Option<T, T>", &["E0309"]),
+        ("v: List<Option<T, T>>", &["E0309"]),
+        ("v: fn(Option<T, T>) T", &["E0309"]),
+        ("v: &T", &["E0703"]),
+        ("v: T, v: T", &["E0302"]),
+        ("v: Option<T>, w: List<Option<Box<T>>>", &[]),
+    ] {
+        for used in uses {
+            let src = format!("struct Box<T> {{ {field} }}\n{used}");
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
+}
+
+#[test]
 fn generic_method_arguments_do_not_select_ambiguous_trait_methods() {
     for (first, second) in [("&mut User", "i64"), ("i64", "&mut User")] {
         let src = format!(
