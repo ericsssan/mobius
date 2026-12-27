@@ -3263,23 +3263,27 @@ enum E { A(x: &N<i64>) }
 fn f(e: E) {}";
     assert_eq!(codes(growing_enum), Vec::<&str>::new());
     assert_eq!(codes(growing_struct), Vec::<&str>::new());
-    for pointee in [
-        "Option<i64, i64>",
-        "Id<i64>",
-        "List<i64!i64>",
-        "Option<i64!i64>",
-        "Map<i64!i64, i64>",
+    for (pointee, expected) in [
+        ("Option<i64, i64>", &["E0309"][..]),
+        ("Id<i64>", &["E0309"]),
+        ("List<i64!i64>", &[]),
+        ("Option<i64!i64>", &[]),
+        ("Map<i64!i64, i64>", &[]),
     ] {
         let src = format!("distinct Id = i64\nenum E {{ A(x: &{pointee}) }}\nfn f(e: E) {{}}");
-        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+        assert_eq!(codes(&src), expected, "{src}");
     }
 }
 
 #[test]
 fn borrow_field_and_element_diagnostics_stand_alone() {
-    for pointee in ["Option<i64, i64>", "Id<i64>", "List<i64!i64>"] {
+    for (pointee, expected) in [
+        ("Option<i64, i64>", &["E0703", "E0309"][..]),
+        ("Id<i64>", &["E0703", "E0309"]),
+        ("List<i64!i64>", &["E0703"]),
+    ] {
         let src = format!("distinct Id = i64\nfn f(x: List<&{pointee}>) {{}}");
-        assert_eq!(codes(&src), ["E0703"], "{src}");
+        assert_eq!(codes(&src), expected, "{src}");
     }
     assert_eq!(codes("struct S { x: &Map<i64!i64, i64> }"), ["E0703"]);
 }
@@ -3645,4 +3649,94 @@ fn type_names_in_messages_are_written_in_full_up_to_a_limit() {
     let long = format!("fn({}) i64", vec!["i64"; 400].join(", "));
     let shown = message(&long);
     assert!(shown.contains(&format!("{}...", &long[..1000])), "{shown}");
+}
+
+#[test]
+fn type_argument_counts_are_checked_in_every_position() {
+    const DECLS: &str = "struct P { n: i64 }\nstruct B<T> { v: T }\nenum E { A }\nenum G<T> { X(v: T), Y }\ntype R = i64\ndistinct D = i64\n";
+    let wrong = [
+        "B<i64, i64>",
+        "P<i64>",
+        "E<i64>",
+        "R<i64>",
+        "D<i64>",
+        "i64<bool>",
+        "f64<bool>",
+        "String<bool>",
+        "G<i64, i64>",
+        "Option<i64, bool>",
+        "List<i64, i64>",
+        "Set<i64, i64>",
+        "Map<i64>",
+        "Map<i64, i64, i64>",
+    ];
+    let positions = [
+        "fn f(x: {}) {}",
+        "fn f() {} = todo()",
+        "struct S { x: {} }",
+        "struct S<T> { x: {} }",
+        "enum S { C(x: {}) }",
+        "enum S<T> { C(x: {}) }",
+        "error S { C(x: {}) }",
+        "const C: {} = todo()",
+        "type S = {}",
+        "trait S { fn m(self, x: {}) }",
+        "impl P { fn m(self) {} = todo() }",
+        "impl {} {}",
+        "fn f(x: List<{}>) {}",
+        "fn f(x: Set<{}>) {}",
+        "fn f(x: Map<i64, {}>) {}",
+        "fn f(x: (i64, {})) {}",
+        "fn f(x: []{}) {}",
+        "fn f(x: fn({}) i64) {}",
+        "fn f(x: &{}) {}",
+        "fn f(x: B<{}>) {}",
+        "fn f(x: Nope<{}>) {}",
+        "fn f() { let g = (x: {}) => 1 }",
+        "fn f() { let x: {} = todo() }",
+        "fn f(n: i64) { let x = n as {} }",
+        "fn f() { let x = List<{}>.new() }",
+        "test \"t\" { let x: {} = todo() }",
+    ];
+    for ty in wrong {
+        for position in positions {
+            let src = format!("{DECLS}{}\n", position.replacen("{}", ty, 1));
+            let found = codes(&src);
+            assert_eq!(
+                found.iter().filter(|&&c| c == "E0309").count(),
+                1,
+                "{src}{found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn type_argument_counts_are_checked_on_names_in_expressions() {
+    const DECLS: &str = "struct P { n: i64 }\nstruct B<T> { v: T }\nenum G<T> { X(v: T), Y }\n";
+    for body in [
+        "let x = P<i64> { n: 1 }",
+        "let x = B<i64, i64> { v: 1 }",
+        "let x = G<i64, i64>.Y",
+        "let x = Option<i64, i64>.None",
+        "let x = List<i64, i64>.new()",
+        "let x = Map<i64>.new()",
+    ] {
+        let src = format!("{DECLS}fn f() {{\n {body}\n}}\n");
+        let found = codes(&src);
+        assert!(found.contains(&"E0309"), "{src}{found:?}");
+    }
+}
+
+#[test]
+fn matching_type_argument_counts_and_shadowed_names_pass() {
+    for src in [
+        "struct B<T> { v: T }\nfn f(a: B<i64>, b: List<B<bool>>, c: Map<String, i64>, d: Set<i64>) {}\n",
+        "struct List { n: i64 }\nfn f(a: List) {}\n",
+        "struct Map<T> { v: T }\nfn f(a: Map<i64>) {}\n",
+        "struct P { n: i64 }\nfn f<P>(a: P) {}\nfn g<Map>(a: List<Map>) {}\n",
+        "struct B<T> { v: T }\nimpl<T> B<T> { fn get(self) i64 = 1 }\n",
+    ] {
+        assert!(!codes(src).contains(&"E0309"), "{src}{:?}", codes(src));
+    }
 }

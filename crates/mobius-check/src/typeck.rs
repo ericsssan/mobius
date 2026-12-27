@@ -417,6 +417,47 @@ fn holds_slice(written: &SyntaxNode) -> bool {
         .any(|t| t.kind() == K::SLICE_TYPE)
 }
 
+/// Whether a local binding named `name` is visible at `n`, for use where
+/// no scopes are live.
+fn bound_before(n: &SyntaxNode, name: &str) -> bool {
+    let is_name = |t: SyntaxToken| t.kind() == K::IDENT && t.text() == name;
+    let start = n.text_range().start();
+    // A binding inside one of these is not visible after it.
+    let closes = |x: &SyntaxNode| matches!(x.kind(), K::BLOCK | K::LAMBDA | K::MATCH_ARM);
+    for a in n.ancestors().skip(1) {
+        // `catch e => ..` and `errdefer |e|` bind a bare token.
+        if matches!(a.kind(), K::CATCH_HANDLER | K::DEFER_STMT)
+            && a.children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .any(is_name)
+        {
+            return true;
+        }
+        let bound = a
+            .children()
+            .filter(|c| c.text_range().end() <= start && !closes(c))
+            .any(|c| {
+                c.descendants().any(|d| {
+                    matches!(
+                        d.kind(),
+                        K::IDENT_PAT | K::FIELD_PAT | K::ERROR_BIND_PAT | K::LAMBDA_PARAM
+                    ) && d
+                        .children_with_tokens()
+                        .filter_map(|e| e.into_token())
+                        .any(is_name)
+                        && !d.ancestors().take_while(|x| *x != c).any(|x| closes(&x))
+                })
+            });
+        if bound {
+            return true;
+        }
+        if a.kind() == K::FN_DECL || a.parent().is_none_or(|p| p.parent().is_none()) {
+            break;
+        }
+    }
+    false
+}
+
 fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
     n.ancestors().any(|a| {
         child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
@@ -1727,6 +1768,7 @@ pub(crate) fn check_module(
     c.reported.clear();
     c.collect_types(root);
     c.type_names(root);
+    c.check_types(root);
     c.leaks(root);
     c.inferred_sets(root);
     for item in root.children() {
@@ -2806,13 +2848,7 @@ impl Checker<'_> {
                         self.module_member(module, &name)?;
                     }
                 }
-                if let Some(args) = child(n, K::GENERIC_ARGS) {
-                    let d = Diagnostic::error(
-                        "E0309",
-                        format!("{} takes no type arguments", self.tn(ty)),
-                        span(&args),
-                    );
-                    self.report_once(n, d);
+                if child(n, K::GENERIC_ARGS).is_some() {
                     return Some(Ty::Unknown);
                 }
                 return Some(ty);
@@ -2829,6 +2865,10 @@ impl Checker<'_> {
     fn lower(&mut self, n: &SyntaxNode) -> Ty {
         match n.kind() {
             K::PATH_TYPE => {
+                // Another module's types are checked with that module.
+                if self.cur.is_none() {
+                    self.check_type_args(n);
+                }
                 let text = child(n, K::PATH).map_or_else(String::new, |p| p.text().to_string());
                 let text = text.trim();
                 if text == "Self" {
@@ -2904,18 +2944,7 @@ impl Checker<'_> {
                         .filter(|c| is_type(c.kind()))
                         .map(|a| self.lower(&a))
                         .collect();
-                    let want = self.generics[g as usize].params.len();
-                    if args.len() != want {
-                        let s = if want == 1 { "" } else { "s" };
-                        let d = Diagnostic::error(
-                            "E0309",
-                            format!(
-                                "`{text}` takes {want} type argument{s}, found {}",
-                                args.len()
-                            ),
-                            span(&ga),
-                        );
-                        self.report_once(n, d);
+                    if args.len() != self.generics[g as usize].params.len() {
                         return Ty::Unknown;
                     }
                     if self.declaring {
@@ -3865,6 +3894,84 @@ impl Checker<'_> {
             }
             self.diags.push(d);
         }
+    }
+
+    /// Check every written type and type name in an expression, whether or
+    /// not anything lowers it. No instance is built.
+    fn check_types(&mut self, root: &SyntaxNode) {
+        for n in root.descendants() {
+            self.check_type_args(&n);
+        }
+    }
+
+    /// E0309 when `n` names a type with the wrong number of type arguments.
+    fn check_type_args(&mut self, n: &SyntaxNode) {
+        let Some(args) = child(n, K::GENERIC_ARGS) else {
+            return;
+        };
+        let written = match n.kind() {
+            K::PATH_TYPE => child(n, K::PATH).map(|p| p.text().to_string()),
+            K::PATH_EXPR => first_token(n, K::IDENT).map(|t| t.text().to_string()),
+            // `alias.Name<..>`; any other `x.name<..>` is a method.
+            K::FIELD_EXPR => n
+                .children()
+                .find(|c| c.kind() == K::PATH_EXPR)
+                .and_then(|head| single_ident(&head))
+                .filter(|head| {
+                    self.module_alias(head.text()).is_some() && !bound_before(n, head.text())
+                })
+                .zip(first_token(n, K::IDENT))
+                .map(|(head, name)| format!("{}.{}", head.text(), name.text())),
+            _ => None,
+        };
+        let Some(written) = written else { return };
+        let written = written.trim();
+        let name = self.canon(written);
+        let found = args.children().filter(|c| is_type(c.kind())).count();
+        let Some(want) = self.declared_arity(&name, found) else {
+            return;
+        };
+        // A type parameter hides a declaration of the same name.
+        if found == want
+            || n.ancestors()
+                .any(|a| own_generics(&a).iter().any(|g| g == written))
+        {
+            return;
+        }
+        let takes = match want {
+            0 => "no type arguments".to_string(),
+            1 => format!("1 type argument, found {found}"),
+            _ => format!("{want} type arguments, found {found}"),
+        };
+        let d = Diagnostic::error("E0309", format!("`{name}` takes {takes}"), span(&args));
+        self.report_once(n, d);
+    }
+
+    /// How many type arguments the type named `name` declares; None when
+    /// `name` is not a type whose count is known. `found` is the count
+    /// written at the use.
+    fn declared_arity(&self, name: &str, found: usize) -> Option<usize> {
+        if let Some(&g) = self.generic_ids.get(name) {
+            return Some(self.generics[g as usize].params.len());
+        }
+        if let Some(s) = self.generic_structs.get(name) {
+            return Some(s.params.len());
+        }
+        if self.struct_ids.contains_key(name)
+            || self.enum_ids.contains_key(name)
+            || self.distinct_types.contains_key(name)
+            || self.transparent_aliases.contains_key(name)
+        {
+            return Some(0);
+        }
+        let want = match name {
+            "List" | "Set" => 1,
+            "Map" => 2,
+            _ if PRIM_NAMES.contains(&name) => 0,
+            _ => return None,
+        };
+        // The shadowing lookup is only needed to report a difference.
+        (found == want || self.prelude_name_unshadowed(name)).then_some(want)
     }
 
     /// E0802: an inferred error set `!T` only as the return type of a
