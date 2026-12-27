@@ -1211,6 +1211,9 @@ struct Checker<'a> {
     /// Type parameters bound while lowering a generic enum's payload types.
     env: Vec<(String, Ty)>,
     depth: usize,
+    /// How deep `struct_instance` is nested, counted apart from `depth` so
+    /// that a long chain of structs leaves enum instances their own limit.
+    struct_depth: usize,
     /// Set while a generic struct's declaration is checked: its field types
     /// report on their arguments but create no struct or enum instances.
     declaring: bool,
@@ -1565,6 +1568,7 @@ pub(crate) fn check_module(
         instances: HashMap::new(),
         env: Vec::new(),
         depth: 0,
+        struct_depth: 0,
         declaring: false,
         struct_too_deep: false,
         instance_count: 0,
@@ -1889,7 +1893,7 @@ impl Checker<'_> {
         if params.len() != args.len() || self.structs.len() > MAX_INSTANCES {
             return None;
         }
-        if self.depth >= MAX_INSTANCE_DEPTH {
+        if self.struct_depth >= MAX_INSTANCE_DEPTH {
             self.struct_too_deep = true;
             return None;
         }
@@ -1911,9 +1915,9 @@ impl Checker<'_> {
         // types belong to the declaration, just like those of a plain struct.
         let saved_cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
         // Declaration errors are reported once, not per instance.
-        self.depth += 1;
+        self.struct_depth += 1;
         let (fields, _) = self.with_discarded_diagnostics(|c| c.struct_fields(&decl));
-        self.depth -= 1;
+        self.struct_depth -= 1;
         self.structs[id as usize].fields = fields;
         self.cur = saved_cur;
         self.env = saved;
@@ -2827,11 +2831,11 @@ impl Checker<'_> {
                         if self.declaring {
                             return Ty::Unknown;
                         }
-                        if self.depth == 0 {
+                        if self.struct_depth == 0 {
                             self.struct_too_deep = false;
                         }
                         let id = self.struct_instance(text, args);
-                        if self.depth == 0 && std::mem::take(&mut self.struct_too_deep) {
+                        if self.struct_depth == 0 && std::mem::take(&mut self.struct_too_deep) {
                             let d = Diagnostic::error(
                                 "E0311",
                                 format!(

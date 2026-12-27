@@ -625,6 +625,42 @@ fn used_recursive_generic_structs_are_capped() {
 }
 
 #[test]
+fn long_generic_struct_chains_leave_enum_instances_their_own_limit() {
+    let chain = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("struct S{i}<T> {{ n: S{}<T> }}\n", i + 1))
+            .collect()
+    };
+
+    // The end of a 31-struct chain holds an enum six instances deep.
+    let mut decls = chain(30);
+    decls.push_str("struct S30<T> { n: E5<T> }\n");
+    for i in 1..=5 {
+        decls.push_str(&format!("enum E{i}<T> {{ W{i}(e: E{}<T>) }}\n", i - 1));
+    }
+    decls.push_str("enum E0<T> { Z(a: T) }");
+    let through_chain = "fn f(a: S0<i64>) {}";
+    let direct = "fn g(e: E5<i64>) {
+    match e { W5(a) => match a { W4(b) => match b { W3(c) => match c {
+        W2(d) => match d { W1(x) => match x { Z(y) => { let z: String = y } } }
+    } } } }
+}";
+    for (first, second) in [(through_chain, direct), (direct, through_chain)] {
+        let src = format!("{decls}\n{first}\n{second}");
+        assert_eq!(codes(&src), ["E0401"], "{src}");
+    }
+
+    // The end of a 32-struct chain holds an `Option`.
+    let decls = format!("{}struct S31<T> {{ v: Option<T> }}", chain(31));
+    let through_chain = "fn h(a: S0<i64>) {}";
+    let direct = "fn d(a: S31<i64>) { let s: String = a.v }";
+    for (first, second) in [(through_chain, direct), (direct, through_chain)] {
+        let src = format!("{decls}\n{first}\n{second}");
+        assert_eq!(codes(&src), ["E0401"], "{src}");
+    }
+}
+
+#[test]
 fn unused_generic_structs_add_no_field_candidates() {
     let decls = "struct S { val: i64 }
 struct Box<V> { val: V }
