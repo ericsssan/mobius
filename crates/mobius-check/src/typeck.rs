@@ -776,7 +776,28 @@ struct FnTy {
     params: Vec<Ty>,
     items: Vec<Option<IteratorItem>>,
     ret: Ty,
+    /// The mode of a result that is a reference, which `ret` does not keep.
+    ret_access: Option<BorrowAccess>,
     escaping: bool,
+}
+
+impl FnTy {
+    fn param_access(&self, i: usize) -> Option<BorrowAccess> {
+        match self.items.get(i) {
+            Some(Some(IteratorItem::Value(_, access))) => *access,
+            _ => None,
+        }
+    }
+
+    /// Whether `found` asks for `&mut` where this type only gives `&`, or
+    /// returns `&` where this type promises `&mut`.
+    fn needs_exclusive(&self, found: &FnTy) -> bool {
+        (0..found.params.len()).any(|i| {
+            self.param_access(i) == Some(BorrowAccess::Shared)
+                && found.param_access(i) == Some(BorrowAccess::Exclusive)
+        }) || (self.ret_access == Some(BorrowAccess::Exclusive)
+            && found.ret_access == Some(BorrowAccess::Shared))
+    }
 }
 
 struct Field {
@@ -1335,6 +1356,9 @@ struct Checker<'a> {
     option_unwrap_access: HashMap<Span, BorrowAccess>,
     option_unwrap_views: HashMap<Span, BorrowAccess>,
     tuple_field_storage: HashMap<Span, Storage>,
+    reported_receivers: HashSet<Span>,
+    exclusive_values: HashSet<Span>,
+    scalar_casts: HashSet<Span>,
     reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
     checked_string_results: HashMap<Span, Option<BorrowAccess>>,
@@ -1466,6 +1490,12 @@ pub struct Facts {
     pub(super) option_unwrap_views: HashMap<Span, BorrowAccess>,
     pub(super) tuple_field_storage: HashMap<Span, Storage>,
     pub(crate) reference_method_args: HashMap<Span, BorrowAccess>,
+    /// Values given where `&mut T` is declared.
+    pub(crate) exclusive_values: HashSet<Span>,
+    /// Casts to a number, `bool` or `char`, which give a new value.
+    pub(crate) scalar_casts: HashSet<Span>,
+    /// Method receivers already reported as shared.
+    pub(crate) reported_receivers: HashSet<Span>,
     pub(crate) shared_clone_calls: HashSet<Span>,
     pub(crate) owned_call_results: HashSet<Span>,
     pub(crate) checked_string_results: HashMap<Span, Option<BorrowAccess>>,
@@ -1643,6 +1673,9 @@ pub(crate) fn check_module(
         option_unwrap_views: HashMap::new(),
         tuple_field_storage: HashMap::new(),
         reference_method_args: HashMap::new(),
+        exclusive_values: HashSet::new(),
+        reported_receivers: HashSet::new(),
+        scalar_casts: HashSet::new(),
         owned_call_results: HashSet::new(),
         checked_string_results: HashMap::new(),
         method_ref_results: HashMap::new(),
@@ -1732,6 +1765,9 @@ pub(crate) fn check_module(
         option_unwrap_views: c.option_unwrap_views,
         tuple_field_storage: c.tuple_field_storage,
         reference_method_args: c.reference_method_args,
+        exclusive_values: c.exclusive_values,
+        reported_receivers: c.reported_receivers,
+        scalar_casts: c.scalar_casts,
         shared_clone_calls: c.shared_clone_calls,
         owned_call_results: c.owned_call_results,
         checked_string_results: c.checked_string_results,
@@ -2937,11 +2973,10 @@ impl Checker<'_> {
                     params.push(self.lower(&t));
                     items.push(self.callback_parameter_item(&t));
                 }
+                let written_ret =
+                    child(n, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())));
                 let ret = match child(n, K::RET_TYPE) {
-                    Some(r) => r
-                        .children()
-                        .find(|c| is_type(c.kind()))
-                        .map_or(Ty::Unknown, |t| self.lower(&t)),
+                    Some(_) => written_ret.as_ref().map_or(Ty::Unknown, |t| self.lower(t)),
                     None => Ty::Void,
                 };
                 let escaping = first_token(n, K::ESCAPING_KW).is_some();
@@ -2949,6 +2984,7 @@ impl Checker<'_> {
                     params,
                     items,
                     ret,
+                    ret_access: written_ret.as_ref().and_then(ref_access),
                     escaping,
                 })
             }
@@ -3376,6 +3412,7 @@ impl Checker<'_> {
             // Parameters are invariant; the result may coerce (`never`, a
             // set into a wider union).
             return a.params.len() == b.params.len()
+                && !a.needs_exclusive(b)
                 && a.params
                     .iter()
                     .zip(&b.params)
@@ -3635,6 +3672,7 @@ impl Checker<'_> {
             params,
             items: Vec::new(),
             ret,
+            ret_access: None,
             escaping,
         })
     }
@@ -3662,6 +3700,22 @@ impl Checker<'_> {
             return Ty::Unknown;
         };
         let (mut params, mut ret) = (sig.params.clone(), sig.ret);
+        let ret_access = sig.ret_access;
+        let items = sig
+            .param_references
+            .iter()
+            .zip(&params)
+            .map(|(reference, &ty)| match reference {
+                Some(ReferenceExpectation::Direct {
+                    target: Some((BorrowAccess::Exclusive, pointee)),
+                    ..
+                }) => Some(IteratorItem::Value(
+                    if ty.is_opaque() { *pointee } else { ty },
+                    Some(BorrowAccess::Exclusive),
+                )),
+                _ => None,
+            })
+            .collect();
         let mut all = params.clone();
         all.push(ret);
         let foreign = self.foreign_params(&all);
@@ -3672,7 +3726,13 @@ impl Checker<'_> {
             }
             ret = self.subst(ret, &foreign, &none);
         }
-        self.fn_ty(params, ret, false)
+        self.intern_fn(FnTy {
+            params,
+            items,
+            ret,
+            ret_access,
+            escaping: false,
+        })
     }
 
     /// E0308 for a single-segment type name that is not a primitive, an item,
@@ -5073,11 +5133,23 @@ impl Checker<'_> {
         {
             self.checked_return_lambdas.insert(span(e));
         }
+        let ret_access = expected.as_ref().and_then(|x| x.ret_access);
         let escaping = expected.is_some_and(|x| x.escaping);
+        if ret_access == Some(BorrowAccess::Exclusive) {
+            let returned = e
+                .descendants()
+                .filter(|d| d.kind() == K::RETURN_EXPR)
+                .filter(|d| d.ancestors().find(|n| n.kind() == K::LAMBDA).as_ref() == Some(e))
+                .filter_map(|d| d.children().find(|c| is_expr(c.kind())));
+            for value in body.into_iter().chain(returned) {
+                self.require_exclusive_value(&value);
+            }
+        }
         self.intern_fn(FnTy {
             params,
             items,
             ret,
+            ret_access,
             escaping,
         })
     }
@@ -6224,6 +6296,10 @@ impl Checker<'_> {
         value: &SyntaxNode,
         check_pointee: bool,
     ) {
+        // A tuple's slots are not compared below, but their modes are.
+        if let Some(reference @ ReferenceExpectation::Tuple(_)) = reference {
+            self.require_exclusive(reference, value);
+        }
         let reference = reference.filter(|r| {
             !matches!(
                 r,
@@ -6287,6 +6363,7 @@ impl Checker<'_> {
         let Some(reference) = reference else {
             return false;
         };
+        self.require_exclusive(reference, value);
         let mut results = Vec::new();
         tails(value, &mut results);
         let Some((at, expected, actual)) = results
@@ -6308,6 +6385,90 @@ impl Checker<'_> {
             ));
         }
         true
+    }
+
+    /// Record every part of `value` that a `&mut T` in the declared type
+    /// receives. The borrow checks then reject a read-only one.
+    fn require_exclusive(&mut self, reference: &ReferenceExpectation, value: &SyntaxNode) {
+        match reference {
+            ReferenceExpectation::Direct {
+                target: Some((BorrowAccess::Exclusive, _)),
+                ..
+            } => self.require_exclusive_value(value),
+            ReferenceExpectation::Option(item) => self.require_exclusive(item, value),
+            ReferenceExpectation::Tuple(item) => self.require_exclusive_slots(item, value),
+            _ => {}
+        }
+    }
+
+    fn require_exclusive_slots(&mut self, item: &IteratorItem, value: &SyntaxNode) {
+        match item {
+            IteratorItem::Value(_, Some(BorrowAccess::Exclusive)) => {
+                self.require_exclusive_value(value);
+            }
+            &IteratorItem::Tuple(id, _) => {
+                let items = self.iterator_tuples[id].clone();
+                let mut results = Vec::new();
+                tails(value, &mut results);
+                for result in results {
+                    let result = Self::ungroup_expr(&result);
+                    if result.kind() == K::TUPLE_EXPR {
+                        for (item, part) in items
+                            .iter()
+                            .zip(result.children().filter(|c| is_expr(c.kind())))
+                        {
+                            self.require_exclusive_slots(item, &part);
+                        }
+                    } else if let Some(IteratorValue::Item(have)) = self.iterator_value(&result) {
+                        if self.shares_a_slot(IteratorItem::Tuple(id, None), have) {
+                            self.report_once(
+                                &result,
+                                Diagnostic::error(
+                                    "E0401",
+                                    "mismatched types: expected a mutable reference, found a shared reference",
+                                    span(&result),
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn require_exclusive_value(&mut self, value: &SyntaxNode) {
+        let value = Self::ungroup_expr(value);
+        self.exclusive_values.insert(span(&value));
+        // A loop's value is what its `break`s give.
+        if value.kind() == K::LOOP_EXPR {
+            for exit in value.descendants().filter(|d| d.kind() == K::BREAK_EXPR) {
+                let own = exit
+                    .ancestors()
+                    .find(|n| matches!(n.kind(), K::LOOP_EXPR | K::WHILE_EXPR | K::FOR_EXPR))
+                    .is_some_and(|n| n == value);
+                if let Some(result) = exit.children().find(|c| is_expr(c.kind())) {
+                    if own {
+                        self.require_exclusive_value(&result);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `found` has `&` in a tuple slot where `expected` has `&mut`.
+    fn shares_a_slot(&self, expected: IteratorItem, found: IteratorItem) -> bool {
+        match (expected, found) {
+            (
+                IteratorItem::Value(_, Some(BorrowAccess::Exclusive)),
+                IteratorItem::Value(_, Some(BorrowAccess::Shared)),
+            ) => true,
+            (IteratorItem::Tuple(a, _), IteratorItem::Tuple(b, _)) => self.iterator_tuples[a]
+                .iter()
+                .zip(&self.iterator_tuples[b])
+                .any(|(&a, &b)| self.shares_a_slot(a, b)),
+            _ => false,
+        }
     }
 
     fn reference_mismatch<'a>(
@@ -6544,6 +6705,15 @@ impl Checker<'_> {
             ),
             span(at),
         );
+        if let (Ty::Func(a), Ty::Func(b)) = (expected, found) {
+            if self.fn_tys[a as usize].needs_exclusive(&self.fn_tys[b as usize]) {
+                d = Diagnostic::error(
+                    "E0401",
+                    "mismatched types: the function uses `&mut` where the declared type has `&`",
+                    span(at),
+                );
+            }
+        }
         let text = at.text().to_string();
         match (expected, found) {
             (Ty::Int(e), Ty::Int(_)) => {
@@ -8491,6 +8661,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 (rt, through_shared)
             };
             if through_shared && tok.text() == "getMut" && matches!(rt, Ty::List(_) | Ty::Map(_)) {
+                if let Some(recv) = &recv {
+                    self.reported_receivers
+                        .insert(span(&Self::ungroup_expr(recv)));
+                }
                 self.diags.push(Diagnostic::error(
                     "E0301",
                     "cannot call getMut through a shared reference",
@@ -10217,6 +10391,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 params,
                 items,
                 ret,
+                ret_access: None,
                 escaping: false,
             })
         })
@@ -10808,13 +10983,17 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
         let before = self.diags.len();
         let from = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
         let operand_reported = self.diags.len() != before;
-        let to = match e.children().find(|c| is_type(c.kind())) {
+        let target = e.children().find(|c| is_type(c.kind()));
+        let to = match &target {
             Some(t) => {
-                self.walk(&t);
-                self.lower(&t)
+                self.walk(t);
+                self.lower(t)
             }
             None => Ty::Unknown,
         };
+        if !matches!(to, Ty::Param(_)) && target.is_some_and(|t| self.names_scalar(&t)) {
+            self.scalar_casts.insert(span(e));
+        }
         if matches!(from, Ty::Distinct(..)) || matches!(to, Ty::Distinct(..)) {
             let literal = value.as_ref().and_then(|v| {
                 mobius_syntax::integer_literal(v).map(|(negative, token)| (v, negative, token))
@@ -10861,6 +11040,40 @@ another type (spec §10)",
             return if cap(to) { Ty::Unknown } else { to };
         }
         to
+    }
+
+    /// Whether a written type names a number, `bool` or `char`, directly or
+    /// through aliases, which `lower` does not follow to a primitive.
+    fn names_scalar(&self, t: &SyntaxNode) -> bool {
+        let mut node = t.clone();
+        let mut scope = self.scope_mod();
+        for _ in 0..=33 {
+            if node.kind() != K::PATH_TYPE {
+                break;
+            }
+            let (module, name) = match path_idents(&node).as_slice() {
+                [name] => (scope, name.text().to_string()),
+                [alias, name] => match self.pkg.mods[scope].aliases.get(alias.text()) {
+                    Some(&module) => (module, name.text().to_string()),
+                    None => break,
+                },
+                _ => break,
+            };
+            if name == "f32"
+                || matches!(
+                    prim(&name),
+                    Some(Ty::Int(_) | Ty::F64 | Ty::Bool | Ty::Char)
+                )
+            {
+                return true;
+            }
+            let Some(next) = self.transparent_aliases.get(&self.qualify(module, &name)) else {
+                break;
+            };
+            node = next.clone();
+            scope = module;
+        }
+        false
     }
 
     /// `alias.member` for an import of std module `m` used as a value. The
@@ -14879,6 +15092,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                                     params: vec![acc, element],
                                     items: vec![None, storage],
                                     ret: acc,
+                                    ret_access: None,
                                     escaping: false,
                                 })
                             })

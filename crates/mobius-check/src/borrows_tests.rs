@@ -2514,7 +2514,7 @@ alias = fixed.me().me()",
             &["E0301"][..],
         ),
         ("item", "alias = other.me().view()", &["E0301"][..]),
-        ("item", "alias = other.view().me()", &["E0301"][..]),
+        ("item", "alias = other.view().me()", &["E0301", "E0301"][..]),
         ("item", "alias = other.ambiguous()", &NONE[..]),
         (
             "item",
@@ -2533,7 +2533,7 @@ alias = fixed.me().me()",
         (
             "item",
             "let shared = &other\nalias = shared.me()",
-            &["E0301"][..],
+            &["E0301", "E0301"][..],
         ),
         (
             "item",
@@ -2735,7 +2735,7 @@ fn borrowed_option_match_generic_concrete_reference_results_use_exclusive_source
         ("gpick(&mut other, &k)", "", "other.age = 3", &NONE[..]),
         ("u.dependent(&k)", "", "", &["E0301"][..]),
         ("dependent(&mut u, &k)", "", "", &["E0301"][..]),
-        ("gpick(&u, &k)", "", "", &["E0301"][..]),
+        ("gpick(&u, &k)", "", "", &["E0401", "E0301"][..]),
         ("u.gen(&k)", "if flag { alias = &item }", "", &["E0301"][..]),
         (
             "u.gen(&k)",
