@@ -19,6 +19,9 @@ const MAX_LEN: usize = 4096;
 /// Deepest nesting of aliases written out; chains of plain names are
 /// followed without nesting.
 const MAX_DEPTH: usize = 32;
+/// Most nodes visited for one expansion. An argument an alias drops leaves
+/// no text behind, so the length alone does not bound the work.
+const MAX_STEPS: usize = 4096;
 
 /// What the target of an alias holds.
 #[derive(Default, PartialEq)]
@@ -299,6 +302,7 @@ impl Aliases {
             home: scope,
             active: HashSet::new(),
             out: String::new(),
+            steps: 0,
         };
         let written = writer.write(t, scope, &HashMap::new(), 0);
         // No alias stood for anything else: keep the node in the source.
@@ -330,6 +334,8 @@ struct Writer<'a> {
     /// Aliases being written, to stop at a cycle.
     active: HashSet<SyntaxNode>,
     out: String,
+    /// Nodes visited so far.
+    steps: usize,
 }
 
 impl Writer<'_> {
@@ -347,7 +353,8 @@ impl Writer<'_> {
         args: &HashMap<String, String>,
         depth: usize,
     ) -> Option<()> {
-        if depth > MAX_DEPTH {
+        self.steps += 1;
+        if depth > MAX_DEPTH || self.steps > MAX_STEPS {
             return None;
         }
         if t.kind() == K::PATH_TYPE {

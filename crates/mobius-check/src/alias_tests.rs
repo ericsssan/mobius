@@ -69,6 +69,14 @@ fn large_expansions_end() {
     let program = |ty: String| format!("type D<T> = (T, T)\nfn f() {ty} = todo()\n");
     assert_eq!(codes(&program(nest("i64"))), NONE);
     assert_eq!(codes(&program(nest("&i64"))), ["E0706"]);
+    // Arguments the alias drops count too.
+    let args = |i: usize| vec![format!("A{i}"); 8].join(", ");
+    let mut dropped = String::from("type K<A, B, C, D, E, F, G, H> = &i64\n");
+    for i in 0..14 {
+        dropped += &format!("type A{i} = K<{}>\n", args(i + 1));
+    }
+    dropped += "type A14 = &i64\nfn f() A0 = todo()\n";
+    assert_eq!(codes(&dropped), ["E0706"]);
 }
 
 #[test]
