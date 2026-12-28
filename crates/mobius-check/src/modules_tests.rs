@@ -6459,11 +6459,14 @@ fn g(c: C) {
 
 #[test]
 fn stored_borrows_are_found_through_imported_aliases() {
-    let library = "pub type R = &i64\npub type Chain = R\npub type Id = i64\npub struct W<T> { pub value: T }";
+    let library = "pub type R = &i64\npub type Chain = R\npub type Id = i64\npub struct W<T> { pub value: T }\npub type L<T> = List<T>\npub type B<T> = W<T>\npub type Ph<T> = i64";
     for (main, errors) in [
         ("struct S { x: m.R }\n", &["E0703"][..]),
         ("fn f(x: List<m.Chain>) {}\n", &["E0703"][..]),
         ("fn f(x: m.W<&i64>) {}\n", &["E0703"][..]),
+        ("fn f(x: m.L<&i64>) {}\n", &["E0703"][..]),
+        ("fn f(x: m.B<m.R>) {}\n", &["E0703"][..]),
+        ("fn f(x: m.L<m.Id>, y: m.Ph<&i64>) {}\n", NONE.as_slice()),
         ("fn f(x: m.R, y: m.W<m.Id>) {}\n", NONE.as_slice()),
         ("struct S { x: m.Id, y: List<m.Id> }\n", NONE.as_slice()),
     ] {

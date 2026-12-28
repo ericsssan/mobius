@@ -11,7 +11,7 @@
 //! methods, std) never produce false errors
 //! here. Names, though, are resolved everywhere.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
@@ -926,6 +926,26 @@ struct GenericStruct {
     module: usize,
 }
 
+/// The borrows a written type holds, with alias parameters left open.
+#[derive(Default, Clone, PartialEq)]
+struct Holds {
+    borrow: bool,
+    /// Parameters whose argument the type holds.
+    params: BTreeSet<usize>,
+}
+
+/// What the target of a `type` alias holds.
+#[derive(Default, Clone, PartialEq)]
+struct AliasSummary {
+    /// Under the rules for a stored value, then for a collection element.
+    held: [Holds; 2],
+    /// Parameters whose argument is a type argument of a declared generic
+    /// type, then of a collection.
+    stored: [BTreeSet<usize>; 2],
+    /// Whether the target is `&str` or `str`.
+    is_str: bool,
+}
+
 /// A single case (variant) of an enum.
 struct EnumCase {
     name: String,
@@ -1329,6 +1349,10 @@ struct Checker<'a> {
     transparent_aliases: HashMap<String, SyntaxNode>,
     /// The written target of every `type` alias, generic and refined too.
     alias_targets: HashMap<String, SyntaxNode>,
+    /// Keyed by alias target, so each alias is summarised once.
+    alias_summaries: HashMap<SyntaxNode, AliasSummary>,
+    /// Nodes already reported with E0703: nothing inside one reports again.
+    borrow_reports: HashSet<SyntaxNode>,
     enums: Vec<EnumDef>,
     enum_ids: HashMap<String, u32>,
     generics: Vec<GenericEnum>,
@@ -1697,6 +1721,8 @@ pub(crate) fn check_module(
         distinct_names: Vec::new(),
         transparent_aliases: HashMap::new(),
         alias_targets: HashMap::new(),
+        alias_summaries: HashMap::new(),
+        borrow_reports: HashSet::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
         generics: Vec::new(),
@@ -4102,6 +4128,7 @@ impl Checker<'_> {
                 .then(|| t.clone())
         });
         let Some(at) = at else { return };
+        self.borrow_reports.insert(t);
         let what = if in_struct { "field" } else { "payload field" };
         let message = match first_token(f, K::IDENT) {
             Some(name) => format!("{what} `{}` has a borrow type", name.text()),
@@ -4113,46 +4140,45 @@ impl Checker<'_> {
         self.report_once(f, d);
     }
 
-    /// E0703 for a borrow given as a type argument to a collection or to a
-    /// declared generic struct or enum.
+    /// E0703 for a borrow given as a type argument to a collection, to a
+    /// declared generic struct or enum, or to an alias that puts it in one.
     fn check_stored_args(&mut self, n: &SyntaxNode) {
         let Some(args) = child(n, K::GENERIC_ARGS) else {
             return;
         };
-        // A field is reported as a whole.
-        if n.ancestors().any(|a| a.kind() == K::FIELD) {
+        if n.ancestors().any(|a| self.borrow_reports.contains(&a)) {
             return;
         }
         let Some(written) = self.applied_name(n) else {
             return;
         };
         let written = written.trim();
-        let collection = matches!(written, "List" | "Map" | "Set");
-        if !collection {
-            let name = self.canon(written);
-            // The prelude's `Option` may hold a borrow outside storage.
-            let declared = self.generic_structs.contains_key(&name)
-                || self.generic_ids.get(&name).is_some_and(|&g| {
-                    self.generics[g as usize].decl.ancestors().last().as_ref()
-                        != Some(&self.prelude_root)
-                });
-            // A collection or `const` around it reports the borrow itself.
-            let covered = n.ancestors().skip(1).any(|a| {
-                a.kind() == K::CONST_DECL
-                    || a.kind() == K::PATH_TYPE
-                        && child(&a, K::PATH).is_some_and(|p| {
-                            matches!(p.text().to_string().trim(), "List" | "Map" | "Set")
-                        })
-            });
-            if !declared || covered {
-                return;
-            }
-        }
         let scope = self.scope_mod();
-        let bad = args
-            .children()
-            .filter(|c| is_type(c.kind()))
-            .find(|c| self.holds_borrow(c, scope, collection));
+        let args: Vec<SyntaxNode> = args.children().filter(|c| is_type(c.kind())).collect();
+        // A field or payload takes a plain `fn` element, as its own check does.
+        let element = !n.ancestors().any(|a| a.kind() == K::FIELD);
+        let collection = matches!(written, "List" | "Map" | "Set");
+        let bad = if collection {
+            args.iter()
+                .find(|a| self.holds_borrow(a, scope, element))
+                .cloned()
+        } else if let Some((target, module)) = self.alias_named(n, written, scope) {
+            self.summarise_aliases(target.clone(), module);
+            let stored = self.alias_summaries[&target].stored.clone();
+            args.iter()
+                .enumerate()
+                .find(|(i, a)| {
+                    stored[0].contains(i) && self.holds_borrow(a, scope, false)
+                        || stored[1].contains(i) && self.holds_borrow(a, scope, element)
+                })
+                .map(|(_, a)| a.clone())
+        } else if self.is_declared_generic(written, scope) {
+            args.iter()
+                .find(|a| self.holds_borrow(a, scope, false))
+                .cloned()
+        } else {
+            None
+        };
         let Some(bad) = bad else { return };
         let what = if collection {
             "element type"
@@ -4168,7 +4194,26 @@ impl Checker<'_> {
         .with_note(
             "stored values are owned; use an owned type such as `String` instead (spec §7.2)",
         );
+        self.borrow_reports.insert(bad);
         self.report_once(n, d);
+    }
+
+    /// Whether `written`, in module `scope`, names a generic struct or enum
+    /// declared outside the prelude, whose `Option` may hold a borrow.
+    fn is_declared_generic(&self, written: &str, scope: usize) -> bool {
+        let name = match written.split_once('.') {
+            Some((head, rest)) => match self.pkg.mods[scope].aliases.get(head) {
+                Some(&t) => self.qualify(t, rest),
+                None => written.to_string(),
+            },
+            None if self.pkg.item(scope, written).is_some() => self.qualify(scope, written),
+            None => written.to_string(),
+        };
+        self.generic_structs.contains_key(&name)
+            || self.generic_ids.get(&name).is_some_and(|&g| {
+                self.generics[g as usize].decl.ancestors().last().as_ref()
+                    != Some(&self.prelude_root)
+            })
     }
 
     /// E0703: a `const` may hold a borrow only as a `&str` literal (§7.2).
@@ -4190,6 +4235,7 @@ impl Checker<'_> {
             let d = Diagnostic::error("E0703", "`const` holds a borrow", span(&at)).with_note(
                 "a `const` may hold a borrow only as a `&str` string literal, which is static (spec §7.2)",
             );
+            self.borrow_reports.insert(c.clone());
             self.report_once(c, d);
         }
     }
@@ -4197,87 +4243,206 @@ impl Checker<'_> {
     /// The written target of the alias `t` names, and the module it is in.
     fn alias_target(&self, t: &SyntaxNode, scope: usize) -> Option<(SyntaxNode, usize)> {
         let parts = path_idents(t);
-        let (module, name) = match parts.as_slice() {
-            [name] => {
-                let name = name.text();
-                // A type parameter or a local declaration hides the module's.
-                // The root has no type parameters, and scanning it for them
-                // at every step of an alias chain is quadratic.
-                if t.ancestors()
-                    .take_while(|a| a.kind() != K::SOURCE_FILE)
-                    .any(|a| own_generics(&a).iter().any(|g| g == name))
-                {
+        match parts.as_slice() {
+            [name] => self.alias_named(t, name.text(), scope),
+            [alias, name] => {
+                self.alias_named(t, &format!("{}.{}", alias.text(), name.text()), scope)
+            }
+            _ => None,
+        }
+    }
+
+    /// The written target of the alias that `written`, used at `at` in module
+    /// `scope`, names.
+    fn alias_named(
+        &self,
+        at: &SyntaxNode,
+        written: &str,
+        scope: usize,
+    ) -> Option<(SyntaxNode, usize)> {
+        let (module, name) = if let Some((head, name)) = written.split_once('.') {
+            (*self.pkg.mods[scope].aliases.get(head)?, name)
+        } else {
+            // A type parameter or a local declaration hides the module's.
+            // The root has no type parameters, and scanning it for them
+            // at every step of an alias chain is quadratic.
+            if at
+                .ancestors()
+                .take_while(|a| a.kind() != K::SOURCE_FILE)
+                .any(|a| own_generics(&a).iter().any(|g| g == written))
+            {
+                return None;
+            }
+            // The innermost block that declares the name decides what it is.
+            let local = at
+                .ancestors()
+                .filter(|a| a.kind() == K::BLOCK)
+                .find_map(|a| {
+                    a.children().find(|c| {
+                        matches!(
+                            c.kind(),
+                            K::STRUCT_DECL
+                                | K::ENUM_DECL
+                                | K::ERROR_DECL
+                                | K::TRAIT_DECL
+                                | K::TYPE_ALIAS
+                        ) && first_token(c, K::IDENT).is_some_and(|i| i.text() == written)
+                    })
+                });
+            if let Some(local) = local {
+                if local.kind() != K::TYPE_ALIAS {
                     return None;
                 }
-                if declared_locally(t, name) {
-                    let local = t
-                        .ancestors()
-                        .filter(|a| a.kind() == K::BLOCK)
-                        .flat_map(|a| a.children())
-                        .find(|c| {
-                            c.kind() == K::TYPE_ALIAS
-                                && first_token(c, K::IDENT).is_some_and(|i| i.text() == name)
-                        })?;
-                    return Some((local.children().find(|c| is_type(c.kind()))?, scope));
-                }
-                (scope, name)
+                return Some((local.children().find(|c| is_type(c.kind()))?, scope));
             }
-            [alias, name] => (
-                *self.pkg.mods[scope].aliases.get(alias.text())?,
-                name.text(),
-            ),
-            _ => return None,
+            (scope, written)
         };
         let target = self.alias_targets.get(&self.qualify(module, name))?;
         Some((target.clone(), module))
     }
 
-    /// Whether the written type `t`, with aliases expanded, holds a borrow.
-    /// An element may not be a function value or iterator either. Each alias
-    /// is visited once, which also ends alias cycles.
-    fn holds_borrow(&self, t: &SyntaxNode, scope: usize, element: bool) -> bool {
-        let mut seen = HashSet::new();
-        let mut todo = vec![(t.clone(), scope)];
-        while let Some((t, scope)) = todo.pop() {
+    /// Summarise the alias with `target` and every alias it reaches. A
+    /// worklist rather than recursion: chains are long and may be cyclic.
+    fn summarise_aliases(&mut self, target: SyntaxNode, scope: usize) {
+        if self.alias_summaries.contains_key(&target) {
+            return;
+        }
+        self.alias_summaries
+            .insert(target.clone(), AliasSummary::default());
+        let mut found = vec![(target, scope)];
+        let mut users: HashMap<SyntaxNode, Vec<(SyntaxNode, usize)>> = HashMap::new();
+        let mut i = 0;
+        while let Some((target, scope)) = found.get(i).cloned() {
+            i += 1;
+            for t in target.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
+                let Some((next, module)) = self.alias_target(&t, scope) else {
+                    continue;
+                };
+                users
+                    .entry(next.clone())
+                    .or_default()
+                    .push((target.clone(), scope));
+                if !self.alias_summaries.contains_key(&next) {
+                    self.alias_summaries
+                        .insert(next.clone(), AliasSummary::default());
+                    found.push((next, module));
+                }
+            }
+        }
+        // Last found first, so a chain is solved from its end.
+        while let Some((target, scope)) = found.pop() {
+            let summary = self.summary(&target, scope);
+            if self.alias_summaries[&target] != summary {
+                found.extend(users.get(&target).into_iter().flatten().cloned());
+                self.alias_summaries.insert(target, summary);
+            }
+        }
+    }
+
+    /// One alias's summary, from those of the aliases it names.
+    fn summary(&self, target: &SyntaxNode, scope: usize) -> AliasSummary {
+        let params = target.parent().map_or_else(Vec::new, |p| own_generics(&p));
+        let held = [false, true].map(|element| self.held(target, scope, element, &params));
+        let mut stored: [BTreeSet<usize>; 2] = Default::default();
+        for n in target.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
+            let (Some(args), Some(path)) = (child(&n, K::GENERIC_ARGS), child(&n, K::PATH)) else {
+                continue;
+            };
+            let args: Vec<SyntaxNode> = args.children().filter(|c| is_type(c.kind())).collect();
+            let written = path.text().to_string();
+            let written = written.trim();
+            let params_of = |a: &SyntaxNode, element| self.held(a, scope, element, &params).params;
+            if matches!(written, "List" | "Map" | "Set") {
+                for a in &args {
+                    stored[1].extend(params_of(a, true));
+                }
+            } else if let Some((next, _)) = self.alias_target(&n, scope) {
+                let inner = &self.alias_summaries[&next].stored;
+                for (kind, element) in [(0, false), (1, true)] {
+                    for a in inner[kind].iter().filter_map(|&i| args.get(i)) {
+                        stored[kind].extend(params_of(a, element));
+                    }
+                }
+            } else if self.is_declared_generic(written, scope) {
+                for a in &args {
+                    stored[0].extend(params_of(a, false));
+                }
+            }
+        }
+        let text = target.text().to_string();
+        let is_str = matches!(text.trim(), "&str" | "str")
+            || target.kind() == K::PATH_TYPE
+                && self
+                    .alias_target(target, scope)
+                    .is_some_and(|(next, _)| self.alias_summaries[&next].is_str);
+        AliasSummary {
+            held,
+            stored,
+            is_str,
+        }
+    }
+
+    /// The borrows the written type `t` holds, taking `params` as open. An
+    /// element may not be a function value or iterator either. The aliases
+    /// `t` names must be summarised.
+    fn held(&self, t: &SyntaxNode, scope: usize, element: bool, params: &[String]) -> Holds {
+        let mut out = Holds::default();
+        let mut todo = vec![t.clone()];
+        while let Some(t) = todo.pop() {
             match t.kind() {
-                K::REF_TYPE | K::SLICE_TYPE => return true,
-                // An `escaping fn` owns its captures, whatever its signature says.
-                K::FN_TYPE if first_token(&t, K::ESCAPING_KW).is_some() => continue,
-                K::FN_TYPE if element => return true,
+                K::REF_TYPE | K::SLICE_TYPE => out.borrow = true,
+                // An `escaping fn` owns its captures, and a signature stores
+                // nothing, whatever it names.
+                K::FN_TYPE => {
+                    out.borrow |= element && first_token(&t, K::ESCAPING_KW).is_none();
+                    continue;
+                }
                 K::PATH_TYPE => {
                     let head = child(&t, K::PATH).map(|p| p.text().to_string());
-                    match head.as_deref().map(str::trim) {
-                        Some("str") => return true,
-                        Some("Iter") if element => return true,
-                        _ => {}
-                    }
-                    if let Some(target) = self.alias_target(&t, scope) {
-                        if seen.insert(target.0.clone()) {
-                            todo.push(target);
+                    let head = head.as_deref().map_or("", str::trim);
+                    out.borrow |= head == "str" || element && head == "Iter";
+                    if let Some(i) = params.iter().position(|p| p == head) {
+                        out.params.insert(i);
+                    } else if let Some((target, _)) = self.alias_target(&t, scope) {
+                        // Only the arguments the alias holds count.
+                        let held = &self.alias_summaries[&target].held[usize::from(element)];
+                        out.borrow |= held.borrow;
+                        if let Some(args) = child(&t, K::GENERIC_ARGS) {
+                            let args = args.children().filter(|c| is_type(c.kind()));
+                            todo.extend(
+                                args.enumerate()
+                                    .filter(|(i, _)| held.params.contains(i))
+                                    .map(|(_, a)| a),
+                            );
                         }
+                        continue;
                     }
                 }
                 _ => {}
             }
-            todo.extend(t.children().map(|c| (c, scope)));
+            todo.extend(t.children());
         }
-        false
+        out
     }
 
-    /// Whether `t` is `&str` or `str`, possibly through plain aliases.
-    fn is_str_type(&self, t: &SyntaxNode, scope: usize) -> bool {
-        let (mut t, mut scope) = (t.clone(), scope);
-        let mut seen = HashSet::new();
-        while let Some((target, module)) = (t.kind() == K::PATH_TYPE)
-            .then(|| self.alias_target(&t, scope))
-            .flatten()
-        {
-            if !seen.insert(target.clone()) {
-                break;
+    /// Whether the written type `t`, with aliases expanded, holds a borrow.
+    fn holds_borrow(&mut self, t: &SyntaxNode, scope: usize, element: bool) -> bool {
+        for n in t.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
+            if let Some((target, module)) = self.alias_target(&n, scope) {
+                self.summarise_aliases(target, module);
             }
-            (t, scope) = (target, module);
         }
+        self.held(t, scope, element, &[]).borrow
+    }
+
+    /// Whether `t` is `&str` or `str`, possibly through aliases. Its aliases
+    /// must be summarised.
+    fn is_str_type(&self, t: &SyntaxNode, scope: usize) -> bool {
         matches!(t.text().to_string().trim(), "&str" | "str")
+            || t.kind() == K::PATH_TYPE
+                && self
+                    .alias_target(t, scope)
+                    .is_some_and(|(target, _)| self.alias_summaries[&target].is_str)
     }
 
     /// How many type arguments the type named `name` declares; None when

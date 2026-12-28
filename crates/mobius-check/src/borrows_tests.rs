@@ -10875,3 +10875,100 @@ fn borrows_outside_storage_are_accepted() {
         assert_eq!(codes(&format!("{STORED}{source}\n")), NONE, "{source}");
     }
 }
+
+const GENERIC: &str = "enum W<T> { One(value: T), Two }
+type L<T> = List<T>
+type M<T> = L<(i64, T)>
+type B<T> = W<T>
+type Id<T> = T
+type Ph<T> = i64
+type Sig<T> = fn(W<T>)
+type Rec<T> = List<Rec<(T, T)>>
+type Tup<T> = (T, i64)
+type R = &i64
+type F = fn(&i64) bool
+type S<T> = &str
+";
+
+#[test]
+fn borrows_stored_by_generic_aliases_are_reported_once() {
+    for source in [
+        "fn g(x: L<&i64>) {}",
+        "fn g(x: L<&String>) {}",
+        "fn g(x: L<R>) {}",
+        "fn g(x: M<&i64>) {}",
+        "fn g(x: B<&i64>) {}",
+        "fn g(x: L<fn(i64) i64>) {}",
+        "fn g(x: Id<L<&i64>>) {}",
+        "fn g(x: Sig<&i64>) {}",
+        "enum E { A(x: Id<R>) }",
+        "enum E { A(x: B<&i64>) }",
+        "struct St { x: Tup<R> }",
+        "type C = L<&i64>",
+        "fn g() {\n    let x = B<&i64>.Two\n}",
+        "const C = W<&i64>.Two",
+        "const C: i64 = {\n    let x: W<&i64> = todo()\n    1\n}",
+        "const C: W<&i64> = W<&i64>.Two",
+        "fn g(x: W<List<&i64>>) {}",
+        "fn g(x: W<W<&i64>>) {}",
+        "fn g(x: List<fn(W<&i64>)>) {}",
+        "fn g(x: List<escaping fn(W<&i64>)>) {}",
+        "fn g(x: fn(W<&i64>)) {}",
+        "enum E { A(x: fn(W<&i64>)) }",
+        "fn g(x: List<fn(&i64) bool>) {}",
+        "struct St { x: fn(&i64) bool }",
+        "const C: F = todo()",
+        "fn g() {\n    type X = &i64\n    {\n        let y: List<X> = todo()\n    }\n}",
+    ] {
+        assert_eq!(
+            codes(&format!("{GENERIC}{source}\n")),
+            ["E0703"],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn unstored_borrows_and_fn_signatures_are_accepted() {
+    for source in [
+        "fn g(x: L<i64>, y: B<String>, z: Ph<&i64>) {}",
+        "fn g(x: Id<&i64>, y: Tup<&i64>) {}",
+        "fn g(x: List<Ph<&i64>>, y: W<Ph<R>>) {}",
+        "fn g(x: Rec<i64>) {}",
+        "enum E { A(x: Ph<&i64>) }",
+        "enum E { A(x: fn(&i64) bool, y: F) }",
+        "enum E { A(x: (i64, fn(i64) &i64)) }",
+        "enum E { A(x: List<fn(&i64) bool>) }",
+        "struct St { x: F, y: W<F> }",
+        "fn g(x: W<fn(&i64) bool>, y: W<F>, z: B<F>) {}",
+        "type G = W<fn(&i64) bool>",
+        "const C: S<i64> = \"a\"",
+    ] {
+        assert_eq!(codes(&format!("{GENERIC}{source}\n")), NONE, "{source}");
+    }
+}
+
+#[test]
+fn an_inner_declaration_hides_an_outer_local_alias() {
+    let source = "fn g() {
+    type X = &i64
+    {
+        struct X { n: i64 }
+        let y: List<X> = todo()
+    }
+}
+";
+    assert!(!codes(source).contains(&"E0703"), "{:?}", codes(source));
+}
+
+#[test]
+fn long_alias_chains_are_summarised_once() {
+    let mut source = String::from("type A0 = i64\n");
+    for i in 1..3000 {
+        source.push_str(&format!(
+            "type A{i} = A{}\nstruct S{i} {{ x: A{i} }}\n",
+            i - 1
+        ));
+    }
+    assert_eq!(codes(&source), NONE);
+}
