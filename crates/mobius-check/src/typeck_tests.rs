@@ -3572,11 +3572,6 @@ fn read_only_reference_for_a_mutable_one_is_reported() {
         ("fn f(b: &B) { b.inner.set() }", "E0301"),
         ("fn f(r: &S) { r.view().set() }", "E0301"),
         ("fn f(xs: &List<i64>) { xs.push(1) }", "E0301"),
-        // A cast to anything but a scalar can still be the reference.
-        ("fn f(r: &S) { w(r as S) }", "E0401"),
-        ("fn f(r: &S) &mut S = r as S", "E0401"),
-        ("type R = &S\nfn f(r: &S) &mut S = r as R", "E0401"),
-        ("fn f(o: Option<&S>) { let a = o! as S\nw(a) }", "E0301"),
     ] {
         let src = format!("{MODES}{program}\n");
         assert_eq!(codes(&src), [code], "{program}");
@@ -3619,6 +3614,190 @@ fn mutable_references_and_copies_stay_accepted() {
     ] {
         let src = format!("{MODES}{program}\n");
         assert_eq!(codes(&src), Vec::<&str>::new(), "{program}");
+    }
+}
+
+const CASTS: &str = "struct S { n: i64 }\nfn w(s: &mut S) {}\nfn num(x: &mut i64) {}\n\
+type R = &S\ntype W = &mut i64\ntype P = S\ndistinct Id = u8\n";
+
+#[test]
+fn casts_to_and_from_other_types_are_reported() {
+    for cast in [
+        // To a reference.
+        "fn f(r: &S) { w(r as &mut S) }",
+        "fn f(r: &S) &mut S = r as &mut S",
+        "fn f(r: &S) &mut S = r as R",
+        "fn f(r: &mut S) &S = r as &S",
+        "fn f(x: &i64) { num(x as &mut i64) }",
+        "fn f(x: &i64) { num(x as W) }",
+        "fn f(x: i64) { let a = x as &i64 }",
+        "fn f(id: Id) { let a = id as &mut Id }",
+        "fn f(x: f32) { let a = x as &mut f32 }",
+        // To anything else that is not a number.
+        "fn f(r: &S) { w(r as S) }",
+        "fn f(r: &S) &mut S = r as S",
+        "fn f(r: &S) &mut S = r as P",
+        "fn f(s: S) { let a = s as S }",
+        "fn f(n: i64) { let a = n as S }",
+        "fn f(n: i64) { let a = n as String }",
+        "fn f(n: i64) { let a = n as List<i64> }",
+        "fn f(n: i64) { let a = n as (i64, i64) }",
+        "fn f(n: i64) { let a = n as Option<i64> }",
+        "fn f(n: i64) { let a = n as Duration }",
+        // From anything else that is not a number.
+        "fn f(r: &S) i64 = r as i64",
+        "fn f(s: S) i64 = s as i64",
+        "fn f(s: String) i64 = s as i64",
+        "fn f(s: &String) i64 = s as i64",
+        "fn f(o: Option<i64>) i64 = o as i64",
+        "fn f(xs: &List<i64>) f64 = xs as f64",
+        "fn f(b: bool) i64 = b as i64",
+        "fn f(c: char) u32 = c as u32",
+        "fn f(n: i64) bool = n as bool",
+        "fn f(n: u32) char = n as char",
+        "fn f() char = 65 as char",
+        // Generic bodies.
+        "fn f<T>(x: &T) { let a = x as &mut T }",
+        "fn f<T>(x: &T) { let a = x as T }",
+        "fn f<T>(x: T) { let a = x as T }",
+        "fn f<T>(x: T) i64 = x as i64",
+        "fn f<T>(x: &T) i64 = x as i64",
+        "fn f<T>(n: i64) { let a = n as T }",
+        "fn f<T>(r: &S, x: T) { w(r as &mut S) }",
+        "struct B<T> { v: T }\nfn f<T>(b: B<T>) i64 = b.v as i64",
+        // References whose pointee is not a number.
+        "fn f(xs: &List<i64>) i64 { let ys = xs\n(ys) as i64 }",
+        "fn f(t: &(i64, i64)) i64 = t as i64",
+        "fn f(o: &Option<i64>) i64 = o as i64",
+        "fn f(o: &[]i64) i64 = o as i64",
+        "fn f(o: Option<&List<i64>>) i64 = o! as i64",
+        "fn f(id: &Id) u64 = id as u64",
+        "type B = bool\nfn f(x: &B) i64 = x as i64",
+        "fn f(o: Option<&S>) { match o { Some(v) => { let a = v as i64 }\nNone => {} } }",
+        "fn f(o: Option<&mut S>) { if let Some(v) = o { let a = v as i64 } }",
+        "impl S { fn m(self: &Self) i64 = self as i64 }",
+        "impl S { fn m(self: &mut Self) i64 = self as i64 }",
+        "impl S { fn m(self) i64 = self as i64 }",
+        "trait T { fn m(self: &Self) i64 { self as i64 } }",
+        // A target is what it resolves to.
+        "type B = bool\nfn f(n: i64) String = n as B",
+        "type C = char\nfn f(x: f64) { let a = x as C }",
+        "type B = bool\nfn f(x: &i64) { let a = x as B }",
+        "type G<T> = T\nfn f(n: i64) { let a = n as G<String> }",
+        "type G<T> = T\nfn f(n: i64) { let a = n as G<Id> }",
+        "type A = B\ntype B = A\nfn f(n: i64) { let a = n as A }",
+        // So is the implementing type of `self`.
+        "impl bool { fn m(self) i64 = self as i64 }",
+        "impl char { fn m(self) u32 = self as u32 }",
+        "impl bool { fn m(o: &Self) i64 = o as i64 }",
+        "type B = bool\ntrait Tr { fn m(self) i64 }\nimpl Tr for B { fn m(self) i64 = self as i64 }",
+        "impl Id { fn m(self) i64 = self as i64 }",
+        "impl Id { fn m(self) u16 = self as u16 }",
+        "impl Id { fn m(o: &Self) u16 = o as u16 }",
+        "impl Id { fn m(self: &Self) Id = self as Id }",
+        // A pointee is what it resolves to.
+        "type H<T> = (T, T)\nfn f(n: &H<u8>) i64 = n as i64",
+        // References with no type of their own.
+        "fn f(x: &(i64, i64)) { let y = x\nlet a = y as i64 }",
+        "fn f(o: Option<&List<i64>>) { match o { Some(v) => { let a = v as i64 }\nNone => {} } }",
+        "fn f(o: Option<&List<i64>>) { if let Some(v) = o { let a = v as i64 } }",
+        "fn f(a: &List<i64>, b: &List<i64>, c: bool) { let x = (if c { a } else { b }) as i64 }",
+        "fn f(a: &(i64, i64), b: &(i64, i64), c: bool) { let x = (if c { a } else { b }) as i64 }",
+        "fn f(a: &List<i64>) { let x = { a } as i64 }",
+        "fn g(t: &(i64, i64)) &(i64, i64) = t\nfn f(t: &(i64, i64)) { let a = g(t) as i64 }",
+        "trait T { fn me(self: &Self) &Self\nfn m(self: &Self) i64 { self.me() as i64 } }",
+        "fn f() { let s = (1, 2)\nlet a = &s as i64 }",
+        "fn f(s: (i64, i64)) { let a = &s as i64 }",
+        "fn f(xs: List<(i64, i64)>) { for x in xs { let a = x as i64 } }",
+        "fn f(xs: &List<(i64, i64)>) { for x in xs { let a = x as i64 } }",
+    ] {
+        let src = format!("{CASTS}{cast}\n");
+        assert_eq!(codes(&src), ["E0401"], "{cast}");
+    }
+}
+
+/// A name that resolves to nothing is reported once, not as a bad cast.
+#[test]
+fn a_cast_naming_an_unknown_type_is_not_also_reported() {
+    for program in [
+        "fn f(n: i64) { let a = n as Zzz }",
+        "fn f(x: &Zzz) { let a = x as i64 }",
+    ] {
+        assert_eq!(codes(program), ["E0308"], "{program}");
+    }
+}
+
+#[test]
+fn numeric_casts_are_accepted() {
+    for program in [
+        "fn f(n: i32) i64 = n as i64",
+        "fn f(n: i64) u8 = n as u8",
+        "fn f(n: i64) f64 = n as f64",
+        "fn f(x: f64) i64 = x as i64",
+        "fn f() u8 = 7 as u8",
+        "fn f() i64 = 1.5 as i64",
+        "fn f(x: f32) f64 = x as f64",
+        "fn f(n: i64) { let a = n as f32 }",
+        "fn f(x: &i64) u8 = x as u8",
+        "fn f(x: &mut i64) f64 = x as f64",
+        "type M = i64\ntype N = M\nfn f(n: u8) N = n as N",
+        "fn f(n: u8) Id = n as Id\nfn g(id: Id) u8 = id as u8",
+        "fn f(b: &bool) bool = b as bool",
+        "fn f(c: char) char = c as char",
+        "fn f<T>(x: T, n: i32) i64 = n as i64",
+        "fn f(id: &Id) u8 = id as u8",
+        "type M = i64\nfn f(xs: &List<M>) { for x in xs { let a = x as u8 } }",
+        "type M = i64\nfn g(x: &M) &M = x\nfn f(x: &M) { let a = g(x) as u8 }",
+        "type M = i64\nfn f(o: Option<&M>) u8 = o! as u8",
+        "fn f(x: &M) i64 = x as i64\ntype M = i64",
+        "fn f(x: &mut M) i64 { let y = x\ny as i64 }\ntype M = i64",
+        "fn f(x: &N) f64 = x as f64\ntype N = M\ntype M = f32",
+        "fn f(x: &f32) f64 = x as f64",
+        "fn f(x: &mut f32) f64 = x as f64",
+        "type B = bool\nfn f(b: bool) B = b as B",
+        "type B = bool\nfn f(b: &bool) { let a = b as B }",
+        "type B = bool\nfn f(n: i64) B = (n > 0) as B",
+        "type C = char\nfn f() C = 'x' as C",
+        "type G<T> = T\nfn f(n: i64) { let a = n as G<u8> }",
+        "type G<T> = T\nfn f(x: G<i64>) G<i64> = x as G<i64>",
+        "type G<T> = T\nfn f(n: u8) { let a = n as G<Id> }",
+        "type Q = u16 in 1..100\nfn f(n: i64) { let a = n as Q }",
+        "fn f(n: i64) { let a = n as (u8) }",
+        "type G<T> = T\ntype H<U> = G<U>\nfn f(n: &H<u8>) i64 = n as i64",
+        "type Q = u16 in 1..100\nfn f(n: &Q) i64 = n as i64",
+        "impl u8 { fn m(o: &Self) i64 = o as i64 }",
+        "impl u8 { fn m(self) i64 = self as i64\nfn n(x: i64) u8 = x as Self }",
+        "impl Id { fn m(self) u8 = self as u8 }",
+        "impl Id { fn m(self: &Self) u8 = self as u8 }",
+        "impl Id { fn m(o: &Self) u8 = o as u8 }",
+        "type A = Id\nimpl A { fn m(self) u8 = self as u8 }",
+        "fn f(x: & &i64) i32 = x as i32",
+        "fn f(x: &(i64)) i32 = x as i32",
+        "fn f(x: &mut (i64)) i32 = x as i32",
+        "fn f(x: Option<&(i64)>) i32 = x! as i32",
+        "fn f(a: &i64, b: &i64, c: bool) { let x = (if c { a } else { b }) as u8 }",
+        "fn g(t: &i64) &i64 = t\nfn f(t: &i64) { let a = g(t) as u8 }",
+        "fn f(t: &(i64, i64)) { let a = t.0 as u8 }",
+        "fn f(o: Option<&i64>) { if let Some(v) = o { let a = v as u8 } }",
+    ] {
+        let src = format!("{CASTS}{program}\n");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{program}");
+    }
+}
+
+#[test]
+fn a_cast_that_is_not_numeric_is_reported_at_the_cast() {
+    for (cast, message) in [
+        ("r as &mut S", "cannot cast &S to &mut S"),
+        ("r as i64", "cannot cast &S to i64"),
+        ("r as Duration", "cannot cast &S to Duration"),
+    ] {
+        let src = format!("struct S {{ n: i64 }}\nfn f(r: &S) {{ let a = {cast} }}\n");
+        let r = check_source(&src);
+        assert_eq!(r.diagnostics.len(), 1, "{cast}");
+        assert_eq!(r.diagnostics[0].message, message);
+        let at = r.diagnostics[0].span.clone();
+        assert_eq!(&src[at], cast);
     }
 }
 

@@ -4780,7 +4780,7 @@ fn last_ident(n: &SyntaxNode) -> Option<String> {
         .map(|t| t.text().to_string())
 }
 
-fn strip_parens(e: &SyntaxNode) -> SyntaxNode {
+pub(crate) fn strip_parens(e: &SyntaxNode) -> SyntaxNode {
     let mut e = e.clone();
     while e.kind() == K::PAREN_EXPR {
         match exprs(&e).next() {

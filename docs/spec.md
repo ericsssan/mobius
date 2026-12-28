@@ -293,7 +293,7 @@ pure fn half(x: i32) i32 = x / 2       // ✗ E0306 `/` may panic: declare effec
 | `never` | no values; type of diverging expressions |
 
 ### 4.2 Numeric rules
-- No implicit conversions, including widening. Numeric conversions use `x as T`: int→int traps if the value does not fit; float→int traps on NaN/out of range; int→float rounds to nearest. The same syntax marks the boundaries of integer-backed distinct types (§4.7). Lossless checked helpers: `T.from(x)` (compile-time-proven lossless) and `T.tryFrom(x) Option<T>`.
+- No implicit conversions, including widening. Numeric conversions use `x as T`: int→int traps if the value does not fit; float→int traps on NaN/out of range; int→float rounds to nearest. The same syntax marks the boundaries of integer-backed distinct types (§4.7). `as` accepts no other conversion: it is E0401 to convert to or from a reference, struct, enum, tuple, collection, string or type parameter. A reference to a number is read as the number, and `bool` and `char` convert only to themselves. Lossless checked helpers: `T.from(x)` (compile-time-proven lossless) and `T.tryFrom(x) Option<T>`.
 - `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); no build mode, flag or attribute disables overflow or bounds checks; this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
 - Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
 - Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
