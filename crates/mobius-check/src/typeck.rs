@@ -12173,9 +12173,9 @@ underlying integer type (spec §4.2)",
     }
 
     /// What the written type `t` stands for, through parentheses, aliases
-    /// (plain, generic or refined) and `Self`, and through references when
-    /// `through_refs`. Reports nothing.
-    fn named(&mut self, t: &SyntaxNode, through_refs: bool) -> Named {
+    /// (plain, generic or refined) and `Self`. For a cast source, also
+    /// follows references. Reports nothing.
+    fn named(&mut self, t: &SyntaxNode, source: bool) -> Named {
         let mut t = t.clone();
         let mut scope = self.scope_mod();
         // The parameters of each generic alias entered, with their
@@ -12193,7 +12193,7 @@ underlying integer type (spec §4.2)",
                     t = inner;
                     continue;
                 }
-                K::REF_TYPE if through_refs => {
+                K::REF_TYPE if source => {
                     match t.children().find(|c| is_type(c.kind())) {
                         Some(inner) if inner.text().to_string().trim() != "str" => t = inner,
                         _ => return Named::Other,
@@ -12207,6 +12207,9 @@ underlying integer type (spec §4.2)",
                 return Named::Other;
             };
             if first_token(&path, K::SELF_TYPE_KW).is_some() {
+                if !source && !path_idents(&t).is_empty() {
+                    return Named::Other;
+                }
                 let implementing = self
                     .pkg
                     .origin(&t)
@@ -12241,6 +12244,13 @@ underlying integer type (spec §4.2)",
                     Some(&module) => (module, name),
                     // A std module's types are not numbers.
                     None if self.std_alias_in(scope, head).is_some() => return Named::Other,
+                    // The type name is known, but its member cannot be a cast target.
+                    None if !source
+                        && head != "prev"
+                        && (self.known_type_name(&t, head) || declared_locally(&t, head)) =>
+                    {
+                        return Named::Other;
+                    }
                     None => return Named::Unresolved,
                 },
                 _ => return Named::Other,

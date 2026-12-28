@@ -3854,6 +3854,30 @@ fn a_cast_naming_an_unknown_type_is_not_also_reported() {
 }
 
 #[test]
+fn a_type_member_is_not_a_cast_target() {
+    for (source, cast) in [
+        (
+            "enum Color { Red }\nfn f(n: i64) { let shade = n as Color.Red }",
+            "n as Color.Red",
+        ),
+        (
+            "struct Point { x: i64 }\nfn f(n: i64) { let x = n as Point.x }",
+            "n as Point.x",
+        ),
+        (
+            "impl u8 { fn f(n: i64) { let x = n as Self.max } }",
+            "n as Self.max",
+        ),
+    ] {
+        let r = check_source(source);
+        assert_eq!(r.diagnostics.len(), 1, "{source}");
+        let d = &r.diagnostics[0];
+        assert_eq!(d.code, "E0401", "{source}");
+        assert_eq!(&source[d.span.clone()], cast);
+    }
+}
+
+#[test]
 fn numeric_casts_are_accepted() {
     for program in [
         "fn f(n: i32) i64 = n as i64",
