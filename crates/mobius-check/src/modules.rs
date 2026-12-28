@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use crate::aliases::Aliases;
 use mobius_diagnostics::{Diagnostic, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
@@ -61,9 +62,19 @@ pub(crate) struct ModInfo {
 /// Every module of the package being checked, parsed.
 pub(crate) struct Pkg {
     pub mods: Vec<ModInfo>,
+    /// Built from `mods` the first time a written type is expanded.
+    types: std::cell::OnceCell<Aliases>,
 }
 
 impl Pkg {
+    /// The written type `t` with its aliases expanded if it holds a borrow
+    /// (see [`Aliases::expand`]).
+    pub fn expand(&self, t: &SyntaxNode) -> SyntaxNode {
+        self.types
+            .get_or_init(|| Aliases::new(self))
+            .expand(self, t)
+    }
+
     /// The top-level item named `name` in module `m`.
     pub fn item(&self, m: usize, name: &str) -> Option<SyntaxNode> {
         self.mods[m]
@@ -329,5 +340,11 @@ pub(crate) fn resolve(
             );
         }
     }
-    (Pkg { mods }, diags)
+    (
+        Pkg {
+            mods,
+            types: Default::default(),
+        },
+        diags,
+    )
 }

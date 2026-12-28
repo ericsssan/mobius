@@ -6,6 +6,7 @@
 //! ints/bools/strings (`typeck`), then move and borrow checking (`moves`,
 //! spec §7.1–§7.6).
 
+mod aliases;
 mod modules;
 mod moves;
 mod typeck;
@@ -318,6 +319,8 @@ fn count(root: &SyntaxNode) -> Counts {
     c
 }
 
+#[cfg(test)]
+mod alias_tests;
 #[cfg(test)]
 mod borrows_tests;
 #[cfg(test)]
