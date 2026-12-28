@@ -67,12 +67,26 @@ pub(crate) struct Pkg {
 }
 
 impl Pkg {
-    /// The written type `t` with its aliases expanded if it holds a borrow
-    /// (see [`Aliases::expand`]).
+    /// The written type `t` with its aliases expanded if it mentions a
+    /// borrow (see [`Aliases::expand`]).
     pub fn expand(&self, t: &SyntaxNode) -> SyntaxNode {
         self.types
             .get_or_init(|| Aliases::new(self))
             .expand(self, t)
+    }
+
+    /// See [`Aliases::origin`].
+    pub fn origin(&self, n: &SyntaxNode) -> SyntaxNode {
+        self.types
+            .get()
+            .map_or_else(|| n.clone(), |types| types.origin(n))
+    }
+
+    /// See [`Aliases::diagnostics`].
+    pub fn expansion_diagnostics(&self, module: usize) -> Vec<Diagnostic> {
+        self.types
+            .get()
+            .map_or_else(Vec::new, |types| types.diagnostics(module))
     }
 
     /// The top-level item named `name` in module `m`.

@@ -2,32 +2,35 @@
 //! borrow checks: whether a type carries a reference, and which kind, is
 //! asked of what an alias stands for, not of its name.
 //!
-//! Only types that hold a borrow are rewritten. A type that holds none is
-//! returned as written, so names keep their meaning everywhere else.
+//! An expansion is a new syntax tree, built from the nodes of the written
+//! type and of the alias targets. Only types that mention a borrow are
+//! rewritten. A type that mentions none is returned as written, so names
+//! keep their meaning everywhere else.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use mobius_diagnostics::{Diagnostic, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode};
+use rowan::{GreenNode, GreenToken, NodeOrToken};
 
 use crate::modules::{Pkg, item_name};
 use crate::moves::carrying;
 
-/// Longest expansion written out. Only types that hold a borrow are
-/// expanded, so a longer one is replaced by a plain reference.
-const MAX_LEN: usize = 4096;
-/// Deepest nesting of aliases written out; chains of plain names are
-/// followed without nesting.
-const MAX_DEPTH: usize = 32;
-/// Most nodes visited for one expansion. An argument an alias drops leaves
-/// no text behind, so the length alone does not bound the work.
-const MAX_STEPS: usize = 4096;
+/// Most nodes in one expansion (E0312).
+const MAX_NODES: usize = 1 << 15;
+/// Deepest tree an expansion may make: the parser's own limit on written
+/// types, so the checks can walk it (E0312).
+const MAX_HEIGHT: usize = 128;
+/// Deepest nesting of aliases inside aliases (E0312); chains of plain
+/// names are followed without nesting.
+const MAX_DEPTH: usize = 128;
 
-/// What the target of an alias holds.
+/// What the target of an alias mentions.
 #[derive(Default, PartialEq)]
 struct Holds {
     borrow: bool,
-    /// Parameters whose argument the type holds.
+    /// Parameters whose argument the type mentions.
     params: BTreeSet<usize>,
 }
 
@@ -49,6 +52,13 @@ pub(crate) struct Aliases {
     ends: RefCell<HashMap<SyntaxNode, SyntaxNode>>,
     /// Each written type's expansion: the passes ask more than once.
     expanded: RefCell<HashMap<SyntaxNode, SyntaxNode>>,
+    /// Each expansion's written type.
+    origins: RefCell<HashMap<SyntaxNode, SyntaxNode>>,
+    /// Expansions of aliases without parameters, by target and the module
+    /// that reads them.
+    built: RefCell<HashMap<(SyntaxNode, usize), Built>>,
+    /// Written types too large to expand, by module.
+    too_large: RefCell<Vec<(usize, Span)>>,
 }
 
 fn is_type(k: K) -> bool {
@@ -171,16 +181,19 @@ impl Aliases {
     /// What every alias holds. A worklist rather than recursion: chains are
     /// long and may be cyclic.
     fn solve(&mut self, pkg: &Pkg) {
-        let mut users: HashMap<SyntaxNode, Vec<SyntaxNode>> = HashMap::new();
+        // Each user once, however often it names the alias.
+        let mut users: HashMap<SyntaxNode, HashSet<SyntaxNode>> = HashMap::new();
         for (target, alias) in &self.decls {
             for t in target.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
                 if let Some(next) = self.target(pkg, &t, alias.module) {
-                    users.entry(next).or_default().push(target.clone());
+                    users.entry(next).or_default().insert(target.clone());
                 }
             }
         }
         let mut todo: Vec<SyntaxNode> = self.decls.keys().cloned().collect();
+        let mut queued: HashSet<SyntaxNode> = todo.iter().cloned().collect();
         while let Some(target) = todo.pop() {
+            queued.remove(&target);
             let alias = &self.decls[&target];
             let holds = self.held(pkg, &target, alias.module, &alias.params);
             if self
@@ -188,24 +201,25 @@ impl Aliases {
                 .get(&target)
                 .map_or(holds != Holds::default(), |h| *h != holds)
             {
-                todo.extend(users.get(&target).into_iter().flatten().cloned());
+                for user in users.get(&target).into_iter().flatten() {
+                    if queued.insert(user.clone()) {
+                        todo.push(user.clone());
+                    }
+                }
                 self.holds.insert(target, holds);
             }
         }
     }
 
-    /// The borrows `t` holds, taking `params` as open. Agrees with
-    /// [`carrying`] on a type that names no alias.
+    /// The borrows `t` mentions, taking `params` as open: also those in the
+    /// signature of an `escaping fn`, which holds none itself.
     fn held(&self, pkg: &Pkg, t: &SyntaxNode, scope: usize, params: &[String]) -> Holds {
         let mut out = Holds::default();
         let mut todo = vec![t.clone()];
         while let Some(t) = todo.pop() {
             match t.kind() {
                 K::REF_TYPE | K::SLICE_TYPE => out.borrow = true,
-                K::FN_TYPE => {
-                    out.borrow |= carrying(&t);
-                    continue;
-                }
+                K::FN_TYPE => out.borrow |= carrying(&t),
                 K::PATH_TYPE => {
                     let head = path_text(&t);
                     out.borrow |= head == "str" || head == "Iter";
@@ -234,16 +248,57 @@ impl Aliases {
         out
     }
 
-    /// `t` with its aliases expanded when it holds a borrow; else `t`. The
-    /// result of an expansion is detached from the source: its spans are not
-    /// positions in any file.
+    /// `t` with its aliases expanded when it mentions a borrow; else `t`.
+    /// The result of an expansion is detached from the source: its spans are
+    /// not positions in any file. A type too large to expand is returned as
+    /// written, and reported by [`Aliases::diagnostics`].
     pub(crate) fn expand(&self, pkg: &Pkg, t: &SyntaxNode) -> SyntaxNode {
         if let Some(done) = self.expanded.borrow().get(t) {
             return done.clone();
         }
         let done = self.expand_new(pkg, t);
+        if done != *t {
+            self.origins.borrow_mut().insert(done.clone(), t.clone());
+        }
         self.expanded.borrow_mut().insert(t.clone(), done.clone());
         done
+    }
+
+    /// The written type an expanded node comes from; a node of the source
+    /// is its own.
+    pub(crate) fn origin(&self, n: &SyntaxNode) -> SyntaxNode {
+        n.ancestors()
+            .last()
+            .and_then(|root| self.origins.borrow().get(&root).cloned())
+            .unwrap_or_else(|| n.clone())
+    }
+
+    /// E0312 for the written types of `module` too large to expand: the
+    /// outermost of nested ones.
+    pub(crate) fn diagnostics(&self, module: usize) -> Vec<Diagnostic> {
+        let mut spans: Vec<Span> = self
+            .too_large
+            .borrow()
+            .iter()
+            .filter(|(m, _)| *m == module)
+            .map(|(_, s)| s.clone())
+            .collect();
+        spans.sort_by_key(|s| (s.start, usize::MAX - s.end));
+        let mut end = 0;
+        spans.retain(|s| {
+            let outer = s.end > end;
+            end = end.max(s.end);
+            outer
+        });
+        spans
+            .into_iter()
+            .map(|span| {
+                Diagnostic::error("E0312", "type alias expands to too large a type", span)
+                    .with_note(format!(
+                        "written out, a type may have at most {MAX_NODES} parts, {MAX_HEIGHT} levels and {MAX_DEPTH} nested aliases; name a struct instead (spec §4.7)"
+                    ))
+            })
+            .collect()
     }
 
     /// The end of the chain of plain names starting at the target `from`:
@@ -285,7 +340,7 @@ impl Aliases {
             return t.clone();
         };
         // Written as it is, `t` may already say it holds a borrow; else ask
-        // what its aliases hold.
+        // what its aliases mention.
         if !carrying(t) && !self.held(pkg, t, scope, &[]).borrow {
             return t.clone();
         }
@@ -296,137 +351,197 @@ impl Aliases {
         if !named {
             return t.clone();
         }
-        let mut writer = Writer {
+        let mut builder = Builder {
             aliases: self,
             pkg,
             home: scope,
             active: HashSet::new(),
-            out: String::new(),
-            steps: 0,
+            cycles: 0,
         };
-        let written = writer.write(t, scope, &HashMap::new(), 0);
+        let Some(built) = builder.build(t, scope, &[], 0) else {
+            let r = t.text_range();
+            self.too_large.borrow_mut().push((
+                scope,
+                u32::from(r.start()) as usize..u32::from(r.end()) as usize,
+            ));
+            return t.clone();
+        };
         // No alias stood for anything else: keep the node in the source.
-        if written.is_some() && writer.out.trim() == t.text().to_string().trim() {
+        if *t.green() == *built.green {
             return t.clone();
         }
-        written
-            .and_then(|()| parse_type(&writer.out))
-            .or_else(|| parse_type("&()"))
-            .expect("a reference type parses")
+        // A root of its own: expansions share subtrees, and each must still
+        // lead back to its own written type.
+        let root = GreenNode::new(
+            built.green.kind(),
+            built.green.children().map(|c| c.to_owned()),
+        );
+        SyntaxNode::new_root(root)
     }
 }
 
-fn parse_type(text: &str) -> Option<SyntaxNode> {
-    let parse = mobius_syntax::parse(&format!("type Expanded = {text}\n"));
-    if !parse.diagnostics.is_empty() {
-        return None;
-    }
-    let alias = child(&parse.syntax(), K::TYPE_ALIAS)?;
-    // Detach, so nothing of the wrapping alias is an ancestor.
-    Some(target_of(&alias)?.clone_subtree())
+/// An expanded subtree, with its size in nodes and its height.
+#[derive(Clone)]
+struct Built {
+    green: GreenNode,
+    size: usize,
+    height: usize,
 }
 
-struct Writer<'a> {
+/// A type parameter of the alias being expanded, and its argument.
+struct Bound {
+    name: String,
+    built: Built,
+    borrow: bool,
+}
+
+/// The children of a node being built, with their size and height.
+#[derive(Default)]
+struct Node {
+    children: Vec<NodeOrToken<GreenNode, GreenToken>>,
+    size: usize,
+    height: usize,
+}
+
+impl Node {
+    fn token(&mut self, token: GreenToken) {
+        self.children.push(NodeOrToken::Token(token));
+    }
+
+    fn child(&mut self, child: Built) -> Option<()> {
+        self.size += child.size;
+        self.height = self.height.max(child.height);
+        self.children.push(NodeOrToken::Node(child.green));
+        (self.size < MAX_NODES && self.height < MAX_HEIGHT).then_some(())
+    }
+
+    fn finish(self, kind: rowan::SyntaxKind) -> Built {
+        Built {
+            green: GreenNode::new(kind, self.children),
+            size: self.size + 1,
+            height: self.height + 1,
+        }
+    }
+}
+
+struct Builder<'a> {
     aliases: &'a Aliases,
     pkg: &'a Pkg,
     /// The module the expansion is read in.
     home: usize,
-    /// Aliases being written, to stop at a cycle.
+    /// Aliases being expanded, to stop at a cycle.
     active: HashSet<SyntaxNode>,
-    out: String,
-    /// Nodes visited so far.
-    steps: usize,
+    /// Cycles met so far: an expansion cut at one is not reused.
+    cycles: usize,
 }
 
-impl Writer<'_> {
-    fn push(&mut self, text: &str) -> Option<()> {
-        self.out.push_str(text);
-        (self.out.len() <= MAX_LEN).then_some(())
-    }
-
-    /// Write `t`, a node of module `scope`, with `args` for the type
+impl Builder<'_> {
+    /// Expand `t`, a node of module `scope`, with `bound` for the type
     /// parameters in scope. `None` when the result would be too large.
-    fn write(
+    fn build(
         &mut self,
         t: &SyntaxNode,
         scope: usize,
-        args: &HashMap<String, String>,
+        bound: &[Bound],
         depth: usize,
-    ) -> Option<()> {
-        self.steps += 1;
-        if depth > MAX_DEPTH || self.steps > MAX_STEPS {
-            return None;
+    ) -> Option<Built> {
+        if t.kind() != K::PATH_TYPE {
+            return self.copy(t, scope, bound, depth, None);
         }
-        if t.kind() == K::PATH_TYPE {
-            return self.write_path(t, scope, args, depth);
-        }
-        for c in t.children_with_tokens() {
-            if let Some(n) = c.as_node() {
-                self.write(n, scope, args, depth)?;
-            } else if let Some(t) = c.as_token() {
-                self.push(t.text())?;
-            }
-        }
-        Some(())
-    }
-
-    fn write_path(
-        &mut self,
-        t: &SyntaxNode,
-        scope: usize,
-        args: &HashMap<String, String>,
-        depth: usize,
-    ) -> Option<()> {
         let name = path_text(t);
-        if let Some(arg) = args.get(&name) {
-            return self.push(arg);
+        if let Some(b) = bound.iter().find(|b| b.name == name) {
+            return Some(b.built.clone());
         }
-        let given = type_args(t);
         let Some(target) = self.aliases.target(self.pkg, t, scope) else {
-            let name = self.qualified(&name, scope);
-            self.push(&name)?;
-            return self.write_args(&given, scope, args, depth);
+            return self.copy(t, scope, bound, depth, Some(&name));
         };
         // Plain names are followed without nesting.
         let target = self.aliases.chain_end(self.pkg, target);
-        let alias = &self.aliases.decls[&target];
+        if self.active.contains(&target) {
+            // The alias names itself: keep its name alone.
+            self.cycles += 1;
+            return Some(self.path_type(&self.qualified(&name, scope)));
+        }
         let holds = self.aliases.holds.get(&target);
-        if holds.is_none() || self.active.contains(&target) {
-            // The alias holds no borrow, or names itself: keep its name.
-            let name = self.qualified(&name, scope);
-            return self.push(&name);
+        let given = type_args(t);
+        let mentions = |a: &SyntaxNode| self.mentions(a, scope, bound);
+        if !holds.is_some_and(|h| h.borrow) && !given.iter().any(mentions) {
+            // Nothing to read through: keep the name and its arguments.
+            return self.copy(t, scope, bound, depth, Some(&name));
         }
-        let mut bound = HashMap::new();
-        for (param, a) in alias.params.iter().zip(&given) {
-            let start = self.out.len();
-            self.write(a, scope, args, depth + 1)?;
-            bound.insert(param.clone(), self.out.split_off(start));
+        if depth >= MAX_DEPTH {
+            return None;
         }
-        let module = alias.module;
+        let alias = &self.aliases.decls[&target];
+        let key = (target.clone(), self.home);
+        if alias.params.is_empty() {
+            if let Some(done) = self.aliases.built.borrow().get(&key) {
+                return Some(done.clone());
+            }
+        }
+        let mut args = Vec::new();
+        for (i, (param, a)) in alias.params.iter().zip(&given).enumerate() {
+            // An argument the alias drops is in no expansion of it.
+            if holds.is_some_and(|h| h.params.contains(&i)) {
+                args.push(Bound {
+                    name: param.clone(),
+                    built: self.build(a, scope, bound, depth + 1)?,
+                    borrow: self.mentions(a, scope, bound),
+                });
+            }
+        }
+        let cycles = self.cycles;
         self.active.insert(target.clone());
-        self.write(&target, module, &bound, depth + 1)?;
+        let done = self.build(&target, alias.module, &args, depth + 1);
         self.active.remove(&target);
-        Some(())
+        let done = done?;
+        if alias.params.is_empty() && cycles == self.cycles {
+            self.aliases.built.borrow_mut().insert(key, done.clone());
+        }
+        Some(done)
     }
 
-    fn write_args(
+    /// Whether the argument `a`, written where `bound` is, mentions a borrow.
+    fn mentions(&self, a: &SyntaxNode, scope: usize, bound: &[Bound]) -> bool {
+        let names: Vec<String> = bound.iter().map(|b| b.name.clone()).collect();
+        let held = self.aliases.held(self.pkg, a, scope, &names);
+        carrying(a) || held.borrow || held.params.iter().any(|&i| bound[i].borrow)
+    }
+
+    /// `t` with its subtrees expanded. `name` is the name of a path type to
+    /// be kept, rewritten as the home module reads it.
+    fn copy(
         &mut self,
-        given: &[SyntaxNode],
+        t: &SyntaxNode,
         scope: usize,
-        args: &HashMap<String, String>,
+        bound: &[Bound],
         depth: usize,
-    ) -> Option<()> {
-        if given.is_empty() {
-            return Some(());
-        }
-        self.push("<")?;
-        for (i, a) in given.iter().enumerate() {
-            if i > 0 {
-                self.push(", ")?;
+        name: Option<&str>,
+    ) -> Option<Built> {
+        let renamed = name.and_then(|n| {
+            let q = self.qualified(n, scope);
+            (q != n).then_some(q)
+        });
+        let mut node = Node::default();
+        for c in t.children_with_tokens() {
+            match c {
+                NodeOrToken::Node(n) => match &renamed {
+                    Some(q) if n.kind() == K::PATH => node.child(path(q))?,
+                    _ => node.child(self.build(&n, scope, bound, depth)?)?,
+                },
+                NodeOrToken::Token(t) => node.token(t.green().to_owned()),
             }
-            self.write(a, scope, args, depth + 1)?;
         }
-        self.push(">")
+        Some(node.finish(t.green().kind()))
+    }
+
+    fn path_type(&self, name: &str) -> Built {
+        let child = path(name);
+        Built {
+            green: GreenNode::new(K::PATH_TYPE.into(), [NodeOrToken::Node(child.green)]),
+            size: child.size + 1,
+            height: child.height + 1,
+        }
     }
 
     /// `name`, written in module `scope`, as the home module reads it.
@@ -443,4 +558,16 @@ impl Writer<'_> {
         }
         name.to_string()
     }
+}
+
+/// The path node of the dotted `name`.
+fn path(name: &str) -> Built {
+    let mut node = Node::default();
+    for (i, part) in name.split('.').enumerate() {
+        if i > 0 {
+            node.token(GreenToken::new(K::DOT.into(), "."));
+        }
+        node.token(GreenToken::new(K::IDENT.into(), part));
+    }
+    node.finish(K::PATH.into())
 }

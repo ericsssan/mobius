@@ -13,7 +13,8 @@ fn codes(src: &str) -> Vec<&'static str> {
 
 const NONE: [&str; 0] = [];
 
-/// A function returning a borrow of its own local, through `ty`.
+/// The codes for a function with return type `ty` that returns `value`, with
+/// an `i64` local `n` in scope.
 fn returns_local(aliases: &str, ty: &str, value: &str) -> Vec<&'static str> {
     codes(&format!(
         "{aliases}\nfn make() {ty} {{\n    let n = 5\n    return {value}\n}}\n"
@@ -34,7 +35,6 @@ fn return_type_through_aliases() {
         ("type R = (&i64, i64)", "R", "(&n, 1)"),
         ("type S = &i64", "(S, i64)", "(&n, 1)"),
         ("type S = &i64", "!S", "&n"),
-        ("type R = []i64", "R", "&n"),
     ] {
         assert_eq!(
             returns_local(aliases, ty, value),
@@ -42,6 +42,10 @@ fn return_type_through_aliases() {
             "{aliases}: {ty}"
         );
     }
+    assert_eq!(
+        returns_local("type R = []i64", "R", "&n"),
+        returns_local("", "[]i64", "&n")
+    );
 }
 
 #[test]
@@ -68,7 +72,7 @@ fn large_expansions_end() {
     let nest = |inner: &str| format!("{}{inner}{}", "D<".repeat(40), ">".repeat(40));
     let program = |ty: String| format!("type D<T> = (T, T)\nfn f() {ty} = todo()\n");
     assert_eq!(codes(&program(nest("i64"))), NONE);
-    assert_eq!(codes(&program(nest("&i64"))), ["E0706"]);
+    assert_eq!(codes(&program(nest("&i64"))), ["E0706", "E0312"]);
     // Arguments the alias drops count too.
     let args = |i: usize| vec![format!("A{i}"); 8].join(", ");
     let mut dropped = String::from("type K<A, B, C, D, E, F, G, H> = &i64\n");
@@ -231,4 +235,192 @@ fn valid_programs_through_aliases() {
     ] {
         assert_eq!(codes(program), NONE, "{program}");
     }
+}
+
+/// `aliases` with `body`, and `body` with the types written out, give `want`.
+fn both(aliases: &str, body: &str, written: &str, want: &[&str]) {
+    assert_eq!(codes(&format!("{aliases}{body}")), want, "{aliases}{body}");
+    assert_eq!(codes(written), want, "{written}");
+}
+
+#[test]
+fn a_reference_to_an_alias_of_a_reference() {
+    for (aliases, ty) in [("type S = &i64\n", "&S"), ("type R<T> = &T\n", "&R<&i64>")] {
+        both(
+            aliases,
+            &format!(
+                "fn run(f: fn({ty})) escaping fn() {{\n    return () => {{ let g = f }}\n}}\n"
+            ),
+            "fn run(f: fn(& &i64)) escaping fn() {\n    return () => { let g = f }\n}\n",
+            &["E0705"],
+        );
+        both(
+            aliases,
+            &format!("fn f(p: ({ty}, i64)) i64 {{\n    let (a, n) = p\n    n\n}}\n"),
+            "fn f(p: (& &i64, i64)) i64 {\n    let (a, n) = p\n    n\n}\n",
+            &NONE,
+        );
+    }
+}
+
+#[test]
+fn aliases_that_repeat_their_argument() {
+    let user = "struct U { name: String }\n";
+    let pair = "type Q<T> = (T, T, T, T)\n";
+    let main = "fn main() {\n    var u = U { name: \"a\".toString() }\n    f((&u, 1))\n}\n";
+    let q = "Q<Q<Q<Q<Q<i64>>>>>";
+    let program = format!("{user}{pair}fn f(p: (&mut U, {q})) {{}}\n{main}");
+    assert_eq!(codes(&program), ["E0401"]);
+
+    let eight = "type K<T> = (T, T, T, T, T, T, T, T)\n";
+    let run = |ty: &str| {
+        codes(&format!(
+            "{eight}fn run(f: fn({ty})) escaping fn() {{\n    return () => {{ let g = f }}\n}}\n"
+        ))
+    };
+    assert_eq!(run("K<K<K<K<&i64>>>>"), ["E0705"]);
+    assert_eq!(run("K<K<K<K<i64>>>>"), ["E0705"]);
+    // One more level is past the limit, which has its own diagnostic.
+    assert!(run("K<K<K<K<K<&i64>>>>>").contains(&"E0312"));
+}
+
+#[test]
+fn long_chains_of_generic_aliases() {
+    let chain = |n: usize, end: &str| {
+        let mut out: String = (0..n)
+            .map(|i| format!("type A{i}<T> = A{}<T>\n", i + 1))
+            .collect();
+        out += &format!("type A{n}<T> = {end}\n");
+        out
+    };
+    let short = chain(40, "&mut T");
+    assert_eq!(
+        codes(&format!(
+            "{short}fn f(x: A0<i64>) {{}}\nfn main() {{\n    let n = 5\n    f(&mut n)\n}}\n"
+        )),
+        ["E0301"]
+    );
+    let short = chain(40, "&T");
+    assert_eq!(
+        codes(&format!("{short}fn f(x: A0<String>) String = x\n")),
+        ["E0702"]
+    );
+    let short = chain(40, "(T, i64)");
+    assert_eq!(
+        codes(&format!(
+            "{short}fn f(p: A0<&i64>) i64 {{\n    let (a, n) = p\n    n\n}}\n"
+        )),
+        NONE
+    );
+    let long = chain(200, "&T");
+    assert_eq!(
+        codes(&format!("{long}fn f(x: A0<String>) {{}}\n")),
+        ["E0312"]
+    );
+}
+
+#[test]
+fn options_holding_a_reference_through_an_alias() {
+    let items = "struct U { name: String }
+fn own(s: String) { print(s) }
+";
+    for (aliases, ty) in [
+        ("type R = Option<&U>\n", "R"),
+        ("type S = &U\n", "Option<S>"),
+        ("type R<T> = Option<&T>\n", "R<U>"),
+    ] {
+        for body in [
+            "fn f(p: TY) { match p { Some(r) => own(r.name), None => {}, } }\n",
+            "fn f(p: TY) { if let Some(r) = p { own(r.name) } }\n",
+            "fn f(p: TY) {\n    let u = p!\n    own(u.name)\n}\n",
+            "fn f(p: TY) {\n    let u = p.unwrap()\n    own(u.name)\n}\n",
+            "fn get(p: TY) TY = p\nfn f(p: TY) { match get(p) { Some(r) => own(r.name), None => {}, } }\n",
+        ] {
+            both(
+                &format!("{items}{aliases}"),
+                &body.replace("TY", ty),
+                &format!("{items}{}", body.replace("TY", "Option<&U>")),
+                &["E0702"],
+            );
+            let valid = body.replace(".name)", ".name.clone())");
+            both(
+                &format!("{items}{aliases}"),
+                &valid.replace("TY", ty),
+                &format!("{items}{}", valid.replace("TY", "Option<&U>")),
+                &NONE,
+            );
+        }
+        let bump = "impl U {
+    fn bump(self: &mut Self) {}
+    fn show(self: &Self) {}
+}
+fn f(p: TY) { match p { Some(r) => r.bump(), None => {}, } }
+";
+        both(
+            &format!("{items}{aliases}"),
+            &bump.replace("TY", ty),
+            &format!("{items}{}", bump.replace("TY", "Option<&U>")),
+            &["E0301"],
+        );
+        let show = bump.replace("r.bump()", "r.show()");
+        both(
+            &format!("{items}{aliases}"),
+            &show.replace("TY", ty),
+            &format!("{items}{}", show.replace("TY", "Option<&U>")),
+            &NONE,
+        );
+    }
+}
+
+#[test]
+fn receivers_written_as_an_alias() {
+    let program = |alias: &str, body: &str| {
+        format!(
+            "struct U {{ name: String }}
+fn own(s: String) {{ print(s) }}
+type R = {alias}
+impl U {{
+    fn show(self: R) {{ {body} }}
+}}
+"
+        )
+    };
+    assert_eq!(codes(&program("&U", "own(self.name)")), ["E0702"]);
+    assert_eq!(codes(&program("&mut U", "own(self.name)")), ["E0702"]);
+    assert_eq!(codes(&program("&U", "own(self.name.clone())")), NONE);
+    assert_eq!(
+        codes(&program("&mut U", "self.name = \"a\".toString()")),
+        NONE
+    );
+    let bump = |ty: &str| {
+        codes(&format!(
+            "struct U {{ name: String }}
+type R = &U
+impl U {{
+    fn bump(self: &mut Self) {{}}
+    fn show(self: {ty}) {{ self.bump() }}
+}}
+"
+        ))
+    };
+    assert_eq!(bump("R"), ["E0301"]);
+    assert_eq!(bump("&U"), ["E0301"]);
+}
+
+#[test]
+fn aliases_of_an_escaping_function_type() {
+    let aliases = "type S = &i64\ntype G = escaping fn() S\n";
+    let body = "fn make() G {\n    let n = 5\n    return () => &n\n}\n";
+    let written = "fn make() escaping fn() &i64 {\n    let n = 5\n    return () => &n\n}\n";
+    assert_eq!(codes(&format!("{aliases}{body}")), codes(written));
+    assert_ne!(codes(written), NONE);
+    let valid = "fn make(x: S) G {\n    return () => todo()\n}\n";
+    assert_eq!(codes(&format!("{aliases}{valid}")), NONE);
+}
+
+#[test]
+fn an_alias_named_many_times() {
+    let many = vec!["A"; 2000].join(", ");
+    let program = format!("type A = &i64\ntype T = ({many})\nfn f(x: T) {{}}\n");
+    assert_eq!(codes(&program), NONE);
 }

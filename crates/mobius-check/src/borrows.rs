@@ -1930,7 +1930,7 @@ pub(crate) fn check_signature(f: &SyntaxNode, pkg: &Pkg) -> Option<Diagnostic> {
     if let Some(l) = child(f, K::PARAM_LIST) {
         for p in l.children() {
             match p.kind() {
-                K::SELF_PARAM if self_mode(f) != Some(SelfMode::Value) => {
+                K::SELF_PARAM if self_mode(f, pkg) != Some(SelfMode::Value) => {
                     names.push("self".to_string())
                 }
                 K::PARAM if super::param_type(&p).is_some_and(|t| carrying(&pkg.expand(&t))) => {

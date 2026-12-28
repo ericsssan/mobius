@@ -35,9 +35,12 @@ pub(super) fn ret_type(f: &SyntaxNode) -> Option<SyntaxNode> {
     child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())))
 }
 
-pub(super) fn self_mode(f: &SyntaxNode) -> Option<SelfMode> {
+pub(super) fn self_mode(f: &SyntaxNode, pkg: &Pkg) -> Option<SelfMode> {
     let s = child(f, K::PARAM_LIST).and_then(|l| child(&l, K::SELF_PARAM))?;
-    let toks: Vec<K> = s
+    // `self: R` borrows as what the alias `R` stands for does.
+    let written = receiver_type(&s, pkg).filter(|t| t.kind() == K::REF_TYPE);
+    let toks: Vec<K> = written
+        .unwrap_or(s)
         .descendants_with_tokens()
         .filter_map(|x| x.into_token())
         .map(|t| t.kind())
@@ -839,6 +842,11 @@ fn written_shared(t: &SyntaxNode) -> bool {
     t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Shared)
 }
 
+/// The written type of a `self` parameter, aliases expanded.
+pub(super) fn receiver_type(p: &SyntaxNode, pkg: &Pkg) -> Option<SyntaxNode> {
+    param_type(p).map(|t| pkg.expand(&t))
+}
+
 fn param_type(p: &SyntaxNode) -> Option<SyntaxNode> {
     p.children().find(|c| is_type(c.kind()))
 }
@@ -937,17 +945,11 @@ impl Mover<'_> {
                 }
                 K::IMPL_DECL | K::TRAIT_DECL => {
                     for f in item.descendants().filter(|d| d.kind() == K::FN_DECL) {
-                        let by_value = child(&f, K::PARAM_LIST)
-                            .and_then(|l| child(&l, K::SELF_PARAM))
-                            .is_some_and(|s| {
-                                !s.children().any(|c| c.kind() == K::REF_TYPE)
-                                    && first_token(&s, K::AMP).is_none()
-                                    && first_token(&s, K::AMP_MUT).is_none()
-                            });
+                        let by_value = self_mode(&f, self.pkg) == Some(SelfMode::Value);
                         if let Some(n) = first_token(&f, K::IDENT) {
                             let ret = self.expanded(ret_type(&f));
                             let info = MethodInfo {
-                                mode: self_mode(&f).unwrap_or(SelfMode::Value),
+                                mode: self_mode(&f, self.pkg).unwrap_or(SelfMode::Value),
                                 ret_carry: ret.as_ref().is_some_and(borrows::carrying),
                                 result_storage: ret.as_ref().map_or(Storage::Unknown, |ty| {
                                     Storage::written(ty, self.shadow(self.prefix.as_deref()))
@@ -1061,13 +1063,11 @@ impl Mover<'_> {
                 let first = self.vars.len();
                 match p.kind() {
                     K::SELF_PARAM => {
-                        let borrow = p.children().any(|c| c.kind() == K::REF_TYPE)
-                            || first_token(&p, K::AMP).is_some()
-                            || first_token(&p, K::AMP_MUT).is_some();
+                        let mode = self_mode(f, self.pkg);
+                        let borrow = mode != Some(SelfMode::Value);
                         let ty_name = self.impl_self.clone();
                         let id = self.declare("self", borrow, Some(borrow), ty_name);
                         self.vars[id].decl = span(&p);
-                        let mode = self_mode(f);
                         self.vars[id].mutable =
                             mode == Some(SelfMode::Mut) || first_token(&p, K::VAR_KW).is_some();
                         if borrow {

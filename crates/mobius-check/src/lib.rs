@@ -152,6 +152,7 @@ fn check_module(
     });
     d.extend(t);
     d.extend(ownership);
+    d.extend(pkg.expansion_diagnostics(i));
     let types = std::mem::take(&mut facts.types);
     d.sort_by_key(|d| (d.span.start, d.span.end));
     (d, types)

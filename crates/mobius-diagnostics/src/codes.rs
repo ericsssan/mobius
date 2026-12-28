@@ -191,6 +191,14 @@ has no finite set of types. Generic struct fields that name generic structs more
 are rejected the same way (spec §4.6).",
     },
     CodeInfo {
+        code: "E0312",
+        title: "type alias expands to too large a type",
+        explain: "The borrow rules read a written type with its aliases written out. An alias that \
+mentions a borrow and expands past 32,768 parts, 128 levels or 128 nested aliases is rejected: \
+usually aliases that repeat their argument, such as `type P<T> = (T, T)` nested many times. Name a \
+struct instead (spec §4.7).",
+    },
+    CodeInfo {
         code: "E0401",
         title: "mismatched types",
         explain: "A value's type differs from the type required here. There are no implicit \
