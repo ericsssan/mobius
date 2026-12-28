@@ -777,6 +777,45 @@ fn cut_type_name(mut name: String) -> String {
     name
 }
 
+/// What a written type stands for, as a source or target of `as`.
+#[derive(Clone, Copy)]
+enum Named {
+    /// A number, `bool`, `char` or distinct type; `Unknown` for `f32`,
+    /// which is not typed yet.
+    Scalar(Ty),
+    Other,
+    /// It names nothing, which is reported where it is written.
+    Unresolved,
+}
+
+impl Named {
+    fn of(t: Ty) -> Self {
+        match t {
+            Ty::Int(_) | Ty::F64 | Ty::Bool | Ty::Char | Ty::Distinct(..) => Self::Scalar(t),
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Whether `e` is the name `self`.
+fn is_self(e: &SyntaxNode) -> bool {
+    let mut tokens = e
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| !t.kind().is_trivia());
+    e.kind() == K::PATH_EXPR
+        && tokens.next().is_some_and(|t| t.kind() == K::SELF_KW)
+        && tokens.next().is_none()
+}
+
+/// The type an impl is for, written last: `impl Trait for Type`. A trait
+/// has none.
+fn implementing_type(owner: &SyntaxNode) -> Option<SyntaxNode> {
+    (owner.kind() == K::IMPL_DECL)
+        .then(|| owner.children().filter(|c| is_type(c.kind())).last())
+        .flatten()
+}
+
 /// Reference requirements that survive the value type checker's erasure.
 #[derive(Clone)]
 enum ReferenceExpectation {
@@ -784,6 +823,8 @@ enum ReferenceExpectation {
     ArrayOrSlice,
     Direct {
         written: String,
+        /// The written type, when there is one.
+        node: Option<SyntaxNode>,
         target: Option<(BorrowAccess, Ty)>,
     },
     Option(Box<Self>),
@@ -1491,6 +1532,8 @@ struct Checker<'a> {
     reported_receivers: HashSet<Span>,
     exclusive_values: HashSet<Span>,
     scalar_casts: HashSet<Span>,
+    /// Expressions that hold or refer to a tuple, which has no type here.
+    tuple_values: HashSet<Span>,
     reference_method_args: HashMap<Span, BorrowAccess>,
     owned_call_results: HashSet<Span>,
     checked_string_results: HashMap<Span, Option<BorrowAccess>>,
@@ -1811,6 +1854,7 @@ pub(crate) fn check_module(
         exclusive_values: HashSet::new(),
         reported_receivers: HashSet::new(),
         scalar_casts: HashSet::new(),
+        tuple_values: HashSet::new(),
         owned_call_results: HashSet::new(),
         checked_string_results: HashMap::new(),
         method_ref_results: HashMap::new(),
@@ -6016,6 +6060,7 @@ impl Checker<'_> {
         {
             reference_expectation = Some(ReferenceExpectation::Direct {
                 written: "a reference".into(),
+                node: None,
                 target: if mutable {
                     None
                 } else {
@@ -6188,6 +6233,7 @@ impl Checker<'_> {
                 if self.list_tuple_items.contains_key(&list) {
                     reference_expectation = Some(ReferenceExpectation::Direct {
                         written: "a reference".into(),
+                        node: None,
                         target: Some((access, ty)),
                     });
                 }
@@ -6970,6 +7016,7 @@ impl Checker<'_> {
         if written.kind() == K::REF_TYPE {
             return Some(ReferenceExpectation::Direct {
                 written: written.text().to_string().trim().into(),
+                node: Some(written.clone()),
                 target: ref_access(written).map(|access| (access, self.ref_pointee(written, None))),
             });
         }
@@ -7203,7 +7250,9 @@ impl Checker<'_> {
     ) -> Option<(Span, &'a str, String)> {
         match reference {
             ReferenceExpectation::ArrayOrSlice | ReferenceExpectation::Tuple(_) => None,
-            ReferenceExpectation::Direct { written, target } => {
+            ReferenceExpectation::Direct {
+                written, target, ..
+            } => {
                 let at = span(result);
                 let (actual, access) = self
                     .param_values
@@ -7246,8 +7295,12 @@ impl Checker<'_> {
                         .find_map(|tail| self.reference_mismatch(item, payload, tail, false));
                 }
                 let local_payload = self.checked_option_value(result);
-                if let (Some((id, access, _)), ReferenceExpectation::Direct { written, target }) =
-                    (local_payload, item.as_ref())
+                if let (
+                    Some((id, access, _)),
+                    ReferenceExpectation::Direct {
+                        written, target, ..
+                    },
+                ) = (local_payload, item.as_ref())
                 {
                     let actual =
                         self.incompatible_reference(*target, Ty::Struct(id), Some(access))?;
@@ -7616,6 +7669,9 @@ impl Checker<'_> {
         let ownership = self.ownership(e, ty);
         self.ownerships.insert(span(e), ownership);
         if ty.is_opaque() {
+            if let Some(IteratorItem::Tuple(..)) = self.expression_item(e, ty) {
+                self.tuple_values.insert(span(e));
+            }
             let pointee = single_ident(e)
                 .filter(|_| e.kind() == K::PATH_EXPR)
                 .and_then(|name| self.lookup(name.text()))
@@ -10743,6 +10799,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
             local.reference_expectation = Some(ReferenceExpectation::Direct {
                 written: "a reference".into(),
+                node: None,
                 target: Some((access, ty)),
             });
             self.inferred_reference_bindings.insert(at.clone());
@@ -10752,6 +10809,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             if ty.is_opaque() && self.inferred_reference_bindings.contains(&at) {
                 local.reference_expectation = Some(ReferenceExpectation::Direct {
                     written: "a reference".into(),
+                    node: None,
                     target: None,
                 });
             }
@@ -11720,11 +11778,20 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
             None => Ty::Unknown,
         };
         let target_reported = self.diags.len() != lowering;
-        let scalar =
-            !matches!(to, Ty::Param(_)) && target.as_ref().is_some_and(|t| self.names_scalar(t));
-        if scalar {
+        // What the written target stands for, which `lower` does not
+        // always say.
+        let named = target.as_ref().map(|t| self.named(t, false));
+        let resolved = match named {
+            Some(Named::Scalar(t)) if !matches!(to, Ty::Param(_)) => Some(t),
+            _ => None,
+        };
+        if resolved.is_some() {
             self.scalar_casts.insert(span(e));
         }
+        let kind = match to {
+            Ty::Unknown => resolved.unwrap_or(Ty::Unknown),
+            t => t,
+        };
         let cap = |t: Ty| matches!(t, Ty::Cap(_) | Ty::Caps);
         if (cap(from) || cap(to)) && from != to && from != Ty::Never {
             let msg = format!("cannot cast {} to {}", self.tn(from), self.tn(to));
@@ -11738,20 +11805,34 @@ another type (spec §10)",
         // `f32` is a number that is not typed yet.
         let convertible = match to {
             Ty::Int(_) | Ty::F64 | Ty::Bool | Ty::Char | Ty::Distinct(..) => true,
-            Ty::Unknown => scalar || target.is_none(),
+            Ty::Unknown => resolved.is_some() || target.is_none(),
             _ => false,
         };
         if !convertible {
-            if !target_reported {
+            // A target that names nothing is reported as such.
+            if !target_reported && !matches!(named, Some(Named::Unresolved)) {
                 self.invalid_cast(e, None, from, to, target.as_ref());
             }
             return Ty::Unknown;
         }
-        if matches!(from, Ty::Distinct(..)) || matches!(to, Ty::Distinct(..)) {
+        // Some values have no type of their own: find what is known of them.
+        if let Some(v) = value.as_ref().filter(|_| from == Ty::Unknown) {
+            let v = crate::moves::strip_parens(v);
+            match self.untyped_source(&v) {
+                Ok(known) => from = known,
+                Err(what) => {
+                    if !operand_reported {
+                        self.invalid_cast(e, what, from, to, target.as_ref());
+                    }
+                    return Ty::Unknown;
+                }
+            }
+        }
+        if matches!(from, Ty::Distinct(..)) || matches!(kind, Ty::Distinct(..)) {
             let literal = value.as_ref().and_then(|v| {
                 mobius_syntax::integer_literal(v).map(|(negative, token)| (v, negative, token))
             });
-            match (from, to, literal) {
+            match (from, kind, literal) {
                 (Ty::IntLit, Ty::Distinct(_, i), Some((value, negative, token))) => {
                     if !int_value(token.text())
                         .is_some_and(|v| self.check_literal_range(i, value, negative, v))
@@ -11770,7 +11851,7 @@ another type (spec §10)",
                     self.diags.push(
                         Diagnostic::error(
                             "E0401",
-                            format!("cannot cast {} to {}", self.tn(from), self.tn(to)),
+                            format!("cannot cast {} to {}", self.tn(from), self.tn(kind)),
                             span(e),
                         )
                         .with_note(
@@ -11787,70 +11868,107 @@ another type (spec §10)",
         while let Ty::Ref(_) = source {
             source = self.deref_ty(source);
         }
-        // Some references have no type of their own. One known to refer
-        // to something that is not a number is rejected.
-        let mut unrecorded = false;
-        if let Some(v) = value.as_ref().filter(|_| from == Ty::Unknown) {
-            let v = crate::moves::strip_parens(v);
-            if self.is_non_number_self(&v) {
-                self.invalid_cast(e, Some("Self"), from, to, target.as_ref());
-                return Ty::Unknown;
-            }
-            let payload = single_ident(&v)
-                .filter(|_| v.kind() == K::PATH_EXPR)
-                .and_then(|name| self.lookup(name.text()))
-                .and_then(|local| {
-                    let borrowed = local.borrowed_option_payload.as_ref().map(|p| p.0);
-                    borrowed.or(local.option_payload_reference.as_ref().map(|p| p.0))
-                })
-                .map(Ty::Struct);
-            let pointee =
-                payload.or_else(|| self.noncopy_reference_pointees.get(&span(&v)).copied());
-            if let Some(pointee) = pointee {
-                source = pointee;
-                from = pointee;
-            } else if let Some((access, pointee, written)) = self.written_pointee(&v) {
-                if pointee != Ty::Unknown {
-                    source = pointee;
-                    from = self.ref_of(access == BorrowAccess::Exclusive, pointee);
-                } else {
-                    // `lower` records no primitive for `f32` or an alias.
-                    let name = written.trim_start_matches('&').trim_start();
-                    let name = name.strip_prefix("mut ").unwrap_or(name);
-                    let path: Vec<String> = name.split('.').map(|p| p.trim().to_string()).collect();
-                    match self.scalar_named(&path) {
-                        Some(scalar) => source = scalar,
-                        // An inferred reference has no written type.
-                        None => unrecorded = written.starts_with('&'),
-                    }
-                }
-            }
-        }
         // `bool` and `char` are not numbers: each converts only to itself.
-        let valid = !unrecorded
-            && match source {
-                Ty::Unknown | Ty::Never => true,
-                Ty::Distinct(_, i) => to == Ty::Int(i),
-                Ty::Bool | Ty::Char => source == to,
-                Ty::Int(_) | Ty::IntLit | Ty::F64 => !matches!(to, Ty::Bool | Ty::Char),
-                _ => false,
-            };
+        let valid = match source {
+            Ty::Unknown | Ty::Never => true,
+            Ty::Distinct(_, i) => kind == Ty::Int(i),
+            Ty::Bool | Ty::Char => source == kind,
+            Ty::Int(_) | Ty::IntLit | Ty::F64 => !matches!(kind, Ty::Bool | Ty::Char),
+            _ => false,
+        };
         if !valid {
-            self.invalid_cast(
-                e,
-                unrecorded.then_some("a reference"),
-                from,
-                to,
-                target.as_ref(),
-            );
+            self.invalid_cast(e, None, from, to, target.as_ref());
             return Ty::Unknown;
         }
         to
     }
 
-    /// The access, pointee and written form of the `&T` that `value`'s
+    /// What is known of the source `v` of a cast, which has no type: the
+    /// type to judge it by, `Unknown` to accept it, or `Err` with what to
+    /// call it when it is something other than a number.
+    fn untyped_source(&mut self, v: &SyntaxNode) -> Result<Ty, Option<&'static str>> {
+        if let Some(named) = self.self_value(v) {
+            return match named {
+                Named::Scalar(t) => Ok(t),
+                Named::Other => Err(Some("Self")),
+                Named::Unresolved => Ok(Ty::Unknown),
+            };
+        }
+        let payload = single_ident(v)
+            .filter(|_| v.kind() == K::PATH_EXPR)
+            .and_then(|name| self.lookup(name.text()))
+            .and_then(|local| {
+                let borrowed = local.borrowed_option_payload.as_ref().map(|p| p.0);
+                borrowed.or(local.option_payload_reference.as_ref().map(|p| p.0))
+            })
+            .map(Ty::Struct);
+        if let Some(pointee) =
+            payload.or_else(|| self.noncopy_reference_pointees.get(&span(v)).copied())
+        {
+            return Ok(pointee);
+        }
+        let written = self
+            .written_pointee(v)
+            .map(|(access, pointee, node)| (access, pointee, node.clone()));
+        if let Some((access, pointee, node)) = written {
+            match self.named(&node, true) {
+                Named::Scalar(t) => return Ok(t),
+                _ if pointee != Ty::Unknown => {
+                    return Ok(self.ref_of(access == BorrowAccess::Exclusive, pointee));
+                }
+                Named::Other => return Err(Some("a reference")),
+                Named::Unresolved => return Ok(Ty::Unknown),
+            }
+        }
+        // A borrow of something that is not copied, such as a list.
+        if let Some(pointee) = self.ownership_of(v).value.pointee() {
+            return Ok(pointee);
+        }
+        let mut results = Vec::new();
+        tails(v, &mut results);
+        let tuple = results.iter().any(|r| {
+            let r = Self::ungroup_expr(r);
+            self.tuple_values.contains(&span(&r))
+        });
+        if tuple || self.returns_trait_self(v) {
+            return Err(None);
+        }
+        Ok(Ty::Unknown)
+    }
+
+    /// Whether `call` is `self.m()` in a trait whose `m` returns `Self`,
+    /// by value or by reference: the implementing type is not known there.
+    fn returns_trait_self(&self, call: &SyntaxNode) -> bool {
+        let Some(callee) = child(call, K::FIELD_EXPR).filter(|_| call.kind() == K::CALL_EXPR)
+        else {
+            return false;
+        };
+        let on_self = callee
+            .children()
+            .find(|c| is_expr(c.kind()))
+            .is_some_and(|r| is_self(&crate::moves::strip_parens(&r)));
+        let Some(method) = first_token(&callee, K::IDENT).filter(|_| on_self) else {
+            return false;
+        };
+        call.ancestors()
+            .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+            .filter(|owner| owner.kind() == K::TRAIT_DECL)
+            .and_then(|owner| child(&owner, K::ITEM_LIST))
+            .and_then(|list| {
+                list.children()
+                    .find(|f| first_token(f, K::IDENT).is_some_and(|n| n.text() == method.text()))
+            })
+            .and_then(|f| ret_type(&f))
+            .is_some_and(|t| {
+                let t = t.text().to_string();
+                let t = t.trim_start_matches('&').trim_start();
+                t.strip_prefix("mut ").unwrap_or(t).trim() == "Self"
+            })
+    }
+
+    /// The access, pointee and written type of the `&T` that `value`'s
     /// name was declared with, or that `name!` unwraps from an `Option`.
-    fn written_pointee(&self, value: &SyntaxNode) -> Option<(BorrowAccess, Ty, &str)> {
+    fn written_pointee(&self, value: &SyntaxNode) -> Option<(BorrowAccess, Ty, &SyntaxNode)> {
         let unwrap = value.kind() == K::UNWRAP_EXPR;
         let name = if unwrap {
             crate::moves::strip_parens(&value.children().find(|c| is_expr(c.kind()))?)
@@ -11868,35 +11986,26 @@ another type (spec §10)",
         };
         match expectation {
             ReferenceExpectation::Direct {
-                written,
+                node: Some(node),
                 target: Some((access, pointee)),
-            } => Some((*access, *pointee, written)),
+                ..
+            } => Some((*access, *pointee, node)),
             _ => None,
         }
     }
 
-    /// Whether `value` is `self` in a trait, or in an impl of a type that
-    /// is not a number.
-    fn is_non_number_self(&self, value: &SyntaxNode) -> bool {
-        let mut tokens = value
-            .descendants_with_tokens()
-            .filter_map(|e| e.into_token())
-            .filter(|t| !t.kind().is_trivia());
-        if value.kind() != K::PATH_EXPR
-            || tokens.next().is_none_or(|t| t.kind() != K::SELF_KW)
-            || tokens.next().is_some()
-        {
-            return false;
+    /// For `self` in a trait or impl: what the implementing type is.
+    fn self_value(&mut self, value: &SyntaxNode) -> Option<Named> {
+        if !is_self(value) {
+            return None;
         }
-        let Some(owner) = value
+        let owner = value
             .ancestors()
-            .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
-        else {
-            return false;
-        };
-        // The implementing type is written last: `impl Trait for Type`.
-        let implementing = owner.children().filter(|c| is_type(c.kind())).last();
-        owner.kind() == K::TRAIT_DECL || !implementing.is_some_and(|t| self.names_scalar(&t))
+            .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))?;
+        Some(match implementing_type(&owner) {
+            Some(t) => self.named(&t, true),
+            None => Named::Other,
+        })
     }
 
     fn invalid_cast(
@@ -11924,16 +12033,116 @@ underlying integer type (spec §4.2)",
             ));
     }
 
-    /// Whether a written type names a number, `bool` or `char`, directly or
-    /// through aliases, which `lower` does not follow to a primitive.
-    fn names_scalar(&self, t: &SyntaxNode) -> bool {
-        t.kind() == K::PATH_TYPE && {
-            let path: Vec<String> = path_idents(t)
+    /// What the written type `t` stands for, through parentheses, aliases
+    /// (plain, generic or refined) and `Self`, and through references when
+    /// `through_refs`. Reports nothing.
+    fn named(&mut self, t: &SyntaxNode, through_refs: bool) -> Named {
+        let mut t = t.clone();
+        let mut scope = self.scope_mod();
+        // The parameters of each generic alias entered, with their
+        // arguments and where those are written. An argument is followed
+        // only when the alias stands for it.
+        let mut frames: Vec<(HashMap<String, SyntaxNode>, usize, Option<usize>)> = Vec::new();
+        let mut frame = None;
+        for _ in 0..128 {
+            match t.kind() {
+                K::TUPLE_TYPE => {
+                    let inner = Self::ungroup_union_payload(t.clone());
+                    if inner == t {
+                        return Named::Other;
+                    }
+                    t = inner;
+                    continue;
+                }
+                K::REF_TYPE if through_refs => {
+                    match t.children().find(|c| is_type(c.kind())) {
+                        Some(inner) if inner.text().to_string().trim() != "str" => t = inner,
+                        _ => return Named::Other,
+                    }
+                    continue;
+                }
+                K::PATH_TYPE => {}
+                _ => return Named::Other,
+            }
+            let Some(path) = child(&t, K::PATH) else {
+                return Named::Other;
+            };
+            if first_token(&path, K::SELF_TYPE_KW).is_some() {
+                let implementing = self
+                    .pkg
+                    .origin(&t)
+                    .ancestors()
+                    .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+                    .and_then(|owner| implementing_type(&owner));
+                let Some(implementing) = implementing else {
+                    return Named::Other;
+                };
+                (t, frame) = (implementing, None);
+                continue;
+            }
+            let parts: Vec<String> = path_idents(&t)
                 .iter()
                 .map(|i| i.text().to_string())
                 .collect();
-            self.scalar_named(&path).is_some()
+            let (module, name) = match parts.as_slice() {
+                [name] => {
+                    if let Some(i) = frame {
+                        let (args, from, parent): &(HashMap<_, SyntaxNode>, _, _) = &frames[i];
+                        if let Some(arg) = args.get(name) {
+                            (t, scope, frame) = (arg.clone(), *from, *parent);
+                            continue;
+                        }
+                    }
+                    if let Some(bound) = self.bound_name(&t, name) {
+                        return Named::of(bound);
+                    }
+                    (scope, name)
+                }
+                [head, name] => match self.pkg.mods[scope].aliases.get(head) {
+                    Some(&module) => (module, name),
+                    // A std module's types are not numbers.
+                    None if self.std_alias(head).is_some() => return Named::Other,
+                    None => return Named::Unresolved,
+                },
+                _ => return Named::Other,
+            };
+            if name == "f32" {
+                return Named::Scalar(Ty::Unknown);
+            }
+            if let Some(ty) = prim(name) {
+                return Named::of(ty);
+            }
+            if let Some((target, module)) = self.alias_named(&t, &parts.join("."), scope) {
+                let params = target.parent().map_or_else(Vec::new, |p| own_generics(&p));
+                if !params.is_empty() {
+                    let args = child(&t, K::GENERIC_ARGS)
+                        .into_iter()
+                        .flat_map(|g| g.children())
+                        .filter(|c| is_type(c.kind()));
+                    frames.push((params.into_iter().zip(args).collect(), scope, frame));
+                    frame = Some(frames.len() - 1);
+                } else {
+                    frame = None;
+                }
+                (t, scope) = (target, module);
+                continue;
+            }
+            if let Some(&ty) = self.distinct_types.get(&self.qualify(module, name)) {
+                return Named::Scalar(ty);
+            }
+            let declared = if parts.len() == 2 {
+                self.pkg.item(module, name).is_some()
+            } else {
+                // A name from an imported alias is read in its own module.
+                from_alias(&t) || self.known_type_name(&t, name) || declared_locally(&t, name)
+            };
+            return if declared {
+                Named::Other
+            } else {
+                Named::Unresolved
+            };
         }
+        Named::Other
     }
 
     /// The number, `bool` or `char` that a type path names, directly or
@@ -15339,6 +15548,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let ReferenceExpectation::Direct {
             written,
             target: Some((_, ty)),
+            ..
         } = reference?
         else {
             return None;
