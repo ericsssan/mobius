@@ -5565,7 +5565,8 @@ fn reference_holder_scope_requires_standard_receiver_for_extraction() {
                  showS(r)
              }"
         ),
-        ["E0707"]
+        // The declared `Iter` is a generic struct, so `Iter<&User>` is E0703.
+        ["E0703", "E0703", "E0707"]
     );
     assert_eq!(
         codes(
@@ -5726,7 +5727,10 @@ fn iterator_adapters_preserve_item_shape_and_ignore_shadowed_methods() {
                  showS(r)
              }}"
         );
-        assert_eq!(codes(&source), ["E0707"], "{source}");
+        // The declared `Iter` is a generic struct: each `Iter<&User>` is E0703.
+        let mut expected = vec!["E0703"; source.matches("Iter<&User>").count()];
+        expected.push("E0707");
+        assert_eq!(codes(&source), expected, "{source}");
     }
 }
 
@@ -10799,4 +10803,172 @@ fn an_owned_use_of_a_borrow_offers_a_clone() {
         assert!(source.contains(fixed), "{source}");
         assert!(check_source(&source).diagnostics.is_empty(), "{source}");
     }
+}
+
+// ---- §7.2 E0703 by storage position, aliases expanded ----
+
+const STORED: &str = "enum W<T> { One(value: T) }
+struct Box<T> { value: T }
+type R = &i64
+type RR = R
+type Pair = (i64, R)
+type Name = str
+type Tup<T> = (T, &i64)
+type Loop = List<Loop>
+type Cb = escaping fn(&User) bool
+";
+
+#[test]
+fn stored_borrows_are_reported() {
+    for source in [
+        "enum E { A(x: &i64) }",
+        "enum E { A(x: str) }",
+        "enum E { A(x: []i64) }",
+        "enum E<T> { A(x: T, y: List<&T>) }",
+        "enum E<T> { A(x: (T, &T)) }",
+        "error E { A(x: &String) }",
+        "enum E { A(x: R) }",
+        "enum E { A(x: Option<RR>) }",
+        "struct S { x: R }",
+        "struct S { x: Pair }",
+        "struct S { x: Name }",
+        "struct S { x: Tup<i64> }",
+        "type L = List<&i64>",
+        "struct S<T> { x: RR }",
+        "struct S { x: [2]R }",
+        "fn g(x: List<R>) {}",
+        "fn g(x: Set<Name>) {}",
+        "fn g(x: Map<String, Pair>) {}",
+        "fn g(x: Map<(i64, &i64), i64>) {}",
+        "fn g() {\n    let x = W<R>.One(value: todo())\n}",
+        "fn g(x: W<&i64>) {}",
+        "fn g(x: Box<R>) {}",
+        "fn g(x: &Box<(i64, str)>) {}",
+        "fn g(y: &i64) Box<&i64> = todo()",
+        "fn g(x: Option<W<&i64>>) {}",
+        "type B = W<&i64>",
+        "const C: R = todo()",
+        "const C: (Name, Name) = todo()",
+        "fn g() {\n    type L = &i64\n    let x: List<L> = todo()\n}",
+    ] {
+        assert_eq!(codes(&format!("{STORED}{source}\n")), ["E0703"], "{source}");
+    }
+}
+
+#[test]
+fn borrows_outside_storage_are_accepted() {
+    for source in [
+        "fn g(x: R, y: RR, z: Pair) {}",
+        "fn g(x: &List<i64>, y: Option<&User>, z: (&User, i64)) {}",
+        "fn g(x: &W<i64>, y: Box<String>, z: Iter<&User>) {}",
+        "fn g(x: Option<R>) {}",
+        "fn g<T>(x: W<T>, y: Box<T>) {}",
+        "struct S { x: Box<i64>, y: Loop, z: Cb }",
+        "struct S<R> { x: R, y: List<R> }",
+        "enum E { A(x: fn(i64) i64) }",
+        "enum E { A(x: escaping fn(&User) bool) }",
+        "enum E { A(x: List<Cb>) }",
+        "fn g(x: W<Cb>) {}",
+        "const C: Name = \"a\"",
+        "const C: &str = \"a\"",
+    ] {
+        assert_eq!(codes(&format!("{STORED}{source}\n")), NONE, "{source}");
+    }
+}
+
+const GENERIC: &str = "enum W<T> { One(value: T), Two }
+type L<T> = List<T>
+type M<T> = L<(i64, T)>
+type B<T> = W<T>
+type Id<T> = T
+type Ph<T> = i64
+type Sig<T> = fn(W<T>)
+type Rec<T> = List<Rec<(T, T)>>
+type Tup<T> = (T, i64)
+type R = &i64
+type F = fn(&i64) bool
+type S<T> = &str
+";
+
+#[test]
+fn borrows_stored_by_generic_aliases_are_reported_once() {
+    for source in [
+        "fn g(x: L<&i64>) {}",
+        "fn g(x: L<&String>) {}",
+        "fn g(x: L<R>) {}",
+        "fn g(x: M<&i64>) {}",
+        "fn g(x: B<&i64>) {}",
+        "fn g(x: L<fn(i64) i64>) {}",
+        "fn g(x: Id<L<&i64>>) {}",
+        "fn g(x: Sig<&i64>) {}",
+        "enum E { A(x: Id<R>) }",
+        "enum E { A(x: B<&i64>) }",
+        "struct St { x: Tup<R> }",
+        "type C = L<&i64>",
+        "fn g() {\n    let x = B<&i64>.Two\n}",
+        "const C = W<&i64>.Two",
+        "const C: i64 = {\n    let x: W<&i64> = todo()\n    1\n}",
+        "const C: W<&i64> = W<&i64>.Two",
+        "fn g(x: W<List<&i64>>) {}",
+        "fn g(x: W<W<&i64>>) {}",
+        "fn g(x: List<fn(W<&i64>)>) {}",
+        "fn g(x: List<escaping fn(W<&i64>)>) {}",
+        "fn g(x: fn(W<&i64>)) {}",
+        "enum E { A(x: fn(W<&i64>)) }",
+        "fn g(x: List<fn(&i64) bool>) {}",
+        "struct St { x: fn(&i64) bool }",
+        "const C: F = todo()",
+        "fn g() {\n    type X = &i64\n    {\n        let y: List<X> = todo()\n    }\n}",
+    ] {
+        assert_eq!(
+            codes(&format!("{GENERIC}{source}\n")),
+            ["E0703"],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn unstored_borrows_and_fn_signatures_are_accepted() {
+    for source in [
+        "fn g(x: L<i64>, y: B<String>, z: Ph<&i64>) {}",
+        "fn g(x: Id<&i64>, y: Tup<&i64>) {}",
+        "fn g(x: List<Ph<&i64>>, y: W<Ph<R>>) {}",
+        "fn g(x: Rec<i64>) {}",
+        "enum E { A(x: Ph<&i64>) }",
+        "enum E { A(x: fn(&i64) bool, y: F) }",
+        "enum E { A(x: (i64, fn(i64) &i64)) }",
+        "enum E { A(x: List<fn(&i64) bool>) }",
+        "struct St { x: F, y: W<F> }",
+        "fn g(x: W<fn(&i64) bool>, y: W<F>, z: B<F>) {}",
+        "type G = W<fn(&i64) bool>",
+        "const C: S<i64> = \"a\"",
+    ] {
+        assert_eq!(codes(&format!("{GENERIC}{source}\n")), NONE, "{source}");
+    }
+}
+
+#[test]
+fn an_inner_declaration_hides_an_outer_local_alias() {
+    let source = "fn g() {
+    type X = &i64
+    {
+        struct X { n: i64 }
+        let y: List<X> = todo()
+    }
+}
+";
+    assert!(!codes(source).contains(&"E0703"), "{:?}", codes(source));
+}
+
+#[test]
+fn long_alias_chains_are_summarised_once() {
+    let mut source = String::from("type A0 = i64\n");
+    for i in 1..3000 {
+        source.push_str(&format!(
+            "type A{i} = A{}\nstruct S{i} {{ x: A{i} }}\n",
+            i - 1
+        ));
+    }
+    assert_eq!(codes(&source), NONE);
 }

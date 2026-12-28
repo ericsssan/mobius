@@ -3257,19 +3257,19 @@ fn pick(c: bool, f: fn(&P) i64) i64 {
 }
 
 #[test]
-fn enum_case_holding_a_reference_reports_nothing_about_its_pointee() {
+fn enum_case_holding_a_reference_reports_no_pointee_instances() {
     let growing_enum = "enum E<T> { A(a: &E<Option<T>>), B }\nfn f(e: E<i64>) {}";
     let growing_struct = "struct N<T> { v: T, next: List<N<Option<T>>> }
 enum E { A(x: &N<i64>) }
 fn f(e: E) {}";
-    assert_eq!(codes(growing_enum), Vec::<&str>::new());
-    assert_eq!(codes(growing_struct), Vec::<&str>::new());
+    assert_eq!(codes(growing_enum), ["E0703"]);
+    assert_eq!(codes(growing_struct), ["E0703"]);
     for (pointee, expected) in [
-        ("Option<i64, i64>", &["E0309"][..]),
-        ("Id<i64>", &["E0309"]),
-        ("List<i64!i64>", &["E0401"]),
-        ("Option<i64!i64>", &["E0401"]),
-        ("Map<i64!i64, i64>", &["E0401"]),
+        ("Option<i64, i64>", &["E0703", "E0309"][..]),
+        ("Id<i64>", &["E0703", "E0309"]),
+        ("List<i64!i64>", &["E0703", "E0401"]),
+        ("Option<i64!i64>", &["E0703", "E0401"]),
+        ("Map<i64!i64, i64>", &["E0703", "E0401"]),
     ] {
         let src = format!("distinct Id = i64\nenum E {{ A(x: &{pointee}) }}\nfn f(e: E) {{}}");
         assert_eq!(codes(&src), expected, "{src}");

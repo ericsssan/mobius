@@ -1986,65 +1986,6 @@ pub(crate) fn check_signature(f: &SyntaxNode) -> Option<Diagnostic> {
     )
 }
 
-/// E0703: a list, map or set element type that carries a borrow.
-pub(super) fn check_elem_types(root: &SyntaxNode) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    for t in root.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
-        let head = super::path_head(&t);
-        if !matches!(head.as_str(), "List" | "Map" | "Set") {
-            continue;
-        }
-        // Struct fields with borrow types are reported by the type checker.
-        if t.ancestors().any(|a| a.kind() == K::FIELD) {
-            continue;
-        }
-        let bad = child(&t, K::GENERIC_ARGS)
-            .into_iter()
-            .flat_map(|g| g.children())
-            .find(|c| is_type(c.kind()) && carrying(c));
-        if let Some(b) = bad {
-            out.push(
-                Diagnostic::error(
-                    "E0703",
-                    format!("`{head}` element type `{}` carries a borrow", b.text().to_string().trim()),
-                    span(&b),
-                )
-                .with_note("collection elements own their values; store an owned type such as `String` instead (spec §7.2)"),
-            );
-        }
-    }
-    out
-}
-
-/// E0703: a `const` may hold a borrow only as a `&str` literal (§7.2).
-pub(super) fn check_consts(root: &SyntaxNode) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    for c in root.descendants().filter(|d| d.kind() == K::CONST_DECL) {
-        let ty = c.children().find(|x| is_type(x.kind()));
-        let bad_ty = ty
-            .as_ref()
-            .filter(|t| carrying(t) && !matches!(t.text().to_string().trim(), "&str" | "str"));
-        let bad_init = exprs(&c).next().map(|e| strip_parens(&e)).filter(|e| {
-            e.descendants().any(|d| {
-                d.kind() == K::PREFIX_EXPR
-                    && (first_token(&d, K::AMP).is_some() || first_token(&d, K::AMP_MUT).is_some())
-                    && !exprs(&d).next().is_some_and(|i| {
-                        i.kind() == K::LITERAL && i.text().to_string().trim_start().starts_with('"')
-                    })
-            })
-        });
-        let at = bad_ty.cloned().or(bad_init);
-        if let Some(at) = at {
-            out.push(
-                Diagnostic::error("E0703", "`const` holds a borrow", span(&at)).with_note(
-                    "a `const` may hold a borrow only as a `&str` string literal, which is static (spec §7.2)",
-                ),
-            );
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod iteration_tests {
     use super::*;
