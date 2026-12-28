@@ -1201,7 +1201,7 @@ struct Local {
 #[derive(Clone)]
 enum LetAggregate {
     Written(SyntaxNode),
-    Tuple(usize),
+    TupleLiteral(SyntaxNode),
 }
 
 #[derive(Clone, Copy)]
@@ -6162,12 +6162,10 @@ impl Checker<'_> {
                         matches!(t.kind(), K::TUPLE_TYPE | K::ARRAY_TYPE)
                             .then_some(LetAggregate::Written(t))
                     }
-                    None => match self.iterator_value(e) {
-                        Some(IteratorValue::Item(IteratorItem::Tuple(id, None))) => {
-                            Some(LetAggregate::Tuple(id))
-                        }
-                        _ => None,
-                    },
+                    None => {
+                        let e = Self::ungroup_expr(e);
+                        (e.kind() == K::TUPLE_EXPR).then_some(LetAggregate::TupleLiteral(e))
+                    }
                 })
         } else {
             None
@@ -6926,22 +6924,37 @@ impl Checker<'_> {
                     !matches!(ty.kind(), K::REF_TYPE | K::SLICE_TYPE)
                 })
             }
-            LetAggregate::Tuple(id) => {
-                let element = path.iter().rev().try_fold(
-                    IteratorItem::Tuple(*id, None),
-                    |item, projection| match (item, projection.kind()) {
-                        (IteratorItem::Tuple(id, None), K::FIELD_EXPR) => {
-                            self.iterator_tuples[id].get(slot(projection)?).copied()
-                        }
-                        _ => None,
-                    },
-                );
-                match element {
-                    Some(IteratorItem::Tuple(_, None)) => true,
-                    Some(IteratorItem::Value(ty, None)) => !ty.is_opaque() && ty != Ty::Str,
-                    _ => false,
-                }
+            LetAggregate::TupleLiteral(tuple) => {
+                let element = path.iter().rev().try_fold(tuple.clone(), |e, projection| {
+                    let e = Self::ungroup_expr(&e);
+                    if e.kind() != K::TUPLE_EXPR || projection.kind() != K::FIELD_EXPR {
+                        return None;
+                    }
+                    e.children()
+                        .filter(|c| is_expr(c.kind()))
+                        .nth(slot(projection)?)
+                });
+                element.as_ref().is_some_and(Self::is_owned_literal)
             }
+        }
+    }
+
+    /// Inferred slot types do not always retain their reference access.
+    /// A scalar literal, or a tuple built only from such literals, proves ownership.
+    fn is_owned_literal(e: &SyntaxNode) -> bool {
+        let e = Self::ungroup_expr(e);
+        match e.kind() {
+            K::LITERAL => e.children_with_tokens().any(|part| {
+                matches!(
+                    part.kind(),
+                    K::INT | K::FLOAT | K::TRUE_KW | K::FALSE_KW | K::CHAR
+                )
+            }),
+            K::TUPLE_EXPR => e
+                .children()
+                .filter(|c| is_expr(c.kind()))
+                .all(|c| Self::is_owned_literal(&c)),
+            _ => false,
         }
     }
 

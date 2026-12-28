@@ -950,6 +950,39 @@ fn e0301_owned_aggregate_reference_controls() {
 }
 
 #[test]
+fn e0301_inferred_tuple_mutable_reference_writes() {
+    let prelude = "fn relay(n: &mut i64) &mut i64 = n
+fn identity<T>(value: T) T = value";
+    for (setup, slot) in [
+        ("", "relay(&mut n)"),
+        ("let r = relay(&mut n)", "r"),
+        ("var r = &mut n", "r"),
+        ("", "identity(relay(&mut n))"),
+        ("let r = identity(relay(&mut n))", "r"),
+        (
+            "",
+            "match b { true => identity(relay(&mut n))\n false => identity(relay(&mut m)) }",
+        ),
+        (
+            "",
+            "if let Some(_) = choice { identity(relay(&mut n)) } else { identity(relay(&mut m)) }",
+        ),
+    ] {
+        let src = format!(
+            "{prelude}\nfn f(b: bool, choice: Option<i64>) {{\n    var n = 1\n    var m = 2\n    {setup}\n    let pair = ({slot}, 0)\n    pair.0 += 3\n}}"
+        );
+        let actual = check_source(&src).diagnostics;
+        assert!(actual.is_empty(), "{src}: {actual:?}");
+    }
+
+    let src = format!(
+        "{prelude}\nfn f(r: &mut i64) {{\n    let pair = (identity(relay(r)), 0)\n    pair.1 += 3\n}}"
+    );
+    assert_eq!(codes(&src), ["E0301"]);
+    assert!(codes(&fixed(&src)).is_empty());
+}
+
+#[test]
 fn issue_187_recursive_struct_layouts() {
     for decl in [
         "struct Node { next: Node }",
