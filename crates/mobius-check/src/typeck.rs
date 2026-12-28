@@ -2027,10 +2027,14 @@ impl Checker<'_> {
     /// The std module a std import alias names in the scope module, when no
     /// local binding shadows it (`fs` for `import std.fs`).
     fn std_alias(&self, name: &str) -> Option<&str> {
-        if self.cur.is_none() && self.lookup(name).is_some() {
+        self.std_alias_in(self.scope_mod(), name)
+    }
+
+    fn std_alias_in(&self, scope: usize, name: &str) -> Option<&str> {
+        if scope == self.me && self.cur.is_none() && self.lookup(name).is_some() {
             return None;
         }
-        self.pkg.mods[self.scope_mod()]
+        self.pkg.mods[scope]
             .std_aliases
             .iter()
             .find(|(a, _)| a == name)
@@ -12236,7 +12240,7 @@ underlying integer type (spec §4.2)",
                 [head, name] => match self.pkg.mods[scope].aliases.get(head) {
                     Some(&module) => (module, name),
                     // A std module's types are not numbers.
-                    None if self.std_alias(head).is_some() => return Named::Other,
+                    None if self.std_alias_in(scope, head).is_some() => return Named::Other,
                     None => return Named::Unresolved,
                 },
                 _ => return Named::Other,
@@ -12265,12 +12269,11 @@ underlying integer type (spec §4.2)",
             if let Some(&ty) = self.distinct_types.get(&self.qualify(module, name)) {
                 return Named::Scalar(ty);
             }
-            let declared = if parts.len() == 2 {
-                self.pkg.item(module, name).is_some()
-            } else {
-                // A name from an imported alias is read in its own module.
-                from_alias(&t) || self.known_type_name(&t, name) || declared_locally(&t, name)
-            };
+            let declared = self.pkg.item(module, name).is_some()
+                || parts.len() == 1
+                    && (from_alias(&t)
+                        || self.known_type_name(&t, name)
+                        || declared_locally(&t, name));
             return if declared {
                 Named::Other
             } else {

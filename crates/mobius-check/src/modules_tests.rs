@@ -31,6 +31,34 @@ fn all(files: &[(&str, &str, &str)]) -> Vec<&'static str> {
 const NONE: [&str; 0] = [];
 
 #[test]
+fn casts_through_imported_type_aliases() {
+    let library = "
+        import std.time as clock
+        pub struct Point { x: i64 }
+        pub enum Color { Red }
+        pub type Position = Point
+        pub type Shade = Color
+        pub type Elapsed = clock.Duration
+        pub type Count = i64
+        pub type Fraction = f32
+    ";
+    for (target, expected) in [
+        ("Position", &["E0401"][..]),
+        ("Shade", &["E0401"][..]),
+        ("Elapsed", &["E0401"][..]),
+        ("Count", &NONE[..]),
+        ("Fraction", &NONE[..]),
+    ] {
+        let source = format!("import app.lib\nfn f(n: u8) {{ let cast = n as lib.{target} }}");
+        assert_eq!(
+            codes(&[("app", "lib", library), ("app", "main", &source)]),
+            vec![vec![], expected.to_vec()],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn checked_tuple_lookup_patterns_respect_member_visibility() {
     let library = "pub struct User { pub id: i64, privateId: i64 }";
     for (input, setup, scrutinee) in [
