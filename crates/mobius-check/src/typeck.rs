@@ -16,8 +16,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
+use crate::aliases::{builtin_from_alias, from_alias};
 use crate::modules::{Pkg, Vis, vis_of};
-use crate::moves::{SelfMode, Storage, binders, check_signature, ret_type, self_mode, tails};
+use crate::moves::{
+    SelfMode, Storage, binders, check_signature, receiver_type, ret_type, self_mode, tails,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Int {
@@ -2124,12 +2127,26 @@ impl Checker<'_> {
         Ty::List(id)
     }
 
+    /// What the name of the path type `n` means where it is written, ahead
+    /// of the module's items: a type parameter, or in an imported alias a
+    /// primitive the checked module declares an item over.
+    fn bound_name(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        // The parameters around an alias expansion are not the alias's.
+        if from_alias(n) {
+            return builtin_from_alias(n).then(|| prim(text)).flatten();
+        }
+        if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
+            return Some(t);
+        }
+        self.type_param(n, text)
+    }
+
     /// `T` written in its declaring function or impl (§13).
     fn type_param(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
         if child(n, K::GENERIC_ARGS).is_some() || text.contains('.') {
             return None;
         }
-        let owner = n.ancestors().find(|a| {
+        let owner = self.pkg.origin(n).ancestors().find(|a| {
             matches!(a.kind(), K::FN_DECL | K::IMPL_DECL)
                 && own_generics(a).iter().any(|g| g == text)
         })?;
@@ -2925,6 +2942,21 @@ impl Checker<'_> {
     /// non-generic structs and enums, and instances of generic enums whose
     /// arguments are all known.
     fn lower(&mut self, n: &SyntaxNode) -> Ty {
+        // An alias expansion is not in the source: its alias is checked
+        // where it is declared.
+        let detached = n
+            .ancestors()
+            .last()
+            .is_none_or(|root| root.kind() != K::SOURCE_FILE);
+        let reported = self.diags.len();
+        let ty = self.lower_node(n);
+        if detached {
+            self.diags.truncate(reported);
+        }
+        ty
+    }
+
+    fn lower_node(&mut self, n: &SyntaxNode) -> Ty {
         match n.kind() {
             K::PATH_TYPE => {
                 // Another module's types are checked with that module.
@@ -2935,7 +2967,9 @@ impl Checker<'_> {
                 let text = text.trim();
                 if text == "Self" {
                     // Use the declaring impl for both signature collection and body checking.
-                    if let Some(owner) = n
+                    if let Some(owner) = self
+                        .pkg
+                        .origin(n)
                         .ancestors()
                         .find(|a| a.kind() == K::FN_DECL)
                         .and_then(|f| f.parent())
@@ -2947,10 +2981,7 @@ impl Checker<'_> {
                         return Ty::Struct(owner);
                     }
                 }
-                if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
-                    return t;
-                }
-                if let Some(t) = self.type_param(n, text) {
+                if let Some(t) = self.bound_name(n, text) {
                     return t;
                 }
                 if let Some(ty) = self.aliased_type(n) {
@@ -3073,7 +3104,8 @@ impl Checker<'_> {
                 let mut items = Vec::new();
                 for t in n.children().filter(|c| is_type(c.kind())) {
                     params.push(self.lower(&t));
-                    items.push(self.callback_parameter_item(&t));
+                    let shape = self.pkg.expand(&t);
+                    items.push(self.callback_parameter_item(&shape));
                 }
                 let written_ret =
                     child(n, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())));
@@ -3086,7 +3118,9 @@ impl Checker<'_> {
                     params,
                     items,
                     ret,
-                    ret_access: written_ret.as_ref().and_then(ref_access),
+                    ret_access: written_ret
+                        .as_ref()
+                        .and_then(|t| ref_access(&self.pkg.expand(t))),
                     escaping,
                 })
             }
@@ -3105,9 +3139,28 @@ impl Checker<'_> {
     /// except that `&T` and `&mut T` are references. No other place holds
     /// a reference type yet.
     fn lower_written(&mut self, n: &SyntaxNode) -> Ty {
+        let shape = self.pkg.expand(n);
+        if shape == *n {
+            return self.lower_shape(n);
+        }
+        // The written type is checked as written; the expansion says what
+        // it stands for.
+        let named = self.lower(n);
+        match self.lower_shape(&shape) {
+            Ty::Unknown => named,
+            ty => ty,
+        }
+    }
+
+    fn lower_shape(&mut self, n: &SyntaxNode) -> Ty {
         let ty = self.lower(n);
-        if n.kind() != K::REF_TYPE || ty != Ty::Unknown {
+        if ty != Ty::Unknown || n.kind() != K::REF_TYPE {
             return ty;
+        }
+        if first_token(n, K::AMP_MUT).is_none()
+            && n.children().any(|i| i.text().to_string().trim() == "str")
+        {
+            return Ty::Str;
         }
         let Some(inner) = n.children().find(|c| is_type(c.kind())) else {
             return ty;
@@ -3132,10 +3185,7 @@ impl Checker<'_> {
         if text.contains('.') {
             return Ty::Unknown;
         }
-        if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
-            return t;
-        }
-        if let Some(t) = self.type_param(n, text) {
+        if let Some(t) = self.bound_name(n, text) {
             return t;
         }
         let key = self.qualify(self.scope_mod(), text);
@@ -4558,6 +4608,8 @@ impl Checker<'_> {
                 let ty = written
                     .as_ref()
                     .map_or(Ty::Unknown, |t| self.lower_written(t));
+                // What the reference rules read: aliases expanded.
+                let written = written.map(|t| self.pkg.expand(&t));
                 if !monomorphic
                     && written.as_ref().is_some_and(|t| {
                         t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Exclusive)
@@ -4595,7 +4647,7 @@ impl Checker<'_> {
             written_ret.as_ref().is_some_and(|t| {
                 ref_access(t) == Some(BorrowAccess::Exclusive)
                     && !self.concrete_ref_pointee(t, None).is_opaque()
-            }) && check_signature(f).is_none()
+            }) && check_signature(f, self.pkg).is_none()
         });
         let ret = match &written_ret {
             Some(t) => self.lower_written(t),
@@ -4604,13 +4656,14 @@ impl Checker<'_> {
             None if child(f, K::BLOCK).is_some() => Ty::Void,
             None => Ty::Unknown,
         };
+        let written_ret = written_ret.map(|t| self.pkg.expand(&t));
         let option_ref_result =
             borrow_source
                 .filter(|_| monomorphic)
                 .and_then(|(source, mutable)| {
                     let reference = self.reference_expectation(written_ret.as_ref()?)?;
                     let payload = self.written_option_payload(ret, Some(&reference))?;
-                    check_signature(f)
+                    check_signature(f, self.pkg)
                         .is_none()
                         .then_some((payload, source, mutable))
                 });
@@ -4694,13 +4747,13 @@ impl Checker<'_> {
         if receiver.kind() != K::SELF_PARAM || params.next().is_some() {
             return None;
         }
-        let mode = self_mode(f)?;
+        let mode = self_mode(f, self.pkg)?;
         let result = ret_type(f)?;
         if method != "clone" {
             if mode == SelfMode::Mut || first_token(&receiver, K::VAR_KW).is_some() {
                 return None;
             }
-            if let Some(written) = receiver.children().find(|n| is_type(n.kind())) {
+            if let Some(written) = receiver_type(&receiver, self.pkg) {
                 let receiver_ty = match mode {
                     SelfMode::Shared => self.deref_of(Some(&written)),
                     _ => self.lower(&written),
@@ -4734,8 +4787,8 @@ impl Checker<'_> {
         if receiver.kind() != K::SELF_PARAM {
             return None;
         }
-        let mode = self_mode(f)?;
-        let written = receiver.children().find(|n| is_type(n.kind()));
+        let mode = self_mode(f, self.pkg)?;
+        let written = receiver_type(&receiver, self.pkg);
         if let Some(written) = written.as_ref() {
             let receiver_ty = match mode {
                 SelfMode::Value => self.lower(written),
@@ -4789,7 +4842,7 @@ impl Checker<'_> {
         if !generics.is_empty()
             && (access != BorrowAccess::Exclusive
                 || pointee.is_opaque()
-                || check_signature(f).is_some())
+                || check_signature(f, self.pkg).is_some())
         {
             return None;
         }
@@ -4893,11 +4946,13 @@ impl Checker<'_> {
                         .filter(|_| after_for.is_none())
                         .and_then(|owner| self.inherent_result(&f, owner, name.text()));
                     let signature = unique_owner.and_then(|owner| self.method_signature(&f, owner));
-                    let mode = self_mode(&f).filter(|_| !for_reference).filter(|mode| {
-                        self.method_vis
-                            .get(&key)
-                            .is_none_or(|other| other.mode == Some(*mode))
-                    });
+                    let mode = self_mode(&f, self.pkg)
+                        .filter(|_| !for_reference)
+                        .filter(|mode| {
+                            self.method_vis
+                                .get(&key)
+                                .is_none_or(|other| other.mode == Some(*mode))
+                        });
                     self.method_vis.insert(
                         key,
                         MethodDecl {
@@ -5050,7 +5105,10 @@ impl Checker<'_> {
         if let Some(list) = child(f, K::PARAM_LIST) {
             for (p, ty) in list.children().zip(sig.params.iter()) {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
-                let written = p.children().find(|c| is_type(c.kind()));
+                let written = p
+                    .children()
+                    .find(|c| is_type(c.kind()))
+                    .map(|t| self.pkg.expand(&t));
                 let (written_ref, assignment_sequence) = if child(&p, K::IDENT_PAT).is_some() {
                     let reference = self.written_reference(written.as_ref());
                     (
@@ -5228,8 +5286,9 @@ impl Checker<'_> {
         }
         self.prove_shared_list_parameters(f, &mut scope);
         self.scopes.push(scope);
-        self.return_reference = ret_type(f).and_then(|t| self.destination_expectation(&t));
-        self.return_holds_slice = ret_type(f).as_ref().is_some_and(holds_slice);
+        let ret = ret_type(f).map(|t| self.pkg.expand(&t));
+        self.return_reference = ret.as_ref().and_then(|t| self.destination_expectation(t));
+        self.return_holds_slice = ret.as_ref().is_some_and(holds_slice);
         if let Some(body) = child(f, K::BLOCK) {
             let (ty, tail) = self.block_as(&body, sig.ret);
             match tail {
@@ -5567,9 +5626,9 @@ impl Checker<'_> {
             let contextual_item = expected
                 .as_ref()
                 .and_then(|f| f.items.get(i).copied().flatten());
-            let written_item = written
-                .as_ref()
-                .and_then(|t| self.callback_parameter_item(t));
+            // What the reference rules read: aliases expanded.
+            let shape = written.as_ref().map(|t| self.pkg.expand(t));
+            let written_item = shape.as_ref().and_then(|t| self.callback_parameter_item(t));
             let item = if written.is_some() {
                 written_item.or_else(|| Self::value_callback_item(ty))
             } else {
@@ -5609,8 +5668,8 @@ impl Checker<'_> {
                     self.declare_local_pattern(&pat, item, mutable, None);
                 }
                 if pat.kind() == K::IDENT_PAT {
-                    let written_ref = self.written_reference(written.as_ref());
-                    let sequence = self.written_sequence(written.as_ref(), ty, written_ref);
+                    let written_ref = self.written_reference(shape.as_ref());
+                    let sequence = self.written_sequence(shape.as_ref(), ty, written_ref);
                     if let Some(local) = first_token(&pat, K::IDENT)
                         .and_then(|name| self.scopes.last_mut()?.get_mut(name.text()))
                     {
@@ -5903,6 +5962,7 @@ impl Checker<'_> {
         let start_diags = self.diags.len();
         let written = s.children().find(|c| is_type(c.kind()));
         let declared = written.as_ref().map(|t| self.lower_written(t));
+        let written = written.map(|t| self.pkg.expand(&t));
         let mut reference_expectation = written
             .as_ref()
             .and_then(|t| self.destination_expectation(t));
@@ -9645,7 +9705,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if receiver.kind() != K::SELF_PARAM {
             return None;
         }
-        let mode = self_mode(function)?;
+        let mode = self_mode(function, self.pkg)?;
         let after_for = first_token(&imp, K::FOR_KW).map(|t| t.text_range().end());
         let target = imp
             .children()
@@ -9654,7 +9714,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Ty::Struct(id) = self.lower(&target) else {
             return None;
         };
-        if let Some(written) = receiver.children().find(|n| is_type(n.kind())) {
+        if let Some(written) = receiver_type(&receiver, self.pkg) {
             let receiver_ty = match mode {
                 SelfMode::Value if written.text() == "Self" => Ty::Struct(id),
                 SelfMode::Value => self.lower(&written),
@@ -9713,7 +9773,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         if param.kind() != K::SELF_PARAM || first_token(&param, K::VAR_KW).is_some() {
             return None;
         }
-        let Some(mut written) = param.children().find(|c| is_type(c.kind())) else {
+        let Some(mut written) = receiver_type(&param, self.pkg) else {
             return Some((owner, SelfMode::Value));
         };
         let mode = match ref_access(&written) {
@@ -9870,7 +9930,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 if receiver.kind() != K::SELF_PARAM {
                     return None;
                 }
-                if let Some(written) = receiver.children().find(|n| is_type(n.kind())) {
+                if let Some(written) = receiver_type(&receiver, self.pkg) {
                     let target = if written.kind() == K::REF_TYPE {
                         written.children().find(|n| is_type(n.kind()))?
                     } else {
@@ -9880,7 +9940,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         return None;
                     }
                 }
-                let mode = self_mode(&method)?;
+                let mode = self_mode(&method, self.pkg)?;
                 found = Some((module, method, mode));
             }
         }

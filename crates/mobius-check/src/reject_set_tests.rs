@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 52;
+const REJECTED_COUNT: usize = 54;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 55;
+const STILL_ACCEPTED_COUNT: usize = 53;
 
 struct Case {
     name: &'static str,
@@ -242,6 +242,12 @@ const REJECTED: &[Case] = &[
     case("owned_from_find_unwrap", 153, "E0702", OWN,
         "fn f(xs: &List<User>) { own(xs.iter().find(x => true)!) }",
         "fn f(xs: &List<User>) { show(xs.iter().find(x => true)!) }"),
+    case("ref_alias_typed_let", 152, "E0401", REFS,
+        "type O = &Other\nfn f(u: &User) { let a: O = u }",
+        "type O = &User\nfn f(u: &User) { let a: O = u }"),
+    case("owned_from_reference_alias", 153, "E0702", OWN,
+        "type R = &User\nfn f(u: R) { own(u) }",
+        "type R = &User\nfn f(u: R) { own(u.clone()) }"),
 ];
 
 #[rustfmt::skip]
@@ -281,9 +287,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("ref_function_value_argument", 152, "E0401", REFS,
         "fn f(u: &User) { let k = h\nk(u) }",
         "fn f(u: &User) { let k = g\nk(u) }"),
-    case("ref_alias_typed_let", 152, "E0401", REFS,
-        "type O = &Other\nfn f(u: &User) { let a: O = u }",
-        "type O = &User\nfn f(u: &User) { let a: O = u }"),
     case("ref_list_pointee", 152, "E0401", REFS,
         "fn k(xs: &List<Other>) {}\nfn f(xs: &List<User>) { k(xs) }",
         "fn k(xs: &List<User>) {}\nfn f(xs: &List<User>) { k(xs) }"),
@@ -376,9 +379,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("owned_whole_borrowed_tuple", 153, "E0702", OWN,
         "fn keep(t: (User, i64)) {}\nfn see(t: &(User, i64)) {}\nfn f(t: &(User, i64)) { keep(t) }",
         "fn keep(t: (User, i64)) {}\nfn see(t: &(User, i64)) {}\nfn f(t: &(User, i64)) { see(t) }"),
-    case("owned_from_reference_alias", 153, "E0702", OWN,
-        "type R = &User\nfn f(u: R) { own(u) }",
-        "type R = &User\nfn f(u: R) { own(u.clone()) }"),
     case("stored_push_after_user_method", 153, "E0702", OWN,
         "struct M {}\nimpl M { fn users(self: &M) List<User> = todo() }\nfn f(m: &M, u: &User) { var xs = m.users()\nxs.push(u) }",
         "struct M {}\nimpl M { fn users(self: &M) List<User> = todo() }\nfn f(m: &M, u: &User) { var xs = m.users()\nxs.push(u.clone()) }"),

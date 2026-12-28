@@ -367,6 +367,7 @@ version = "0.1.0"
 dependencies = [
  "mobius-diagnostics",
  "mobius-syntax",
+ "rowan",
 ]
 
 [[package]]

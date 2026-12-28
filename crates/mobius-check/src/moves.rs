@@ -35,9 +35,12 @@ pub(super) fn ret_type(f: &SyntaxNode) -> Option<SyntaxNode> {
     child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())))
 }
 
-pub(super) fn self_mode(f: &SyntaxNode) -> Option<SelfMode> {
+pub(super) fn self_mode(f: &SyntaxNode, pkg: &Pkg) -> Option<SelfMode> {
     let s = child(f, K::PARAM_LIST).and_then(|l| child(&l, K::SELF_PARAM))?;
-    let toks: Vec<K> = s
+    // `self: R` borrows as what the alias `R` stands for does.
+    let written = receiver_type(&s, pkg).filter(|t| t.kind() == K::REF_TYPE);
+    let toks: Vec<K> = written
+        .unwrap_or(s)
         .descendants_with_tokens()
         .filter_map(|x| x.into_token())
         .map(|t| t.kind())
@@ -821,7 +824,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         m.item(&item);
     }
     for f in root.descendants().filter(|d| d.kind() == K::FN_DECL) {
-        if let Some(d) = check_signature(&f) {
+        if let Some(d) = check_signature(&f, m.pkg) {
             m.diags.push(d);
         }
     }
@@ -839,11 +842,22 @@ fn written_shared(t: &SyntaxNode) -> bool {
     t.kind() == K::REF_TYPE && ref_access(t) == Some(BorrowAccess::Shared)
 }
 
+/// The written type of a `self` parameter, aliases expanded.
+pub(super) fn receiver_type(p: &SyntaxNode, pkg: &Pkg) -> Option<SyntaxNode> {
+    param_type(p).map(|t| pkg.expand(&t))
+}
+
 fn param_type(p: &SyntaxNode) -> Option<SyntaxNode> {
     p.children().find(|c| is_type(c.kind()))
 }
 
 impl Mover<'_> {
+    /// A written type as the checks read it: aliases that stand for a
+    /// borrow are expanded.
+    pub(super) fn expanded(&self, t: Option<SyntaxNode>) -> Option<SyntaxNode> {
+        t.map(|t| self.pkg.expand(&t))
+    }
+
     /// The table key of a name declared in the module being collected.
     fn key(&self, name: &str) -> String {
         match &self.prefix {
@@ -914,7 +928,7 @@ impl Mover<'_> {
                                     let pname = child(&p, K::IDENT_PAT)
                                         .and_then(|i| first_token(&i, K::IDENT))
                                         .map(|t| t.text().to_string());
-                                    let nonesc = param_type(&p).is_some_and(|t| {
+                                    let nonesc = self.expanded(param_type(&p)).is_some_and(|t| {
                                         t.kind() == K::FN_TYPE
                                             && first_token(&t, K::ESCAPING_KW).is_none()
                                     });
@@ -926,27 +940,20 @@ impl Mover<'_> {
                     self.fns.insert(self.key(name.text()), params);
                     self.sigs.insert(
                         self.key(name.text()),
-                        borrows::fn_sig(&item, self.shadow(self.prefix.as_deref())),
+                        borrows::fn_sig(&item, self.shadow(self.prefix.as_deref()), self.pkg),
                     );
                 }
                 K::IMPL_DECL | K::TRAIT_DECL => {
                     for f in item.descendants().filter(|d| d.kind() == K::FN_DECL) {
-                        let by_value = child(&f, K::PARAM_LIST)
-                            .and_then(|l| child(&l, K::SELF_PARAM))
-                            .is_some_and(|s| {
-                                !s.children().any(|c| c.kind() == K::REF_TYPE)
-                                    && first_token(&s, K::AMP).is_none()
-                                    && first_token(&s, K::AMP_MUT).is_none()
-                            });
+                        let by_value = self_mode(&f, self.pkg) == Some(SelfMode::Value);
                         if let Some(n) = first_token(&f, K::IDENT) {
+                            let ret = self.expanded(ret_type(&f));
                             let info = MethodInfo {
-                                mode: self_mode(&f).unwrap_or(SelfMode::Value),
-                                ret_carry: ret_type(&f).is_some_and(|t| borrows::carrying(&t)),
-                                result_storage: ret_type(&f)
-                                    .as_ref()
-                                    .map_or(Storage::Unknown, |ty| {
-                                        Storage::written(ty, self.shadow(self.prefix.as_deref()))
-                                    }),
+                                mode: self_mode(&f, self.pkg).unwrap_or(SelfMode::Value),
+                                ret_carry: ret.as_ref().is_some_and(borrows::carrying),
+                                result_storage: ret.as_ref().map_or(Storage::Unknown, |ty| {
+                                    Storage::written(ty, self.shadow(self.prefix.as_deref()))
+                                }),
                             };
                             self.method_names
                                 .entry(n.text().to_string())
@@ -974,7 +981,7 @@ impl Mover<'_> {
                             .into_iter()
                             .flat_map(|l| l.children())
                             .filter(|f| f.kind() == K::FIELD)
-                            .map(|f| param_type(&f).and_then(|t| syn_copy(&t)))
+                            .map(|f| self.expanded(param_type(&f)).and_then(|t| syn_copy(&t)))
                             .collect();
                         let entry = self
                             .cases
@@ -994,7 +1001,7 @@ impl Mover<'_> {
                     if let Some(list) = child(&item, K::FIELD_LIST) {
                         for f in list.children().filter(|c| c.kind() == K::FIELD) {
                             if let Some(n) = first_token(&f, K::IDENT) {
-                                let t = param_type(&f);
+                                let t = self.expanded(param_type(&f));
                                 map.insert(n.text().to_string(), t.as_ref().and_then(syn_copy));
                                 if let Some(t) = t {
                                     tys.insert(n.text().to_string(), (t, self.prefix.clone()));
@@ -1056,13 +1063,11 @@ impl Mover<'_> {
                 let first = self.vars.len();
                 match p.kind() {
                     K::SELF_PARAM => {
-                        let borrow = p.children().any(|c| c.kind() == K::REF_TYPE)
-                            || first_token(&p, K::AMP).is_some()
-                            || first_token(&p, K::AMP_MUT).is_some();
+                        let mode = self_mode(f, self.pkg);
+                        let borrow = mode != Some(SelfMode::Value);
                         let ty_name = self.impl_self.clone();
                         let id = self.declare("self", borrow, Some(borrow), ty_name);
                         self.vars[id].decl = span(&p);
-                        let mode = self_mode(f);
                         self.vars[id].mutable =
                             mode == Some(SelfMode::Mut) || first_token(&p, K::VAR_KW).is_some();
                         if borrow {
@@ -1083,7 +1088,7 @@ impl Mover<'_> {
                         }
                     }
                     K::PARAM => {
-                        let t = param_type(&p);
+                        let t = self.expanded(param_type(&p));
                         self.declare_pattern_vars(&p, t.as_ref());
                         let mutable = t
                             .as_ref()
@@ -1103,7 +1108,11 @@ impl Mover<'_> {
                 for v in &mut self.vars[first..] {
                     v.param = true;
                 }
-                if param_type(&p).as_ref().is_some_and(written_shared) {
+                if self
+                    .expanded(param_type(&p))
+                    .as_ref()
+                    .is_some_and(written_shared)
+                {
                     for id in first..self.vars.len() {
                         let value = self.state.borrow_values.entry(id).or_default();
                         value.access = Some(BorrowAccess::Shared);
@@ -1777,7 +1786,7 @@ impl Mover<'_> {
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
-        let ty = s.children().find(|c| is_type(c.kind()));
+        let ty = self.expanded(s.children().find(|c| is_type(c.kind())));
         let init = exprs(s).next();
         let pat = s
             .children()
@@ -3506,7 +3515,7 @@ impl Mover<'_> {
             return params
                 .children()
                 .filter(|p| p.kind() == K::LAMBDA_PARAM)
-                .map(|p| param_type(&p).as_ref().and_then(ref_access))
+                .map(|p| self.expanded(param_type(&p)).as_ref().and_then(ref_access))
                 .collect();
         }
         if let Some((v, fields)) = self.place(&expr) {
@@ -3969,7 +3978,7 @@ impl Mover<'_> {
             |l| l.children().collect(),
         );
         for p in params.iter().filter(|c| c.kind() == K::LAMBDA_PARAM) {
-            let t = param_type(p);
+            let t = self.expanded(param_type(p));
             let first = self.vars.len();
             self.declare_pattern_vars(p, t.as_ref());
             let Some(pat) = p.children().find(|c| !is_type(c.kind())) else {

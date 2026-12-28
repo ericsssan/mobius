@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode};
 
+use crate::modules::Pkg;
+
 use super::{
     BorrowAccess, Mover, Owner, SelfMode, Storage, child, exprs, first_token, is_expr, is_type,
     ret_type, self_mode, span, strip_parens,
@@ -297,7 +299,8 @@ pub(crate) fn carrying(t: &SyntaxNode) -> bool {
     }
 }
 
-pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>) -> FnSig {
+pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>, pkg: &Pkg) -> FnSig {
+    let ret_written = ret_type(f).map(|t| pkg.expand(&t));
     let params = child(f, K::PARAM_LIST)
         .map(|l| {
             l.children()
@@ -306,7 +309,7 @@ pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>) -> FnSig {
                     let name = child(&p, K::IDENT_PAT)
                         .and_then(|i| first_token(&i, K::IDENT))
                         .map(|t| t.text().to_string());
-                    let t = super::param_type(&p);
+                    let t = super::param_type(&p).map(|t| pkg.expand(&t));
                     let r = t
                         .as_ref()
                         .filter(|t| t.kind() == K::REF_TYPE)
@@ -319,7 +322,7 @@ pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>) -> FnSig {
                 .collect()
         })
         .unwrap_or_default();
-    let shared_result = ret_type(f).as_ref().is_some_and(|t| {
+    let shared_result = ret_written.as_ref().is_some_and(|t| {
         t.kind() == K::REF_TYPE && super::ref_access(t) == Some(BorrowAccess::Shared)
     });
     let generic_identity = ret_type(f).is_some_and(|ret| {
@@ -344,8 +347,8 @@ pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>) -> FnSig {
         shared_result,
         generic_identity,
         params,
-        ret_carry: ret_type(f).is_some_and(|t| carrying(&t)),
-        result_storage: ret_type(f)
+        ret_carry: ret_written.as_ref().is_some_and(carrying),
+        result_storage: ret_written
             .as_ref()
             .map_or(Storage::Unknown, |ty| Storage::written(ty, shadowed)),
     }
@@ -1878,7 +1881,7 @@ impl Mover<'_> {
     /// The written return type and returned expressions of a function,
     /// for E0705 and E0707.
     pub(super) fn begin_returns(&mut self, f: &SyntaxNode) {
-        let ret = ret_type(f);
+        let ret = self.expanded(ret_type(f));
         self.bw.ret_carry = ret.as_ref().is_some_and(carrying);
         self.bw.ret_list = ret
             .as_ref()
@@ -1917,19 +1920,20 @@ impl Mover<'_> {
 /// E0706: a function returning a borrow-carrying type needs exactly one
 /// borrow-carrying parameter (§7.3); with none, it may return `&str`
 /// string literals only.
-pub(crate) fn check_signature(f: &SyntaxNode) -> Option<Diagnostic> {
+pub(crate) fn check_signature(f: &SyntaxNode, pkg: &Pkg) -> Option<Diagnostic> {
     let ret = ret_type(f)?;
-    if !carrying(&ret) {
+    let expanded = pkg.expand(&ret);
+    if !carrying(&expanded) {
         return None;
     }
     let mut names = Vec::new();
     if let Some(l) = child(f, K::PARAM_LIST) {
         for p in l.children() {
             match p.kind() {
-                K::SELF_PARAM if self_mode(f) != Some(SelfMode::Value) => {
+                K::SELF_PARAM if self_mode(f, pkg) != Some(SelfMode::Value) => {
                     names.push("self".to_string())
                 }
-                K::PARAM if super::param_type(&p).is_some_and(|t| carrying(&t)) => {
+                K::PARAM if super::param_type(&p).is_some_and(|t| carrying(&pkg.expand(&t))) => {
                     names.push(
                         child(&p, K::IDENT_PAT).map_or_else(
                             || "_".into(),
@@ -1945,7 +1949,7 @@ pub(crate) fn check_signature(f: &SyntaxNode) -> Option<Diagnostic> {
         return None;
     }
     if names.is_empty() {
-        let text = ret.text().to_string();
+        let text = expanded.text().to_string();
         let is_str = matches!(text.trim(), "&str" | "str");
         let mut rets = Vec::new();
         if let Some(b) = child(f, K::BLOCK) {
