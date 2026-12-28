@@ -593,7 +593,6 @@ fn generic_struct_field_types_are_checked_once_at_declaration() {
 #[test]
 fn unused_recursive_generic_structs_check() {
     for src in [
-        "struct A<T> { n: Option<A<List<T>>> }",
         "struct A<T> { n: List<A<List<T>>> }",
         "struct A<T> { n: List<B<List<T>>> }\nstruct B<T> { a: List<A<T>> }",
         "struct A<T> { m: Map<i64, A<Map<i64, T>>> }",
@@ -609,7 +608,6 @@ fn unused_recursive_generic_structs_check() {
 #[test]
 fn used_recursive_generic_structs_are_capped() {
     for decls in [
-        "struct A<T> { n: Option<A<List<T>>> }",
         "struct A<T> { n: List<A<List<T>>> }",
         "struct A<T> { n: List<B<List<T>>> }\nstruct B<T> { a: List<A<T>> }",
         "struct A<T> { m: Map<i64, A<Map<i64, T>>> }",
@@ -899,6 +897,66 @@ fn e0301_field_assign_on_let() {
     assert_eq!(codes(&param), ["E0301"]);
     let var_param = format!("{USER}fn f(var u: User) {{\n    u.age = 2\n}}\n");
     assert!(codes(&var_param).is_empty());
+}
+
+#[test]
+fn issue_187_immutable_list_element_assignment() {
+    let src = "fn f() {\n    let xs = [1, 2]\n    xs[0] = 3\n}";
+    assert_eq!(codes(src), ["E0301"]);
+    assert!(codes(&fixed(src)).is_empty());
+    for target in ["xs[0][0] = 3", "(xs[0])[0] += 3"] {
+        let src = format!("fn f() {{\n    let xs = [[1, 2]]\n    {target}\n}}");
+        assert_eq!(codes(&src), ["E0301"], "{src}");
+        assert!(codes(&fixed(&src)).is_empty(), "{src}");
+    }
+    let src = "fn f(xs: List<i64>) { xs[0] = 3 }";
+    assert_eq!(codes(src), ["E0301"]);
+    assert!(codes("fn f(xs: &mut List<i64>) { xs[0] = 3 }").is_empty());
+}
+
+#[test]
+fn issue_187_recursive_struct_layouts() {
+    for decl in [
+        "struct Node { next: Node }",
+        "struct Node { next: (i64, Node) }",
+        "struct Node { next: [1]Node }",
+        "struct Node { next: Option<Node> }",
+        "struct A<T> { n: Option<A<T>> }",
+        "struct A<T> { n: Option<A<List<T>>> }",
+        "type Link = Node\nstruct Node { next: Link }",
+        "type Link<T> = Option<T>\nstruct Node { next: Link<Node> }",
+        "struct Link<T> { next: T }\nstruct Node { next: Link<Node> }",
+        "struct List<T> { next: T }\nstruct Node { next: List<Node> }",
+        "enum Link { End, Next(node: Node) }\nstruct Node { next: Link }",
+    ] {
+        assert_eq!(codes(decl), ["E0313"], "{decl}");
+    }
+    assert_eq!(
+        codes("struct A { b: B }\nstruct B { a: A }"),
+        ["E0313", "E0313"]
+    );
+    for decl in [
+        "struct Node { kids: List<Node>, index: Map<i64, Node>, peers: Set<Node> }",
+        "struct A { b: B }\nstruct B { a: List<A> }",
+        "type Kids = List<Node>\nstruct Node { kids: Kids }",
+        "type Kids<T> = List<T>\nstruct Node { kids: Kids<Node> }",
+        "struct Link<T> { next: List<T> }\nstruct Node { next: Link<Node> }",
+        "struct Node { visit: escaping fn(Node) Node }",
+    ] {
+        assert!(codes(decl).is_empty(), "{decl}");
+    }
+    assert_eq!(codes("struct Node { next: &Node }"), ["E0703"]);
+}
+
+#[test]
+fn issue_187_unknown_list_element_type() {
+    let src = "fn f(x: List<Nope>) {}";
+    let result = check_source(src);
+    let [diagnostic] = result.diagnostics.as_slice() else {
+        panic!("{:?}", result.diagnostics);
+    };
+    assert_eq!(diagnostic.code, "E0308");
+    assert_eq!(&src[diagnostic.span.clone()], "Nope");
 }
 
 #[test]
@@ -3965,7 +4023,7 @@ impl Display for S {}
 impl Add for &S {}
 impl Tr for S { fn m(self: Self) {} }
 type P<T> = (T, T)
-struct G<T> { a: List<T>, b: Option<G<T>>, c: fn() T!i64 }
+struct G<T> { a: List<T>, b: Option<List<G<T>>>, c: fn() T!i64 }
 fn g<T: Ord + Clone + Tr, comptime N: usize>(x: dyn Display + Sendable, y: List<T>) {}
 fn h(z: Set<E!i64>, a: fs.File, b: json.Value) {}";
     assert_eq!(codes(src), Vec::<&str>::new());

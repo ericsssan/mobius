@@ -447,7 +447,7 @@ fn declared_locally(n: &SyntaxNode, name: &str) -> bool {
 }
 
 /// The type parameter names a declaration introduces itself.
-fn own_generics(f: &SyntaxNode) -> Vec<String> {
+pub(super) fn own_generics(f: &SyntaxNode) -> Vec<String> {
     child(f, K::GENERIC_PARAMS)
         .map(|g| {
             g.children()
@@ -535,7 +535,7 @@ fn span(n: &SyntaxNode) -> Span {
     r.start().into()..r.end().into()
 }
 
-fn tspan(t: &SyntaxToken) -> Span {
+pub(super) fn tspan(t: &SyntaxToken) -> Span {
     let r = t.text_range();
     r.start().into()..r.end().into()
 }
@@ -546,7 +546,7 @@ fn first_token(n: &SyntaxNode, kind: K) -> Option<SyntaxToken> {
         .find(|t| t.kind() == kind)
 }
 
-fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
+pub(super) fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
     n.children().find(|c| c.kind() == kind)
 }
 
@@ -569,7 +569,7 @@ fn case_qualifier(pat: &SyntaxNode) -> Option<SyntaxToken> {
     (ids.len() >= 2).then(|| ids.swap_remove(ids.len() - 2))
 }
 
-fn path_idents(pat: &SyntaxNode) -> Vec<SyntaxToken> {
+pub(super) fn path_idents(pat: &SyntaxNode) -> Vec<SyntaxToken> {
     match child(pat, K::PATH) {
         Some(p) => p
             .descendants_with_tokens()
@@ -700,7 +700,7 @@ fn default_rows(rows: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
         .collect()
 }
 
-fn is_type(k: K) -> bool {
+pub(super) fn is_type(k: K) -> bool {
     matches!(
         k,
         K::PATH_TYPE
@@ -6674,13 +6674,14 @@ impl Checker<'_> {
         let value_ty = value
             .as_ref()
             .map_or(Ty::Unknown, |v| self.expr_as(v, target_ty));
-        // `u.a.b = v` writes into the binding `u`, which must be `var` when
-        // it owns the struct (§3, §4.5). Through a borrow the binding's type
-        // is not a struct here, and borrows are a later slice.
+        // A field or element write through an owned binding requires `var`.
+        // Writes through references are checked by the borrow pass.
         let mut root = target.clone();
         let mut through_field = false;
-        while matches!(root.kind(), K::FIELD_EXPR | K::PAREN_EXPR) {
+        let mut through_index = false;
+        while matches!(root.kind(), K::FIELD_EXPR | K::INDEX_EXPR | K::PAREN_EXPR) {
             through_field |= root.kind() == K::FIELD_EXPR;
+            through_index |= root.kind() == K::INDEX_EXPR;
             match root.children().find(|c| is_expr(c.kind())) {
                 Some(r) => root = r,
                 None => break,
@@ -6690,15 +6691,14 @@ impl Checker<'_> {
         let mut owned_scalar = false;
         let mut reference_expectation = None;
         let mut string_target = None;
+        let projected = through_field || through_index;
         if root.kind() == K::PATH_EXPR {
             if let Some(name) = single_ident(&root) {
                 if let Some(local) = self.lookup(name.text()) {
-                    if !through_field {
+                    if !projected {
                         reference_expectation = local.reference_expectation.clone();
                     }
-                    if local.mutable
-                        && !through_field
-                        && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
+                    if local.mutable && !projected && op.as_ref().is_some_and(|t| t.kind() == K::EQ)
                     {
                         string_target = local.string_reference.or_else(|| {
                             Self::string_reference_target(local.reference_expectation.as_ref())
@@ -6717,8 +6717,22 @@ impl Checker<'_> {
                     }
                     let owned_struct =
                         matches!(local.ty, Ty::Struct(_)) && local.reference_expectation.is_none();
-                    if !local.mutable && (!through_field || owned_struct) {
-                        let msg = if through_field {
+                    let owned_list = through_index
+                        && matches!(local.ty, Ty::List(_))
+                        && local.reference_expectation.is_none()
+                        && local.assignment_ref.is_none()
+                        && !matches!(local.ownership.value, Held::Borrowed(_))
+                        && !matches!(
+                            local.assignment_sequence,
+                            AssignmentSequence::Sequence(SequenceKind::Slice, _)
+                        );
+                    if !local.mutable && (!projected || owned_struct || owned_list) {
+                        let msg = if through_index {
+                            format!(
+                                "cannot assign to an element of immutable binding `{}`",
+                                name.text()
+                            )
+                        } else if through_field {
                             format!(
                                 "cannot assign to a field of immutable binding `{}`",
                                 name.text()
