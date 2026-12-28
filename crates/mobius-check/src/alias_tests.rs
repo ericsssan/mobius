@@ -278,10 +278,10 @@ fn aliases_that_repeat_their_argument() {
             "{eight}fn run(f: fn({ty})) escaping fn() {{\n    return () => {{ let g = f }}\n}}\n"
         ))
     };
-    assert_eq!(run("K<K<K<K<&i64>>>>"), ["E0705"]);
-    assert_eq!(run("K<K<K<K<i64>>>>"), ["E0705"]);
+    assert_eq!(run("K<K<K<&i64>>>"), ["E0705"]);
+    assert_eq!(run("K<K<K<i64>>>"), ["E0705"]);
     // One more level is past the limit, which has its own diagnostic.
-    assert!(run("K<K<K<K<K<&i64>>>>>").contains(&"E0312"));
+    assert!(run("K<K<K<K<&i64>>>>").contains(&"E0312"));
 }
 
 #[test]
@@ -423,4 +423,103 @@ fn an_alias_named_many_times() {
     let many = vec!["A"; 2000].join(", ");
     let program = format!("type A = &i64\ntype T = ({many})\nfn f(x: T) {{}}\n");
     assert_eq!(codes(&program), NONE);
+}
+
+/// `n` `open`s around `inner`, each closed by `close`.
+fn nested(n: usize, open: &str, inner: &str, close: &str) -> String {
+    format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+}
+
+#[test]
+fn nested_alias_targets_end() {
+    for (open, close) in [("Option<", ">"), ("(", ", i64)")] {
+        let mut src: String = (0..50)
+            .map(|i| {
+                let next = format!("A{}", i + 1);
+                format!("type A{i} = {}\n", nested(120, open, &next, close))
+            })
+            .collect();
+        src += "type A50 = &i64\nfn f(x: A0) {}\n";
+        assert!(codes(&src).contains(&"E0312"), "{open}");
+    }
+}
+
+#[test]
+fn levels_are_counted_in_types() {
+    let options = |inner: &str| nested(70, "Option<", inner, ">");
+    both(
+        "type R = &i64\n",
+        &format!("fn f(x: {}) {{}}\n", options("R")),
+        &format!("fn f(x: {}) {{}}\n", options("&i64")),
+        &NONE,
+    );
+}
+
+#[test]
+fn expansions_with_small_results_end() {
+    let program = |n: usize| {
+        let mut src = String::from("type D0<T> = T\n");
+        for i in 1..=n {
+            src += &format!("type D{i}<T> = D{0}<D{0}<T>>\n", i - 1);
+        }
+        src + &format!("fn f(x: D{n}<&i64>) i64 = 1\n")
+    };
+    assert_eq!(codes(&program(8)), NONE);
+    assert_eq!(codes(&program(20)), ["E0312"]);
+}
+
+#[test]
+fn the_nesting_limit_does_not_depend_on_order() {
+    // `A{i}` nests one alias more than `A{i + 1}`.
+    let chain: String = (0..150)
+        .map(|i| format!("type A{i} = (A{}, i64)\n", i + 1))
+        .chain(["type A150 = &i64\n".to_string()])
+        .collect();
+    let deep = "fn deep(x: A0) {}\n";
+    for start in [20, 30, 60, 100] {
+        let shallow = format!("fn shallow(x: A{start}) {{}}\n");
+        assert_eq!(
+            codes(&format!("{chain}{shallow}{deep}")),
+            codes(&format!("{chain}{deep}{shallow}")),
+            "A{start}"
+        );
+    }
+}
+
+#[test]
+fn a_type_parameter_does_not_name_what_an_alias_names() {
+    for target in ["&T", "&(T, i64)", "Option<&T>"] {
+        let program = |g: &str| {
+            format!(
+                "struct T {{ n: i64 }}\ntype P = {target}\n\
+                 fn f<{g}>(y: {g}, p: P) P {{\n    let z: P = p\n    z\n}}\n"
+            )
+        };
+        assert_eq!(codes(&program("T")), codes(&program("U")), "{target}");
+    }
+    assert_eq!(
+        codes(
+            "struct T { n: i64 }\ntype P = &T\n\
+             fn f<T>(y: T) i64 {\n    let t = T { n: 1 }\n    let z: P = &t\n    z.n\n}\n"
+        ),
+        NONE
+    );
+}
+
+#[test]
+fn a_struct_named_string_does_not_change_an_imported_alias() {
+    let m = "pub type R = &String\n";
+    let main = "import app.m\nstruct String { n: i64 }\n\
+                fn f(x: m.R) {}\nfn main() {\n    let s = \"a\".toString()\n    f(&s)\n}\n";
+    let sources = [("m", m), ("main", main)].map(|(name, src)| ModuleSource {
+        path: format!("{name}.mob"),
+        package: "app".into(),
+        name: name.to_string(),
+        src: src.to_string(),
+    });
+    let codes: Vec<_> = check_package(&sources)
+        .iter()
+        .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+        .collect();
+    assert_eq!(codes, NONE);
 }

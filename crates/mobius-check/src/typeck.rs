@@ -16,6 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
+use crate::aliases::{builtin_from_alias, from_alias};
 use crate::modules::{Pkg, Vis, vis_of};
 use crate::moves::{
     SelfMode, Storage, binders, check_signature, receiver_type, ret_type, self_mode, tails,
@@ -2126,6 +2127,20 @@ impl Checker<'_> {
         Ty::List(id)
     }
 
+    /// What the name of the path type `n` means where it is written, ahead
+    /// of the module's items: a type parameter, or in an imported alias a
+    /// primitive the checked module declares an item over.
+    fn bound_name(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+        // The parameters around an alias expansion are not the alias's.
+        if from_alias(n) {
+            return builtin_from_alias(n).then(|| prim(text)).flatten();
+        }
+        if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
+            return Some(t);
+        }
+        self.type_param(n, text)
+    }
+
     /// `T` written in its declaring function or impl (§13).
     fn type_param(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
         if child(n, K::GENERIC_ARGS).is_some() || text.contains('.') {
@@ -2966,10 +2981,7 @@ impl Checker<'_> {
                         return Ty::Struct(owner);
                     }
                 }
-                if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
-                    return t;
-                }
-                if let Some(t) = self.type_param(n, text) {
+                if let Some(t) = self.bound_name(n, text) {
                     return t;
                 }
                 if let Some(ty) = self.aliased_type(n) {
@@ -3173,10 +3185,7 @@ impl Checker<'_> {
         if text.contains('.') {
             return Ty::Unknown;
         }
-        if let Some(&(_, t)) = self.env.iter().rev().find(|(p, _)| p == text) {
-            return t;
-        }
-        if let Some(t) = self.type_param(n, text) {
+        if let Some(t) = self.bound_name(n, text) {
             return t;
         }
         let key = self.qualify(self.scope_mod(), text);

@@ -194,7 +194,7 @@ are rejected the same way (spec §4.6).",
         code: "E0312",
         title: "type alias expands to too large a type",
         explain: "The borrow rules read a written type with its aliases written out. An alias that \
-mentions a borrow and expands past 32,768 parts, 128 levels or 128 nested aliases is rejected: \
+mentions a borrow and expands past 8,192 parts, 128 levels or 128 nested aliases, or takes more than 65,536 steps to expand, is rejected: \
 usually aliases that repeat their argument, such as `type P<T> = (T, T)` nested many times. Name a \
 struct instead (spec §4.7).",
     },
