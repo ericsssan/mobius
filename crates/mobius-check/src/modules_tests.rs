@@ -6404,6 +6404,15 @@ fn f(r: R) {
 }
 
 #[test]
+fn issue_187_struct_layouts_follow_module_imports() {
+    let a = "import app.b\npub struct A { next: b.Link }";
+    let b = "import app.a\npub type Link = B\npub struct B { back: a.A }";
+    assert_eq!(all(&[("app", "a", a), ("app", "b", b)]), ["E0313", "E0313"]);
+    let b = "import app.a\npub type Link = List<a.A>";
+    assert_eq!(all(&[("app", "a", a), ("app", "b", b)]), NONE);
+}
+
+#[test]
 fn recursive_generic_struct_in_imported_module() {
     let library = "pub struct A<T> { n: List<A<List<T>>> }";
     let unused = "import app.lib\nfn f() {}";

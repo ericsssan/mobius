@@ -64,9 +64,14 @@ pub(crate) struct Pkg {
     pub mods: Vec<ModInfo>,
     /// Built from `mods` the first time a written type is expanded.
     types: std::cell::OnceCell<Aliases>,
+    layouts: std::cell::OnceCell<Vec<Vec<Diagnostic>>>,
 }
 
 impl Pkg {
+    pub fn layout_diagnostics(&self, module: usize) -> &[Diagnostic] {
+        &self.layouts.get_or_init(|| crate::layouts::check(self))[module]
+    }
+
     /// The written type `t` with its aliases expanded if it mentions a
     /// borrow (see [`Aliases::expand`]).
     pub fn expand(&self, t: &SyntaxNode) -> SyntaxNode {
@@ -358,6 +363,7 @@ pub(crate) fn resolve(
         Pkg {
             mods,
             types: Default::default(),
+            layouts: Default::default(),
         },
         diags,
     )

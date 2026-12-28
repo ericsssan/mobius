@@ -199,6 +199,13 @@ usually aliases that repeat their argument, such as `type P<T> = (T, T)` nested 
 struct instead (spec §4.7).",
     },
     CodeInfo {
+        code: "E0313",
+        title: "recursive struct layout",
+        explain: "A struct has no finite size if one of its fields contains the same struct by value, \
+whether directly or through other fields or payloads. An owned collection such as `List<Node>` \
+can hold recursive children (spec §4.5).",
+    },
+    CodeInfo {
         code: "E0401",
         title: "mismatched types",
         explain: "A value's type differs from the type required here. There are no implicit \

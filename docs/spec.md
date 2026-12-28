@@ -337,6 +337,7 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T`.
 - `List<T>`, `Map<K, V>`, `Set<T>`: owned std collections. Literal `[1, 2, 3]` has type `List<T>` unless the expected type is `[N]T`.
 - Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `Option<&T>` (§9).
+- Assigning to a list element (`xs[i] = value`) requires mutable access. A list owned by a binding declared with `let` cannot be updated through that binding (E0301).
 
 In M1 the std collection types, `Option<T>` and error unions are compiler-provided generics; user-defined generics arrive in M2.
 
@@ -355,6 +356,7 @@ let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: 
 There are no implicit coercions besides `never`: a missing field value is written `None` and a present one `Some(x)` (§9).
 - A literal gives each field at most once (E0310) and every field without a default unless a `...old` spread supplies the rest (E0404); a struct declares each field name once, and a method in its `impl` may not share a field's name, since `s.f(x)` could mean either (E0302); a field name the struct does not declare, in a literal or in `x.f`, is E0308 (the fix suggests a close field name). Assigning to a field (`u.age = 41`) requires the binding that owns the struct to be `var` (E0301).
 - Fields are private to the module unless `pub`.
+- A struct must have a finite size. A struct that contains itself by value, directly or through other fields or payloads, is E0313. A recursive field can use an owned collection such as `List<Node>` to store its children. References and slices do not embed their referent, and the storage restrictions in §7.2 still apply.
 - `@json("name")` before a struct field sets its JSON key for `@derive(Json)` (§18 `std.json`), so outside names that are keywords still map: `@json("type") kind: String`. Other derives ignore it; on a field whose type has its own derive, `@json` sets only the key under which the outer struct writes that field, and the field's value is encoded by its own type's derive. Keys are compared as exact decoded strings: case-sensitive, after JSON unescaping, with no Unicode normalisation; this applies both to uniqueness and to matching input keys when decoding. Rules, each violation E0418 (**[Later]**: the checker does not emit E0418 yet):
   - the argument is exactly one non-empty string literal (no template, no comptime expression); `@json` appears at most once per field;
   - keys are unique after renaming across all fields, renamed or not: `@json("isAdmin") note: String` beside `isAdmin: bool` is an error, so input can never write one field through another's name (mass assignment);
@@ -1263,6 +1265,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0310 | argument or struct field given more than once (§3, §4.5) | |
 | E0311 | generic type nests too deep, or too many generic enum instances (§4.6) | |
 | E0312 | type alias expands to too large a type (§4.7) | name a struct instead |
+| E0313 | a struct contains itself by value (§4.5) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0404 | struct literal missing a field without a default (§4.5) | add the field or a `...old` spread |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
