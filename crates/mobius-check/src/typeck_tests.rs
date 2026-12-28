@@ -915,6 +915,41 @@ fn issue_187_immutable_list_element_assignment() {
 }
 
 #[test]
+fn e0301_owned_tuple_and_array_writes() {
+    for (binding, place) in [
+        ("x = (1, 2)", "x.0"),
+        ("x: (i64, i64) = (1, 2)", "x.1"),
+        ("x = ((1, 2), 3)", "(x.0).1"),
+        ("x: [2]i64 = [1, 2]", "x[i]"),
+        ("x: [1][2]i64 = [[1, 2]]", "(x[0])[i]"),
+        ("x: ([2]i64, i64) = ([1, 2], 3)", "(x.0)[i]"),
+        ("x: [1](i64, i64) = [(1, 2)]", "x[0].1"),
+    ] {
+        for op in ["=", "+="] {
+            let src = format!("fn f(i: i64) {{\n    let {binding}\n    {place} {op} 3\n}}");
+            assert_eq!(codes(&src), ["E0301"], "{src}");
+            assert_eq!(fixed(&src), src.replacen("let", "var", 1));
+            assert!(codes(&fixed(&src)).is_empty(), "{src}");
+        }
+    }
+}
+
+#[test]
+fn e0301_owned_aggregate_reference_controls() {
+    for src in [
+        "fn f(r: &mut (i64, i64)) {\n    let x = r\n    x.0 = 3\n}",
+        "fn f(r: &mut [2]i64) {\n    let x = r\n    x[0] = 3\n}",
+        "fn f(r: &mut [2]i64) {\n    let x: &mut [2]i64 = r\n    x[0] += 3\n}",
+        "fn f(r: &mut i64) {\n    let x = (r, 2)\n    x.0 += 3\n}",
+        "fn f(r: &mut (i64, i64)) {\n    let x = (r, 2)\n    (x.0).1 = 3\n}",
+        "type R = &mut i64\nfn f(r: R) {\n    let x: (R, i64) = (r, 2)\n    x.0 += 3\n}",
+        "fn f(r: []i64) {\n    let x = (r, 2)\n    (x.0)[0] = 3\n}",
+    ] {
+        assert!(codes(src).is_empty(), "{src}: {:?}", codes(src));
+    }
+}
+
+#[test]
 fn issue_187_recursive_struct_layouts() {
     for decl in [
         "struct Node { next: Node }",

@@ -1177,6 +1177,7 @@ struct Local {
     ty: Ty,
     /// The `let` keyword, for the E0301 fix.
     let_kw: Option<Span>,
+    let_aggregate: Option<LetAggregate>,
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
     untyped_err: bool,
@@ -1195,6 +1196,12 @@ struct Local {
     /// For a binding of unknown type: the struct or std type it holds or
     /// borrows, for member visibility and copy facts.
     hint: Hint,
+}
+
+#[derive(Clone)]
+enum LetAggregate {
+    Written(SyntaxNode),
+    Tuple(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -5321,6 +5328,7 @@ impl Checker<'_> {
                             mutable,
                             ty: *ty,
                             let_kw: None,
+                            let_aggregate: None,
                             untyped_err: false,
                             assignment_ref: written_ref,
                             assignment_sequence: assignment_sequence.clone(),
@@ -5525,6 +5533,7 @@ impl Checker<'_> {
                         mutable: false,
                         ty,
                         let_kw: None,
+                        let_aggregate: None,
                         untyped_err,
                         assignment_ref: None,
                         assignment_sequence: AssignmentSequence::Unknown,
@@ -6012,9 +6021,9 @@ impl Checker<'_> {
 
     fn binding(&mut self, s: &SyntaxNode) {
         let start_diags = self.diags.len();
-        let written = s.children().find(|c| is_type(c.kind()));
-        let declared = written.as_ref().map(|t| self.lower_written(t));
-        let written = written.map(|t| self.pkg.expand(&t));
+        let original_type = s.children().find(|c| is_type(c.kind()));
+        let declared = original_type.as_ref().map(|t| self.lower_written(t));
+        let written = original_type.as_ref().map(|t| self.pkg.expand(t));
         let mut reference_expectation = written
             .as_ref()
             .and_then(|t| self.destination_expectation(t));
@@ -6141,6 +6150,28 @@ impl Checker<'_> {
         let valid = !self.diags[start_diags..]
             .iter()
             .any(|d| d.severity == Severity::Error);
+        let let_aggregate = if single && !mutable && valid {
+            init.as_ref()
+                .filter(|e| {
+                    !self.reference_values.contains(&span(e))
+                        && !matches!(self.ownership_of(e).value, Held::Borrowed(_))
+                })
+                .and_then(|e| match original_type {
+                    Some(t) => {
+                        let t = Self::ungroup_aggregate_type(t);
+                        matches!(t.kind(), K::TUPLE_TYPE | K::ARRAY_TYPE)
+                            .then_some(LetAggregate::Written(t))
+                    }
+                    None => match self.iterator_value(e) {
+                        Some(IteratorValue::Item(IteratorItem::Tuple(id, None))) => {
+                            Some(LetAggregate::Tuple(id))
+                        }
+                        _ => None,
+                    },
+                })
+        } else {
+            None
+        };
         let string_reference = if single && valid {
             init.as_ref()
                 .and_then(|e| self.string_reference_source(e))
@@ -6458,6 +6489,7 @@ impl Checker<'_> {
                         mutable,
                         ty,
                         let_kw: let_kw.clone(),
+                        let_aggregate: let_aggregate.clone(),
                         untyped_err: false,
                         assignment_ref,
                         assignment_sequence: assignment_sequence.clone(),
@@ -6472,6 +6504,16 @@ impl Checker<'_> {
                 );
             }
         }
+    }
+
+    fn ungroup_aggregate_type(mut ty: SyntaxNode) -> SyntaxNode {
+        while ty.kind() == K::TUPLE_TYPE && first_token(&ty, K::COMMA).is_none() {
+            let Some(inner) = ty.children().find(|c| is_type(c.kind())) else {
+                break;
+            };
+            ty = inner;
+        }
+        ty
     }
 
     /// Tuple shapes are not lowered into Ty. Keep reference evidence for
@@ -6679,11 +6721,17 @@ impl Checker<'_> {
         let mut root = target.clone();
         let mut through_field = false;
         let mut through_index = false;
+        let mut projections = Vec::new();
         while matches!(root.kind(), K::FIELD_EXPR | K::INDEX_EXPR | K::PAREN_EXPR) {
             through_field |= root.kind() == K::FIELD_EXPR;
             through_index |= root.kind() == K::INDEX_EXPR;
             match root.children().find(|c| is_expr(c.kind())) {
-                Some(r) => root = r,
+                Some(r) => {
+                    if root.kind() != K::PAREN_EXPR {
+                        projections.push(root);
+                    }
+                    root = r;
+                }
                 None => break,
             }
         }
@@ -6726,7 +6774,14 @@ impl Checker<'_> {
                             local.assignment_sequence,
                             AssignmentSequence::Sequence(SequenceKind::Slice, _)
                         );
-                    if !local.mutable && (!projected || owned_struct || owned_list) {
+                    if !local.mutable
+                        && (!projected
+                            || owned_struct
+                            || owned_list
+                            || local.let_aggregate.as_ref().is_some_and(|aggregate| {
+                                self.owns_aggregate_projection(aggregate, &projections)
+                            }))
+                    {
                         let msg = if through_index {
                             format!(
                                 "cannot assign to an element of immutable binding `{}`",
@@ -6834,6 +6889,57 @@ impl Checker<'_> {
                         // while the ordinary call analysis supplies its loans.
                         self.string_reference_replacements.insert(span(s));
                     }
+                }
+            }
+        }
+    }
+
+    /// Follow only tuple slots and fixed-array elements of a directly owned `let`.
+    /// A reference encountered along the path belongs to the borrow checker.
+    fn owns_aggregate_projection(&self, aggregate: &LetAggregate, path: &[SyntaxNode]) -> bool {
+        let slot = |projection: &SyntaxNode| {
+            first_token(projection, K::INT)?
+                .text()
+                .parse::<usize>()
+                .ok()
+        };
+        match aggregate {
+            LetAggregate::Written(ty) => {
+                let element = path.iter().rev().try_fold(ty.clone(), |ty, projection| {
+                    let ty = Self::ungroup_aggregate_type(ty);
+                    let mut parts = ty.children().filter(|c| is_type(c.kind()));
+                    match (ty.kind(), projection.kind()) {
+                        (K::TUPLE_TYPE, K::FIELD_EXPR) => parts.nth(slot(projection)?),
+                        (K::ARRAY_TYPE, K::INDEX_EXPR) => {
+                            let index =
+                                projection.children().filter(|c| is_expr(c.kind())).nth(1)?;
+                            if Self::ungroup_expr(&index).kind() == K::RANGE_EXPR {
+                                return None;
+                            }
+                            parts.next()
+                        }
+                        _ => None,
+                    }
+                });
+                element.is_some_and(|ty| {
+                    let ty = Self::ungroup_aggregate_type(self.pkg.expand(&ty));
+                    !matches!(ty.kind(), K::REF_TYPE | K::SLICE_TYPE)
+                })
+            }
+            LetAggregate::Tuple(id) => {
+                let element = path.iter().rev().try_fold(
+                    IteratorItem::Tuple(*id, None),
+                    |item, projection| match (item, projection.kind()) {
+                        (IteratorItem::Tuple(id, None), K::FIELD_EXPR) => {
+                            self.iterator_tuples[id].get(slot(projection)?).copied()
+                        }
+                        _ => None,
+                    },
+                );
+                match element {
+                    Some(IteratorItem::Tuple(_, None)) => true,
+                    Some(IteratorItem::Value(ty, None)) => !ty.is_opaque() && ty != Ty::Str,
+                    _ => false,
                 }
             }
         }
@@ -8283,6 +8389,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             mutable: true,
                             ty: Ty::Unknown,
                             let_kw: None,
+                            let_aggregate: None,
                             untyped_err: false,
                             assignment_ref: None,
                             assignment_sequence: AssignmentSequence::Unknown,
@@ -8317,6 +8424,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 mutable: false,
                                 ty: Ty::Unknown,
                                 let_kw: None,
+                                let_aggregate: None,
                                 untyped_err: false,
                                 assignment_ref: None,
                                 assignment_sequence: AssignmentSequence::Unknown,
@@ -13611,6 +13719,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 mutable: false,
                 ty,
                 let_kw: None,
+                let_aggregate: None,
                 untyped_err: false,
                 assignment_ref: None,
                 assignment_sequence: AssignmentSequence::Unknown,
