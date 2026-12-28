@@ -1327,6 +1327,8 @@ struct Checker<'a> {
     distinct_types: HashMap<String, Ty>,
     distinct_names: Vec<String>,
     transparent_aliases: HashMap<String, SyntaxNode>,
+    /// The written target of every `type` alias, generic and refined too.
+    alias_targets: HashMap<String, SyntaxNode>,
     enums: Vec<EnumDef>,
     enum_ids: HashMap<String, u32>,
     generics: Vec<GenericEnum>,
@@ -1694,6 +1696,7 @@ pub(crate) fn check_module(
         distinct_types: HashMap::new(),
         distinct_names: Vec::new(),
         transparent_aliases: HashMap::new(),
+        alias_targets: HashMap::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
         generics: Vec::new(),
@@ -2569,6 +2572,11 @@ impl Checker<'_> {
                 continue;
             }
             self.items.insert(text.clone(), tspan(&name));
+            if item.kind() == K::TYPE_ALIAS {
+                if let Some(target) = item.children().find(|t| is_type(t.kind())) {
+                    self.alias_targets.insert(text.clone(), target);
+                }
+            }
             if item.kind() == K::TYPE_ALIAS
                 && child(&item, K::GENERIC_PARAMS).is_none()
                 && first_token(&item, K::IN_KW).is_none()
@@ -2710,7 +2718,7 @@ impl Checker<'_> {
     }
 
     /// A struct's fields, with types lowered under `self.env`: E0302 for a
-    /// repeated field name, E0703 for a borrow-carrying field type (§7.2).
+    /// repeated field name.
     fn struct_fields(&mut self, decl: &SyntaxNode) -> Vec<Field> {
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut fields = Vec::new();
@@ -2735,24 +2743,6 @@ impl Checker<'_> {
             }
             seen.insert(text.clone(), tspan(&name));
             let tnode = f.children().find(|c| is_type(c.kind()));
-            if let Some(t) = &tnode {
-                let borrow = std::iter::once(t.clone()).chain(t.descendants()).find(|d| {
-                    matches!(d.kind(), K::REF_TYPE | K::SLICE_TYPE)
-                        || (d.kind() == K::PATH_TYPE && d.text().to_string().trim() == "str")
-                });
-                if let Some(b) = borrow {
-                    self.diags.push(
-                        Diagnostic::error(
-                            "E0703",
-                            format!("field `{text}` has a borrow type"),
-                            span(&b),
-                        )
-                        .with_note(
-                            "struct fields own their values; store an owned type such as `String` instead of `&str` (spec §7.2)",
-                        ),
-                    );
-                }
-            }
             let ty = tnode.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
             let hint = tnode.as_ref().map_or(Hint::None, |t| self.type_hints(t));
             let tuple = tnode.as_ref().and_then(|t| self.written_tuple_value(t));
@@ -3854,11 +3844,15 @@ impl Checker<'_> {
 
     /// Check every written type and type name in an expression, whether or
     /// not anything lowers it: unknown names (E0308), type argument counts
-    /// (E0309) and the sets of an error union (E0401). No instance is built.
+    /// (E0309), the sets of an error union (E0401) and borrows in storage
+    /// (E0703). No instance is built.
     fn check_types(&mut self, root: &SyntaxNode) {
         for n in root.descendants() {
             self.check_type_args(&n);
+            self.check_stored_args(&n);
             match n.kind() {
+                K::FIELD => self.check_stored_field(&n),
+                K::CONST_DECL => self.check_const(&n),
                 K::PATH_TYPE => self.check_type_name(&n),
                 K::ERROR_UNION_TYPE => self.check_union_sets(&n),
                 _ => {}
@@ -4041,22 +4035,9 @@ impl Checker<'_> {
         let Some(args) = child(n, K::GENERIC_ARGS) else {
             return;
         };
-        let written = match n.kind() {
-            K::PATH_TYPE => child(n, K::PATH).map(|p| p.text().to_string()),
-            K::PATH_EXPR => first_token(n, K::IDENT).map(|t| t.text().to_string()),
-            // `alias.Name<..>`; any other `x.name<..>` is a method.
-            K::FIELD_EXPR => n
-                .children()
-                .find(|c| c.kind() == K::PATH_EXPR)
-                .and_then(|head| single_ident(&head))
-                .filter(|head| {
-                    self.module_alias(head.text()).is_some() && !bound_before(n, head.text())
-                })
-                .zip(first_token(n, K::IDENT))
-                .map(|(head, name)| format!("{}.{}", head.text(), name.text())),
-            _ => None,
+        let Some(written) = self.applied_name(n) else {
+            return;
         };
-        let Some(written) = written else { return };
         let written = written.trim();
         let name = self.canon(written);
         let found = args.children().filter(|c| is_type(c.kind())).count();
@@ -4077,6 +4058,226 @@ impl Checker<'_> {
         };
         let d = Diagnostic::error("E0309", format!("`{name}` takes {takes}"), span(&args));
         self.report_once(n, d);
+    }
+
+    /// The name that the type arguments under `n` are applied to.
+    fn applied_name(&self, n: &SyntaxNode) -> Option<String> {
+        match n.kind() {
+            K::PATH_TYPE => child(n, K::PATH).map(|p| p.text().to_string()),
+            K::PATH_EXPR => first_token(n, K::IDENT).map(|t| t.text().to_string()),
+            // `alias.Name<..>`; any other `x.name<..>` is a method.
+            K::FIELD_EXPR => n
+                .children()
+                .find(|c| c.kind() == K::PATH_EXPR)
+                .and_then(|head| single_ident(&head))
+                .filter(|head| {
+                    self.module_alias(head.text()).is_some() && !bound_before(n, head.text())
+                })
+                .zip(first_token(n, K::IDENT))
+                .map(|(head, name)| format!("{}.{}", head.text(), name.text())),
+            _ => None,
+        }
+    }
+
+    /// E0703 for a struct field or a case payload that holds a borrow.
+    fn check_stored_field(&mut self, f: &SyntaxNode) {
+        let Some(t) = f.children().find(|c| is_type(c.kind())) else {
+            return;
+        };
+        let owner = f
+            .ancestors()
+            .find(|a| matches!(a.kind(), K::STRUCT_DECL | K::ENUM_DECL | K::ERROR_DECL));
+        let in_struct = owner.is_some_and(|o| o.kind() == K::STRUCT_DECL);
+        // A struct field is reported for any borrow written in it.
+        let direct = in_struct
+            .then(|| {
+                std::iter::once(t.clone()).chain(t.descendants()).find(|d| {
+                    matches!(d.kind(), K::REF_TYPE | K::SLICE_TYPE)
+                        || (d.kind() == K::PATH_TYPE && d.text().to_string().trim() == "str")
+                })
+            })
+            .flatten();
+        let at = direct.or_else(|| {
+            self.holds_borrow(&t, self.scope_mod(), false)
+                .then(|| t.clone())
+        });
+        let Some(at) = at else { return };
+        let what = if in_struct { "field" } else { "payload field" };
+        let message = match first_token(f, K::IDENT) {
+            Some(name) => format!("{what} `{}` has a borrow type", name.text()),
+            None => format!("a {what} has a borrow type"),
+        };
+        let d = Diagnostic::error("E0703", message, span(&at)).with_note(
+            "struct fields and case payloads own their values; store an owned type such as `String` instead of `&str` (spec §7.2)",
+        );
+        self.report_once(f, d);
+    }
+
+    /// E0703 for a borrow given as a type argument to a collection or to a
+    /// declared generic struct or enum.
+    fn check_stored_args(&mut self, n: &SyntaxNode) {
+        let Some(args) = child(n, K::GENERIC_ARGS) else {
+            return;
+        };
+        // A field is reported as a whole.
+        if n.ancestors().any(|a| a.kind() == K::FIELD) {
+            return;
+        }
+        let Some(written) = self.applied_name(n) else {
+            return;
+        };
+        let written = written.trim();
+        let collection = matches!(written, "List" | "Map" | "Set");
+        if !collection {
+            let name = self.canon(written);
+            // The prelude's `Option` may hold a borrow outside storage.
+            let declared = self.generic_structs.contains_key(&name)
+                || self.generic_ids.get(&name).is_some_and(|&g| {
+                    self.generics[g as usize].decl.ancestors().last().as_ref()
+                        != Some(&self.prelude_root)
+                });
+            // A collection or `const` around it reports the borrow itself.
+            let covered = n.ancestors().skip(1).any(|a| {
+                a.kind() == K::CONST_DECL
+                    || a.kind() == K::PATH_TYPE
+                        && child(&a, K::PATH).is_some_and(|p| {
+                            matches!(p.text().to_string().trim(), "List" | "Map" | "Set")
+                        })
+            });
+            if !declared || covered {
+                return;
+            }
+        }
+        let scope = self.scope_mod();
+        let bad = args
+            .children()
+            .filter(|c| is_type(c.kind()))
+            .find(|c| self.holds_borrow(c, scope, collection));
+        let Some(bad) = bad else { return };
+        let what = if collection {
+            "element type"
+        } else {
+            "type argument"
+        };
+        let text = bad.text().to_string();
+        let d = Diagnostic::error(
+            "E0703",
+            format!("`{written}` {what} `{}` carries a borrow", text.trim()),
+            span(&bad),
+        )
+        .with_note(
+            "stored values are owned; use an owned type such as `String` instead (spec §7.2)",
+        );
+        self.report_once(n, d);
+    }
+
+    /// E0703: a `const` may hold a borrow only as a `&str` literal (§7.2).
+    fn check_const(&mut self, c: &SyntaxNode) {
+        let scope = self.scope_mod();
+        let ty = c.children().find(|x| is_type(x.kind()));
+        let bad_ty =
+            ty.filter(|t| self.holds_borrow(t, scope, true) && !self.is_str_type(t, scope));
+        let bad_init = c.children().find(|x| is_expr(x.kind())).filter(|e| {
+            e.descendants().any(|d| {
+                d.kind() == K::PREFIX_EXPR
+                    && (first_token(&d, K::AMP).is_some() || first_token(&d, K::AMP_MUT).is_some())
+                    && !d.children().any(|i| {
+                        i.kind() == K::LITERAL && i.text().to_string().trim_start().starts_with('"')
+                    })
+            })
+        });
+        if let Some(at) = bad_ty.or(bad_init) {
+            let d = Diagnostic::error("E0703", "`const` holds a borrow", span(&at)).with_note(
+                "a `const` may hold a borrow only as a `&str` string literal, which is static (spec §7.2)",
+            );
+            self.report_once(c, d);
+        }
+    }
+
+    /// The written target of the alias `t` names, and the module it is in.
+    fn alias_target(&self, t: &SyntaxNode, scope: usize) -> Option<(SyntaxNode, usize)> {
+        let parts = path_idents(t);
+        let (module, name) = match parts.as_slice() {
+            [name] => {
+                let name = name.text();
+                // A type parameter or a local declaration hides the module's.
+                // The root has no type parameters, and scanning it for them
+                // at every step of an alias chain is quadratic.
+                if t.ancestors()
+                    .take_while(|a| a.kind() != K::SOURCE_FILE)
+                    .any(|a| own_generics(&a).iter().any(|g| g == name))
+                {
+                    return None;
+                }
+                if declared_locally(t, name) {
+                    let local = t
+                        .ancestors()
+                        .filter(|a| a.kind() == K::BLOCK)
+                        .flat_map(|a| a.children())
+                        .find(|c| {
+                            c.kind() == K::TYPE_ALIAS
+                                && first_token(c, K::IDENT).is_some_and(|i| i.text() == name)
+                        })?;
+                    return Some((local.children().find(|c| is_type(c.kind()))?, scope));
+                }
+                (scope, name)
+            }
+            [alias, name] => (
+                *self.pkg.mods[scope].aliases.get(alias.text())?,
+                name.text(),
+            ),
+            _ => return None,
+        };
+        let target = self.alias_targets.get(&self.qualify(module, name))?;
+        Some((target.clone(), module))
+    }
+
+    /// Whether the written type `t`, with aliases expanded, holds a borrow.
+    /// An element may not be a function value or iterator either. Each alias
+    /// is visited once, which also ends alias cycles.
+    fn holds_borrow(&self, t: &SyntaxNode, scope: usize, element: bool) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![(t.clone(), scope)];
+        while let Some((t, scope)) = todo.pop() {
+            match t.kind() {
+                K::REF_TYPE | K::SLICE_TYPE => return true,
+                // An `escaping fn` owns its captures, whatever its signature says.
+                K::FN_TYPE if first_token(&t, K::ESCAPING_KW).is_some() => continue,
+                K::FN_TYPE if element => return true,
+                K::PATH_TYPE => {
+                    let head = child(&t, K::PATH).map(|p| p.text().to_string());
+                    match head.as_deref().map(str::trim) {
+                        Some("str") => return true,
+                        Some("Iter") if element => return true,
+                        _ => {}
+                    }
+                    if let Some(target) = self.alias_target(&t, scope) {
+                        if seen.insert(target.0.clone()) {
+                            todo.push(target);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            todo.extend(t.children().map(|c| (c, scope)));
+        }
+        false
+    }
+
+    /// Whether `t` is `&str` or `str`, possibly through plain aliases.
+    fn is_str_type(&self, t: &SyntaxNode, scope: usize) -> bool {
+        let (mut t, mut scope) = (t.clone(), scope);
+        let mut seen = HashSet::new();
+        while let Some((target, module)) = (t.kind() == K::PATH_TYPE)
+            .then(|| self.alias_target(&t, scope))
+            .flatten()
+        {
+            if !seen.insert(target.clone()) {
+                break;
+            }
+            (t, scope) = (target, module);
+        }
+        matches!(t.text().to_string().trim(), "&str" | "str")
     }
 
     /// How many type arguments the type named `name` declares; None when

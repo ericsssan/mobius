@@ -5695,7 +5695,8 @@ fn checked_iterator_extraction_uses_the_resolved_item_declaration() {
             "struct Iter<T> { value: i64 }",
             "Public",
             "next()",
-            &["E1505"][..],
+            // The declared `Iter` is a generic struct given a borrow.
+            &["E0703", "E1505"][..],
         ),
         (
             "enum Option<T> { Other }",
@@ -6367,7 +6368,7 @@ fn checked_option_predicates_and_collection_clone_use_proved_pointees() {
 }
 
 #[test]
-fn enum_case_referencing_a_private_type_of_another_module_is_accepted() {
+fn enum_case_borrowing_a_private_type_of_another_module_is_only_e0703() {
     let result = codes(&[
         (
             "app",
@@ -6376,7 +6377,7 @@ fn enum_case_referencing_a_private_type_of_another_module_is_accepted() {
         ),
         ("app", "geo", "struct Priv { n: i64 }\n"),
     ]);
-    assert_eq!(result, vec![Vec::<&str>::new(); 2]);
+    assert_eq!(result, vec![vec!["E0703"], Vec::new()]);
 }
 
 #[test]
@@ -6454,4 +6455,23 @@ fn g(c: C) {
     m.pair<i64>(1)
 }";
     assert_eq!(all(&[("app", "main", main), ("app", "m", m)]), NONE);
+}
+
+#[test]
+fn stored_borrows_are_found_through_imported_aliases() {
+    let library = "pub type R = &i64\npub type Chain = R\npub type Id = i64\npub struct W<T> { pub value: T }";
+    for (main, errors) in [
+        ("struct S { x: m.R }\n", &["E0703"][..]),
+        ("fn f(x: List<m.Chain>) {}\n", &["E0703"][..]),
+        ("fn f(x: m.W<&i64>) {}\n", &["E0703"][..]),
+        ("fn f(x: m.R, y: m.W<m.Id>) {}\n", NONE.as_slice()),
+        ("struct S { x: m.Id, y: List<m.Id> }\n", NONE.as_slice()),
+    ] {
+        let main = format!("import app.m\n{main}");
+        assert_eq!(
+            all(&[("app", "main", &main), ("app", "m", library)]),
+            errors,
+            "{main}"
+        );
+    }
 }

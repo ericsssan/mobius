@@ -825,8 +825,6 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
             m.diags.push(d);
         }
     }
-    m.diags.extend(borrows::check_elem_types(root));
-    m.diags.extend(borrows::check_consts(root));
     let checked_reads = facts
         .borrowed_option_reads
         .iter()
