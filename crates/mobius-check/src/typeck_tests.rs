@@ -687,7 +687,7 @@ fn unused_generic_structs_hide_no_diagnostics() {
         assert_eq!(codes(&with_unused), codes(&src), "{with_unused}");
     }
     // Unused declarations do not count against the instance limit.
-    let grows = "enum E<T> { A(a: E<Option<T>>), B(b: E<E<T>>) }\n";
+    let grows = "enum E<T> { A(a: List<E<Option<T>>>) }\n";
     let unused: String = (0..400)
         .map(|i| format!("struct W{i}<U> {{ e: E<i64>, u: U }}\n"))
         .collect();
@@ -995,7 +995,6 @@ fn issue_187_recursive_struct_layouts() {
         "type Link<T> = Option<T>\nstruct Node { next: Link<Node> }",
         "struct Link<T> { next: T }\nstruct Node { next: Link<Node> }",
         "struct List<T> { next: T }\nstruct Node { next: List<Node> }",
-        "enum Link { End, Next(node: Node) }\nstruct Node { next: Link }",
     ] {
         assert_eq!(codes(decl), ["E0313"], "{decl}");
     }
@@ -1014,6 +1013,89 @@ fn issue_187_recursive_struct_layouts() {
         assert!(codes(decl).is_empty(), "{decl}");
     }
     assert_eq!(codes("struct Node { next: &Node }"), ["E0703"]);
+}
+
+#[test]
+fn recursive_aggregate_layouts() {
+    for (src, declarations) in [
+        (
+            "enum Node { End, Next(node: Node) }",
+            &[("enum", "Node")][..],
+        ),
+        (
+            "enum Node { End, Next(node: Option<Node>) }",
+            &[("enum", "Node")][..],
+        ),
+        (
+            "error Problem { Other(cause: Problem!i64) }",
+            &[("error set", "Problem")][..],
+        ),
+        (
+            "enum Link { End, Next(node: Node) }\nstruct Node { next: Link }",
+            &[("enum", "Link"), ("struct", "Node")][..],
+        ),
+        (
+            "enum State { Ready, Failed(problem: Problem) }\nerror Problem { Prior(state: State) }",
+            &[("enum", "State"), ("error set", "Problem")][..],
+        ),
+        (
+            "enum Slot<T> { Empty, Full(value: T) }\nenum Node { Next(node: Slot<Node>) }",
+            &[("enum", "Node")][..],
+        ),
+    ] {
+        let diagnostics = check_source(src).diagnostics;
+        assert_eq!(
+            diagnostics.len(),
+            declarations.len(),
+            "{src}: {diagnostics:?}"
+        );
+        for (diagnostic, (kind, name)) in diagnostics.iter().zip(declarations) {
+            assert_eq!(diagnostic.code, "E0313", "{src}");
+            assert_eq!(&src[diagnostic.span.clone()], *name);
+            assert_eq!(
+                diagnostic.message,
+                format!("{kind} `{name}` contains itself by value")
+            );
+        }
+    }
+    for src in [
+        "enum Node { End, Branch(children: List<Node>) }",
+        "error Problem { Other(causes: List<Problem>) }",
+        "enum State { Failed(problem: Problem) }\nerror Problem { Prior(states: List<State>) }",
+        "enum Node { Visit(f: escaping fn(Node) Node) }",
+    ] {
+        assert!(codes(src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn self_requires_an_impl_or_trait_function() {
+    for src in [
+        "struct Node { next: Self }",
+        "enum Node { Next(next: List<Self>) }",
+        "error Problem { Other(cause: Self) }",
+        "type Alias = Self",
+        "fn f(value: Self) {}",
+        "fn f() { let value: Option<Self> = todo() }",
+        "fn f() { Self }",
+        "impl Self {}",
+        "struct Node { value: i64 }\nimpl Node { fn f() { struct Local { next: Self } } }",
+    ] {
+        let diagnostics = check_source(src).diagnostics;
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!("{src}: {diagnostics:?}");
+        };
+        assert_eq!(diagnostic.code, "E0308", "{src}");
+        assert_eq!(&src[diagnostic.span.clone()], "Self");
+    }
+    for src in [
+        "struct Node { value: i64 }\nimpl Node { fn copy(self: Self) Self = self }",
+        "struct Node { value: i64 }\nimpl Node { fn make() Self = Node { value: 1 } }",
+        "trait Copyable { fn copy(self: &Self) Self }\nstruct Node { value: i64 }\nimpl Copyable for Node { fn copy(self: &Self) Self = Node { value: 1 } }",
+    ] {
+        let diagnostics = check_source(src).diagnostics;
+        assert!(diagnostics.is_empty(), "{src}: {diagnostics:?}");
+    }
 }
 
 #[test]
@@ -1986,7 +2068,7 @@ fn unknown_type_in_generic_args() {
 fn growing_generic_enum_is_capped() {
     // Each case grows its own type arguments: without a cap this would
     // create instances without bound.
-    let src = "enum E<T> { A(a: E<Option<T>>), B(b: E<E<T>>) }\nfn f(e: E<i64>) {}\n";
+    let src = "enum E<T> { A(a: List<E<Option<T>>>) }\nfn f(e: E<i64>) {}\n";
     let r = check_source(src);
     assert!(!r.diagnostics.is_empty());
     assert!(r.diagnostics.iter().all(|d| d.code == "E0311"));
@@ -2002,9 +2084,9 @@ fn user_option_shadows_prelude() {
 
 #[test]
 fn recursive_generic_enum() {
-    let src = "enum List<T> { Cons(head: T, tail: List<T>), Nil }\nfn len(l: List<i64>) i64 = match l {\n    Cons(h, t) => 1,\n    Nil => 0,\n}\nfn one() List<i64> = Cons(1, Nil)\n";
+    let src = "enum Tree<T> { Branch(head: T, children: List<Tree<T>>), Leaf }\nfn len(t: Tree<i64>) i64 = match t {\n    Branch(h, children) => 1,\n    Leaf => 0,\n}\nfn one() Tree<i64> = Branch(1, [])\n";
     assert_eq!(codes(src), Vec::<&str>::new());
-    let src = "enum List<T> { Cons(head: T, tail: List<T>), Nil }\nfn bad() List<i64> = Cons(true, Nil)\n";
+    let src = "enum Tree<T> { Branch(head: T, children: List<Tree<T>>), Leaf }\nfn bad() Tree<i64> = Branch(true, [])\n";
     assert_eq!(codes(src), ["E0401"]);
 }
 
@@ -3956,10 +4038,13 @@ fn a_cast_that_is_not_numeric_is_reported_at_the_cast() {
 fn deeply_nested_constructors_bound_by_let_check_quickly() {
     // As deep as the parser accepts, give or take: reading each level twice
     // does a million times the work at this depth.
+    let declarations: String = (0..20)
+        .map(|i| format!("enum L{i} {{ Cons{i}(head: i64, tail: L{}) }}\n", i + 1))
+        .collect();
     let value = (0..20)
         .rev()
-        .fold("End".to_string(), |tail, i| format!("Cons({i}, {tail})"));
-    let src = format!("enum L {{ Cons(head: i64, tail: L), End }}\nfn f() {{ let v = {value} }}\n");
+        .fold("End".to_string(), |tail, i| format!("Cons{i}({i}, {tail})"));
+    let src = format!("{declarations}enum L20 {{ End }}\nfn f() {{ let v = {value} }}\n");
     let start = std::time::Instant::now();
     assert_eq!(codes(&src), Vec::<&str>::new());
     assert!(start.elapsed() < std::time::Duration::from_secs(3));

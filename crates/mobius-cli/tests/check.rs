@@ -421,18 +421,21 @@ fn doubling_generic_types_are_rejected_in_bounded_time_and_memory() {
     } else {
         r#"exec "$0" check --json "$1""#
     };
-    for (name, src) in [
+    for (name, src, codes) in [
         (
             "doubling_struct.mob",
             "struct A<T> { n: List<A<Map<T, T>>> }\nfn f(a: A<i64>) {}\n",
+            &["E0311"][..],
         ),
         (
             "doubling_enum.mob",
             "enum E<T> { A(a: E<Map<T, T>>), B }\nfn f(e: E<i64>) {}\n",
+            &["E0311", "E0313"][..],
         ),
         (
             "doubling_fn.mob",
             "struct A<T> { n: List<A<fn(T, T) T>> }\nfn f(a: A<i64>) {}\n",
+            &["E0311"][..],
         ),
     ] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -455,9 +458,11 @@ fn doubling_generic_types_are_rejected_in_bounded_time_and_memory() {
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{name}");
         let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.contains("\"E0311\""), "{name}: {stdout}");
+        for code in codes {
+            assert!(stdout.contains(&format!("\"{code}\"")), "{name}: {stdout}");
+        }
         assert!(
-            stdout.contains("\"summary\":{\"errors\":1,"),
+            stdout.contains(&format!("\"summary\":{{\"errors\":{},", codes.len())),
             "{name}: {stdout}"
         );
     }
