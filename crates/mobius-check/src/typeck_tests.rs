@@ -4166,6 +4166,66 @@ fn compile_time_values_are_known_as_generic_arguments() {
 }
 
 #[test]
+fn comptime_block_lets_resolve_in_generic_value_slots() {
+    let src = r#"
+struct Buffer<T, comptime N: usize> { items: [N]T }
+pure fn useSize<comptime N: usize>() {}
+fn f() {
+    comptime {
+        let size: usize = 4
+        useSize<size>()
+        if true {
+            let buffers: List<Buffer<i64, size>> = []
+        }
+    }
+}
+"#;
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+}
+
+#[test]
+fn comptime_block_lets_do_not_fill_type_slots() {
+    for use_size in [
+        "let xs: List<size> = []",
+        "let xs: List<Option<size>> = []",
+        "let xs: List<Buffer<size, size>> = []",
+        "useType<size>()",
+    ] {
+        let src = format!(
+            "struct Buffer<T, comptime N: usize> {{ items: [N]T }}\n\
+             pure fn useType<T>() {{}}\n\
+             fn f() {{ comptime {{\n    let size = 4\n    {use_size}\n}} }}"
+        );
+        let result = check_source(&src);
+        assert_eq!(codes(&src), ["E0308"], "{src}");
+        assert_eq!(
+            result.diagnostics[0].message,
+            "expected a type argument, found compile-time value `size`",
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn unresolved_comptime_block_generic_arguments_are_reported() {
+    for body in [
+        "let size = 4\ncomptime { useSize<size>() }",
+        "comptime { useSize<size>()\n    let size = 4 }",
+        "comptime { let size = 4 }\nuseSize<size>()",
+        "comptime { { let size = 4 }\n    useSize<size>() }",
+        "comptime { let known = 4\n    useSize<size>() }",
+    ] {
+        let src = format!("pure fn useSize<comptime N: usize>() {{}}\nfn f() {{\n{body}\n}}");
+        let result = check_source(&src);
+        assert_eq!(codes(&src), ["E0308"], "{src}");
+        assert_eq!(
+            result.diagnostics[0].message, "cannot find type `size` in this scope",
+            "{src}"
+        );
+    }
+}
+
+#[test]
 fn type_arguments_keep_enclosing_type_parameters() {
     for src in [
         "fn f<T>(v: T) {\n    const T = 4\n    let x: Option<T> = Some(v)\n}",

@@ -436,6 +436,35 @@ fn comptime_binding(n: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
     })
 }
 
+/// A preceding single-name `let` in an enclosing compile-time block.
+fn comptime_let_binding(n: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
+    let start = n.text_range().start();
+    let outermost_comptime = n
+        .ancestors()
+        .filter(|a| a.kind() == K::COMPTIME_EXPR)
+        .last()?;
+    n.ancestors()
+        .take_while(|a| *a != outermost_comptime)
+        .filter(|a| a.kind() == K::BLOCK)
+        .find_map(|block| {
+            block
+                .children()
+                .filter(|c| c.text_range().end() <= start)
+                .filter(|c| {
+                    let token = match c.kind() {
+                        K::LET_STMT | K::VAR_STMT => {
+                            child(c, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT))
+                        }
+                        K::CONST_DECL => first_token(c, K::IDENT),
+                        _ => None,
+                    };
+                    token.is_some_and(|t| t.text() == name)
+                })
+                .last()
+        })
+        .filter(|binding| binding.kind() == K::LET_STMT)
+}
+
 /// The checker has no general evaluation of type-valued expressions. Only
 /// classify bindings with a scalar annotation or a literal expression here.
 fn is_comptime_value(binding: &SyntaxNode) -> bool {
@@ -450,7 +479,7 @@ fn is_comptime_value(binding: &SyntaxNode) -> bool {
     {
         return true;
     }
-    binding.kind() == K::CONST_DECL
+    matches!(binding.kind(), K::CONST_DECL | K::LET_STMT)
         && binding
             .children()
             .find(|e| is_expr(e.kind()))
@@ -4076,7 +4105,26 @@ impl Checker<'_> {
         let parts = path_idents(n);
         let Some(head) = parts.first() else { return };
         let name = head.text();
-        if self.type_only_argument(n) && self.names_comptime_value(n, &parts) {
+        let block_binding = (parts.len() == 1
+            && child(n, K::GENERIC_ARGS).is_none()
+            && n.parent().is_some_and(|p| p.kind() == K::GENERIC_ARGS))
+        .then(|| comptime_let_binding(n, name))
+        .flatten();
+        let block_arg_param = block_binding
+            .as_ref()
+            .and_then(|_| self.declared_argument_parameter(n));
+        let block_value_slot = block_arg_param.as_ref().is_some_and(|p| {
+            first_token(p, K::COMPTIME_KW).is_some()
+                && p.children()
+                    .find(|t| is_type(t.kind()))
+                    .is_some_and(|t| t.text().to_string().trim() != "type")
+        });
+        if block_value_slot {
+            return;
+        }
+        if (block_arg_param.is_some() || self.type_only_argument(n))
+            && self.names_comptime_value(n, &parts, block_binding)
+        {
             let at = tspan(parts.last().unwrap_or(head));
             if self.reported.insert(("E0308", at.clone())) {
                 self.diags.push(Diagnostic::error(
@@ -4156,7 +4204,12 @@ impl Checker<'_> {
         self.diags.push(d);
     }
 
-    fn names_comptime_value(&self, n: &SyntaxNode, parts: &[SyntaxToken]) -> bool {
+    fn names_comptime_value(
+        &self,
+        n: &SyntaxNode,
+        parts: &[SyntaxToken],
+        block_binding: Option<SyntaxNode>,
+    ) -> bool {
         match parts {
             [head] => {
                 let name = head.text();
@@ -4175,7 +4228,8 @@ impl Checker<'_> {
                         })
                     })
                     && item.as_ref().is_none_or(|i| i.kind() == K::CONST_DECL)
-                    && comptime_binding(n, name)
+                    && block_binding
+                        .or_else(|| comptime_binding(n, name))
                         .or(item)
                         .is_some_and(|b| is_comptime_value(&b))
             }
@@ -4191,6 +4245,46 @@ impl Checker<'_> {
                 .is_some_and(|i| i.kind() == K::CONST_DECL && is_comptime_value(&i)),
             _ => false,
         }
+    }
+
+    /// The parameter of a generic type or direct function named at this argument.
+    fn declared_argument_parameter(&self, n: &SyntaxNode) -> Option<SyntaxNode> {
+        let args = n.parent().filter(|a| a.kind() == K::GENERIC_ARGS)?;
+        let owner = args.parent()?;
+        let written = self.applied_name(&owner)?;
+        let written = written.trim();
+        let decl = match owner.kind() {
+            K::PATH_TYPE
+                if !owner
+                    .ancestors()
+                    .any(|a| own_generics(&a).iter().any(|g| g == written))
+                    && !declared_locally(&owner, written) =>
+            {
+                let key = self.canon(written);
+                if let Some(g) = self.generic_structs.get(&key) {
+                    g.decl.clone()
+                } else {
+                    self.generics[*self.generic_ids.get(&key)? as usize]
+                        .decl
+                        .clone()
+                }
+            }
+            K::PATH_EXPR | K::FIELD_EXPR if !bound_before(&owner, written) => {
+                let (module, name) = match written.split_once('.') {
+                    Some((alias, name)) => (self.module_alias(alias)?, name),
+                    None => (self.me, written),
+                };
+                self.pkg.item(module, name).filter(|item| {
+                    item.kind() == K::FN_DECL && self.pkg.visible(self.me, module, vis_of(item))
+                })?
+            }
+            _ => return None,
+        };
+        let index = args
+            .children()
+            .filter(|c| is_type(c.kind()))
+            .position(|c| c == *n)?;
+        child(&decl, K::GENERIC_PARAMS)?.children().nth(index)
     }
 
     /// Whether this direct argument belongs to a type parameter of a
