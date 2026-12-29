@@ -4166,6 +4166,19 @@ fn compile_time_values_are_known_as_generic_arguments() {
 }
 
 #[test]
+fn type_arguments_keep_enclosing_type_parameters() {
+    for src in [
+        "fn f<T>(v: T) {\n    const T = 4\n    let x: Option<T> = Some(v)\n}",
+        "fn f<T>(v: T) {\n    const T = 4\n    let xs: List<T> = [v]\n}",
+        "enum Box<T> { Item(v: T) }\nimpl<T> Box<T> {\n    fn wrap(v: T) {\n        const T = 4\n        let x: Box<T> = Box.Item(v)\n    }\n}",
+    ] {
+        assert!(codes(src).is_empty(), "{src}: {:?}", codes(src));
+    }
+    let src = "fn f<T>() {\n    const T = 4\n    let x: Option<T> = Some(1)\n}";
+    assert_eq!(codes(src), ["E0401"], "{src}");
+}
+
+#[test]
 fn local_types_are_known_as_generic_arguments() {
     for src in [
         "fn f() {\n    struct P {}\n    let a: List<P> = []\n}",

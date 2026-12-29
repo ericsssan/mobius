@@ -4166,6 +4166,14 @@ impl Checker<'_> {
                     && !STD_TYPES.contains(&name)
                     && !self.generic_ids.contains_key(name)
                     && !declared_locally(n, name)
+                    && !n.ancestors().any(|a| {
+                        child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
+                            g.children().any(|p| {
+                                first_token(&p, K::COMPTIME_KW).is_none()
+                                    && first_token(&p, K::IDENT).is_some_and(|t| t.text() == name)
+                            })
+                        })
+                    })
                     && item.as_ref().is_none_or(|i| i.kind() == K::CONST_DECL)
                     && comptime_binding(n, name)
                         .or(item)
