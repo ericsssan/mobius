@@ -11065,3 +11065,12 @@ fn long_alias_chains_are_summarised_once() {
     }
     assert_eq!(codes(&source), NONE);
 }
+
+#[test]
+fn a_wide_alias_is_summarised_once_per_change() {
+    let wide = vec!["B"; 1000].join(", ");
+    for (borrow, expected) in [("&i64", &["E0703"][..]), ("i64", &NONE[..])] {
+        let source = format!("type B = {borrow}\ntype W = ({wide})\nstruct S {{ x: W }}\n");
+        assert_eq!(codes(&source), expected, "{borrow}");
+    }
+}

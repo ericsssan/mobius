@@ -4599,11 +4599,18 @@ impl Checker<'_> {
                 }
             }
         }
-        // Last found first, so a chain is solved from its end.
+        // Last found first, so a chain is solved from its end. An alias
+        // already waiting is not queued again, however often it is used.
+        let mut queued: HashSet<SyntaxNode> = found.iter().map(|(t, _)| t.clone()).collect();
         while let Some((target, scope)) = found.pop() {
+            queued.remove(&target);
             let summary = self.summary(&target, scope);
             if self.alias_summaries[&target] != summary {
-                found.extend(users.get(&target).into_iter().flatten().cloned());
+                for user in users.get(&target).into_iter().flatten() {
+                    if queued.insert(user.0.clone()) {
+                        found.push(user.clone());
+                    }
+                }
                 self.alias_summaries.insert(target, summary);
             }
         }
