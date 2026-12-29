@@ -1,4 +1,4 @@
-//! Find cycles in the types stored by value in structs (spec §4.5).
+//! Find cycles in the types stored by value in aggregates (spec §4.5).
 
 use std::collections::{HashMap, HashSet};
 
@@ -136,16 +136,22 @@ pub(super) fn check(pkg: &Pkg) -> Vec<Vec<Diagnostic>> {
     let mut diagnostics = vec![Vec::new(); pkg.mods.len()];
     for i in cyclic_declarations(&deps, &users) {
         let decl = &declarations[i];
-        if decl.node.kind() == K::STRUCT_DECL {
-            diagnostics[decl.module].push(
-                Diagnostic::error(
-                    "E0313",
-                    format!("struct `{}` contains itself by value", decl.name.text()),
-                    tspan(&decl.name),
-                )
-                .with_note("a struct must have a finite size. Use an owned collection such as `List` to store recursive children (spec §4.5)"),
-            );
-        }
+        let kind = match decl.node.kind() {
+            K::STRUCT_DECL => "struct",
+            K::ENUM_DECL => "enum",
+            K::ERROR_DECL => "error set",
+            _ => continue,
+        };
+        diagnostics[decl.module].push(
+            Diagnostic::error(
+                "E0313",
+                format!("{kind} `{}` contains itself by value", decl.name.text()),
+                tspan(&decl.name),
+            )
+            .with_note(
+                "use an owned collection such as `List` to store recursive values (spec §4.5)",
+            ),
+        );
     }
     diagnostics
 }

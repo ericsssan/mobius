@@ -4027,6 +4027,43 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        self.check_self_scope(root);
+    }
+
+    fn check_self_scope(&mut self, root: &SyntaxNode) {
+        for token in root
+            .descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| t.kind() == K::SELF_TYPE_KW)
+        {
+            let method = token.parent().and_then(|n| {
+                n.ancestors().find(|a| {
+                    matches!(
+                        a.kind(),
+                        K::FN_DECL
+                            | K::IMPL_DECL
+                            | K::TRAIT_DECL
+                            | K::STRUCT_DECL
+                            | K::ENUM_DECL
+                            | K::ERROR_DECL
+                            | K::TYPE_ALIAS
+                    )
+                })
+            });
+            let in_method = method
+                .filter(|f| f.kind() == K::FN_DECL)
+                .and_then(|f| f.parent())
+                .filter(|list| list.kind() == K::ITEM_LIST)
+                .and_then(|list| list.parent())
+                .is_some_and(|owner| matches!(owner.kind(), K::IMPL_DECL | K::TRAIT_DECL));
+            if !in_method {
+                self.diags.push(Diagnostic::error(
+                    "E0308",
+                    "`Self` is only available in functions declared in an impl or trait",
+                    tspan(&token),
+                ));
+            }
+        }
     }
 
     /// Whether the single name `name`, written at `n`, is a type, a trait or
@@ -4069,7 +4106,7 @@ impl Checker<'_> {
         let Some(path) = child(n, K::PATH) else {
             return;
         };
-        // `Self` is a keyword, so it is not among the identifiers.
+        // `Self` has its own scope check.
         if first_token(&path, K::SELF_TYPE_KW).is_some() {
             return;
         }

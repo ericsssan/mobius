@@ -165,7 +165,8 @@ lambda used as a default is its own function, so its body may use the capabiliti
         title: "unknown name",
         explain: "The name, or type name, is not a local binding, a parameter, an item of this file, \
 an import, a generic parameter or a built-in. Check the spelling (the fix suggests a close name in scope), declare it with `let`/`var` \
-before its use, or import it (spec §3, §15).",
+before its use, or import it (spec §3, §15). `Self` is available in functions declared in an \
+impl or trait (spec §6.1–§6.2).",
     },
     CodeInfo {
         code: "E0309",
@@ -200,10 +201,10 @@ struct instead (spec §4.7).",
     },
     CodeInfo {
         code: "E0313",
-        title: "recursive struct layout",
-        explain: "A struct has no finite size if one of its fields contains the same struct by value, \
+        title: "recursive aggregate layout",
+        explain: "A struct, enum or error set has no finite size if it contains itself by value, \
 whether directly or through other fields or payloads. An owned collection such as `List<Node>` \
-can hold recursive children (spec §4.5).",
+can hold recursive values (spec §4.5).",
     },
     CodeInfo {
         code: "E0401",
