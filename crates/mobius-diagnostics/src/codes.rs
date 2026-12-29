@@ -275,8 +275,10 @@ lambda may run more than once, so its body cannot give a captured value away. Fi
         title: "borrow in a field or element",
         explain: "A struct field, an enum or error payload, a `List`, `Map` or `Set` element, a \
 type argument of a generic struct or enum, or a `const` owns its value, so its type cannot be or \
-contain a borrow (`&T`, `&mut T`, `[]T`, `&str` or an iterator), also through a `type` alias; a \
-`const` may hold only a `&str` string literal. A collection element or a `const` cannot be a \
+contain a borrow (`&T`, `&mut T`, `[]T` or `&str`), also through a `type` alias; a \
+`const` may hold only a `&str` string literal. The current checker accepts `Iter<i64>` as a struct \
+field type or as a type argument to a declared generic struct. It reports E0703 for \
+`List<Iter<i64>>`. A collection element or a `const` cannot be a \
 non-escaping `fn` either. Store an owned type such as `String` or `List<T>`, and for a function \
 element use `escaping fn(..)`, which owns its captures (spec §7.2).",
     },
