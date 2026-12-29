@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 54;
+const REJECTED_COUNT: usize = 61;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
 const STILL_ACCEPTED_COUNT: usize = 53;
@@ -248,6 +248,31 @@ const REJECTED: &[Case] = &[
     case("owned_from_reference_alias", 153, "E0702", OWN,
         "type R = &User\nfn f(u: R) { own(u) }",
         "type R = &User\nfn f(u: R) { own(u.clone()) }"),
+
+    // #196
+    case("value_as_option_type_argument", 196, "E0308", NONE,
+        "fn f() { const M = 4\nlet x: Option<M> = Some(\"s\") }",
+        "fn f() { const M = 4\nlet x: Option<i64> = Some(4) }"),
+    case("value_as_list_element_type", 196, "E0308", NONE,
+        "fn f() { const M = 2 + 2\nlet x: List<M> = [] }",
+        "fn f() { const M = 2 + 2\nlet x: List<i64> = [] }"),
+    case("value_as_set_element_type", 196, "E0308", "const M = 4\n",
+        "fn f(x: Set<M>) {}",
+        "fn f(x: Set<i64>) {}"),
+    case("value_as_map_key_type", 196, "E0308", NONE,
+        "fn f(comptime m: usize, x: Map<m, bool>) {}",
+        "fn f(comptime m: usize, x: Map<usize, bool>) {}"),
+    case("value_as_map_entry_type", 196, "E0308", NONE,
+        "fn f() { const M = 4\nlet x: Map<bool, M> = todo() }",
+        "fn f() { const M = 4\nlet x: Map<bool, i64> = todo() }"),
+    case("value_as_type_argument_of_mixed_enum", 196, "E0308",
+        "enum Sized<T, comptime N: usize> { Value(v: T) }\n",
+        "fn f<T, comptime N: usize>(x: Sized<N, N>) {}",
+        "fn f<T, comptime N: usize>(x: Sized<T, N>) {}"),
+    case("value_in_collection_of_mixed_struct", 196, "E0308",
+        "struct Buffer<T, comptime N: usize> { items: [N]T }\n",
+        "fn f<T, comptime N: usize>(buf: List<Buffer<T, N>>, wrong: List<N>) {}",
+        "fn f<T, comptime N: usize>(buf: List<Buffer<T, N>>, good: List<T>) {}"),
 ];
 
 #[rustfmt::skip]

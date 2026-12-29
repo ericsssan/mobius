@@ -417,21 +417,51 @@ fn names_trait(n: &SyntaxNode) -> bool {
     })
 }
 
-/// Whether `name` is a `comptime` value parameter or a local `const` in
-/// scope at `n`, which a generic argument may name.
-fn names_value(n: &SyntaxNode, name: &str) -> bool {
+/// A preceding constant, compile-time parameter or generic parameter in
+/// scope at `n`.
+fn comptime_binding(n: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
     let start = n.text_range().start();
     let is_name = |d: &SyntaxNode| first_token(d, K::IDENT).is_some_and(|t| t.text() == name);
-    n.ancestors().any(|a| {
+    n.ancestors().find_map(|a| {
         a.children()
-            .any(|c| c.kind() == K::CONST_DECL && c.text_range().end() <= start && is_name(&c))
-            || child(&a, K::PARAM_LIST).is_some_and(|l| {
-                l.children().any(|p| {
-                    first_token(&p, K::COMPTIME_KW).is_some()
-                        && child(&p, K::IDENT_PAT).is_some_and(|i| is_name(&i))
+            .filter(|c| c.kind() == K::CONST_DECL && c.text_range().end() <= start && is_name(c))
+            .last()
+            .or_else(|| {
+                child(&a, K::PARAM_LIST)?.children().find(|p| {
+                    first_token(p, K::COMPTIME_KW).is_some()
+                        && child(p, K::IDENT_PAT).is_some_and(|i| is_name(&i))
                 })
             })
+            .or_else(|| child(&a, K::GENERIC_PARAMS)?.children().find(is_name))
     })
+}
+
+/// The checker has no general evaluation of type-valued expressions. Only
+/// classify bindings with a scalar annotation or a literal expression here.
+fn is_comptime_value(binding: &SyntaxNode) -> bool {
+    if binding.kind() == K::GENERIC_PARAM && first_token(binding, K::COMPTIME_KW).is_none() {
+        return false;
+    }
+    if binding
+        .children()
+        .find(|t| is_type(t.kind()))
+        .and_then(|ty| single_ident(&ty))
+        .is_some_and(|t| PRIM_NAMES.contains(&t.text()))
+    {
+        return true;
+    }
+    binding.kind() == K::CONST_DECL
+        && binding
+            .children()
+            .find(|e| is_expr(e.kind()))
+            .is_some_and(|e| {
+                e.descendants().all(|part| {
+                    matches!(
+                        part.kind(),
+                        K::LITERAL | K::TEMPLATE | K::PAREN_EXPR | K::PREFIX_EXPR | K::BIN_EXPR
+                    )
+                })
+            })
 }
 
 /// Whether a type or trait named `name` is declared inside a body around `n`.
@@ -4008,7 +4038,8 @@ impl Checker<'_> {
             || self.generic_ids.contains_key(name)
             || n.ancestors()
                 .any(|a| own_generics(&a).iter().any(|g| g == name))
-            || n.parent().is_some_and(|p| p.kind() == K::GENERIC_ARGS) && names_value(n, name)
+            || n.parent().is_some_and(|p| p.kind() == K::GENERIC_ARGS)
+                && comptime_binding(n, name).is_some()
             || names_trait(n) && (BUILTIN_TRAITS.contains(&name) || AUTHORITY_TYPES.contains(&name))
     }
 
@@ -4045,6 +4076,20 @@ impl Checker<'_> {
         let parts = path_idents(n);
         let Some(head) = parts.first() else { return };
         let name = head.text();
+        if self.type_only_argument(n) && self.names_comptime_value(n, &parts) {
+            let at = tspan(parts.last().unwrap_or(head));
+            if self.reported.insert(("E0308", at.clone())) {
+                self.diags.push(Diagnostic::error(
+                    "E0308",
+                    format!(
+                        "expected a type argument, found compile-time value `{}`",
+                        path.text().to_string().trim()
+                    ),
+                    at,
+                ));
+            }
+            return;
+        }
         if let Some(member) = parts.get(1) {
             if let Some(&t) = self.pkg.mods[self.me].aliases.get(name) {
                 // Visibility is checked where the type is used.
@@ -4109,6 +4154,73 @@ impl Checker<'_> {
             );
         }
         self.diags.push(d);
+    }
+
+    fn names_comptime_value(&self, n: &SyntaxNode, parts: &[SyntaxToken]) -> bool {
+        match parts {
+            [head] => {
+                let name = head.text();
+                let item = self.pkg.item(self.me, name);
+                // A type of the same name may be what the argument refers to.
+                !PRIM_NAMES.contains(&name)
+                    && !STD_TYPES.contains(&name)
+                    && !self.generic_ids.contains_key(name)
+                    && !declared_locally(n, name)
+                    && item.as_ref().is_none_or(|i| i.kind() == K::CONST_DECL)
+                    && comptime_binding(n, name)
+                        .or(item)
+                        .is_some_and(|b| is_comptime_value(&b))
+            }
+            [head, member] => self.pkg.mods[self.me]
+                .aliases
+                .get(head.text())
+                .and_then(|&module| {
+                    let item = self.pkg.item(module, member.text())?;
+                    self.pkg
+                        .visible(self.me, module, vis_of(&item))
+                        .then_some(item)
+                })
+                .is_some_and(|i| i.kind() == K::CONST_DECL && is_comptime_value(&i)),
+            _ => false,
+        }
+    }
+
+    /// Whether this direct argument belongs to a type parameter of a
+    /// resolved enum, or to a built-in collection's type parameter.
+    fn type_only_argument(&self, n: &SyntaxNode) -> bool {
+        let Some(args) = n.parent().filter(|a| a.kind() == K::GENERIC_ARGS) else {
+            return false;
+        };
+        let Some(owner) = args.parent().filter(|p| p.kind() == K::PATH_TYPE) else {
+            return false;
+        };
+        let Some(path) = child(&owner, K::PATH) else {
+            return false;
+        };
+        let written = path.text().to_string();
+        let written = written.trim();
+        if owner
+            .ancestors()
+            .any(|a| own_generics(&a).iter().any(|g| g == written))
+            || declared_locally(&owner, written)
+        {
+            return false;
+        }
+        let name = self.canon(written);
+        if let Some(&g) = self.generic_ids.get(&name) {
+            let index = args
+                .children()
+                .filter(|c| is_type(c.kind()))
+                .position(|c| c == *n);
+            return index
+                .and_then(|i| {
+                    child(&self.generics[g as usize].decl, K::GENERIC_PARAMS)?
+                        .children()
+                        .nth(i)
+                })
+                .is_some_and(|p| first_token(&p, K::COMPTIME_KW).is_none());
+        }
+        matches!(written, "List" | "Set" | "Map") && self.prelude_name_unshadowed(written)
     }
 
     /// E0401 for each set of an error union that is not an error set. A
