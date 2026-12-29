@@ -4184,6 +4184,74 @@ fn f() {
 }
 
 #[test]
+fn comptime_generic_values_require_matching_literal_lets() {
+    let prelude = "struct Buffer<comptime N: usize> {}\npure fn useSize<comptime N: usize>() {}\n";
+    for (binding, allowed) in [
+        ("let size: usize = (4)", true),
+        ("let size: usize = runtime", false),
+        ("let size: i64 = 4", false),
+        ("let size = 4", false),
+        ("let size = true", false),
+        ("let size: usize = -1", false),
+    ] {
+        for use_size in ["useSize<size>()", "let items: List<Buffer<size>> = []"] {
+            let src = format!(
+                "{prelude}fn f(runtime: usize) {{ comptime {{\n    {binding}\n    {use_size}\n}} }}"
+            );
+            assert_eq!(codes(&src).is_empty(), allowed, "{src}: {:?}", codes(&src));
+        }
+    }
+    let src = "pure fn useFlag<comptime B: bool>() {}\n\
+               fn f() { comptime {\n    let flag = true\n    useFlag<flag>()\n} }";
+    assert!(codes(src).is_empty(), "{:?}", codes(src));
+    let src = "fn useFlag<comptime B: bool>() {}\n\
+               fn f() { comptime {\n    let flag = true\n    useFlag<flag>()\n} }";
+    assert_eq!(codes(src), ["E0308"], "{src}");
+}
+
+#[test]
+fn comptime_generic_values_respect_nearer_bindings() {
+    for (body, expected) in [
+        (
+            "let (size, other) = (runtime, 0)\n        useSize<size>()",
+            vec!["E0308"],
+        ),
+        (
+            "if let Some(size) = Some(runtime) { useSize<size>() }",
+            vec!["E0308"],
+        ),
+        (
+            "if let Some(other) = Some(runtime) { useSize<size>() }",
+            vec![],
+        ),
+        (
+            "if let Some(size) = Some(runtime) {} else { useSize<size>() }",
+            vec![],
+        ),
+        ("for size in [runtime] { useSize<size>() }", vec!["E0308"]),
+        (
+            "match Some(runtime) { Some(size) => { useSize<size>() }, None => {} }",
+            vec!["E0308"],
+        ),
+        (
+            "let closure = (size: usize) => { useSize<size>() }",
+            vec!["E0308"],
+        ),
+        (
+            "let closure = (runtime: usize) => {\n    let size: usize = 4\n    useSize<size>()\n}",
+            vec!["E0308"],
+        ),
+        ("{ let size: usize = 5\n    useSize<size>() }", vec![]),
+    ] {
+        let src = format!(
+            "pure fn useSize<comptime N: usize>() {{}}\n\
+             fn f(runtime: usize) {{ comptime {{\n    let size: usize = 4\n    {body}\n}} }}"
+        );
+        assert_eq!(codes(&src), expected, "{src}");
+    }
+}
+
+#[test]
 fn comptime_block_lets_do_not_fill_type_slots() {
     for use_size in [
         "let xs: List<size> = []",
@@ -4194,7 +4262,7 @@ fn comptime_block_lets_do_not_fill_type_slots() {
         let src = format!(
             "struct Buffer<T, comptime N: usize> {{ items: [N]T }}\n\
              pure fn useType<T>() {{}}\n\
-             fn f() {{ comptime {{\n    let size = 4\n    {use_size}\n}} }}"
+             fn f() {{ comptime {{\n    let size: usize = 4\n    {use_size}\n}} }}"
         );
         let result = check_source(&src);
         assert_eq!(codes(&src), ["E0308"], "{src}");

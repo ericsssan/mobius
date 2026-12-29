@@ -441,28 +441,67 @@ fn comptime_let_binding(n: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
     let start = n.text_range().start();
     let outermost_comptime = n
         .ancestors()
+        .take_while(|a| !matches!(a.kind(), K::FN_DECL | K::LAMBDA))
         .filter(|a| a.kind() == K::COMPTIME_EXPR)
         .last()?;
-    n.ancestors()
-        .take_while(|a| *a != outermost_comptime)
-        .filter(|a| a.kind() == K::BLOCK)
-        .find_map(|block| {
-            block
-                .children()
-                .filter(|c| c.text_range().end() <= start)
-                .filter(|c| {
-                    let token = match c.kind() {
-                        K::LET_STMT | K::VAR_STMT => {
-                            child(c, K::IDENT_PAT).and_then(|p| first_token(&p, K::IDENT))
-                        }
-                        K::CONST_DECL => first_token(c, K::IDENT),
-                        _ => None,
-                    };
-                    token.is_some_and(|t| t.text() == name)
-                })
-                .last()
+    let binds = |node: &SyntaxNode| {
+        node.descendants().any(|d| {
+            (matches!(d.kind(), K::IDENT_PAT | K::ERROR_BIND_PAT | K::LAMBDA_PARAM)
+                || d.kind() == K::FIELD_PAT && d.first_child().is_none())
+                && first_token(&d, K::IDENT).is_some_and(|t| t.text() == name)
         })
-        .filter(|binding| binding.kind() == K::LET_STMT)
+    };
+    for scope in n
+        .ancestors()
+        .skip(1)
+        .take_while(|a| *a != outermost_comptime)
+    {
+        match scope.kind() {
+            K::BLOCK => {
+                if let Some(binding) = scope
+                    .children()
+                    .filter(|c| c.text_range().end() <= start)
+                    .filter(|c| match c.kind() {
+                        K::LET_STMT | K::VAR_STMT => c.first_child().is_some_and(|p| binds(&p)),
+                        K::CONST_DECL => first_token(c, K::IDENT).is_some_and(|t| t.text() == name),
+                        _ => false,
+                    })
+                    .last()
+                {
+                    return (binding.kind() == K::LET_STMT
+                        && child(&binding, K::IDENT_PAT).is_some())
+                    .then_some(binding);
+                }
+            }
+            K::MATCH_ARM if scope.first_child().is_some_and(|p| binds(&p)) => {
+                return None;
+            }
+            K::FOR_EXPR | K::IF_EXPR | K::WHILE_EXPR => {
+                let pattern = if scope.kind() == K::FOR_EXPR {
+                    scope.first_child()
+                } else {
+                    child(&scope, K::LET_COND).and_then(|c| c.first_child())
+                };
+                let body = if scope.kind() == K::FOR_EXPR {
+                    scope.children().filter(|b| b.kind() == K::BLOCK).last()
+                } else {
+                    child(&scope, K::BLOCK)
+                };
+                if pattern.is_some_and(|p| binds(&p))
+                    && body.is_some_and(|b| b.text_range().contains(start))
+                {
+                    return None;
+                }
+            }
+            K::CATCH_HANDLER | K::DEFER_STMT
+                if first_token(&scope, K::IDENT).is_some_and(|t| t.text() == name) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The checker has no general evaluation of type-valued expressions. Only
@@ -4120,6 +4159,15 @@ impl Checker<'_> {
                     .is_some_and(|t| t.text().to_string().trim() != "type")
         });
         if block_value_slot {
+            if let Some((binding, param)) = block_binding.as_ref().zip(block_arg_param.as_ref()) {
+                if !self.literal_comptime_argument(binding, param) {
+                    self.report_once(n, Diagnostic::error(
+                        "E0308",
+                        format!("compile-time argument `{name}` requires a literal binding matching the parameter type"),
+                        tspan(head),
+                    ));
+                }
+            }
             return;
         }
         if (block_arg_param.is_some() || self.type_only_argument(n))
@@ -4204,6 +4252,54 @@ impl Checker<'_> {
         self.diags.push(d);
     }
 
+    /// Accept only scalar literals with a proven type and no runtime dependencies.
+    fn literal_comptime_argument(&self, binding: &SyntaxNode, param: &SyntaxNode) -> bool {
+        let primitive = |ty: &SyntaxNode| {
+            let token = single_ident(ty)?;
+            let name = token.text();
+            let root = ty.ancestors().last()?;
+            let module = self.pkg.mods.iter().position(|m| m.root == root)?;
+            if self.pkg.item(module, name).is_some()
+                || ty
+                    .ancestors()
+                    .any(|a| own_generics(&a).iter().any(|g| g == name))
+                || declared_locally(ty, name)
+            {
+                return None;
+            }
+            prim(name)
+        };
+        let Some(want) = param
+            .children()
+            .find(|t| is_type(t.kind()))
+            .as_ref()
+            .and_then(primitive)
+        else {
+            return false;
+        };
+        let declared = binding.children().find(|t| is_type(t.kind()));
+        if declared
+            .as_ref()
+            .is_some_and(|t| primitive(t) != Some(want))
+        {
+            return false;
+        }
+        let Some(init) = binding.children().find(|e| is_expr(e.kind())) else {
+            return false;
+        };
+        let init = Self::ungroup_expr(&init);
+        match want {
+            Ty::Int(i) => (declared.is_some() || i == Int::I64) && literal_fits(i, Some(init)),
+            Ty::Bool | Ty::Char | Ty::F64 => {
+                init.kind() == K::LITERAL
+                    && init
+                        .first_token()
+                        .is_some_and(|t| literal_type(t.kind()) == want)
+            }
+            _ => false,
+        }
+    }
+
     fn names_comptime_value(
         &self,
         n: &SyntaxNode,
@@ -4269,13 +4365,18 @@ impl Checker<'_> {
                         .clone()
                 }
             }
-            K::PATH_EXPR | K::FIELD_EXPR if !bound_before(&owner, written) => {
+            K::PATH_EXPR | K::FIELD_EXPR
+                if owner.parent().is_some_and(|p| p.kind() == K::CALL_EXPR)
+                    && !bound_before(&owner, written) =>
+            {
                 let (module, name) = match written.split_once('.') {
                     Some((alias, name)) => (self.module_alias(alias)?, name),
                     None => (self.me, written),
                 };
                 self.pkg.item(module, name).filter(|item| {
-                    item.kind() == K::FN_DECL && self.pkg.visible(self.me, module, vis_of(item))
+                    item.kind() == K::FN_DECL
+                        && first_token(item, K::PURE_KW).is_some()
+                        && self.pkg.visible(self.me, module, vis_of(item))
                 })?
             }
             _ => return None,
@@ -8297,19 +8398,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             return t;
         }
         match e.kind() {
-            K::LITERAL => {
-                let Some(t) = e.first_token() else {
-                    return Ty::Unknown;
-                };
-                match t.kind() {
-                    K::INT => Ty::IntLit,
-                    K::FLOAT => Ty::F64,
-                    K::STRING | K::RAW_STRING => Ty::Str,
-                    K::TRUE_KW | K::FALSE_KW => Ty::Bool,
-                    K::CHAR => Ty::Char,
-                    _ => Ty::Unknown,
-                }
-            }
+            K::LITERAL => e
+                .first_token()
+                .map_or(Ty::Unknown, |t| literal_type(t.kind())),
             K::TUPLE_EXPR => {
                 let items = e
                     .children()
@@ -17155,6 +17246,17 @@ fn has_matching_positional_arg(call: &SyntaxNode, args: &[Ty], want: Ty) -> bool
         && matches!(args, [arg] if arg.defaulted() == want)
         && has_single_positional_arg(call)
         && (args[0] != Ty::IntLit || literal_fits(Int::I64, first_call_argument(call)))
+}
+
+fn literal_type(token: K) -> Ty {
+    match token {
+        K::INT => Ty::IntLit,
+        K::FLOAT => Ty::F64,
+        K::STRING | K::RAW_STRING => Ty::Str,
+        K::TRUE_KW | K::FALSE_KW => Ty::Bool,
+        K::CHAR => Ty::Char,
+        _ => Ty::Unknown,
+    }
 }
 
 fn literal_fits(ty: Int, operand: Option<SyntaxNode>) -> bool {
