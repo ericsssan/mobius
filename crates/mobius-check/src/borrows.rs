@@ -1813,18 +1813,17 @@ impl Mover<'_> {
                     (LoanKind::Shared, Acc::Write | Acc::Rebind | Acc::Move | Acc::Mut) => "E0709",
                     _ => continue,
                 };
-                let later = holders.iter().find_map(|h| {
-                    let decl = self.vars[*h].decl.clone();
-                    bw.uses
-                        .iter()
-                        .find(|(u, at, node, loans)| {
-                            u == h
-                                && (!self.facts.checked_string_reborrows.contains_key(&loan.at)
-                                    || loans.contains(l))
-                                && reaches(a, at, node, &decl)
-                        })
-                        .map(|(_, at, _, _)| at.clone())
-                });
+                let later = bw
+                    .uses
+                    .iter()
+                    .filter(|(h, at, node, loans)| {
+                        holders.contains(h)
+                            && (!self.facts.checked_string_reborrows.contains_key(&loan.at)
+                                || loans.contains(l))
+                            && reaches(a, at, node, &self.vars[*h].decl)
+                    })
+                    .map(|(_, at, _, _)| at)
+                    .min_by_key(|at| (at.start, at.end));
                 let Some(later) = later else {
                     continue;
                 };
@@ -1853,7 +1852,7 @@ impl Mover<'_> {
                     span(&a.node),
                 )
                 .with_label(loan.at.clone(), format!("`{owner}` {how} here"))
-                .with_label(later, "borrow used later here")
+                .with_label(later.clone(), "borrow used later here")
                 .with_note(rule)
                 .with_note("a borrow is live until its last use: finish using it first, or clone the value");
                 out.push(d);

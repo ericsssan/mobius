@@ -4866,6 +4866,35 @@ fn messages_name_the_borrow() {
     assert_eq!(d.labels.len(), 2);
 }
 
+#[test]
+fn borrow_conflict_labels_earliest_reachable_use() {
+    for (borrow, uses, code) in [
+        ("&mut s", "b.clear()\n    b.clear()\n    a.clear()", "E0708"),
+        (
+            "&s",
+            "print(b.len())\n    print(a.len())\n    print(b.len())",
+            "E0709",
+        ),
+    ] {
+        let src = format!(
+            "fn f() {{\n    var s = \"a\".toString()\n    let a = {borrow}\n    let b = a\n    s.clear()\n    {uses}\n}}\n"
+        );
+        let conflict = src.find("s.clear()").unwrap();
+        let first_use = src.find("b.").unwrap();
+        for _ in 0..32 {
+            let result = check_source(&src);
+            let [diagnostic] = result.diagnostics.as_slice() else {
+                panic!("expected one diagnostic, got {:?}", result.diagnostics);
+            };
+            assert_eq!(diagnostic.code, code);
+            assert_eq!(diagnostic.span, conflict..conflict + 1);
+            let witness = &diagnostic.labels[1];
+            assert_eq!(witness.message, "borrow used later here");
+            assert_eq!(witness.span, first_use..first_use + 1);
+        }
+    }
+}
+
 // ---- reborrows through a holder ----
 
 #[test]
