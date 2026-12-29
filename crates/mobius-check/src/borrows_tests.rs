@@ -4866,6 +4866,99 @@ fn messages_name_the_borrow() {
     assert_eq!(d.labels.len(), 2);
 }
 
+#[test]
+fn borrow_conflict_labels_earliest_reachable_use() {
+    for (borrow, uses, code) in [
+        ("&mut s", "b.clear()\n    b.clear()\n    a.clear()", "E0708"),
+        (
+            "&s",
+            "print(b.len())\n    print(a.len())\n    print(b.len())",
+            "E0709",
+        ),
+    ] {
+        let src = format!(
+            "fn f() {{\n    var s = \"a\".toString()\n    let a = {borrow}\n    let b = a\n    s.clear()\n    {uses}\n}}\n"
+        );
+        let conflict = src.find("s.clear()").unwrap();
+        let first_use = src.find("b.").unwrap();
+        for _ in 0..32 {
+            let result = check_source(&src);
+            let [diagnostic] = result.diagnostics.as_slice() else {
+                panic!("expected one diagnostic, got {:?}", result.diagnostics);
+            };
+            assert_eq!(diagnostic.code, code);
+            assert_eq!(diagnostic.span, conflict..conflict + 1);
+            let witness = &diagnostic.labels[1];
+            assert_eq!(witness.message, "borrow used later here");
+            assert_eq!(witness.span, first_use..first_use + 1);
+        }
+    }
+}
+
+#[test]
+fn borrow_conflict_omits_unproven_later_use() {
+    for (setup, flow, code, origin, conflict) in [
+        (
+            "var s = \"a\".toString()\nlet a = &mut s\nlet b = a",
+            "loop { b.clear()\ns.clear()\nbreak }\na.clear()",
+            "E0708",
+            "let a = &mut s",
+            "s.clear()",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner\nlet alias = holder",
+            "while flag { show(holder)\nowner.age = 1\nholder = &other }\nshow(alias)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner\nlet alias = holder",
+            "if flag { owner.age = 1\nholder = &other }\nshow(holder)\nshow(alias)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner\nlet alias = holder",
+            "owner.age = 1\nholder = &other\nshow(holder)\nshow(alias)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner",
+            "owner.age = 1\nholder = &other\nshow(holder)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet holder = &owner",
+            "while flag { show(holder)\nowner.age = 1\nshow(holder) }",
+            "E0709",
+            "let holder = &owner",
+            "owner.age = 1",
+        ),
+    ] {
+        let src = format!("{PRELUDE}fn f(flag: bool) {{\n{setup}\n{flow}\n}}\n");
+        let result = check_source(&src);
+        let [diagnostic] = result.diagnostics.as_slice() else {
+            panic!("expected one diagnostic, got {:?}", result.diagnostics);
+        };
+        assert_eq!(diagnostic.code, code);
+        assert_eq!(diagnostic.span.start, src.find(conflict).unwrap());
+        let [label] = diagnostic.labels.as_slice() else {
+            panic!(
+                "expected only the borrow origin, got {:?}",
+                diagnostic.labels
+            );
+        };
+        let start = src.find(origin).unwrap();
+        assert_eq!(label.span, start..start + origin.len());
+    }
+}
+
 // ---- reborrows through a holder ----
 
 #[test]
