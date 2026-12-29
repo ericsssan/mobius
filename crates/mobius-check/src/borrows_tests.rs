@@ -4895,6 +4895,43 @@ fn borrow_conflict_labels_earliest_reachable_use() {
     }
 }
 
+#[test]
+fn borrow_conflict_prefers_use_that_still_holds_the_loan() {
+    for (later, witness) in [("\n    show(alias)", "alias"), ("", "holder")] {
+        let src = format!(
+            "{PRELUDE}fn f() {{\n    var owner = mk()\n    let other = mk()\n    var holder = &owner\n    let alias = holder\n    owner.age = 1\n    holder = &other\n    show(holder){later}\n}}\n"
+        );
+        let result = check_source(&src);
+        let [diagnostic] = result.diagnostics.as_slice() else {
+            panic!("expected one diagnostic, got {:?}", result.diagnostics);
+        };
+        assert_eq!(diagnostic.code, "E0709");
+        let conflict = src.find("owner.age = 1").unwrap();
+        assert_eq!(diagnostic.span.start, conflict);
+        let label = &diagnostic.labels[1];
+        let expected = src.find(&format!("show({witness})")).unwrap() + "show(".len();
+        assert_eq!(label.span, expected..expected + witness.len());
+    }
+}
+
+#[test]
+fn borrow_conflict_labels_earliest_reachable_loop_use() {
+    let src = format!(
+        "{PRELUDE}fn f(flag: bool) {{\n    var owner = mk()\n    let holder = &owner\n    show(holder)\n    while flag {{\n        show(holder)\n        owner.age = 1\n        show(holder)\n    }}\n}}\n"
+    );
+    let result = check_source(&src);
+    let [diagnostic] = result.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {:?}", result.diagnostics);
+    };
+    assert_eq!(diagnostic.code, "E0709");
+    assert_eq!(diagnostic.span.start, src.find("owner.age = 1").unwrap());
+    let expected = src.find("        show(holder)").unwrap() + "        show(".len();
+    assert_eq!(
+        diagnostic.labels[1].span,
+        expected..expected + "holder".len()
+    );
+}
+
 // ---- reborrows through a holder ----
 
 #[test]

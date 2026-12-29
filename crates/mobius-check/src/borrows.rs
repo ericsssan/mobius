@@ -1813,18 +1813,26 @@ impl Mover<'_> {
                     (LoanKind::Shared, Acc::Write | Acc::Rebind | Acc::Move | Acc::Mut) => "E0709",
                     _ => continue,
                 };
-                let later = bw
-                    .uses
-                    .iter()
-                    .filter(|(h, at, node, loans)| {
-                        holders.contains(h)
-                            && (!self.facts.checked_string_reborrows.contains_key(&loan.at)
-                                || loans.contains(l))
-                            && reaches(a, at, node, &self.vars[*h].decl)
-                    })
-                    .map(|(_, at, _, _)| at)
-                    .min_by_key(|at| (at.start, at.end));
-                let Some(later) = later else {
+                let requires_same_loan = self.facts.checked_string_reborrows.contains_key(&loan.at);
+                let mut best = None;
+                for (h, at, node, loans) in &bw.uses {
+                    if !holders.contains(h) {
+                        continue;
+                    }
+                    let same_loan = loans.contains(l);
+                    if requires_same_loan && !same_loan {
+                        continue;
+                    }
+                    // Prefer a use that still holds this loan, then the earliest span.
+                    let rank = (!same_loan, at.start, at.end);
+                    if best.is_some_and(|(best_rank, _)| rank >= best_rank) {
+                        continue;
+                    }
+                    if reaches(a, at, node, &self.vars[*h].decl) {
+                        best = Some((rank, at));
+                    }
+                }
+                let Some((_, later)) = best else {
                     continue;
                 };
                 let place = self.render(a.v, &a.path);
