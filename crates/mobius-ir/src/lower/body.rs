@@ -217,7 +217,7 @@ impl Lower {
     }
 
     fn let_stmt(&mut self, fx: &mut Fx, s: &SyntaxNode) -> R<Stmt> {
-        let ann = match s.children().find(|c| is_type(c.kind())) {
+        let ann = match s.children().find(|c| c.kind().is_type()) {
             Some(t) => Some(self.ty(&t)?),
             None => None,
         };
@@ -429,7 +429,7 @@ impl Lower {
             K::PREFIX_EXPR => self.prefix(fx, n, context),
             K::CAST_EXPR => {
                 let inner = exprs(n).into_iter().next().ok_or(())?;
-                let t = n.children().find(|c| is_type(c.kind())).ok_or(())?;
+                let t = n.children().find(|c| c.kind().is_type()).ok_or(())?;
                 let target = self.ty(&t)?;
                 if let Ty::Distinct(_, _, i) = target {
                     let backing = Ty::Int(i);
@@ -752,7 +752,7 @@ impl Lower {
             .children()
             .find(|i| i.kind() == K::CONST_DECL && name_of(i) == name);
         if let Some(c) = konst {
-            let ann = match c.children().find(|k| is_type(k.kind())) {
+            let ann = match c.children().find(|k| k.kind().is_type()) {
                 Some(t) => Some(self.ty(&t)?),
                 None => None,
             };

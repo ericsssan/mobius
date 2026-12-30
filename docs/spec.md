@@ -378,7 +378,7 @@ Their payloads follow the finite inline layout rule in §4.5.
 Enums may take type parameters [M1; generic structs and functions are M2]: `enum Pair<A, B> { Both(a: A, b: B), Neither }`. Each use names its arguments (`Pair<i64, bool>`); payload fields of a case take the substituted types, and `match` checks exhaustiveness over them like any enum. A constructed case gets its arguments from the expected type (a `let` type, a parameter, a return type) or, failing that, from its payload (`Some(1)` is an `Option<i64>`). A bare `None` with no expected type takes the type of its sibling: the other branch of an `if` or other arms of a `match` (`if b { Some(1) } else { None }` is an `Option<i64>`), the other operand of `==` (`o == None`), or the first typed element of a list literal (`[a, None]`). A case whose type arguments neither fixes is E0401: `let x = None` with no expected type, `1 + None`, `None == None`, or `One(1)` for `enum P<A, B> { Both(a: A, b: B), One(a: A) }`. A use with the wrong number of type arguments (`Option<i64, bool>`) is E0309. The same applies to generic structs, to `List`, `Set` (one each) and `Map` (two), and to type arguments on a struct, enum, distinct type, alias or primitive that takes none (`i64<bool>`). A type that needs too many instances (a case that grows its own type arguments) is E0311, as is a generic struct whose fields name generic structs more than 32 deep. The latter is reported where the struct is named with type arguments in a signature, a `let` type, a field of a non-generic struct or an enum case (of a generic enum too), whether or not that declaration is used; the fields of a generic struct and an unused type alias do not report it. A case pattern matched against a value that is not that enum, such as `Some(None)` on an `Option<i64>`, is E0501.
 
 ### 4.7 Type aliases
-`type UserId = u64` is a transparent alias. A written type whose aliases mention a borrow and expand to more than 8,192 parts, 128 levels or 128 nested aliases, or take more than 65,536 steps to expand, is E0312.
+`type UserId = u64` is a transparent alias: a type annotation or cast that names an alias is checked as the alias's target, with type arguments in place of its parameters. Struct literals, error-set cases and case patterns may name the target through an alias; a generic alias whose target is one of its parameters, heading a struct literal, builds the expected struct. An alias takes exactly as many type arguments as it declares (E0309). An alias that reaches itself, directly or through other aliases, is E0314; declare a struct or enum for a recursive type. A written type whose aliases expand to more than 8,192 parts, 128 levels or 128 nested aliases, or take more than 65,536 steps to expand, is E0312.
 
 A module can declare an integer-backed distinct type. The declaration has its own type identity, including when two modules declare the same name with the same representation. The ordinary visibility and import rules apply (§15). `distinct` is contextual at the start of a module item and remains available as an identifier elsewhere.
 
@@ -801,12 +801,12 @@ pub error LoadError {
 Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801). Only sets declared with `error` may appear before `!`. A set listed twice (`A | A!T`) is warning W0801, whose fix removes the repeat.
 Error-set payloads follow the finite inline layout rule in §4.5.
 
-The checker reports E0401 before `!` for locally declared non-generic structs and enums, local aliases, and types such as `i64`, `f64`, `String` and `List<i64>`. It also reports fully applied local generic structs and enums. An alias of an error set does not count as an error set in this position. With `type X = Er` and `type Y = X`, the fix for `Y!i32` replaces `Y` with `X`. With `type X = m.Er`, the diagnostic for `X!i32` has no fix.
+The checker reports E0401 before `!` for locally declared non-generic structs and enums, type aliases (imported ones included), and types such as `i64`, `f64`, `String` and `List<i64>`. It also reports fully applied local generic structs and enums. An alias of an error set does not count as an error set in this position. With `type X = Er` and `type Y = X`, the fix for `Y!i32` replaces `Y` with `X`. With `type X = m.Er`, the diagnostic for `X!i32` has no fix.
 
 Examples outside this diagnostic's current coverage include:
 
 - tuples, `()`, `dyn T`, `&T`, `f32`, and standard-library types such as `time.Instant` and `time.Duration`;
-- imported aliases such as `m.XI`, bare trait names, and generic types written without arguments, such as `S!i32` for a generic struct `S` or `List!i32`;
+- bare trait names, and generic types written without arguments, such as `S!i32` for a generic struct `S` or `List!i32`;
 - a struct's own type parameter in a field type, as in `struct W<T> { f: T!i32 }`, or in a field's function type, and an enum's or trait's own type parameter in a payload or method signature, respectively.
 
 ### 8.2 Error unions
@@ -1279,6 +1279,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0311 | generic type nests too deep, or too many generic enum instances (§4.6) | |
 | E0312 | type alias expands to too large a type (§4.7) | name a struct instead |
 | E0313 | a struct, enum or error set contains itself by value (§4.5) | |
+| E0314 | type alias refers to itself (§4.7) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0404 | struct literal missing a field without a default (§4.5) | add the field or a `...old` spread |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |

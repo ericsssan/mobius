@@ -72,12 +72,51 @@ impl Pkg {
         &self.layouts.get_or_init(|| crate::layouts::check(self))[module]
     }
 
-    /// The written type `t` with its aliases expanded if it mentions a
-    /// borrow (see [`Aliases::expand`]).
+    /// The written type `t` with its aliases expanded (see
+    /// [`Aliases::expand`]).
     pub fn expand(&self, t: &SyntaxNode) -> SyntaxNode {
         self.types
             .get_or_init(|| Aliases::new(self))
             .expand(self, t)
+    }
+
+    /// The module and name a dotted path written in module `scope` refers
+    /// to: `alias.Name` through its imports, or `package.module.Name`,
+    /// which an alias expansion writes for an item of another module.
+    pub fn member<'a>(&self, scope: usize, written: &'a str) -> Option<(usize, &'a str)> {
+        let (prefix, name) = written.rsplit_once('.')?;
+        let module = if prefix.contains('.') {
+            self.mods.iter().position(|m| m.id == prefix)?
+        } else {
+            *self.mods[scope].aliases.get(prefix)?
+        };
+        Some((module, name))
+    }
+
+    /// The written target of the alias that `written`, used at `at` in
+    /// module `scope`, names, and the module the alias is in.
+    pub fn alias_target(
+        &self,
+        at: &SyntaxNode,
+        written: &str,
+        scope: usize,
+    ) -> Option<(SyntaxNode, usize)> {
+        self.types
+            .get_or_init(|| Aliases::new(self))
+            .named(self, at, written, scope)
+    }
+
+    /// The expansion of the alias target `target` of module `module`, as
+    /// module `home` reads it.
+    pub fn expand_target(
+        &self,
+        target: &SyntaxNode,
+        module: usize,
+        home: usize,
+    ) -> Option<SyntaxNode> {
+        self.types
+            .get_or_init(|| Aliases::new(self))
+            .expand_target(self, target, module, home)
     }
 
     /// See [`Aliases::origin`].
@@ -90,8 +129,8 @@ impl Pkg {
     /// See [`Aliases::diagnostics`].
     pub fn expansion_diagnostics(&self, module: usize) -> Vec<Diagnostic> {
         self.types
-            .get()
-            .map_or_else(Vec::new, |types| types.diagnostics(module))
+            .get_or_init(|| Aliases::new(self))
+            .diagnostics(module)
     }
 
     /// The top-level item named `name` in module `m`.
