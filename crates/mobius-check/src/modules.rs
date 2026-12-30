@@ -72,8 +72,8 @@ impl Pkg {
         &self.layouts.get_or_init(|| crate::layouts::check(self))[module]
     }
 
-    /// The written type `t` with its aliases expanded if it mentions a
-    /// borrow (see [`Aliases::expand`]).
+    /// The written type `t` with its aliases expanded (see
+    /// [`Aliases::expand`]).
     pub fn expand(&self, t: &SyntaxNode) -> SyntaxNode {
         self.types
             .get_or_init(|| Aliases::new(self))
@@ -90,8 +90,8 @@ impl Pkg {
     /// See [`Aliases::diagnostics`].
     pub fn expansion_diagnostics(&self, module: usize) -> Vec<Diagnostic> {
         self.types
-            .get()
-            .map_or_else(Vec::new, |types| types.diagnostics(module))
+            .get_or_init(|| Aliases::new(self))
+            .diagnostics(module)
     }
 
     /// The top-level item named `name` in module `m`.

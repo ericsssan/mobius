@@ -1,11 +1,9 @@
-//! Written types with their `type` aliases expanded, for the move and
-//! borrow checks: whether a type carries a reference, and which kind, is
-//! asked of what an alias stands for, not of its name.
+//! Written types with their `type` aliases expanded: the type, move and
+//! borrow checks ask what an alias stands for, not what it is called.
 //!
 //! An expansion is a new syntax tree, built from the nodes of the written
-//! type and of the alias targets. Only types that mention a borrow are
-//! rewritten. A type that mentions none is returned as written, so names
-//! keep their meaning everywhere else.
+//! type and of the alias targets. A type that names no alias is returned as
+//! written.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -15,7 +13,6 @@ use mobius_syntax::{SyntaxKind as K, SyntaxNode};
 use rowan::{GreenNode, GreenToken, NodeOrToken};
 
 use crate::modules::{Pkg, item_name};
-use crate::moves::carrying;
 
 /// Most nodes in one expansion (E0312).
 const MAX_NODES: usize = 1 << 13;
@@ -32,7 +29,6 @@ const MAX_STEPS: usize = 1 << 16;
 /// What the target of an alias mentions.
 #[derive(Default, PartialEq)]
 struct Holds {
-    borrow: bool,
     /// Parameters whose argument the type mentions.
     params: BTreeSet<usize>,
 }
@@ -60,6 +56,8 @@ pub(crate) struct Aliases {
     /// Expansions of aliases without parameters, by target and the module
     /// that reads them.
     built: RefCell<HashMap<(SyntaxNode, usize), Cached>>,
+    /// One alias of each cycle: its module, name and where it is declared.
+    cycles: Vec<(usize, String, Span)>,
     /// Written types too large to expand, by module.
     too_large: RefCell<Vec<(usize, Span)>>,
 }
@@ -160,6 +158,7 @@ impl Aliases {
             out.items.push(items);
         }
         out.solve(pkg);
+        out.find_cycles(pkg);
         out
     }
 
@@ -235,44 +234,107 @@ impl Aliases {
         }
     }
 
-    /// The borrows `t` mentions, taking `params` as open: also those in the
-    /// signature of an `escaping fn`, which holds none itself.
+    /// The aliases that reach themselves, one per cycle: Tarjan's strongly
+    /// connected components, without recursion as chains are long.
+    fn find_cycles(&mut self, pkg: &Pkg) {
+        let mut order: Vec<&SyntaxNode> = self.decls.keys().collect();
+        order.sort_by_key(|t| (self.decls[*t].module, t.text_range().start()));
+        let index: HashMap<&SyntaxNode, usize> =
+            order.iter().enumerate().map(|(i, t)| (*t, i)).collect();
+        // Every alias named counts, in a dropped argument too.
+        let edges: Vec<Vec<usize>> = order
+            .iter()
+            .map(|t| {
+                t.descendants()
+                    .filter(|d| d.kind() == K::PATH_TYPE)
+                    .filter_map(|d| self.target(pkg, &d, self.decls[*t].module))
+                    .filter_map(|next| index.get(&next).copied())
+                    .collect()
+            })
+            .collect();
+        // When each alias was met, and the earliest one it leads back to.
+        let mut met = vec![usize::MAX; order.len()];
+        let mut low = vec![0; order.len()];
+        let mut open = vec![false; order.len()];
+        let mut stack = Vec::new();
+        let mut time = 0;
+        let mut cycles = Vec::new();
+        for root in 0..order.len() {
+            let mut path = vec![(root, 0)];
+            while let Some((v, next)) = path.pop() {
+                if next == 0 {
+                    if met[v] != usize::MAX {
+                        continue;
+                    }
+                    (met[v], low[v], open[v]) = (time, time, true);
+                    time += 1;
+                    stack.push(v);
+                }
+                if let Some(&w) = edges[v].get(next) {
+                    path.push((v, next + 1));
+                    if met[w] == usize::MAX {
+                        path.push((w, 0));
+                    } else if open[w] {
+                        low[v] = low[v].min(met[w]);
+                    }
+                    continue;
+                }
+                if let Some(&(parent, _)) = path.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == met[v] {
+                    let at = stack.iter().rposition(|&x| x == v).expect("on the stack");
+                    let component = stack.split_off(at);
+                    for &x in &component {
+                        open[x] = false;
+                    }
+                    if component.len() > 1 || edges[v].contains(&v) {
+                        cycles.extend(component.into_iter().min());
+                    }
+                }
+            }
+        }
+        self.cycles = cycles
+            .into_iter()
+            .filter_map(|i| {
+                let name = item_name(&order[i].parent()?)?;
+                let r = name.text_range();
+                let span = u32::from(r.start()) as usize..u32::from(r.end()) as usize;
+                Some((self.decls[order[i]].module, name.text().to_string(), span))
+            })
+            .collect();
+    }
+
+    /// What `t` mentions, taking `params` as open.
     fn held(&self, pkg: &Pkg, t: &SyntaxNode, scope: usize, params: &[String]) -> Holds {
         let mut out = Holds::default();
         let mut todo = vec![t.clone()];
         while let Some(t) = todo.pop() {
-            match t.kind() {
-                K::REF_TYPE | K::SLICE_TYPE => out.borrow = true,
-                K::FN_TYPE => out.borrow |= carrying(&t),
-                K::PATH_TYPE => {
-                    let head = path_text(&t);
-                    out.borrow |= head == "str" || head == "Iter";
-                    if let Some(i) = params.iter().position(|p| *p == head) {
-                        out.params.insert(i);
-                    } else if let Some(target) = self.target(pkg, &t, scope) {
-                        // Only the arguments the alias holds count.
-                        let Some(held) = self.holds.get(&target) else {
-                            continue;
-                        };
-                        out.borrow |= held.borrow;
-                        todo.extend(
-                            type_args(&t)
-                                .into_iter()
-                                .enumerate()
-                                .filter(|(i, _)| held.params.contains(i))
-                                .map(|(_, a)| a),
-                        );
+            if t.kind() == K::PATH_TYPE {
+                let head = path_text(&t);
+                if let Some(i) = params.iter().position(|p| *p == head) {
+                    out.params.insert(i);
+                } else if let Some(target) = self.target(pkg, &t, scope) {
+                    // Only the arguments the alias holds count.
+                    let Some(held) = self.holds.get(&target) else {
                         continue;
-                    }
+                    };
+                    todo.extend(
+                        type_args(&t)
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(i, _)| held.params.contains(i))
+                            .map(|(_, a)| a),
+                    );
+                    continue;
                 }
-                _ => {}
             }
             todo.extend(t.children());
         }
         out
     }
 
-    /// `t` with its aliases expanded when it mentions a borrow; else `t`.
+    /// `t` with its aliases expanded.
     /// The result of an expansion is detached from the source: its spans are
     /// not positions in any file. A type too large to expand is returned as
     /// written, and reported by [`Aliases::diagnostics`].
@@ -300,6 +362,17 @@ impl Aliases {
     /// E0312 for the written types of `module` too large to expand: the
     /// outermost of nested ones.
     pub(crate) fn diagnostics(&self, module: usize) -> Vec<Diagnostic> {
+        let cycles = self.cycles.iter().filter(|c| c.0 == module);
+        let cycles = cycles.map(|(_, name, span)| {
+            Diagnostic::error(
+                "E0314",
+                format!("type alias `{name}` refers to itself"),
+                span.clone(),
+            )
+            .with_note(
+                "an alias stands for its target, so a cycle names no type; declare a struct or enum for a recursive type (spec §4.7)",
+            )
+        });
         let mut spans: Vec<Span> = self
             .too_large
             .borrow()
@@ -314,15 +387,15 @@ impl Aliases {
             end = end.max(s.end);
             outer
         });
-        spans
+        let too_large = spans
             .into_iter()
             .map(|span| {
                 Diagnostic::error("E0312", "type alias expands to too large a type", span)
                     .with_note(format!(
                         "written out, a type may have at most {MAX_NODES} parts, {MAX_HEIGHT} levels and {MAX_DEPTH} nested aliases, and take at most {MAX_STEPS} steps to expand; name a struct instead (spec §4.7)"
                     ))
-            })
-            .collect()
+            });
+        cycles.chain(too_large).collect()
     }
 
     /// The end of the chain of plain names starting at the target `from`:
@@ -363,11 +436,6 @@ impl Aliases {
         let Some(scope) = pkg.mods.iter().position(|m| Some(&m.root) == root.as_ref()) else {
             return t.clone();
         };
-        // Written as it is, `t` may already say it holds a borrow; else ask
-        // what its aliases mention.
-        if !carrying(t) && !self.held(pkg, t, scope, &[]).borrow {
-            return t.clone();
-        }
         let named = t
             .descendants()
             .filter(|d| d.kind() == K::PATH_TYPE)
@@ -429,7 +497,6 @@ struct Cached {
 struct Bound {
     name: String,
     built: Built,
-    borrow: bool,
 }
 
 /// The children of a node being built, with their size and height.
@@ -511,14 +578,6 @@ impl Builder<'_> {
         let aliases = self.aliases;
         let holds = aliases.holds.get(&target);
         let given = type_args(t);
-        let mut reads = holds.is_some_and(|h| h.borrow);
-        for a in &given {
-            reads = reads || self.mentions(a, scope, bound)?;
-        }
-        if !reads {
-            // Nothing to read through: keep the name and its arguments.
-            return self.copy(t, scope, bound, depth, Some(&name));
-        }
         if depth >= MAX_DEPTH {
             return None;
         }
@@ -543,7 +602,6 @@ impl Builder<'_> {
                 args.push(Bound {
                     name: param.clone(),
                     built: self.build(a, scope, bound, depth + 1)?,
-                    borrow: self.mentions(a, scope, bound)?,
                 });
             }
         }
@@ -562,14 +620,6 @@ impl Builder<'_> {
         }
         self.deepest = self.deepest.max(outer);
         Some(done)
-    }
-
-    /// Whether the argument `a`, written where `bound` is, mentions a borrow.
-    fn mentions(&mut self, a: &SyntaxNode, scope: usize, bound: &[Bound]) -> Option<bool> {
-        self.charge(a.descendants().count())?;
-        let names: Vec<String> = bound.iter().map(|b| b.name.clone()).collect();
-        let held = self.aliases.held(self.pkg, a, scope, &names);
-        Some(carrying(a) || held.borrow || held.params.iter().any(|&i| bound[i].borrow))
     }
 
     /// `t` with its subtrees expanded. `name` is the name of a path type to

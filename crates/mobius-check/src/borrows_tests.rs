@@ -10907,7 +10907,6 @@ type RR = R
 type Pair = (i64, R)
 type Name = str
 type Tup<T> = (T, &i64)
-type Loop = List<Loop>
 type Cb = escaping fn(&User) bool
 ";
 
@@ -10956,7 +10955,7 @@ fn borrows_outside_storage_are_accepted() {
         "fn g(x: &W<i64>, y: Box<String>, z: Iter<&User>) {}",
         "fn g(x: Option<R>) {}",
         "fn g<T>(x: W<T>, y: Box<T>) {}",
-        "struct S { x: Box<i64>, y: Loop, z: Cb }",
+        "struct S { x: Box<i64>, z: Cb }",
         "struct S<R> { x: R, y: List<R> }",
         "enum E { A(x: fn(i64) i64) }",
         "enum E { A(x: escaping fn(&User) bool) }",
@@ -10976,7 +10975,6 @@ type B<T> = W<T>
 type Id<T> = T
 type Ph<T> = i64
 type Sig<T> = fn(W<T>)
-type Rec<T> = List<Rec<(T, T)>>
 type Tup<T> = (T, i64)
 type R = &i64
 type F = fn(&i64) bool
@@ -11027,7 +11025,6 @@ fn unstored_borrows_and_fn_signatures_are_accepted() {
         "fn g(x: L<i64>, y: B<String>, z: Ph<&i64>) {}",
         "fn g(x: Id<&i64>, y: Tup<&i64>) {}",
         "fn g(x: List<Ph<&i64>>, y: W<Ph<R>>) {}",
-        "fn g(x: Rec<i64>) {}",
         "enum E { A(x: Ph<&i64>) }",
         "enum E { A(x: fn(&i64) bool, y: F) }",
         "enum E { A(x: (i64, fn(i64) &i64)) }",
@@ -11083,6 +11080,15 @@ fn borrows_an_alias_keeps_are_still_reported() {
         "type K<T> = Id<W<T>>\nfn g(x: K<&i64>) {}",
         "type K<T, U> = Fst<List<U>, T>\nfn g(x: K<i64, &i64>) {}",
         "type K<T> = (Ph<T>, List<T>)\nfn g(x: K<&i64>) {}",
+    ] {
+        assert_eq!(
+            codes(&format!("{DISCARD}{source}\n")),
+            ["E0703"],
+            "{source}"
+        );
+    }
+    // An alias in a cycle has no expansion to discard anything from.
+    for source in [
         "type C<T> = C<T>\nstruct S { x: C<&i64> }",
         "type C<T> = D<T>\ntype D<T> = C<T>\nstruct S { x: D<&i64> }",
         "type C<T> = C<i64>\nstruct S { x: C<&i64> }",
@@ -11095,7 +11101,7 @@ fn borrows_an_alias_keeps_are_still_reported() {
     ] {
         assert_eq!(
             codes(&format!("{DISCARD}{source}\n")),
-            ["E0703"],
+            ["E0314", "E0703"],
             "{source}"
         );
     }

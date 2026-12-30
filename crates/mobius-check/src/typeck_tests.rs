@@ -3893,7 +3893,6 @@ fn casts_to_and_from_other_types_are_reported() {
         "type B = bool\nfn f(x: &i64) { let a = x as B }",
         "type G<T> = T\nfn f(n: i64) { let a = n as G<String> }",
         "type G<T> = T\nfn f(n: i64) { let a = n as G<Id> }",
-        "type A = B\ntype B = A\nfn f(n: i64) { let a = n as A }",
         // So is the implementing type of `self`.
         "impl bool { fn m(self) i64 = self as i64 }",
         "impl char { fn m(self) u32 = self as u32 }",

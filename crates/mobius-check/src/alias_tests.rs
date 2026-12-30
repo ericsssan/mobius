@@ -58,20 +58,33 @@ fn str_through_aliases() {
 
 #[test]
 fn cyclic_aliases_end() {
-    assert_eq!(codes("type A = B\ntype B = A\nfn f(x: A) A = x\n"), NONE);
-    assert_eq!(codes("type C<T> = C<T>\nfn f(x: C<i64>) i64 = 1\n"), NONE);
+    for source in [
+        "type A = B\ntype B = A\nfn f(x: A) A = x\n",
+        "type C<T> = C<T>\nfn f(x: C<i64>) i64 = 1\n",
+        "type Unused = Unused\n",
+        "type Loop = List<Loop>\nstruct S { x: Loop }\n",
+        "type Rec<T> = List<Rec<(T, T)>>\nfn f(x: Rec<i64>) {}\n",
+        "type A<T> = B<A<T>>\ntype B<T> = Option<T>\n",
+        "type P<T> = i64\ntype Q = P<Q>\nfn f(x: Q) i64 = x\n",
+        "fn f() {\n    type L = List<L>\n}\n",
+    ] {
+        assert_eq!(codes(source), ["E0314"], "{source}");
+    }
     assert_eq!(
         codes("type A = &B\ntype B = A\nfn f() A = todo()\n"),
-        ["E0706"]
+        ["E0314", "E0706"]
     );
-    assert_eq!(codes("type A = (A, &i64)\nfn f() A = todo()\n"), ["E0706"]);
+    assert_eq!(
+        codes("type A = (A, &i64)\nfn f() A = todo()\n"),
+        ["E0314", "E0706"]
+    );
 }
 
 #[test]
 fn large_expansions_end() {
     let nest = |inner: &str| format!("{}{inner}{}", "D<".repeat(40), ">".repeat(40));
     let program = |ty: String| format!("type D<T> = (T, T)\nfn f() {ty} = todo()\n");
-    assert_eq!(codes(&program(nest("i64"))), NONE);
+    assert_eq!(codes(&program(nest("i64"))), ["E0312"]);
     assert_eq!(codes(&program(nest("&i64"))), ["E0706", "E0312"]);
     // Arguments the alias drops count too.
     let args = |i: usize| vec![format!("A{i}"); 8].join(", ");
@@ -522,4 +535,217 @@ fn a_struct_named_string_does_not_change_an_imported_alias() {
         .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
         .collect();
     assert_eq!(codes, NONE);
+}
+
+// ---- §4.7: a type that names an alias is checked as its target ----
+
+const TARGETS: &str = "enum Colour { Red, Green }
+struct Point { x: i64 }
+struct Wrap<T> { value: T }
+error Boom { Bad }
+distinct UserId = u64
+type Id<T> = T
+type Int = i64
+type Chain = Int
+type Text = String
+type Shade = Colour
+type Hue<T> = Colour
+type Spot<T> = Point
+type Maybe = Option<i64>
+type Opt<T> = Option<T>
+type Many<T> = List<T>
+type Held = Wrap<i64>
+type Holder<T> = Wrap<T>
+type Fallible<T> = Boom!T
+type Small = i64 in 0..10
+";
+
+#[track_caller]
+fn assert_each(code: &str, sources: &[&str]) {
+    for source in sources {
+        assert_eq!(codes(&format!("{TARGETS}{source}\n")), [code], "{source}");
+    }
+}
+
+#[test]
+fn aliases_are_checked_in_every_position() {
+    assert_each(
+        "E0401",
+        &[
+            "fn f(a: bool) Int = a",
+            "fn f(a: bool) Id<i64> = a",
+            "fn f(a: bool) Chain = a",
+            "fn f(a: bool) Id<Id<Int>> = a",
+            "fn f(a: bool) Small = a",
+            "fn f() Text = 1",
+            "fn f() Shade = true",
+            "fn f() Hue<i64> = true",
+            "fn f() Spot<i64> = true",
+            "fn f() Maybe = true",
+            "fn f() Opt<i64> = true",
+            "fn f() Many<i64> = true",
+            "fn f() Held = true",
+            "fn f() Holder<i64> = true",
+            "fn f(a: Id<bool>) i64 = a",
+            "fn g(a: Id<i64>) {}\nfn f() { g(true) }",
+            "fn f() { let x: Int = true }",
+            "fn f() { var x: Id<i64> = 1\n    x = true }",
+            "struct S { x: Id<i64> }\nfn f() S = S { x: true }",
+            "fn f() { let x: List<Id<i64>> = [true] }",
+            "fn f() Option<Id<i64>> = Some(true)",
+            "fn f() Wrap<Id<i64>> = Wrap { value: true }",
+            "fn g(a: bool) {}\nfn f() { let h: fn(Id<i64>) = g }",
+            "fn f(p: Spot<i64>) bool = p.x",
+            "fn f(w: Holder<i64>) bool = w.value",
+            "fn g(x: i64) Id<UserId> = x",
+        ],
+    );
+}
+
+#[test]
+fn aliased_values_keep_the_checks_of_their_type() {
+    assert_each(
+        "E0702",
+        &[
+            "struct S { x: Text }\nfn f(a: &String) S = S { x: a }",
+            "struct S { x: Id<String> }\nfn f(a: &String) S = S { x: a }",
+            "fn f(a: &String) Text = a",
+            "fn f(a: &String) String { let x: Id<String> = a\n    x }",
+            "fn f(a: &String) { var xs: List<Text> = []\n    xs.push(a) }",
+        ],
+    );
+    assert_each(
+        "E0301",
+        &[
+            "fn f(s: Text) { s.push(\"x\") }",
+            "fn f(l: Many<i64>) { l.push(1) }",
+        ],
+    );
+    assert_each(
+        "E0501",
+        &[
+            "fn f(c: Shade) i64 = match c { Colour.Red => 1 }",
+            "fn f(c: Id<Colour>) i64 = match c { Colour.Red => 1 }",
+        ],
+    );
+    assert_each("E0807", &["fn g() Fallible<i64> = 1\nfn f() { g() }"]);
+}
+
+#[test]
+fn values_of_the_target_type_are_accepted() {
+    for source in [
+        "fn f(a: Int) i64 = a",
+        "fn f(a: Id<Chain>) Id<Int> = a",
+        "fn f() Shade = Colour.Red",
+        "fn f() Held = Wrap { value: 1 }\nfn g(h: Held) i64 = h.value",
+        "fn f(o: Opt<i64>) i64 = match o { Some(v) => v, None => 0 }",
+        "fn g() Fallible<i64> = 1\nfn f() Boom!i64 { let x = try g()\n    x }",
+        "fn f<T>(x: Id<T>) Id<T> = x\nfn g() i64 = f(1)",
+        "impl Point { fn me(self) Id<Self> = self }",
+        "struct Node { kids: Many<Node> }",
+    ] {
+        assert_eq!(codes(&format!("{TARGETS}{source}\n")), NONE, "{source}");
+    }
+}
+
+#[test]
+fn an_alias_takes_the_arguments_it_declares() {
+    assert_each(
+        "E0309",
+        &[
+            "fn f(x: Id<i64, i64>) {}",
+            "fn f(x: Id) {}",
+            "struct S { x: Id }",
+            "fn f(x: List<Id>) {}",
+            "type A = Id",
+            "fn f(x: Int<i64>) {}",
+            "type P = Point\nfn f(x: P<i64>) {}",
+        ],
+    );
+}
+
+#[test]
+fn what_an_alias_argument_makes_invalid_is_reported_where_it_is_used() {
+    assert_each(
+        "E0401",
+        &[
+            "type R<E> = E!i64\nfn g() R<i64> = 1",
+            "type R<E> = E!i64\nfn g() Option<R<i64>> = None",
+            "type R<T> = Boom!T\nfn g() R<Boom> = todo()",
+        ],
+    );
+    assert_each(
+        "E0801",
+        &["error Other { Bad }\ntype R<A, B> = A | B!i64\nfn g() R<Boom, Other> = 1"],
+    );
+    let grows = "enum E<T> { A(v: E<List<T>>) }\ntype G<T> = E<T>\nfn f(x: G<i64>) {}\n";
+    assert!(codes(grows).contains(&"E0311"), "{:?}", codes(grows));
+}
+
+#[test]
+fn an_alias_before_bang_is_reported_whatever_it_stands_for() {
+    assert_each(
+        "E0401",
+        &[
+            "type S = Boom\nfn g() S!i64 = 1",
+            "type S = Boom\ntype R = S!i64\nfn g() R = 1",
+            "type S<T> = Boom\nfn g() S<i64>!i64 = 1",
+        ],
+    );
+}
+
+#[test]
+fn private_members_named_beside_an_alias_are_reported() {
+    let types = "struct Hidden {}\n";
+    let main = "import app.types
+type Id<T> = T
+type Int = i64
+fn f(x: Option<types.Hidden>) {}
+fn g(x: Id<types.Hidden>) {}
+fn h(x: List<(Int, types.Hidden)>) {}
+";
+    let sources = [("types", types), ("main", main)].map(|(name, src)| ModuleSource {
+        path: format!("{name}.mob"),
+        package: "app".into(),
+        name: name.to_string(),
+        src: src.to_string(),
+    });
+    let found: Vec<_> = check_package(&sources)
+        .iter()
+        .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+        .collect();
+    assert_eq!(found, ["E1505", "E1505", "E1505"]);
+}
+
+#[test]
+fn imported_aliases_are_checked() {
+    let types = "pub type Int = i64\npub type Id<T> = T\npub type Maybe = Option<i64>\n";
+    let main = "import app.types
+fn f(x: bool) types.Int = x
+fn g(x: bool) types.Id<i64> = x
+fn h(x: bool) types.Maybe = x
+fn i(x: types.Id) {}
+";
+    let sources = [("types", types), ("main", main)].map(|(name, src)| ModuleSource {
+        path: format!("{name}.mob"),
+        package: "app".into(),
+        name: name.to_string(),
+        src: src.to_string(),
+    });
+    let found: Vec<_> = check_package(&sources)
+        .iter()
+        .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+        .collect();
+    assert_eq!(found, ["E0401", "E0401", "E0401", "E0309"]);
+}
+
+#[test]
+fn each_use_of_an_invalid_expansion_is_reported_at_that_use() {
+    let source = "type R<E> = E!i64\nfn f() R<i64> = 1\nfn g() R<bool> = 1\n";
+    let spans: Vec<_> = check_source(source)
+        .diagnostics
+        .into_iter()
+        .map(|d| &source[d.span])
+        .collect();
+    assert_eq!(spans, ["R<i64>", "R<bool>"]);
 }

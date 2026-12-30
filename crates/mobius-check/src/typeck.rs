@@ -576,6 +576,13 @@ fn first_token(n: &SyntaxNode, kind: K) -> Option<SyntaxToken> {
         .find(|t| t.kind() == kind)
 }
 
+/// Whether `n` is part of an alias expansion, not of a source file.
+fn detached(n: &SyntaxNode) -> bool {
+    n.ancestors()
+        .last()
+        .is_none_or(|root| root.kind() != K::SOURCE_FILE)
+}
+
 pub(super) fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
     n.children().find(|c| c.kind() == kind)
 }
@@ -1450,6 +1457,8 @@ struct Checker<'a> {
     alias_targets: HashMap<String, SyntaxNode>,
     /// Keyed by alias target, so each alias is summarised once.
     alias_summaries: HashMap<SyntaxNode, AliasSummary>,
+    /// The written type whose alias expansion is being lowered.
+    expanding: Option<Span>,
     /// Nodes already reported with E0703, and arguments an alias discards:
     /// nothing inside one reports it.
     borrow_reports: HashSet<SyntaxNode>,
@@ -1824,6 +1833,7 @@ pub(crate) fn check_module(
         transparent_aliases: HashMap::new(),
         alias_targets: HashMap::new(),
         alias_summaries: HashMap::new(),
+        expanding: None,
         borrow_reports: HashSet::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
@@ -3046,25 +3056,35 @@ impl Checker<'_> {
     /// non-generic structs and enums, and instances of generic enums whose
     /// arguments are all known.
     fn lower(&mut self, n: &SyntaxNode) -> Ty {
-        // An alias expansion is not in the source: its alias is checked
-        // where it is declared.
-        let detached = n
-            .ancestors()
-            .last()
-            .is_none_or(|root| root.kind() != K::SOURCE_FILE);
+        // An alias expansion is not in the source: what is wrong in its
+        // alias is reported where the alias is declared.
+        let discard = self.expanding.is_none() && detached(n);
         let reported = self.diags.len();
         let ty = self.lower_node(n);
-        if detached {
-            self.diags.truncate(reported);
+        if discard {
+            for d in self.diags.drain(reported..) {
+                self.reported.remove(&(d.code, d.span));
+            }
         }
+        ty
+    }
+
+    /// Lower what the written type `n` stands for. What is wrong with the
+    /// expansion, such as an argument that makes the alias's target
+    /// invalid, is reported at `n`.
+    fn lower_expansion(&mut self, n: &SyntaxNode, expanded: &SyntaxNode) -> Ty {
+        let outer = self.expanding.replace(span(n));
+        let ty = self.lower(expanded);
+        self.expanding = outer;
         ty
     }
 
     fn lower_node(&mut self, n: &SyntaxNode) -> Ty {
         match n.kind() {
             K::PATH_TYPE => {
-                // Another module's types are checked with that module.
-                if self.cur.is_none() {
+                // Another module's types are checked with that module, and
+                // an expansion's where they are written.
+                if self.cur.is_none() && !detached(n) {
                     self.check_type_args(n);
                 }
                 let text = child(n, K::PATH).map_or_else(String::new, |p| p.text().to_string());
@@ -3094,12 +3114,25 @@ impl Checker<'_> {
                 if let Some(t) = self.std_list(n, text) {
                     return t;
                 }
-                if self.cur.is_none() {
+                if self.cur.is_none() && !detached(n) {
                     if let Some(p) = child(n, K::PATH) {
                         if !self.check_qualified(&p) {
                             return Ty::Unknown;
                         }
                     }
+                }
+                let expanded = self.pkg.expand(n);
+                if expanded != *n {
+                    // The expansion is not in the source, so check the
+                    // module members written here.
+                    if self.cur.is_none() && !detached(n) {
+                        for t in n.descendants().filter(|t| t.kind() == K::PATH_TYPE) {
+                            if let Some(path) = child(&t, K::PATH) {
+                                self.check_qualified(&path);
+                            }
+                        }
+                    }
+                    return self.lower_expansion(n, &expanded);
                 }
                 let text = &*self.canon(text);
                 if let Some(ga) = child(n, K::GENERIC_ARGS) {
@@ -3370,6 +3403,11 @@ impl Checker<'_> {
         let mut ids: Vec<u32> = Vec::new();
         let mut known = true;
         for t in &sets {
+            if self.alias_target(t, self.scope_mod()).is_some() {
+                known = false;
+                self.alias_before_bang(t);
+                continue;
+            }
             match self.lower(t) {
                 Ty::Enum(id) if self.enums[id as usize].error_set => {
                     if ids.contains(&id) {
@@ -3378,10 +3416,7 @@ impl Checker<'_> {
                         ids.push(id);
                     }
                 }
-                Ty::Unknown | Ty::Ref(_) => {
-                    known = false;
-                    self.alias_before_bang(t);
-                }
+                Ty::Unknown | Ty::Ref(_) => known = false,
                 other => {
                     let found = self.tn(other).to_string();
                     self.not_an_error_set(t, &found);
@@ -3461,26 +3496,23 @@ impl Checker<'_> {
 
     /// E0401 for a type alias before `!`: the sets must be named directly.
     fn alias_before_bang(&mut self, t: &SyntaxNode) {
-        let Some(name) = child(t, K::PATH).and_then(|p| single_ident(&p)) else {
+        let Some(path) = child(t, K::PATH) else {
             return;
         };
+        let name = path.text().to_string().trim().to_string();
         // A type parameter shadows an alias of the same name.
-        if self.env.iter().any(|(p, _)| p == name.text()) {
+        if self.env.iter().any(|(p, _)| *p == name) {
             return;
         }
         let Some(root) = t.ancestors().last() else {
             return;
         };
-        let Some(alias) = root.children().find(|i| {
-            i.kind() == K::TYPE_ALIAS
-                && first_token(i, K::IDENT).is_some_and(|n| n.text() == name.text())
-        }) else {
+        let Some((written, module)) = self.alias_target(t, self.scope_mod()) else {
             return;
         };
-        let target = alias
-            .children()
-            .find(|c| is_type(c.kind()))
-            .map(|c| c.text().to_string().trim().to_string());
+        // Another module's target may not resolve where `t` is.
+        let target =
+            (module == self.scope_mod()).then(|| written.text().to_string().trim().to_string());
         // Offer the inlining only when the alias ends, through any number
         // of aliases, at an error set.
         let mut cur = target.clone();
@@ -3508,8 +3540,7 @@ impl Checker<'_> {
         let mut d = Diagnostic::error(
             "E0401",
             format!(
-                "mismatched types: expected an error set before `!`, found type alias `{}`",
-                name.text()
+                "mismatched types: expected an error set before `!`, found type alias `{name}`"
             ),
             span(t),
         )
@@ -3741,9 +3772,14 @@ impl Checker<'_> {
 
     /// Push `d` unless the same code was already reported at its span, and
     /// never for a node of the prelude, whose spans are not in the file.
-    fn report_once(&mut self, at: &SyntaxNode, d: Diagnostic) {
+    fn report_once(&mut self, at: &SyntaxNode, mut d: Diagnostic) {
         if at.ancestors().last().as_ref() == Some(&self.prelude_root) {
             return;
+        }
+        if let Some(written) = self.expanding.as_ref().filter(|_| detached(at)) {
+            d.span = written.clone();
+            d.labels.clear();
+            d.fixes.clear();
         }
         if self.reported.insert((d.code, d.span.clone())) {
             self.diags.push(d);
@@ -4321,11 +4357,13 @@ impl Checker<'_> {
                         if matches!(owner.kind(), K::FN_DECL | K::IMPL_DECL) {
                             self.not_an_error_set(&t, &written);
                         }
+                    } else if self.alias_target(&t, self.scope_mod()).is_some() {
+                        self.alias_before_bang(&t);
                     } else {
                         // A plain name, so lowering it builds no instance.
                         match self.lower(&t) {
                             Ty::Enum(id) if self.enums[id as usize].error_set => {}
-                            Ty::Unknown | Ty::Ref(_) => self.alias_before_bang(&t),
+                            Ty::Unknown | Ty::Ref(_) => {}
                             other => {
                                 let found = self.tn(other).to_string();
                                 self.not_an_error_set(&t, &found);
@@ -4350,17 +4388,32 @@ impl Checker<'_> {
 
     /// E0309 when `n` names a type with the wrong number of type arguments.
     fn check_type_args(&mut self, n: &SyntaxNode) {
-        let Some(args) = child(n, K::GENERIC_ARGS) else {
+        let args = child(n, K::GENERIC_ARGS);
+        // A bare name is wrong only for a generic alias, in a type.
+        if args.is_none() && n.kind() != K::PATH_TYPE {
             return;
-        };
+        }
         let Some(written) = self.applied_name(n) else {
             return;
         };
         let written = written.trim();
-        let name = self.canon(written);
-        let found = args.children().filter(|c| is_type(c.kind())).count();
-        let Some(want) = self.declared_arity(&name, found) else {
-            return;
+        let found = args.as_ref().map_or(0, |args| {
+            args.children().filter(|c| is_type(c.kind())).count()
+        });
+        let alias = self.alias_named(n, written, self.scope_mod());
+        let (name, want) = match alias {
+            Some((target, _)) => {
+                let params = target.parent().map_or(0, |p| own_generics(&p).len());
+                (written.to_string(), params)
+            }
+            None if args.is_some() => {
+                let name = self.canon(written);
+                let Some(want) = self.declared_arity(&name, found) else {
+                    return;
+                };
+                (name, want)
+            }
+            None => return,
         };
         // A type parameter hides a declaration of the same name.
         if found == want
@@ -4374,7 +4427,8 @@ impl Checker<'_> {
             1 => format!("1 type argument, found {found}"),
             _ => format!("{want} type arguments, found {found}"),
         };
-        let d = Diagnostic::error("E0309", format!("`{name}` takes {takes}"), span(&args));
+        let at = span(args.as_ref().unwrap_or(n));
+        let d = Diagnostic::error("E0309", format!("`{name}` takes {takes}"), at);
         self.report_once(n, d);
     }
 
@@ -4842,7 +4896,6 @@ impl Checker<'_> {
         if self.struct_ids.contains_key(name)
             || self.enum_ids.contains_key(name)
             || self.distinct_types.contains_key(name)
-            || self.transparent_aliases.contains_key(name)
         {
             return Some(0);
         }

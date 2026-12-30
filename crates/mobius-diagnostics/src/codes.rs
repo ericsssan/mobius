@@ -194,8 +194,8 @@ are rejected the same way (spec §4.6).",
     CodeInfo {
         code: "E0312",
         title: "type alias expands to too large a type",
-        explain: "The borrow rules read a written type with its aliases written out. An alias that \
-mentions a borrow and expands past 8,192 parts, 128 levels or 128 nested aliases, or takes more than 65,536 steps to expand, is rejected: \
+        explain: "A written type is checked with its aliases written out. One that \
+expands past 8,192 parts, 128 levels or 128 nested aliases, or takes more than 65,536 steps to expand, is rejected: \
 usually aliases that repeat their argument, such as `type P<T> = (T, T)` nested many times. Name a \
 struct instead (spec §4.7).",
     },
@@ -205,6 +205,13 @@ struct instead (spec §4.7).",
         explain: "A struct, enum or error set has no finite size if it contains itself by value, \
 whether directly or through other fields or payloads. An owned collection such as `List<Node>` \
 can hold recursive values (spec §4.5).",
+    },
+    CodeInfo {
+        code: "E0314",
+        title: "type alias refers to itself",
+        explain: "An alias is another name for its target, so one that reaches itself, directly or \
+through other aliases, as in `type A = List<A>`, names no type. Declare a struct or enum for a \
+recursive type (spec §4.7).",
     },
     CodeInfo {
         code: "E0401",
