@@ -11085,6 +11085,13 @@ fn borrows_an_alias_keeps_are_still_reported() {
         "type K<T> = (Ph<T>, List<T>)\nfn g(x: K<&i64>) {}",
         "type C<T> = C<T>\nstruct S { x: C<&i64> }",
         "type C<T> = D<T>\ntype D<T> = C<T>\nstruct S { x: D<&i64> }",
+        "type C<T> = C<i64>\nstruct S { x: C<&i64> }",
+        "type C<T> = D<T>\ntype D<T> = C<i64>\nstruct S { x: C<&i64> }",
+        "type C<T> = D<T>\ntype D<T> = C<i64>\nstruct S { x: D<&i64> }",
+        "type C<T, U> = C<U, i64>\nstruct S { x: C<i64, &i64> }",
+        "type C<T> = Ph<C<T>>\nstruct S { x: C<&i64> }",
+        "type C<T> = C<i64>\ntype E<T> = C<i64>\nstruct S { x: E<&i64> }",
+        "type C<T> = C<i64>\ntype E<T> = C<i64>\nstruct S { w: C<i64>, x: E<&i64> }",
     ] {
         assert_eq!(
             codes(&format!("{DISCARD}{source}\n")),

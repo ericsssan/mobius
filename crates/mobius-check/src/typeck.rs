@@ -1017,19 +1017,22 @@ struct AliasSummary {
     /// type, then of a collection.
     stored: [BTreeSet<usize>; 2],
     /// Parameters whose argument is still there after expansion. Value
-    /// parameters always count, and so do those of an alias with no end.
+    /// parameters always count, and so do all of an endless alias.
     kept: BTreeSet<usize>,
+    /// Whether the alias is in a cycle or reaches one, so has no expansion.
+    endless: bool,
     /// Whether the target is `&str` or `str`.
     is_str: bool,
 }
 
 impl AliasSummary {
-    /// Where solving starts: every argument is kept until the expansion
-    /// shows otherwise, so a cycle of aliases discards none.
+    /// Where solving starts: endless and keeping every argument, until
+    /// the aliases it names show otherwise.
     fn unsolved(target: &SyntaxNode) -> Self {
         let params = target.parent().map_or(0, |p| own_generics(&p).len());
         AliasSummary {
             kept: (0..params).collect(),
+            endless: true,
             ..Default::default()
         }
     }
@@ -4621,6 +4624,8 @@ impl Checker<'_> {
             .insert(target.clone(), AliasSummary::unsolved(&target));
         let mut found = vec![(target, scope)];
         let mut users: HashMap<SyntaxNode, Vec<(SyntaxNode, usize)>> = HashMap::new();
+        // How many aliases each one names that are not yet known to end.
+        let mut open: HashMap<SyntaxNode, usize> = HashMap::new();
         let mut i = 0;
         while let Some((target, scope)) = found.get(i).cloned() {
             i += 1;
@@ -4635,7 +4640,29 @@ impl Checker<'_> {
                 if !self.alias_summaries.contains_key(&next) {
                     self.alias_summaries
                         .insert(next.clone(), AliasSummary::unsolved(&next));
-                    found.push((next, module));
+                    found.push((next.clone(), module));
+                }
+                if self.alias_summaries[&next].endless {
+                    *open.entry(target.clone()).or_default() += 1;
+                }
+            }
+        }
+        // An alias ends once all it names do. A cycle never gets there.
+        let mut ends: Vec<SyntaxNode> = found
+            .iter()
+            .filter(|(t, _)| !open.contains_key(t))
+            .map(|(t, _)| t.clone())
+            .collect();
+        while let Some(target) = ends.pop() {
+            if let Some(summary) = self.alias_summaries.get_mut(&target) {
+                summary.endless = false;
+            }
+            for (user, _) in users.get(&target).into_iter().flatten() {
+                if let Some(count) = open.get_mut(user) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ends.push(user.clone());
+                    }
                 }
             }
         }
@@ -4669,6 +4696,10 @@ impl Checker<'_> {
             .filter(|(_, p)| first_token(p, K::COMPTIME_KW).is_some())
             .map(|(i, _)| i)
             .collect();
+        let endless = self.alias_summaries[target].endless;
+        if endless {
+            kept.extend(0..params.len());
+        }
         for n in self.kept_paths(target, scope) {
             let Some(path) = child(&n, K::PATH) else {
                 continue;
@@ -4708,6 +4739,7 @@ impl Checker<'_> {
             held,
             stored,
             kept,
+            endless,
             is_str,
         }
     }
