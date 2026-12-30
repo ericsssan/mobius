@@ -444,7 +444,7 @@ fn is_comptime_value(binding: &SyntaxNode) -> bool {
     }
     if binding
         .children()
-        .find(|t| is_type(t.kind()))
+        .find(|t| t.kind().is_type())
         .and_then(|ty| single_ident(&ty))
         .is_some_and(|t| PRIM_NAMES.contains(&t.text()))
     {
@@ -745,20 +745,6 @@ fn default_rows(rows: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
         .collect()
 }
 
-pub(super) fn is_type(k: K) -> bool {
-    matches!(
-        k,
-        K::PATH_TYPE
-            | K::REF_TYPE
-            | K::SLICE_TYPE
-            | K::ARRAY_TYPE
-            | K::TUPLE_TYPE
-            | K::FN_TYPE
-            | K::DYN_TYPE
-            | K::ERROR_UNION_TYPE
-    )
-}
-
 fn is_expr(k: K) -> bool {
     matches!(
         k,
@@ -857,7 +843,7 @@ fn is_self(e: &SyntaxNode) -> bool {
 /// has none.
 fn implementing_type(owner: &SyntaxNode) -> Option<SyntaxNode> {
     (owner.kind() == K::IMPL_DECL)
-        .then(|| owner.children().filter(|c| is_type(c.kind())).last())
+        .then(|| owner.children().filter(|c| c.kind().is_type()).last())
         .flatten()
 }
 
@@ -2135,7 +2121,7 @@ impl Checker<'_> {
         if text != "Map" || (self.cur.is_none() && self.items.contains_key("Map") && !builtin) {
             return None;
         }
-        let args: Vec<SyntaxNode> = ga.children().filter(|c| is_type(c.kind())).collect();
+        let args: Vec<SyntaxNode> = ga.children().filter(|c| c.kind().is_type()).collect();
         let [k, v] = args.as_slice() else {
             return None;
         };
@@ -2292,7 +2278,7 @@ impl Checker<'_> {
             return None;
         }
         let ga = child(n, K::GENERIC_ARGS)?;
-        let args: Vec<SyntaxNode> = ga.children().filter(|c| is_type(c.kind())).collect();
+        let args: Vec<SyntaxNode> = ga.children().filter(|c| c.kind().is_type()).collect();
         let [a] = args.as_slice() else {
             return None;
         };
@@ -2578,7 +2564,7 @@ impl Checker<'_> {
                 .collect()
         };
         let types_of = |n: &SyntaxNode| -> Vec<SyntaxNode> {
-            n.children().filter(|c| is_type(c.kind())).collect()
+            n.children().filter(|c| c.kind().is_type()).collect()
         };
         let fn_types = |f: &SyntaxNode| -> Vec<SyntaxNode> {
             let mut out = Vec::new();
@@ -2747,13 +2733,13 @@ impl Checker<'_> {
                 && child(&item, K::GENERIC_PARAMS).is_none()
                 && first_token(&item, K::IN_KW).is_none()
             {
-                if let Some(target) = item.children().find(|t| is_type(t.kind())) {
+                if let Some(target) = item.children().find(|t| t.kind().is_type()) {
                     self.transparent_aliases.insert(text, target);
                 }
                 continue;
             }
             if item.kind() == K::DISTINCT_DECL {
-                let Some(base) = item.children().find(|t| is_type(t.kind())) else {
+                let Some(base) = item.children().find(|t| t.kind().is_type()) else {
                     continue;
                 };
                 if let Some(Ty::Int(i)) = single_ident(&base)
@@ -2908,7 +2894,7 @@ impl Checker<'_> {
                 continue;
             }
             seen.insert(text.clone(), tspan(&name));
-            let tnode = f.children().find(|c| is_type(c.kind()));
+            let tnode = f.children().find(|c| c.kind().is_type());
             let ty = tnode.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
             let hint = tnode.as_ref().map_or(Hint::None, |t| self.type_hints(t));
             let tuple = tnode.as_ref().and_then(|t| self.written_tuple_value(t));
@@ -2942,7 +2928,7 @@ impl Checker<'_> {
                     .map(|f| {
                         let name = first_token(&f, K::IDENT)
                             .map_or_else(String::new, |t| t.text().to_string());
-                        let param = f.children().find(|c| is_type(c.kind())).and_then(|t| {
+                        let param = f.children().find(|c| c.kind().is_type()).and_then(|t| {
                             let text = t.text().to_string();
                             (t.kind() == K::PATH_TYPE)
                                 .then(|| params.iter().position(|p| p == text.trim()))
@@ -3162,7 +3148,7 @@ impl Checker<'_> {
                     if !builtin && self.generic_structs.contains_key(text) {
                         let args: Vec<Ty> = ga
                             .children()
-                            .filter(|c| is_type(c.kind()))
+                            .filter(|c| c.kind().is_type())
                             .map(|a| self.lower(&a))
                             .collect();
                         if self.declaring {
@@ -3195,7 +3181,7 @@ impl Checker<'_> {
                     };
                     let args: Vec<Ty> = ga
                         .children()
-                        .filter(|c| is_type(c.kind()))
+                        .filter(|c| c.kind().is_type())
                         .map(|a| self.lower(&a))
                         .collect();
                     if args.len() != self.generics[g as usize].params.len() {
@@ -3254,7 +3240,7 @@ impl Checker<'_> {
                     .unwrap_or(Ty::Unknown)
             }
             K::REF_TYPE => {
-                let inner = n.children().find(|c| is_type(c.kind()));
+                let inner = n.children().find(|c| c.kind().is_type());
                 let mutable = n
                     .children_with_tokens()
                     .any(|e| matches!(e.kind(), K::AMP_MUT));
@@ -3267,13 +3253,13 @@ impl Checker<'_> {
             K::FN_TYPE => {
                 let mut params = Vec::new();
                 let mut items = Vec::new();
-                for t in n.children().filter(|c| is_type(c.kind())) {
+                for t in n.children().filter(|c| c.kind().is_type()) {
                     params.push(self.lower(&t));
                     let shape = self.pkg.expand(&t);
                     items.push(self.callback_parameter_item(&shape));
                 }
                 let written_ret =
-                    child(n, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())));
+                    child(n, K::RET_TYPE).and_then(|r| r.children().find(|c| c.kind().is_type()));
                 let ret = match child(n, K::RET_TYPE) {
                     Some(_) => written_ret.as_ref().map_or(Ty::Unknown, |t| self.lower(t)),
                     None => Ty::Void,
@@ -3292,7 +3278,7 @@ impl Checker<'_> {
             K::SLICE_TYPE | K::ARRAY_TYPE => {
                 let el = n
                     .children()
-                    .find(|c| is_type(c.kind()))
+                    .find(|c| c.kind().is_type())
                     .map_or(Ty::Unknown, |t| self.lower(&t));
                 self.list_of(el)
             }
@@ -3327,7 +3313,7 @@ impl Checker<'_> {
         {
             return Ty::Str;
         }
-        let Some(inner) = n.children().find(|c| is_type(c.kind())) else {
+        let Some(inner) = n.children().find(|c| c.kind().is_type()) else {
             return ty;
         };
         let pointee = self.named_pointee(&inner);
@@ -3376,7 +3362,7 @@ impl Checker<'_> {
     }
 
     fn ungroup_union_payload(t: SyntaxNode) -> SyntaxNode {
-        let inner: Vec<SyntaxNode> = t.children().filter(|c| is_type(c.kind())).collect();
+        let inner: Vec<SyntaxNode> = t.children().filter(|c| c.kind().is_type()).collect();
         match inner.as_slice() {
             [i] if t.kind() == K::TUPLE_TYPE && first_token(&t, K::COMMA).is_none() => i.clone(),
             _ => t,
@@ -3390,7 +3376,7 @@ impl Checker<'_> {
         let bang = first_token(n, K::BANG).map(|t| tspan(&t).start);
         let mut sets: Vec<SyntaxNode> = Vec::new();
         let mut ok = None;
-        for c in n.children().filter(|c| is_type(c.kind())) {
+        for c in n.children().filter(|c| c.kind().is_type()) {
             if bang.is_some_and(|b| span(&c).start > b) {
                 ok = Some(c);
             } else {
@@ -3561,7 +3547,7 @@ impl Checker<'_> {
                     i.kind() == K::TYPE_ALIAS
                         && first_token(i, K::IDENT).is_some_and(|x| x.text() == n)
                 })
-                .and_then(|a| a.children().find(|c| is_type(c.kind())))
+                .and_then(|a| a.children().find(|c| c.kind().is_type()))
                 .map(|c| c.text().to_string().trim().to_string());
         }
         let target = target.filter(|_| ok);
@@ -3858,7 +3844,7 @@ impl Checker<'_> {
                 .iter()
                 .map(|f| {
                     f.children()
-                        .find(|c| is_type(c.kind()))
+                        .find(|c| c.kind().is_type())
                         .map_or(Ty::Unknown, |t| self.lower(&t))
                 })
                 .collect();
@@ -4177,7 +4163,7 @@ impl Checker<'_> {
                 if !name.is_some_and(|n| self.generic_ids.contains_key(n.trim())) {
                     return false;
                 }
-            } else if !is_type(a.kind()) {
+            } else if !a.kind().is_type() {
                 return matches!(
                     a.kind(),
                     K::PARAM | K::RET_TYPE | K::LET_STMT | K::VAR_STMT | K::CAST_EXPR | K::FIELD
@@ -4341,7 +4327,7 @@ impl Checker<'_> {
         if let Some(&g) = self.generic_ids.get(&name) {
             let index = args
                 .children()
-                .filter(|c| is_type(c.kind()))
+                .filter(|c| c.kind().is_type())
                 .position(|c| c == *n);
             return index
                 .and_then(|i| {
@@ -4362,7 +4348,7 @@ impl Checker<'_> {
         };
         for t in n
             .children()
-            .filter(|c| is_type(c.kind()) && span(c).start < bang)
+            .filter(|c| c.kind().is_type() && span(c).start < bang)
         {
             let written = t.text().to_string().trim().to_string();
             match t.kind() {
@@ -4373,7 +4359,7 @@ impl Checker<'_> {
                             continue;
                         };
                         let name = self.canon(path.text().to_string().trim());
-                        let found = args.children().filter(|c| is_type(c.kind())).count();
+                        let found = args.children().filter(|c| c.kind().is_type()).count();
                         // A wrong count is E0309 alone.
                         if self.declared_arity(&name, found) == Some(found) {
                             self.not_an_error_set(&t, &written);
@@ -4426,7 +4412,7 @@ impl Checker<'_> {
         };
         let written = written.trim();
         let found = args.as_ref().map_or(0, |args| {
-            args.children().filter(|c| is_type(c.kind())).count()
+            args.children().filter(|c| c.kind().is_type()).count()
         });
         let alias = self.alias_named(n, written, self.scope_mod());
         let (name, want) = match alias {
@@ -4494,14 +4480,14 @@ impl Checker<'_> {
         };
         self.summarise_aliases(target.clone(), module);
         let kept = &self.alias_summaries[&target].kept;
-        let args = args.children().filter(|c| is_type(c.kind())).enumerate();
+        let args = args.children().filter(|c| c.kind().is_type()).enumerate();
         self.borrow_reports
             .extend(args.filter(|(i, _)| !kept.contains(i)).map(|(_, a)| a));
     }
 
     /// E0703 for a struct field or a case payload that holds a borrow.
     fn check_stored_field(&mut self, f: &SyntaxNode) {
-        let Some(t) = f.children().find(|c| is_type(c.kind())) else {
+        let Some(t) = f.children().find(|c| c.kind().is_type()) else {
             return;
         };
         let owner = f
@@ -4549,7 +4535,7 @@ impl Checker<'_> {
         };
         let written = written.trim();
         let scope = self.scope_mod();
-        let args: Vec<SyntaxNode> = args.children().filter(|c| is_type(c.kind())).collect();
+        let args: Vec<SyntaxNode> = args.children().filter(|c| c.kind().is_type()).collect();
         // A field or payload takes a plain `fn` element, as its own check does.
         let element = !n.ancestors().any(|a| a.kind() == K::FIELD);
         let collection = matches!(written, "List" | "Map" | "Set");
@@ -4614,7 +4600,7 @@ impl Checker<'_> {
     /// E0703: a `const` may hold a borrow only as a `&str` literal (§7.2).
     fn check_const(&mut self, c: &SyntaxNode) {
         let scope = self.scope_mod();
-        let ty = c.children().find(|x| is_type(x.kind()));
+        let ty = c.children().find(|x| x.kind().is_type());
         let bad_ty =
             ty.filter(|t| self.holds_borrow(t, scope, true) && !self.is_str_type(t, scope));
         let bad_init = c.children().find(|x| is_expr(x.kind())).filter(|e| {
@@ -4661,17 +4647,24 @@ impl Checker<'_> {
     /// The key of what the alias `written`, used at `at`, names at the end
     /// of its chain, type arguments aside.
     fn alias_head(&self, at: &SyntaxNode, written: &str) -> Option<String> {
+        let (_, module, path) = self.alias_end(at, written)?;
+        Some(match self.pkg.member(module, &path) {
+            Some((m, name)) => self.qualify(m, name),
+            None if self.pkg.item(module, &path).is_some() => self.qualify(module, &path),
+            None => path,
+        })
+    }
+
+    /// The last target in the chain of the alias `written`, used at `at`, with
+    /// the module that reads it and the name it is headed by.
+    fn alias_end(&self, at: &SyntaxNode, written: &str) -> Option<(SyntaxNode, usize, String)> {
         let (mut target, mut module) = self.alias_named(at, written, self.scope_mod())?;
         // As deep as `aliased_type` follows.
         for _ in 0..=33 {
             let path = child(&target, K::PATH).filter(|_| target.kind() == K::PATH_TYPE)?;
             let path: String = path.text().to_string().split_whitespace().collect();
             let Some(next) = self.alias_named(&target, &path, module) else {
-                return Some(match self.pkg.member(module, &path) {
-                    Some((m, name)) => self.qualify(m, name),
-                    None if self.pkg.item(module, &path).is_some() => self.qualify(module, &path),
-                    None => path,
-                });
+                return Some((target, module, path));
             };
             (target, module) = next;
         }
@@ -4690,6 +4683,17 @@ impl Checker<'_> {
         }
         // A generic alias is given no arguments here: as for a generic
         // struct, the expected type has them.
+        let (end, _, path) = self.alias_end(head, written)?;
+        if end
+            .parent()
+            .is_some_and(|p| own_generics(&p).contains(&path))
+        {
+            // The target is a parameter, not a name to look up.
+            return match want {
+                Ty::Struct(i) => Some(i),
+                _ => None,
+            };
+        }
         let name = self.alias_head(head, written)?;
         self.struct_ids.get(&name).copied().or_else(|| match want {
             Ty::Struct(i) if self.instance_of.get(&i) == Some(&name) => Some(i),
@@ -4793,7 +4797,7 @@ impl Checker<'_> {
             let Some(args) = child(&n, K::GENERIC_ARGS) else {
                 continue;
             };
-            let args: Vec<SyntaxNode> = args.children().filter(|c| is_type(c.kind())).collect();
+            let args: Vec<SyntaxNode> = args.children().filter(|c| c.kind().is_type()).collect();
             let params_of = |a: &SyntaxNode, element| self.held(a, scope, element, &params).params;
             if matches!(written, "List" | "Map" | "Set") {
                 for a in &args {
@@ -4838,7 +4842,7 @@ impl Checker<'_> {
                 if let Some((target, _)) = self.alias_target(&t, scope) {
                     let kept = &self.alias_summaries[&target].kept;
                     if let Some(args) = child(&t, K::GENERIC_ARGS) {
-                        let args = args.children().filter(|c| is_type(c.kind())).enumerate();
+                        let args = args.children().filter(|c| c.kind().is_type()).enumerate();
                         todo.extend(args.filter(|(i, _)| kept.contains(i)).map(|(_, a)| a));
                     }
                     continue;
@@ -4875,7 +4879,7 @@ impl Checker<'_> {
                         let held = &self.alias_summaries[&target].held[usize::from(element)];
                         out.borrow |= held.borrow;
                         if let Some(args) = child(&t, K::GENERIC_ARGS) {
-                            let args = args.children().filter(|c| is_type(c.kind()));
+                            let args = args.children().filter(|c| c.kind().is_type());
                             todo.extend(
                                 args.enumerate()
                                     .filter(|(i, _)| held.params.contains(i))
@@ -5010,7 +5014,7 @@ impl Checker<'_> {
                 } else {
                     match p
                         .children()
-                        .find(|c| !is_type(c.kind()) && !is_expr(c.kind()))
+                        .find(|c| !c.kind().is_type() && !is_expr(c.kind()))
                     {
                         Some(pat) if pat.kind() == K::IDENT_PAT => {
                             first_token(&pat, K::IDENT).map(|t| t.text().to_string())
@@ -5019,7 +5023,7 @@ impl Checker<'_> {
                     }
                 });
                 let written = (p.kind() == K::PARAM)
-                    .then(|| p.children().find(|c| is_type(c.kind())))
+                    .then(|| p.children().find(|c| c.kind().is_type()))
                     .flatten();
                 let ty = written
                     .as_ref()
@@ -5058,7 +5062,7 @@ impl Checker<'_> {
             }
         }
         let written_ret =
-            child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())));
+            child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| c.kind().is_type()));
         let exclusive_source = exclusive_source.filter(|_| {
             written_ret.as_ref().is_some_and(|t| {
                 ref_access(t) == Some(BorrowAccess::Exclusive)
@@ -5126,7 +5130,7 @@ impl Checker<'_> {
         t.kind() == K::PATH_TYPE
             && child(t, K::PATH).is_some_and(|p| p.text() == "Iter")
             && child(t, K::GENERIC_ARGS)
-                .is_some_and(|a| a.children().filter(|c| is_type(c.kind())).count() == 1)
+                .is_some_and(|a| a.children().filter(|c| c.kind().is_type()).count() == 1)
             && self.prelude_name_unshadowed("Iter")
             && !generic_in_scope(t, "Iter")
     }
@@ -5138,7 +5142,7 @@ impl Checker<'_> {
         let after_for = first_token(imp, K::FOR_KW).map(|t| t.text_range().end());
         let target = imp
             .children()
-            .filter(|c| is_type(c.kind()))
+            .filter(|c| c.kind().is_type())
             .find(|c| after_for.is_none_or(|end| c.text_range().start() >= end))?;
         if target.kind() != K::PATH_TYPE || child(&target, K::GENERIC_ARGS).is_some() {
             return None;
@@ -5306,7 +5310,7 @@ impl Checker<'_> {
         }
         written
             .children()
-            .find(|n| is_type(n.kind()))
+            .find(|n| n.kind().is_type())
             .map_or(Ty::Unknown, |n| {
                 if n.kind() == K::PATH_TYPE
                     && child(&n, K::PATH).is_some_and(|p| p.text().to_string().trim() == "Self")
@@ -5328,7 +5332,7 @@ impl Checker<'_> {
         let after_for = first_token(item, K::FOR_KW).map(|t| t.text_range().end());
         let Some(target) = item
             .children()
-            .filter(|c| is_type(c.kind()))
+            .filter(|c| c.kind().is_type())
             .find(|c| after_for.is_none_or(|e| c.text_range().start() >= e))
             .and_then(|t| {
                 std::iter::once(t.clone())
@@ -5523,7 +5527,7 @@ impl Checker<'_> {
                 let mutable = first_token(&p, K::VAR_KW).is_some();
                 let written = p
                     .children()
-                    .find(|c| is_type(c.kind()))
+                    .find(|c| c.kind().is_type())
                     .map(|t| self.pkg.expand(&t));
                 let (written_ref, assignment_sequence) = if child(&p, K::IDENT_PAT).is_some() {
                     let reference = self.written_reference(written.as_ref());
@@ -5596,7 +5600,7 @@ impl Checker<'_> {
                     })
                     .map(|t| {
                         t.children()
-                            .filter(|c| is_type(c.kind()))
+                            .filter(|c| c.kind().is_type())
                             .map(|c| c.kind() == K::REF_TYPE)
                             .collect()
                     })
@@ -6018,7 +6022,7 @@ impl Checker<'_> {
             // On a mismatch the lambda still counts as the expected type,
             // so the use is not reported a second time.
             let mut as_param = None;
-            let written = lp.children().find(|c| is_type(c.kind()));
+            let written = lp.children().find(|c| c.kind().is_type());
             let ty = match &written {
                 Some(t) => {
                     let declared = self.lower_written(t);
@@ -6064,7 +6068,7 @@ impl Checker<'_> {
                     ));
                 }
             }
-            if let Some(pat) = lp.children().find(|c| !is_type(c.kind())) {
+            if let Some(pat) = lp.children().find(|c| !c.kind().is_type()) {
                 let mutable = first_token(&pat, K::VAR_KW).is_some();
                 let item = item.unwrap_or(IteratorItem::Value(Ty::Unknown, None));
                 if let (K::TUPLE_PAT, IteratorItem::Tuple(id, Some(access))) = (pat.kind(), item) {
@@ -6155,7 +6159,7 @@ impl Checker<'_> {
         let method_arg = untyped_method.is_some();
         let bare: Vec<&SyntaxNode> = lparams
             .iter()
-            .filter(|lp| !lp.children().any(|c| is_type(c.kind())))
+            .filter(|lp| !lp.children().any(|c| c.kind().is_type()))
             .collect();
         if expected.is_none() && !method_arg && !bare.is_empty() {
             let edits = if child(e, K::PARAM_LIST).is_none() {
@@ -6378,7 +6382,7 @@ impl Checker<'_> {
 
     fn binding(&mut self, s: &SyntaxNode) {
         let start_diags = self.diags.len();
-        let original_type = s.children().find(|c| is_type(c.kind()));
+        let original_type = s.children().find(|c| c.kind().is_type());
         let declared = original_type.as_ref().map(|t| self.lower_written(t));
         let written = original_type.as_ref().map(|t| self.pkg.expand(t));
         let mut reference_expectation = written
@@ -6454,7 +6458,7 @@ impl Checker<'_> {
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
         let pats: Vec<_> = s
             .children()
-            .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
+            .filter(|c| !c.kind().is_type() && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
         if single
@@ -6669,7 +6673,7 @@ impl Checker<'_> {
                         t.kind() == K::REF_TYPE
                             && ref_access(t) == Some(*access)
                             && t.children()
-                                .find(|c| is_type(c.kind()))
+                                .find(|c| c.kind().is_type())
                                 .is_some_and(|inner| self.lower(&inner) == *ty)
                     })
                 })
@@ -6863,7 +6867,7 @@ impl Checker<'_> {
 
     fn ungroup_aggregate_type(mut ty: SyntaxNode) -> SyntaxNode {
         while ty.kind() == K::TUPLE_TYPE && first_token(&ty, K::COMMA).is_none() {
-            let Some(inner) = ty.children().find(|c| is_type(c.kind())) else {
+            let Some(inner) = ty.children().find(|c| c.kind().is_type()) else {
                 break;
             };
             ty = inner;
@@ -7262,7 +7266,7 @@ impl Checker<'_> {
             LetAggregate::Written(ty) => {
                 let element = path.iter().rev().try_fold(ty.clone(), |ty, projection| {
                     let ty = Self::ungroup_aggregate_type(ty);
-                    let mut parts = ty.children().filter(|c| is_type(c.kind()));
+                    let mut parts = ty.children().filter(|c| c.kind().is_type());
                     match (ty.kind(), projection.kind()) {
                         (K::TUPLE_TYPE, K::FIELD_EXPR) => parts.nth(slot(projection)?),
                         (K::ARRAY_TYPE, K::INDEX_EXPR) => {
@@ -7519,7 +7523,7 @@ impl Checker<'_> {
         }
         let item = child(written, K::GENERIC_ARGS)?
             .children()
-            .find(|t| is_type(t.kind()))?;
+            .find(|t| t.kind().is_type())?;
         Some(ReferenceExpectation::Option(Box::new(
             self.reference_expectation(&item)?,
         )))
@@ -8666,7 +8670,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         self.loose += 1;
         let pat = cond
             .children()
-            .find(|c| !is_expr(c.kind()) && !is_type(c.kind()));
+            .find(|c| !is_expr(c.kind()) && !c.kind().is_type());
         let scrutinee = cond.children().find(|c| is_expr(c.kind()));
         let (ty, iterator) = self.pattern_scrutinee(cond);
         let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
@@ -8832,7 +8836,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         self.scopes.push(HashMap::new());
         if let Some(pat) = e
             .children()
-            .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+            .find(|c| !is_expr(c.kind()) && !c.kind().is_type())
         {
             if let Some(item) = item {
                 self.declare_pattern(&pat, Ty::Unknown);
@@ -10280,7 +10284,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let after_for = first_token(&imp, K::FOR_KW).map(|t| t.text_range().end());
         let target = imp
             .children()
-            .filter(|c| is_type(c.kind()))
+            .filter(|c| c.kind().is_type())
             .find(|t| after_for.is_none_or(|end| t.text_range().start() >= end))?;
         let Ty::Struct(id) = self.lower(&target) else {
             return None;
@@ -10331,7 +10335,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         {
             return None;
         }
-        let target = imp.children().find(|c| is_type(c.kind()))?;
+        let target = imp.children().find(|c| c.kind().is_type())?;
         let name = single_ident(&child(&target, K::PATH)?)?;
         if child(&target, K::GENERIC_ARGS).is_some() {
             return None;
@@ -10353,7 +10357,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             None => SelfMode::Value,
         };
         if mode != SelfMode::Value {
-            written = written.children().find(|c| is_type(c.kind()))?;
+            written = written.children().find(|c| c.kind().is_type())?;
         }
         if child(&written, K::GENERIC_ARGS).is_some() {
             return None;
@@ -10503,7 +10507,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 }
                 if let Some(written) = receiver_type(&receiver, self.pkg) {
                     let target = if written.kind() == K::REF_TYPE {
-                        written.children().find(|n| is_type(n.kind()))?
+                        written.children().find(|n| n.kind().is_type())?
                     } else {
                         written
                     };
@@ -10643,7 +10647,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         match t {
             Some(r) if r.kind() == K::REF_TYPE && first_token(r, K::AMP_MUT).is_none() => r
                 .children()
-                .find(|c| is_type(c.kind()))
+                .find(|c| c.kind().is_type())
                 .map_or(Ty::Unknown, |i| self.lower(&i)),
             _ => Ty::Unknown,
         }
@@ -10661,7 +10665,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         match reference {
             Some(AssignmentRef::Shared(pointee)) => t
                 .children()
-                .find(|c| is_type(c.kind()))
+                .find(|c| c.kind().is_type())
                 .map_or(AssignmentSequence::Unknown, |inner| {
                     self.assignment_type_sequence(&inner, pointee)
                 }),
@@ -10685,7 +10689,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             ),
             (K::PATH_TYPE, Ty::Map(i)) => {
                 if let Some(args) = child(t, K::GENERIC_ARGS) {
-                    let mut types = args.children().filter(|c| is_type(c.kind()));
+                    let mut types = args.children().filter(|c| c.kind().is_type());
                     if let (Some(k), Some(v)) = (types.next(), types.next()) {
                         let (key, value) = self.maps[i as usize];
                         return AssignmentSequence::Map(nested(&k, key), nested(&v, value));
@@ -10696,7 +10700,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             (K::PATH_TYPE, Ty::Enum(_)) => {
                 if let Some(payload) = self.prelude_option_payload(ty) {
                     if let Some(inner) = child(t, K::GENERIC_ARGS)
-                        .and_then(|args| args.children().find(|c| is_type(c.kind())))
+                        .and_then(|args| args.children().find(|c| c.kind().is_type()))
                     {
                         return AssignmentSequence::Option(nested(&inner, payload));
                     }
@@ -10708,7 +10712,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     return AssignmentSequence::Unknown;
                 };
                 t.children()
-                    .filter(|c| is_type(c.kind()) && span(c).start > tspan(&bang).start)
+                    .filter(|c| c.kind().is_type() && span(c).start > tspan(&bang).start)
                     .last()
                     .map(Self::ungroup_union_payload)
                     .map_or(AssignmentSequence::Unknown, |inner| {
@@ -10724,11 +10728,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             K::PATH_TYPE if child(t, K::PATH).is_some_and(|p| p.text() == "List") => (
                 SequenceKind::List,
                 child(t, K::GENERIC_ARGS)
-                    .and_then(|args| args.children().find(|c| is_type(c.kind()))),
+                    .and_then(|args| args.children().find(|c| c.kind().is_type())),
             ),
             K::SLICE_TYPE => (
                 SequenceKind::Slice,
-                t.children().find(|c| is_type(c.kind())),
+                t.children().find(|c| c.kind().is_type()),
             ),
             K::ARRAY_TYPE => {
                 let length = t
@@ -10739,7 +10743,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .and_then(|n| int_value(n.text()));
                 (
                     SequenceKind::Array(length),
-                    t.children().find(|c| is_type(c.kind())),
+                    t.children().find(|c| c.kind().is_type()),
                 )
             }
             _ => return None,
@@ -10749,7 +10753,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     fn written_call_sequence(&self, written: Option<&SyntaxNode>, mut ty: Ty) -> Vec<SequenceKind> {
         let mut node = written.and_then(|t| {
             if t.kind() == K::REF_TYPE {
-                t.children().find(|c| is_type(c.kind()))
+                t.children().find(|c| c.kind().is_type())
             } else {
                 Some(t.clone())
             }
@@ -11004,7 +11008,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
 
     fn written_receiver_value(&mut self, written: &SyntaxNode) -> Option<IteratorValue> {
         let collection = if written.kind() == K::REF_TYPE {
-            written.children().find(|c| is_type(c.kind()))?
+            written.children().find(|c| c.kind().is_type())?
         } else {
             written.clone()
         };
@@ -11014,7 +11018,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             && !generic_in_scope(&collection, "Set")
         {
             let args = child(&collection, K::GENERIC_ARGS)?;
-            let mut items = args.children().filter(|c| is_type(c.kind()));
+            let mut items = args.children().filter(|c| c.kind().is_type());
             let item = items.next()?;
             if items.next().is_none() {
                 let ty = self.lower(&item);
@@ -11026,14 +11030,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
         let item = child(written, K::GENERIC_ARGS)?
             .children()
-            .find(|t| is_type(t.kind()))?;
+            .find(|t| t.kind().is_type())?;
         Some(IteratorValue::Cursor(self.written_iterator_item(&item)))
     }
 
     fn written_tuple_value(&mut self, written: &SyntaxNode) -> Option<IteratorItem> {
         let access = ref_access(written);
         let tuple = if written.kind() == K::REF_TYPE {
-            written.children().find(|c| is_type(c.kind()))?
+            written.children().find(|c| c.kind().is_type())?
         } else {
             written.clone()
         };
@@ -11079,7 +11083,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
 
     fn written_iterator_item(&mut self, item: &SyntaxNode) -> IteratorItem {
         if item.kind() == K::TUPLE_TYPE {
-            let elements: Vec<_> = item.children().filter(|c| is_type(c.kind())).collect();
+            let elements: Vec<_> = item.children().filter(|c| c.kind().is_type()).collect();
             if first_token(item, K::COMMA).is_some() {
                 let items = elements
                     .iter()
@@ -12115,7 +12119,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// const is evaluated at comptime, which has no capabilities (§14).
     /// Returns whether it reported.
     fn const_type(&mut self, item: &SyntaxNode) -> bool {
-        let Some(ty) = item.children().find(|c| is_type(c.kind())) else {
+        let Some(ty) = item.children().find(|c| c.kind().is_type()) else {
             return false;
         };
         for t in ty
@@ -12275,7 +12279,7 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
         let before = self.diags.len();
         let mut from = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
         let operand_reported = self.diags.len() != before;
-        let target = e.children().find(|c| is_type(c.kind()));
+        let target = e.children().find(|c| c.kind().is_type());
         let lowering = self.diags.len();
         let to = match &target {
             Some(t) => {
@@ -12562,7 +12566,7 @@ underlying integer type (spec §4.2)",
                     continue;
                 }
                 K::REF_TYPE if source => {
-                    match t.children().find(|c| is_type(c.kind())) {
+                    match t.children().find(|c| c.kind().is_type()) {
                         Some(inner) if inner.text().to_string().trim() != "str" => t = inner,
                         _ => return Named::Other,
                     }
@@ -12638,7 +12642,7 @@ underlying integer type (spec §4.2)",
                     let args = child(&t, K::GENERIC_ARGS)
                         .into_iter()
                         .flat_map(|g| g.children())
-                        .filter(|c| is_type(c.kind()));
+                        .filter(|c| c.kind().is_type());
                     frames.push((params.into_iter().zip(args).collect(), scope, frame));
                     frame = Some(frames.len() - 1);
                 } else {
@@ -12853,9 +12857,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .and_then(|i| first_token(&i, K::IDENT))
                 .is_some_and(|t| t.text() == name.text())
         })?;
-        let mut t = p.children().find(|c| is_type(c.kind()))?;
+        let mut t = p.children().find(|c| c.kind().is_type())?;
         while t.kind() == K::REF_TYPE {
-            t = t.children().find(|c| is_type(c.kind()))?;
+            t = t.children().find(|c| c.kind().is_type())?;
         }
         match self.lower(&t) {
             Ty::Struct(id) => Some(id),
@@ -12890,7 +12894,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn type_hints(&mut self, t: &SyntaxNode) -> Hint {
         let mut t = t.clone();
         while t.kind() == K::REF_TYPE {
-            match t.children().find(|c| is_type(c.kind())) {
+            match t.children().find(|c| c.kind().is_type()) {
                 Some(i) => t = i,
                 None => return Hint::None,
             }
@@ -12912,7 +12916,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let elem = match t.kind() {
             K::SLICE_TYPE | K::ARRAY_TYPE => t
                 .children()
-                .find(|c| is_type(c.kind()))
+                .find(|c| c.kind().is_type())
                 .map(|i| self.type_hints(&i)),
             K::PATH_TYPE => {
                 let base = child(&t, K::PATH).map(|p| p.text().to_string());
@@ -12921,7 +12925,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     .find(|d| d.kind() == K::GENERIC_ARGS)
                     .map(|g| {
                         g.children()
-                            .filter(|c| is_type(c.kind()))
+                            .filter(|c| c.kind().is_type())
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
@@ -13383,7 +13387,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             self.scopes.push(HashMap::new());
             if let Some(pat) = cond
                 .children()
-                .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+                .find(|c| !is_expr(c.kind()) && !c.kind().is_type())
             {
                 self.declare_option_pattern(&pat, ty, payload, iterator);
                 self.declare_payload(&pat, held);

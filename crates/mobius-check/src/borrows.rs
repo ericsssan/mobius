@@ -19,8 +19,8 @@ use mobius_syntax::{SyntaxKind as K, SyntaxNode};
 use crate::modules::Pkg;
 
 use super::{
-    BorrowAccess, Mover, Owner, SelfMode, Storage, child, exprs, first_token, is_expr, is_type,
-    ret_type, self_mode, span, strip_parens,
+    BorrowAccess, Mover, Owner, SelfMode, Storage, child, exprs, first_token, is_expr, ret_type,
+    self_mode, span, strip_parens,
 };
 
 /// Std methods whose result borrows the receiver (spec §7.7, issue #41).
@@ -293,9 +293,9 @@ pub(crate) fn carrying(t: &SyntaxNode) -> bool {
             head == "str"
                 || head == "Iter"
                 || child(t, K::GENERIC_ARGS)
-                    .is_some_and(|g| g.children().any(|c| is_type(c.kind()) && carrying(&c)))
+                    .is_some_and(|g| g.children().any(|c| c.kind().is_type() && carrying(&c)))
         }
-        _ => t.children().any(|c| is_type(c.kind()) && carrying(&c)),
+        _ => t.children().any(|c| c.kind().is_type() && carrying(&c)),
     }
 }
 

@@ -922,3 +922,135 @@ fn checking_time_grows_in_line_with_the_width_of_a_type() {
     // Eight times the width: about 8 times as long if linear, 64 if quadratic.
     assert!(wide < narrow * 24, "{narrow:?} then {wide:?}");
 }
+
+// ---- A `dyn` type is an alias target like any other ----
+
+#[test]
+fn dyn_aliases_take_no_arguments() {
+    let decls = "trait Tr { fn f(self: &Self) i64 }\ntype X = dyn Tr\n";
+    for use_ in [
+        "fn g(x: &X<i64>) {}",
+        "fn g(x: X<i64, i64>) {}",
+        "struct H { x: X<i64> }",
+    ] {
+        assert_eq!(codes(&format!("{decls}{use_}\n")), ["E0309"], "{use_}");
+    }
+    let found = two_modules(
+        "pub trait Tr { fn f(self: &Self) i64 }\npub type X = dyn Tr\n",
+        "fn g(x: &lib.X<i64>) {}",
+    );
+    assert_eq!(found, ["E0309"]);
+}
+
+// ---- A generic alias of a parameter heads a literal of the expected struct ----
+
+#[test]
+fn parameter_target_heads_take_the_expected_type() {
+    for source in [
+        "struct T { z: i64 }\nstruct P { a: i64 }\ntype Id<T> = T\nfn g() P = Id { a: 1 }",
+        "struct T { z: i64 }\nstruct P { a: i64 }\ntype Id<T> = T\nfn g() { let p: P = Id { a: 1 } }",
+        "struct P { a: i64 }\nstruct Q { n: i64 }\ntype Id<P> = P\nfn g() Q = Id { n: 1 }",
+        "struct T { z: i64 }\nstruct P { a: i64 }\ntype Id<T> = T\ntype Two<U> = Id<U>\nfn g() P = Two { a: 1 }",
+    ] {
+        assert_eq!(codes(source), NONE, "{source}");
+    }
+    let source = "struct P { a: i64 }\ntype Id<P> = P\nfn g() P = Id { a: true }";
+    assert_eq!(codes(source), ["E0401"]);
+}
+
+// ---- An alias reports what its written-out type reports ----
+
+const DECLS: &str = "trait Tr { fn f(self: &Self) i64 }
+struct S { n: i64 }
+enum E { X }
+";
+
+const WRITTEN: &[&str] = &[
+    "i64",
+    "&i64",
+    "str",
+    "[]i64",
+    "[2]i64",
+    "(i64, bool)",
+    "fn(i64) i64",
+    "List<i64>",
+    "Option<i64>",
+    "dyn Tr",
+    "&dyn Tr",
+    "List<dyn Tr>",
+    "S",
+    "E",
+    "Nope",
+];
+
+const USES: &[&str] = &[
+    "fn f(x: {T}) { let n: bool = x }",
+    "fn f() { let a: {T} = true }",
+    "fn f() {T} = true",
+    "struct H { a: {T} }",
+    "fn f() { let a = true as {T} }",
+];
+
+/// The codes of `main`, with `lib` imported.
+fn two_modules(lib: &str, main: &str) -> Vec<&'static str> {
+    let main = format!("import app.lib\n{main}\n");
+    let sources = [("lib", lib), ("main", main.as_str())].map(|(name, src)| ModuleSource {
+        path: format!("{name}.mob"),
+        package: "app".into(),
+        name: name.to_string(),
+        src: src.to_string(),
+    });
+    check_package(&sources)
+        .iter()
+        .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+        .collect()
+}
+
+#[test]
+fn alias_rewrites_report_what_the_written_type_reports() {
+    let mut differ = Vec::new();
+    for ty in WRITTEN {
+        for use_ in USES {
+            let written = codes(&format!("{DECLS}{}\n", use_.replace("{T}", ty)));
+            for (alias, name) in [
+                (format!("type A = {ty}"), "A".to_string()),
+                ("type I<T> = T".to_string(), format!("I<{ty}>")),
+            ] {
+                let got = codes(&format!("{DECLS}{alias}\n{}\n", use_.replace("{T}", &name)));
+                if got != written {
+                    differ.push(format!("{ty} | {use_} | {alias}: {written:?} {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+#[test]
+fn imported_alias_rewrites_report_what_the_written_type_reports() {
+    let decls = "pub trait Tr { fn f(self: &Self) i64 }
+pub struct S { pub n: i64 }
+pub enum E { X }
+";
+    let mut differ = Vec::new();
+    for (ty, imported) in [
+        ("i64", "i64"),
+        ("&i64", "&i64"),
+        ("(i64, S)", "(i64, lib.S)"),
+        ("List<S>", "List<lib.S>"),
+        ("dyn Tr", "dyn lib.Tr"),
+        ("List<dyn Tr>", "List<dyn lib.Tr>"),
+        ("S", "lib.S"),
+        ("E", "lib.E"),
+    ] {
+        let lib = format!("{decls}pub type A = {ty}\n");
+        for use_ in USES {
+            let written = two_modules(&lib, &use_.replace("{T}", imported));
+            let got = two_modules(&lib, &use_.replace("{T}", "lib.A"));
+            if got != written {
+                differ.push(format!("{ty} | {use_}: {written:?} {got:?}"));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}

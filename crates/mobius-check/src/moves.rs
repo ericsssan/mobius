@@ -33,7 +33,7 @@ pub(super) enum SelfMode {
 
 /// A function's written return type.
 pub(super) fn ret_type(f: &SyntaxNode) -> Option<SyntaxNode> {
-    child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| is_type(c.kind())))
+    child(f, K::RET_TYPE).and_then(|r| r.children().find(|c| c.kind().is_type()))
 }
 
 pub(super) fn self_mode(f: &SyntaxNode, pkg: &Pkg) -> Option<SelfMode> {
@@ -125,19 +125,6 @@ fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
     n.children().find(|c| c.kind() == kind)
 }
 
-fn is_type(k: K) -> bool {
-    matches!(
-        k,
-        K::PATH_TYPE
-            | K::REF_TYPE
-            | K::SLICE_TYPE
-            | K::ARRAY_TYPE
-            | K::TUPLE_TYPE
-            | K::FN_TYPE
-            | K::ERROR_UNION_TYPE
-    )
-}
-
 fn is_expr(k: K) -> bool {
     matches!(
         k,
@@ -187,7 +174,7 @@ fn syn_copy(t: &SyntaxNode) -> Option<bool> {
         K::FN_TYPE => Some(first_token(t, K::ESCAPING_KW).is_none()),
         K::ARRAY_TYPE | K::TUPLE_TYPE => {
             let mut all = true;
-            for c in t.children().filter(|c| is_type(c.kind())) {
+            for c in t.children().filter(|c| c.kind().is_type()) {
                 match syn_copy(&c) {
                     Some(true) => {}
                     Some(false) => return Some(false),
@@ -216,7 +203,7 @@ fn type_name(t: &SyntaxNode) -> Option<String> {
         }
         K::REF_TYPE => t
             .children()
-            .find(|c| is_type(c.kind()))
+            .find(|c| c.kind().is_type())
             .and_then(|i| type_name(&i)),
         _ => None,
     }
@@ -493,7 +480,7 @@ impl Storage {
                 }
                 if std_named(ty, &["Option", "List", "Iter"], shadowed).is_some() {
                     if let Some(payload) = child(ty, K::GENERIC_ARGS)
-                        .and_then(|args| args.children().find(|c| is_type(c.kind())))
+                        .and_then(|args| args.children().find(|c| c.kind().is_type()))
                     {
                         let payload =
                             Box::new(Self::written_value(&payload, shadowed, head == "Iter"));
@@ -512,13 +499,13 @@ impl Storage {
             }
             K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::Tuple(
                 ty.children()
-                    .filter(|c| is_type(c.kind()))
+                    .filter(|c| c.kind().is_type())
                     .map(|c| Self::written_value(&c, shadowed, iterator_item))
                     .collect(),
             ),
             K::TUPLE_TYPE => ty
                 .children()
-                .find(|c| is_type(c.kind()))
+                .find(|c| c.kind().is_type())
                 .map_or(Self::Owned, |c| {
                     Self::written_value(&c, shadowed, iterator_item)
                 }),
@@ -849,7 +836,7 @@ pub(super) fn receiver_type(p: &SyntaxNode, pkg: &Pkg) -> Option<SyntaxNode> {
 }
 
 fn param_type(p: &SyntaxNode) -> Option<SyntaxNode> {
-    p.children().find(|c| is_type(c.kind()))
+    p.children().find(|c| c.kind().is_type())
 }
 
 impl Mover<'_> {
@@ -1210,7 +1197,7 @@ impl Mover<'_> {
         if ty.kind() == K::FN_TYPE {
             self.vars[id].fn_arg_access = ty
                 .children()
-                .filter(|c| is_type(c.kind()))
+                .filter(|c| c.kind().is_type())
                 .map(|param| ref_access(&param))
                 .collect();
         }
@@ -1237,7 +1224,7 @@ impl Mover<'_> {
         let ty_name = ty.and_then(|t| self.tname(t));
         let pats: Vec<_> = pat_holder
             .children()
-            .filter(|c| !is_type(c.kind()) && !is_expr(c.kind()))
+            .filter(|c| !c.kind().is_type() && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
         let mut storage = HashMap::new();
@@ -1659,7 +1646,7 @@ impl Mover<'_> {
             || matches!(receiver_storage, Storage::List(_))
             || self.written_ty(receiver).is_some_and(|(ty, module)| {
                 let list = if ty.kind() == K::REF_TYPE {
-                    ty.children().find(|c| is_type(c.kind()))
+                    ty.children().find(|c| c.kind().is_type())
                 } else {
                     Some(ty)
                 };
@@ -1787,11 +1774,11 @@ impl Mover<'_> {
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
-        let ty = self.expanded(s.children().find(|c| is_type(c.kind())));
+        let ty = self.expanded(s.children().find(|c| c.kind().is_type()));
         let init = exprs(s).next();
         let pat = s
             .children()
-            .find(|c| !is_type(c.kind()) && !is_expr(c.kind()));
+            .find(|c| !c.kind().is_type() && !is_expr(c.kind()));
         let string_access = self.facts.checked_string_reborrows.get(&span(s)).copied();
         let checked_string_reborrow = string_access.filter(|_| {
             init.as_ref().is_some_and(|e| {
@@ -3982,7 +3969,7 @@ impl Mover<'_> {
             let t = self.expanded(param_type(p));
             let first = self.vars.len();
             self.declare_pattern_vars(p, t.as_ref());
-            let Some(pat) = p.children().find(|c| !is_type(c.kind())) else {
+            let Some(pat) = p.children().find(|c| !c.kind().is_type()) else {
                 continue;
             };
             let borrowed = self.facts.borrowed_lambda_patterns.contains(&span(&pat));
@@ -4111,7 +4098,7 @@ impl Mover<'_> {
                 K::LET_COND => {
                     if let Some(pat) = c
                         .children()
-                        .find(|x| !is_expr(x.kind()) && !is_type(x.kind()))
+                        .find(|x| !is_expr(x.kind()) && !x.kind().is_type())
                     {
                         let scrutinee = exprs(&c).next();
                         let (srcs, live_holder) =
@@ -4569,7 +4556,7 @@ impl Mover<'_> {
         if let Some(cond) = child(e, K::LET_COND) {
             if let Some(pattern) = cond
                 .children()
-                .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+                .find(|c| !is_expr(c.kind()) && !c.kind().is_type())
             {
                 self.while_let(e, &cond, &pattern);
                 return;
@@ -4580,7 +4567,7 @@ impl Mover<'_> {
         let head: Vec<_> = exprs(e).filter(|c| Some(c) != body.as_ref()).collect();
         let pat = if e.kind() == K::FOR_EXPR {
             e.children()
-                .find(|c| !is_expr(c.kind()) && !is_type(c.kind()))
+                .find(|c| !is_expr(c.kind()) && !c.kind().is_type())
         } else {
             None
         };
@@ -4820,7 +4807,7 @@ pub(super) fn binders(p: &SyntaxNode) -> Vec<SyntaxToken> {
 
 fn generic_args(t: &SyntaxNode) -> Vec<SyntaxNode> {
     child(t, K::GENERIC_ARGS)
-        .map(|g| g.children().filter(|c| is_type(c.kind())).collect())
+        .map(|g| g.children().filter(|c| c.kind().is_type()).collect())
         .unwrap_or_default()
 }
 
@@ -4858,7 +4845,7 @@ fn std_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> bool {
         K::SLICE_TYPE | K::ARRAY_TYPE => true,
         K::REF_TYPE => t
             .children()
-            .find(|c| is_type(c.kind()))
+            .find(|c| c.kind().is_type())
             .is_some_and(|i| std_type(&i, shadowed)),
         K::PATH_TYPE => std_named(t, STD_TYPES, shadowed).is_some(),
         _ => false,
@@ -4871,7 +4858,7 @@ fn std_collection_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> bool {
         K::SLICE_TYPE | K::ARRAY_TYPE => true,
         K::REF_TYPE => t
             .children()
-            .find(|c| is_type(c.kind()))
+            .find(|c| c.kind().is_type())
             .is_some_and(|i| std_collection_type(&i, shadowed)),
         K::PATH_TYPE => std_named(t, STD_COLLECTIONS, shadowed).is_some(),
         _ => false,
@@ -4890,8 +4877,8 @@ fn std_consuming(m: &str) -> bool {
 /// the value type of `Map<K, V>`, through a borrow.
 fn elem_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> Option<SyntaxNode> {
     match t.kind() {
-        K::SLICE_TYPE | K::ARRAY_TYPE => t.children().find(|c| is_type(c.kind())),
-        K::REF_TYPE => elem_type(&t.children().find(|c| is_type(c.kind()))?, shadowed),
+        K::SLICE_TYPE | K::ARRAY_TYPE => t.children().find(|c| c.kind().is_type()),
+        K::REF_TYPE => elem_type(&t.children().find(|c| c.kind().is_type())?, shadowed),
         K::PATH_TYPE => {
             let args = generic_args(t);
             match (std_named(t, STD_COLLECTIONS, shadowed)?, args.as_slice()) {

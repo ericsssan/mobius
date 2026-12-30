@@ -62,25 +62,12 @@ pub(crate) struct Aliases {
     too_large: RefCell<Vec<(usize, Span)>>,
 }
 
-fn is_type(k: K) -> bool {
-    matches!(
-        k,
-        K::PATH_TYPE
-            | K::REF_TYPE
-            | K::SLICE_TYPE
-            | K::ARRAY_TYPE
-            | K::TUPLE_TYPE
-            | K::FN_TYPE
-            | K::ERROR_UNION_TYPE
-    )
-}
-
 fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
     n.children().find(|c| c.kind() == kind)
 }
 
 fn target_of(alias: &SyntaxNode) -> Option<SyntaxNode> {
-    alias.children().find(|c| is_type(c.kind()))
+    alias.children().find(|c| c.kind().is_type())
 }
 
 /// Whether `n` is a declaration that may have type parameters. Asked before
@@ -145,7 +132,7 @@ fn type_args(t: &SyntaxNode) -> Vec<SyntaxNode> {
     child(t, K::GENERIC_ARGS)
         .into_iter()
         .flat_map(|g| g.children())
-        .filter(|c| is_type(c.kind()))
+        .filter(|c| c.kind().is_type())
         .collect()
 }
 
@@ -577,7 +564,7 @@ impl Node {
         Built {
             green: GreenNode::new(kind.into(), self.children),
             size: self.size + 1,
-            height: self.height + usize::from(is_type(kind)),
+            height: self.height + usize::from(kind.is_type()),
         }
     }
 }
@@ -703,7 +690,7 @@ impl<'a> Builder<'a> {
             let q = self.qualified(n, scope);
             (q != n).then_some(q)
         });
-        let nests = usize::from(is_type(t.kind()));
+        let nests = usize::from(t.kind().is_type());
         self.level += nests;
         if self.level > MAX_HEIGHT {
             return None;

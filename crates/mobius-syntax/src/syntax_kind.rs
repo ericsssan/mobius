@@ -244,6 +244,21 @@ impl SyntaxKind {
         matches!(self, WHITESPACE | NEWLINE | COMMENT | DOC_COMMENT)
     }
 
+    /// Whether a node of this kind is a written type.
+    pub fn is_type(self) -> bool {
+        matches!(
+            self,
+            PATH_TYPE
+                | REF_TYPE
+                | SLICE_TYPE
+                | ARRAY_TYPE
+                | TUPLE_TYPE
+                | FN_TYPE
+                | DYN_TYPE
+                | ERROR_UNION_TYPE
+        )
+    }
+
     pub fn is_keyword(self) -> bool {
         (AS_KW as u16..=WHILE_KW as u16).contains(&(self as u16))
     }
