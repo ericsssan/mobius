@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
-use crate::aliases::{builtin_from_alias, from_alias};
+use crate::aliases::{builtin_from_alias, from_alias, takes_generics};
 use crate::modules::{Pkg, Vis, vis_of};
 use crate::moves::{
     SelfMode, Storage, binders, check_signature, receiver_type, ret_type, self_mode, tails,
@@ -432,7 +432,7 @@ fn comptime_binding(n: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
                         && child(p, K::IDENT_PAT).is_some_and(|i| is_name(&i))
                 })
             })
-            .or_else(|| child(&a, K::GENERIC_PARAMS)?.children().find(is_name))
+            .or_else(|| generic_params(&a)?.children().find(is_name))
     })
 }
 
@@ -476,9 +476,17 @@ fn declared_locally(n: &SyntaxNode, name: &str) -> bool {
     })
 }
 
+/// The type parameter list of the declaration `n`. A node that takes none is
+/// not searched: a type may have very many children.
+pub(super) fn generic_params(n: &SyntaxNode) -> Option<SyntaxNode> {
+    takes_generics(n)
+        .then(|| child(n, K::GENERIC_PARAMS))
+        .flatten()
+}
+
 /// The type parameter names a declaration introduces itself.
 pub(super) fn own_generics(f: &SyntaxNode) -> Vec<String> {
-    child(f, K::GENERIC_PARAMS)
+    generic_params(f)
         .map(|g| {
             g.children()
                 .filter_map(|p| first_token(&p, K::IDENT))
@@ -539,7 +547,7 @@ fn bound_before(n: &SyntaxNode, name: &str) -> bool {
 
 fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
     n.ancestors().any(|a| {
-        child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
+        generic_params(&a).is_some_and(|g| {
             g.descendants_with_tokens()
                 .filter_map(|e| e.into_token())
                 .any(|t| t.kind() == K::IDENT && t.text() == name)
@@ -1453,8 +1461,6 @@ struct Checker<'a> {
     distinct_types: HashMap<String, Ty>,
     distinct_names: Vec<String>,
     transparent_aliases: HashMap<String, SyntaxNode>,
-    /// The written target of every `type` alias, generic and refined too.
-    alias_targets: HashMap<String, SyntaxNode>,
     /// Keyed by alias target, so each alias is summarised once.
     alias_summaries: HashMap<SyntaxNode, AliasSummary>,
     /// The written type whose alias expansion is being lowered.
@@ -1831,7 +1837,6 @@ pub(crate) fn check_module(
         distinct_types: HashMap::new(),
         distinct_names: Vec::new(),
         transparent_aliases: HashMap::new(),
-        alias_targets: HashMap::new(),
         alias_summaries: HashMap::new(),
         expanding: None,
         borrow_reports: HashSet::new(),
@@ -2126,7 +2131,8 @@ impl Checker<'_> {
 
     /// The std `Map<K, V>` (no package type named `Map`).
     fn std_map(&mut self, ga: &SyntaxNode, text: &str) -> Option<Ty> {
-        if text != "Map" || (self.cur.is_none() && self.items.contains_key("Map")) {
+        let builtin = ga.parent().is_some_and(|n| builtin_from_alias(&n));
+        if text != "Map" || (self.cur.is_none() && self.items.contains_key("Map") && !builtin) {
             return None;
         }
         let args: Vec<SyntaxNode> = ga.children().filter(|c| is_type(c.kind())).collect();
@@ -2280,7 +2286,9 @@ impl Checker<'_> {
 
     /// The std `List<X>` (no package type named `List`): a list of `X`.
     fn std_list(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
-        if text != "List" || (self.cur.is_none() && self.items.contains_key("List")) {
+        let shadowed =
+            self.cur.is_none() && self.items.contains_key("List") && !builtin_from_alias(n);
+        if text != "List" || shadowed {
             return None;
         }
         let ga = child(n, K::GENERIC_ARGS)?;
@@ -2460,6 +2468,12 @@ impl Checker<'_> {
     /// its prefix. Anything else is returned as written.
     fn canon(&self, text: &str) -> String {
         let m = self.scope_mod();
+        // Only an alias expansion writes `package.module.Name`.
+        if let Some((t, name)) = self.pkg.member(m, text) {
+            if text.matches('.').count() > 1 {
+                return self.qualify(t, name);
+            }
+        }
         if let Some((head, rest)) = text.split_once('.') {
             if let Some(&t) = self.pkg.mods[m].aliases.get(head) {
                 if self.cur.is_some() || self.lookup(head).is_none() {
@@ -2729,11 +2743,6 @@ impl Checker<'_> {
                 continue;
             }
             self.items.insert(text.clone(), tspan(&name));
-            if item.kind() == K::TYPE_ALIAS {
-                if let Some(target) = item.children().find(|t| is_type(t.kind())) {
-                    self.alias_targets.insert(text.clone(), target);
-                }
-            }
             if item.kind() == K::TYPE_ALIAS
                 && child(&item, K::GENERIC_PARAMS).is_none()
                 && first_token(&item, K::IN_KW).is_none()
@@ -3009,6 +3018,9 @@ impl Checker<'_> {
     /// Follow plain aliases in their declaring modules to a supported type.
     /// Match native alias depth limits.
     fn aliased_type(&mut self, n: &SyntaxNode) -> Option<Ty> {
+        if builtin_from_alias(n) {
+            return None;
+        }
         let mut node = n.clone();
         let mut scope = self.scope_mod();
         let mut imported = None;
@@ -3027,7 +3039,12 @@ impl Checker<'_> {
                     }
                     (module, name)
                 }
-                _ => return None,
+                [.., name] => {
+                    let written: Vec<&str> = parts.iter().map(|t| t.text()).collect();
+                    let (module, _) = self.pkg.member(scope, &written.join("."))?;
+                    (module, name)
+                }
+                [] => return None,
             };
             let key = self.qualify(module, name.text());
             let ty = self.distinct_types.get(&key).copied().or_else(|| {
@@ -3135,11 +3152,14 @@ impl Checker<'_> {
                     return self.lower_expansion(n, &expanded);
                 }
                 let text = &*self.canon(text);
+                // A built-in named by another module's alias, whatever this
+                // module declares.
+                let builtin = builtin_from_alias(n);
                 if let Some(ga) = child(n, K::GENERIC_ARGS) {
                     if let Some(t) = self.std_map(&ga, text) {
                         return t;
                     }
-                    if self.generic_structs.contains_key(text) {
+                    if !builtin && self.generic_structs.contains_key(text) {
                         let args: Vec<Ty> = ga
                             .children()
                             .filter(|c| is_type(c.kind()))
@@ -3166,7 +3186,11 @@ impl Checker<'_> {
                         }
                         return id.map_or(Ty::Unknown, Ty::Struct);
                     }
-                    let Some(&g) = self.generic_ids.get(text) else {
+                    let Some(&g) = self.generic_ids.get(text).filter(|&&g| {
+                        !builtin
+                            || self.generics[g as usize].decl.ancestors().last().as_ref()
+                                == Some(&self.prelude_root)
+                    }) else {
                         return Ty::Unknown;
                     };
                     let args: Vec<Ty> = ga
@@ -3219,8 +3243,12 @@ impl Checker<'_> {
                 // keeps that choice in the declaring module's scope.
                 self.struct_ids
                     .get(text)
+                    .filter(|_| !builtin)
                     .map(|&i| Ty::Struct(i))
-                    .or_else(|| self.enum_ids.get(text).map(|&i| Ty::Enum(i)))
+                    .or_else(|| {
+                        let id = self.enum_ids.get(text).filter(|_| !builtin);
+                        id.map(|&i| Ty::Enum(i))
+                    })
                     .or_else(|| prim(text))
                     .or_else(|| self.std_cap_type(n, text))
                     .unwrap_or(Ty::Unknown)
@@ -4262,7 +4290,7 @@ impl Checker<'_> {
                     && !self.generic_ids.contains_key(name)
                     && !declared_locally(n, name)
                     && !n.ancestors().any(|a| {
-                        child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
+                        generic_params(&a).is_some_and(|g| {
                             g.children().any(|p| {
                                 first_token(&p, K::COMPTIME_KW).is_none()
                                     && first_token(&p, K::IDENT).is_some_and(|t| t.text() == name)
@@ -4627,45 +4655,46 @@ impl Checker<'_> {
         written: &str,
         scope: usize,
     ) -> Option<(SyntaxNode, usize)> {
-        let (module, name) = if let Some((head, name)) = written.split_once('.') {
-            (*self.pkg.mods[scope].aliases.get(head)?, name)
-        } else {
-            // A type parameter or a local declaration hides the module's.
-            // The root has no type parameters, and scanning it for them
-            // at every step of an alias chain is quadratic.
-            if at
-                .ancestors()
-                .take_while(|a| a.kind() != K::SOURCE_FILE)
-                .any(|a| own_generics(&a).iter().any(|g| g == written))
-            {
-                return None;
-            }
-            // The innermost block that declares the name decides what it is.
-            let local = at
-                .ancestors()
-                .filter(|a| a.kind() == K::BLOCK)
-                .find_map(|a| {
-                    a.children().find(|c| {
-                        matches!(
-                            c.kind(),
-                            K::STRUCT_DECL
-                                | K::ENUM_DECL
-                                | K::ERROR_DECL
-                                | K::TRAIT_DECL
-                                | K::TYPE_ALIAS
-                        ) && first_token(c, K::IDENT).is_some_and(|i| i.text() == written)
-                    })
+        self.pkg.alias_target(at, written, scope)
+    }
+
+    /// The key of what the alias `written`, used at `at`, names at the end
+    /// of its chain, type arguments aside.
+    fn alias_head(&self, at: &SyntaxNode, written: &str) -> Option<String> {
+        let (mut target, mut module) = self.alias_named(at, written, self.scope_mod())?;
+        // As deep as `aliased_type` follows.
+        for _ in 0..=33 {
+            let path = child(&target, K::PATH).filter(|_| target.kind() == K::PATH_TYPE)?;
+            let path: String = path.text().to_string().split_whitespace().collect();
+            let Some(next) = self.alias_named(&target, &path, module) else {
+                return Some(match self.pkg.member(module, &path) {
+                    Some((m, name)) => self.qualify(m, name),
+                    None if self.pkg.item(module, &path).is_some() => self.qualify(module, &path),
+                    None => path,
                 });
-            if let Some(local) = local {
-                if local.kind() != K::TYPE_ALIAS {
-                    return None;
-                }
-                return Some((local.children().find(|c| is_type(c.kind()))?, scope));
-            }
-            (scope, written)
-        };
-        let target = self.alias_targets.get(&self.qualify(module, name))?;
-        Some((target.clone(), module))
+            };
+            (target, module) = next;
+        }
+        None
+    }
+
+    /// The struct a literal headed by the alias `written` builds.
+    fn alias_struct(&mut self, head: &SyntaxNode, written: &str, want: Ty) -> Option<u32> {
+        let (target, module) = self.alias_named(head, written, self.scope_mod())?;
+        if target.parent().is_some_and(|p| own_generics(&p).is_empty()) {
+            let expanded = self.pkg.expand_target(&target, module, self.me)?;
+            return match self.lower_expansion(head, &expanded) {
+                Ty::Struct(id) => Some(id),
+                _ => None,
+            };
+        }
+        // A generic alias is given no arguments here: as for a generic
+        // struct, the expected type has them.
+        let name = self.alias_head(head, written)?;
+        self.struct_ids.get(&name).copied().or_else(|| match want {
+            Ty::Struct(i) if self.instance_of.get(&i) == Some(&name) => Some(i),
+            _ => None,
+        })
     }
 
     /// Summarise the alias with `target` and every alias it reaches. A
@@ -9362,6 +9391,21 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 let t = self.module_alias(single_ident(&head)?.text())?;
                 let name = first_token(p, K::IDENT)?;
                 self.struct_ids.get(&self.qualify(t, name.text())).copied()
+            })
+            .or_else(|| {
+                // `A { ... }` or `alias.A { ... }`: a struct through a type alias.
+                let p = path.as_ref()?;
+                let written = match single_ident(p) {
+                    Some(name) if self.lookup(name.text()).is_none() => name.text().to_string(),
+                    Some(_) => return None,
+                    None => {
+                        let head = p.children().find(|c| is_expr(c.kind()))?;
+                        let head = single_ident(&head)?;
+                        self.module_alias(head.text())?;
+                        format!("{}.{}", head.text(), first_token(p, K::IDENT)?.text())
+                    }
+                };
+                self.alias_struct(p, &written, want)
             });
         if let (Some(id), Some(p)) = (id, &path) {
             let def = &self.structs[id as usize];
@@ -12577,7 +12621,10 @@ underlying integer type (spec §4.2)",
                     }
                     None => return Named::Unresolved,
                 },
-                _ => return Named::Other,
+                _ => match self.pkg.member(scope, &parts.join(".")) {
+                    Some((module, _)) => (module, &parts[parts.len() - 1]),
+                    None => return Named::Other,
+                },
             };
             if name == "f32" {
                 return Named::Scalar(Ty::Unknown);
@@ -12626,7 +12673,8 @@ underlying integer type (spec §4.2)",
             let (module, name) = match path.as_slice() {
                 [name] => (scope, name),
                 [alias, name] => (*self.pkg.mods[scope].aliases.get(alias)?, name),
-                _ => return None,
+                [.., name] => (self.pkg.member(scope, &path.join("."))?.0, name),
+                [] => return None,
             };
             if name == "f32" {
                 return Some(Ty::Unknown);
@@ -13039,7 +13087,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if self.lookup(set.text()).is_some() {
             return None;
         }
-        let &id = self.enum_ids.get(set.text())?;
+        let id = self.enum_ids.get(set.text()).copied().or_else(|| {
+            let name = self.alias_head(recv, set.text())?;
+            self.enum_ids.get(&name).copied()
+        })?;
         if !self.enums[id as usize].error_set {
             return None;
         }
@@ -14522,7 +14573,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         .as_ref()
                         .map(|(g, _)| self.generics[*g as usize].name.clone());
                     let resolved = self.canon(&written);
-                    if resolved != name && Some(&resolved) != generic_name.as_ref() {
+                    let names =
+                        |head: &String| *head == name || Some(head) == generic_name.as_ref();
+                    if !names(&resolved)
+                        && !self.alias_head(pat, &written).is_some_and(|h| names(&h))
+                    {
                         self.diags.push(Diagnostic::error(
                             "E0501",
                             format!(

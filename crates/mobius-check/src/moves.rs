@@ -14,7 +14,8 @@ use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 
 use crate::modules::Pkg;
 use crate::typeck::{
-    BorrowAccess, BorrowedOptionBinding, Facts, OptionBindingSource, Owner, ref_access,
+    BorrowAccess, BorrowedOptionBinding, Facts, OptionBindingSource, Owner, generic_params,
+    ref_access,
 };
 
 #[path = "borrows.rs"]
@@ -869,12 +870,12 @@ impl Mover<'_> {
     /// A written type or path name resolved through the checked module's
     /// imports: `u.User` becomes `package.module.User`.
     fn canon(&self, name: &str) -> String {
-        if let Some((head, rest)) = name.split_once('.') {
-            if let Some(&t) = self.pkg.mods[self.me].aliases.get(head) {
-                return format!("{}.{rest}", self.pkg.mods[t].id);
-            }
+        match self.pkg.member(self.me, name) {
+            // An expansion may name an item of this module in full.
+            Some((t, rest)) if t == self.me && name.matches('.').count() > 1 => rest.to_string(),
+            Some((t, rest)) => format!("{}.{rest}", self.pkg.mods[t].id),
+            None => name.to_string(),
         }
-        name.to_string()
     }
 
     fn tname(&self, t: &SyntaxNode) -> Option<String> {
@@ -4838,7 +4839,7 @@ fn std_named(
 
 fn generic_in_scope(t: &SyntaxNode, name: &str) -> bool {
     t.ancestors().any(|a| {
-        child(&a, K::GENERIC_PARAMS).is_some_and(|g| {
+        generic_params(&a).is_some_and(|g| {
             g.children()
                 .filter(|c| c.kind() == K::GENERIC_PARAM)
                 .any(|c| first_token(&c, K::IDENT).is_some_and(|x| x.text() == name))

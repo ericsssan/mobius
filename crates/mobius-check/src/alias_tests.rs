@@ -749,3 +749,170 @@ fn each_use_of_an_invalid_expansion_is_reported_at_that_use() {
         .collect();
     assert_eq!(spans, ["R<i64>", "R<bool>"]);
 }
+
+// ---- An imported alias means what it means in its own module ----
+
+const LIB: &str = "pub distinct Id = i64
+pub struct Point { pub x: i64 }
+pub enum Colour { Red, Green }
+pub type A = Id
+pub type B = A
+pub type P = Point
+pub type Shade = Colour
+pub type Hue<T> = Colour
+pub type Ints = List<i64>
+pub type Text = String
+pub type Table = Map<String, i64>
+pub type Maybe = Option<i64>
+";
+
+/// `main`'s codes, with `LIB` imported as `lib` and `other` as `app`.
+fn imported(main: &str) -> Vec<&'static str> {
+    let other = "pub struct Point { pub y: bool }\n";
+    let main = format!("import app.lib\nimport app.other as app\n{main}\n");
+    let sources =
+        [("lib", LIB), ("other", other), ("main", main.as_str())].map(|(name, src)| ModuleSource {
+            path: format!("{name}.mob"),
+            package: "app".into(),
+            name: name.to_string(),
+            src: src.to_string(),
+        });
+    check_package(&sources)
+        .iter()
+        .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+        .collect()
+}
+
+#[test]
+fn imported_aliases_keep_their_module_wherever_they_appear() {
+    for main in [
+        "fn f() { let a: Option<lib.A> = Some(true) }",
+        "fn f() { let a: Option<lib.B> = Some(true) }",
+        "fn f() { let a: List<lib.A> = [true] }",
+        "fn f() { let a: []lib.A = [true] }",
+        "fn f() { let a: (lib.A, i64) = todo()\n    let (b, c) = a\n    let d: bool = b }",
+        "fn g(a: fn() lib.A) { let b: bool = g }\nfn f(a: fn() lib.A) { let b: bool = a() }",
+        "fn f(a: &lib.A) { let b: bool = a.clone() }",
+        "type C = lib.B\nfn f() { let a: Option<C> = Some(true) }",
+        "fn f(p: lib.P) bool = p.x",
+        "fn f(p: List<lib.P>) { let b: bool = p[0].x }",
+    ] {
+        assert!(
+            imported(main).contains(&"E0401"),
+            "{main}: {:?}",
+            imported(main)
+        );
+    }
+    for main in [
+        "fn f(a: List<lib.A>) { for x in a { let y = x\n    let z = x } }",
+        "fn f(p: List<lib.P>) i64 = p[0].x",
+    ] {
+        assert_eq!(imported(main), NONE, "{main}");
+    }
+}
+
+#[test]
+fn an_imported_alias_of_a_built_in_ignores_this_modules_names() {
+    let shadows = "struct List { n: i64 }
+struct String { n: i64 }
+struct Map { n: i64 }
+";
+    for main in [
+        "fn f(a: lib.Ints) { for x in a { let y: i64 = x } }",
+        "fn f(a: lib.Text) lib.Text = a",
+        "fn f(a: lib.Table) lib.Table = a",
+        "fn f(a: Option<lib.Ints>) Option<lib.Ints> = a",
+    ] {
+        assert_eq!(imported(&format!("{shadows}{main}")), NONE, "{main}");
+    }
+    for main in [
+        "fn f(a: lib.Ints) bool = a",
+        "fn f(a: lib.Text) bool = a",
+        "fn f(a: lib.Table) bool = a",
+    ] {
+        assert_eq!(imported(&format!("{shadows}{main}")), ["E0401"], "{main}");
+    }
+}
+
+// ---- Patterns and literals headed by an alias ----
+
+#[test]
+fn case_patterns_may_name_the_enum_through_an_alias() {
+    for source in [
+        "fn f(c: Shade) i64 = match c { Shade.Red => 1, Shade.Green => 2 }",
+        "fn f(c: Shade) i64 = match c { Colour.Red => 1, Shade.Green => 2 }",
+        "fn f(c: Hue<i64>) i64 = match c { Hue.Red | Hue.Green => 1 }",
+        "type Again = Shade\nfn f(c: Colour) i64 = match c { Again.Red => 1, _ => 2 }",
+        "fn f(o: Maybe) i64 = match o { Maybe.Some(v) => v, Maybe.None => 0 }",
+    ] {
+        assert_eq!(codes(&format!("{TARGETS}{source}\n")), NONE, "{source}");
+    }
+    assert_each(
+        "E0501",
+        &["fn f(c: Shade) i64 = match c { Point.Red => 1, _ => 2 }"],
+    );
+    for main in [
+        "fn f(c: lib.Shade) i64 = match c { lib.Shade.Red => 1, lib.Colour.Green => 2 }",
+        "fn f(c: lib.Hue<i64>) i64 = match c { lib.Hue.Red => 1, _ => 2 }",
+        "type C = lib.Shade\nfn f(c: lib.Colour) i64 = match c { C.Red => 1, _ => 2 }",
+    ] {
+        assert_eq!(imported(main), NONE, "{main}");
+    }
+}
+
+#[test]
+fn a_literal_through_an_alias_is_checked_as_the_struct() {
+    for source in [
+        "type Q = Point\nfn f() Point = Q { x: 1 }",
+        "type Q = Point\nfn f(p: Q) Q = Q { ...p }",
+        "fn f() Held = Held { value: 1 }",
+        "fn f() Holder<i64> = Holder { value: 1 }",
+        "fn f() Spot<i64> = Spot { x: 1 }",
+    ] {
+        assert_eq!(codes(&format!("{TARGETS}{source}\n")), NONE, "{source}");
+    }
+    assert_each(
+        "E0401",
+        &[
+            "type Q = Point\nfn f() Point = Q { x: true }",
+            "fn f() Held = Held { value: true }",
+            "fn f() Holder<i64> = Holder { value: true }",
+            "fn f() Spot<i64> = Spot { x: true }",
+            "type Q = Point\nfn f() i64 = Q { x: 1 }",
+        ],
+    );
+    assert_each(
+        "E0308",
+        &["type Q = Point\nfn f() Point = Q { x: 1, nope: 2 }"],
+    );
+    assert_each(
+        "E0702",
+        &["type N = Wrap<String>\nfn f(a: &String) N = N { value: a }"],
+    );
+    assert_eq!(imported("fn f() lib.P = lib.P { x: 1 }"), NONE);
+    assert_eq!(imported("fn f() lib.P = lib.P { x: true }"), ["E0401"]);
+    assert_eq!(
+        imported("type Q = lib.P\nfn f() Q = Q { x: true }"),
+        ["E0401"]
+    );
+}
+
+#[test]
+fn an_error_case_through_an_alias_is_a_value_of_the_set() {
+    assert_each("E0401", &["type E = Boom\nfn f() i64 = E.Bad"]);
+    let ok = "type E = Boom\nfn f() Boom!i64 = E.Bad\n";
+    assert_eq!(codes(&format!("{TARGETS}{ok}")), NONE);
+}
+
+#[test]
+fn wide_types_are_checked_quickly() {
+    let wide = vec!["i64"; 2000].join(", ");
+    let mut source = String::new();
+    for i in 0..100 {
+        source.push_str(&format!("fn f{i}(x: ({wide})) {{}}\n"));
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(codes(&source), NONE);
+    // Quadratic in the width, this takes minutes.
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+}

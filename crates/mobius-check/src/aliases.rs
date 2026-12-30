@@ -83,8 +83,26 @@ fn target_of(alias: &SyntaxNode) -> Option<SyntaxNode> {
     alias.children().find(|c| is_type(c.kind()))
 }
 
+/// Whether `n` is a declaration that may have type parameters. Asked before
+/// looking for them, as a type may have very many children.
+pub(crate) fn takes_generics(n: &SyntaxNode) -> bool {
+    matches!(
+        n.kind(),
+        K::FN_DECL
+            | K::STRUCT_DECL
+            | K::ENUM_DECL
+            | K::ERROR_DECL
+            | K::TRAIT_DECL
+            | K::IMPL_DECL
+            | K::TYPE_ALIAS
+            | K::DISTINCT_DECL
+    )
+}
+
 fn generics(n: &SyntaxNode) -> Vec<String> {
-    child(n, K::GENERIC_PARAMS)
+    takes_generics(n)
+        .then(|| child(n, K::GENERIC_PARAMS))
+        .flatten()
         .into_iter()
         .flat_map(|g| g.children())
         .filter_map(|p| {
@@ -164,20 +182,34 @@ impl Aliases {
 
     /// The target of the alias the path type `t`, in module `scope`, names.
     fn target(&self, pkg: &Pkg, t: &SyntaxNode, scope: usize) -> Option<SyntaxNode> {
-        let written = path_text(t);
-        if let Some((head, name)) = written.split_once('.') {
-            let &module = pkg.mods[scope].aliases.get(head)?;
+        // A built-in name copied from another module is no alias here.
+        if builtin_from_alias(t) {
+            return None;
+        }
+        self.target_named(pkg, t, &path_text(t), scope)
+    }
+
+    /// The target of the alias that `written`, used at `t`, names.
+    fn target_named(
+        &self,
+        pkg: &Pkg,
+        t: &SyntaxNode,
+        written: &str,
+        scope: usize,
+    ) -> Option<SyntaxNode> {
+        if written.contains('.') {
+            let (module, name) = pkg.member(scope, written)?;
             return self.items[module].get(name).cloned();
         }
         // Most names are no alias at all: say so before looking around.
-        if !self.items[scope].contains_key(&written) && !self.local_names.contains(&written) {
+        if !self.items[scope].contains_key(written) && !self.local_names.contains(written) {
             return None;
         }
         // A type parameter or a local declaration hides the module's. The
         // root has no type parameters, and scanning it at every step of an
         // alias chain is quadratic.
         for a in t.ancestors().take_while(|a| a.kind() != K::SOURCE_FILE) {
-            if generics(&a).contains(&written) {
+            if generics(&a).iter().any(|g| g == written) {
                 return None;
             }
             if a.kind() == K::BLOCK {
@@ -198,7 +230,34 @@ impl Aliases {
                 }
             }
         }
-        self.items[scope].get(&written).cloned()
+        self.items[scope].get(written).cloned()
+    }
+
+    /// See [`Pkg::alias_target`].
+    pub(crate) fn named(
+        &self,
+        pkg: &Pkg,
+        at: &SyntaxNode,
+        written: &str,
+        scope: usize,
+    ) -> Option<(SyntaxNode, usize)> {
+        let target = self.target_named(pkg, at, written, scope)?;
+        let module = self.decls.get(&target)?.module;
+        Some((target, module))
+    }
+
+    /// See [`Pkg::expand_target`].
+    pub(crate) fn expand_target(
+        &self,
+        pkg: &Pkg,
+        target: &SyntaxNode,
+        module: usize,
+        home: usize,
+    ) -> Option<SyntaxNode> {
+        let mut builder = Builder::new(self, pkg, home);
+        builder.active.insert(target.clone());
+        let built = builder.build(target, module, &[], 0)?;
+        Some(detach(&built))
     }
 
     /// What every alias holds. A worklist rather than recursion: chains are
@@ -443,16 +502,7 @@ impl Aliases {
         if !named {
             return t.clone();
         }
-        let mut builder = Builder {
-            aliases: self,
-            pkg,
-            home: scope,
-            active: HashSet::new(),
-            cycles: 0,
-            level: 0,
-            deepest: 0,
-            steps: 0,
-        };
+        let mut builder = Builder::new(self, pkg, scope);
         let Some(built) = builder.build(t, scope, &[], 0) else {
             let r = t.text_range();
             self.too_large.borrow_mut().push((
@@ -465,14 +515,18 @@ impl Aliases {
         if *t.green() == *built.green {
             return t.clone();
         }
-        // A root of its own: expansions share subtrees, and each must still
-        // lead back to its own written type.
-        let root = GreenNode::new(
-            built.green.kind(),
-            built.green.children().map(|c| c.to_owned()),
-        );
-        SyntaxNode::new_root(root)
+        detach(&built)
     }
+}
+
+/// The expansion as a tree. A root of its own: expansions share subtrees,
+/// and each must still lead back to its own written type.
+fn detach(built: &Built) -> SyntaxNode {
+    let root = GreenNode::new(
+        built.green.kind(),
+        built.green.children().map(|c| c.to_owned()),
+    );
+    SyntaxNode::new_root(root)
 }
 
 /// An expanded subtree, with its size in nodes and the most types nested
@@ -545,7 +599,20 @@ struct Builder<'a> {
     steps: usize,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(aliases: &'a Aliases, pkg: &'a Pkg, home: usize) -> Self {
+        Builder {
+            aliases,
+            pkg,
+            home,
+            active: HashSet::new(),
+            cycles: 0,
+            level: 0,
+            deepest: 0,
+            steps: 0,
+        }
+    }
+
     /// Expand `t`, a node of module `scope`, with `bound` for the type
     /// parameters in scope. `None` when the result would be too large, or
     /// take too much work.
@@ -688,8 +755,8 @@ impl Builder<'_> {
         if scope == self.home {
             return name.to_string();
         }
-        if let Some((head, rest)) = name.split_once('.') {
-            if let Some(&m) = self.pkg.mods[scope].aliases.get(head) {
+        if name.contains('.') {
+            if let Some((m, rest)) = self.pkg.member(scope, name) {
                 return format!("{}.{rest}", self.pkg.mods[m].id);
             }
         } else if self.pkg.item(scope, name).is_some() {

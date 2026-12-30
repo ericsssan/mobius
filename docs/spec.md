@@ -801,12 +801,12 @@ pub error LoadError {
 Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801). Only sets declared with `error` may appear before `!`. A set listed twice (`A | A!T`) is warning W0801, whose fix removes the repeat.
 Error-set payloads follow the finite inline layout rule in §4.5.
 
-The checker reports E0401 before `!` for locally declared non-generic structs and enums, local aliases, and types such as `i64`, `f64`, `String` and `List<i64>`. It also reports fully applied local generic structs and enums. An alias of an error set does not count as an error set in this position. With `type X = Er` and `type Y = X`, the fix for `Y!i32` replaces `Y` with `X`. With `type X = m.Er`, the diagnostic for `X!i32` has no fix.
+The checker reports E0401 before `!` for locally declared non-generic structs and enums, type aliases (imported ones included), and types such as `i64`, `f64`, `String` and `List<i64>`. It also reports fully applied local generic structs and enums. An alias of an error set does not count as an error set in this position. With `type X = Er` and `type Y = X`, the fix for `Y!i32` replaces `Y` with `X`. With `type X = m.Er`, the diagnostic for `X!i32` has no fix.
 
 Examples outside this diagnostic's current coverage include:
 
 - tuples, `()`, `dyn T`, `&T`, `f32`, and standard-library types such as `time.Instant` and `time.Duration`;
-- imported aliases such as `m.XI`, bare trait names, and generic types written without arguments, such as `S!i32` for a generic struct `S` or `List!i32`;
+- bare trait names, and generic types written without arguments, such as `S!i32` for a generic struct `S` or `List!i32`;
 - a struct's own type parameter in a field type, as in `struct W<T> { f: T!i32 }`, or in a field's function type, and an enum's or trait's own type parameter in a payload or method signature, respectively.
 
 ### 8.2 Error unions
