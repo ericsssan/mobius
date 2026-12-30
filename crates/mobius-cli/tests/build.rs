@@ -909,3 +909,29 @@ pub fn main() {
     );
     assert_ok(&r, "18446744073709551615\n18446744073709551615\n-128\n");
 }
+
+#[test]
+fn case_arguments_that_do_not_fit_are_reported_by_the_build() {
+    let prelude = "enum E { X, Y(v: i64), Q(a: i64, b: i64) }
+struct S { n: i64 }
+impl S {
+    fn a(e: E) {}
+}
+";
+    for (i, body) in [
+        "S.a(Y(1, 2))",
+        "var x = E.X\n    x = Y(w: 2)",
+        "var x = E.X\n    x = Q(1)",
+        "var x = E.X\n    x = Q(a: 1, a: 2)",
+        "var x = E.X\n    x = Q(b: 1, b: 2)",
+        "var x = E.X\n    x = 2 |> Y(1)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let src = format!("{prelude}pub fn main() {{\n    {body}\n}}\n");
+        let r = run(&format!("case-arguments-{i}"), &src);
+        assert_eq!(r.code, Some(1), "{body}: {}", r.stderr);
+        assert!(r.stderr.contains("[E0309]"), "{body}: {}", r.stderr);
+    }
+}

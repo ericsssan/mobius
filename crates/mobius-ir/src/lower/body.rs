@@ -1105,14 +1105,23 @@ impl Lower {
         let mut pos = 0;
         for (name, node) in &all {
             let i = match name {
-                Some(nm) => slots.iter().position(|s| s.0 == *nm).ok_or(())?,
+                Some(nm) => match slots.iter().position(|s| s.0 == *nm) {
+                    Some(i) => i,
+                    None => {
+                        self.bad_arguments(at);
+                        return Err(());
+                    }
+                },
                 None => {
                     let i = pos;
                     pos += 1;
                     i
                 }
             };
-            let slot = slots.get(i).ok_or(())?;
+            let Some(slot) = slots.get(i).filter(|_| filled[i].is_none()) else {
+                self.bad_arguments(at);
+                return Err(());
+            };
             let v = self.typed_expr(fx, node, &slot.1)?;
             filled[i] = Some(v);
             order.push(i);
@@ -1136,6 +1145,7 @@ impl Lower {
                 None => {
                     let (_, ty, def) = &slots[i];
                     let Some((m, d)) = def.clone() else {
+                        self.bad_arguments(at);
                         return Err(());
                     };
                     let saved_mod = std::mem::replace(&mut self.module, m);

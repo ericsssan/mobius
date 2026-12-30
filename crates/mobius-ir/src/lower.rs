@@ -407,6 +407,16 @@ impl Lower {
         self.unsupported_span(span(at), what);
     }
 
+    /// E0309 for arguments that do not fill what `at` calls.
+    fn bad_arguments(&mut self, at: &SyntaxNode) {
+        let d = Diagnostic::error(
+            "E0309",
+            "the arguments do not match the parameters of the call",
+            span(at),
+        );
+        self.diags.push((self.module, d));
+    }
+
     fn unsupported_span(&mut self, at: Span, what: &str) {
         let d = Diagnostic::error(
             "E1805",
