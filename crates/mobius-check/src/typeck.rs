@@ -1059,6 +1059,14 @@ struct InferredCase {
     args: Vec<(usize, Ty, SyntaxNode)>,
 }
 
+/// The enum that the receiver of `q.Case` names.
+#[derive(Clone, Copy)]
+enum CaseHead {
+    Enum(u32),
+    /// A generic enum, with the instance when an alias gives its arguments.
+    Generic(u32, Option<u32>),
+}
+
 /// An enum declaration, stored by index (parallel to structs).
 struct EnumDef {
     name: String,
@@ -1549,6 +1557,9 @@ struct Checker<'a> {
     fn_ty_ids: HashMap<FnTy, u32>,
     /// `(struct, method)` for every method in an `impl` of a struct.
     methods: std::collections::HashSet<(String, String)>,
+    /// Names of functions declared in any `impl` or trait of the package,
+    /// collected on first use.
+    assoc_fn_names: Option<std::collections::HashSet<String>>,
     /// Field/method clashes already reported.
     clashes: std::collections::HashSet<(String, String)>,
     /// Element types of `Ty::List`.
@@ -1885,6 +1896,7 @@ pub(crate) fn check_module(
         refs: Vec::new(),
         list_tuple_items: HashMap::new(),
         methods: std::collections::HashSet::new(),
+        assoc_fn_names: None,
         clashes: std::collections::HashSet::new(),
         lambdas: 0,
         infer_ret: false,
@@ -8434,7 +8446,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 },
             ) {
                 Some(t) => t,
-                None if e.kind() == K::CALL_EXPR && self.prelude_option_payload(want).is_some() => {
+                None if e.kind() == K::CALL_EXPR
+                    && (self.prelude_option_payload(want).is_some()
+                        || self.bare_case(e, want).is_some()) =>
+                {
                     self.call(e, want)
                 }
                 None => self.expr(e),
@@ -9594,6 +9609,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        if recv.as_ref().is_some_and(|r| self.missing_case(r, &tok)) {
+            return Ty::Unknown;
+        }
         let projected = recv.as_ref().and_then(|r| {
             let at = span(&Self::ungroup_expr(r));
             self.borrowed_field_receivers
@@ -14182,6 +14200,169 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         })
     }
 
+    /// The enum `recv` names in `recv.Case`: an enum, or an alias of one.
+    fn case_head(&mut self, recv: &SyntaxNode) -> Option<CaseHead> {
+        if !matches!(recv.kind(), K::PATH_EXPR | K::FIELD_EXPR) {
+            return None;
+        }
+        let text: String = recv.text().to_string().split_whitespace().collect();
+        let root = text.split('.').next().unwrap_or(&text);
+        if self.lookup(root).is_some() {
+            return None;
+        }
+        let name = self.canon(&text);
+        if let Some(&id) = self.enum_ids.get(&name) {
+            return Some(CaseHead::Enum(id));
+        }
+        if let Some(&g) = self.generic_ids.get(&name) {
+            return Some(CaseHead::Generic(g, None));
+        }
+        let (target, module) = self.alias_named(recv, &text, self.scope_mod())?;
+        if target.parent().is_some_and(|p| own_generics(&p).is_empty()) {
+            let expanded = self.pkg.expand_target(&target, module, self.me)?;
+            // What is wrong with the alias is reported where it is written
+            // as a type.
+            let (ty, _) = self.with_discarded_diagnostics(|c| c.lower_expansion(recv, &expanded));
+            let Ty::Enum(id) = ty else { return None };
+            return Some(match self.enums[id as usize].generic {
+                Some((g, _)) => CaseHead::Generic(g, Some(id)),
+                None => CaseHead::Enum(id),
+            });
+        }
+        let name = self.alias_head(recv, &text)?;
+        self.enum_ids
+            .get(&name)
+            .map(|&id| CaseHead::Enum(id))
+            .or_else(|| {
+                self.generic_ids
+                    .get(&name)
+                    .map(|&g| CaseHead::Generic(g, None))
+            })
+    }
+
+    /// E0308 when `recv.tok` names an enum that has no case `tok`, and no
+    /// `impl` or trait declares a function of that name.
+    fn missing_case(&mut self, recv: &SyntaxNode, tok: &SyntaxToken) -> bool {
+        let name = tok.text();
+        let (cases, enum_name): (Vec<String>, String) = match self.case_head(recv) {
+            Some(CaseHead::Enum(id)) if !self.enums[id as usize].error_set => {
+                let def = &self.enums[id as usize];
+                (
+                    def.cases.iter().map(|c| c.name.clone()).collect(),
+                    def.name.clone(),
+                )
+            }
+            Some(CaseHead::Generic(g, _)) => {
+                let def = &self.generics[g as usize];
+                (
+                    def.cases.iter().map(|(n, _)| n.clone()).collect(),
+                    def.name.clone(),
+                )
+            }
+            _ => return false,
+        };
+        if cases.iter().any(|c| c == name) || self.is_assoc_fn_name(name) {
+            return false;
+        }
+        let best = closest(name, cases.iter().map(String::as_str));
+        let d = Diagnostic::error(
+            "E0308",
+            format!("`{enum_name}` has no case `{name}`"),
+            tspan(tok),
+        );
+        self.diags.push(with_suggestion(d, tok, best));
+        true
+    }
+
+    /// Whether an `impl` or trait may give a type a function called `name`.
+    fn is_assoc_fn_name(&mut self, name: &str) -> bool {
+        // Methods of the built-in traits need no written `impl` (§6.5).
+        if matches!(name, "clone" | "eq" | "cmp" | "hash" | "fmt" | "drop") {
+            return true;
+        }
+        let pkg = self.pkg;
+        self.assoc_fn_names
+            .get_or_insert_with(|| {
+                pkg.mods
+                    .iter()
+                    .flat_map(|m| m.root.children())
+                    .filter(|d| matches!(d.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+                    .flat_map(|d| d.descendants())
+                    .filter(|f| f.kind() == K::FN_DECL)
+                    .filter_map(|f| first_token(&f, K::IDENT).map(|t| t.text().to_string()))
+                    .collect()
+            })
+            .contains(name)
+    }
+
+    /// The case of the non-generic enum `want` that the call `e` names
+    /// without the enum (§4.6).
+    fn bare_case(&self, e: &SyntaxNode, want: Ty) -> Option<(u32, usize)> {
+        let want = match want {
+            Ty::Union(u) => self.unions[u as usize].ok,
+            t => t,
+        };
+        let Ty::Enum(id) = want else { return None };
+        let def = &self.enums[id as usize];
+        if def.generic.is_some() || def.error_set || def.foreign {
+            return None;
+        }
+        let callee = e.children().find(|c| is_expr(c.kind()))?;
+        let name = single_ident(&callee)?;
+        let name = name.text();
+        if self.lookup(name).is_some() || self.fns.contains_key(name) {
+            return None;
+        }
+        Some((id, self.case_index(id, name)?))
+    }
+
+    /// The name and payload of the case of a non-generic enum that the call
+    /// `e` constructs, and each argument's place in the payload. None, with
+    /// E0309 when the arguments do not fit, leaves them unchecked.
+    fn case_payload(&mut self, e: &SyntaxNode, want: Ty) -> Option<(Vec<Ty>, Vec<usize>)> {
+        let callee = e.children().find(|c| is_expr(c.kind()))?;
+        let (id, c) = if callee.kind() == K::FIELD_EXPR {
+            let recv = callee.children().find(|c| is_expr(c.kind()))?;
+            let tok = first_token(&callee, K::IDENT)?;
+            let CaseHead::Enum(id) = self.case_head(&recv)? else {
+                return None;
+            };
+            if self.enums[id as usize].error_set {
+                return None;
+            }
+            (id, self.case_index(id, tok.text())?)
+        } else {
+            self.bare_case(e, want)?
+        };
+        let list = child(e, K::ARG_LIST)?;
+        if list.children().any(|c| c.kind() == K::SPREAD) {
+            return None;
+        }
+        let args: Vec<SyntaxNode> = list.children().filter(|c| c.kind() == K::ARG).collect();
+        let case = &self.enums[id as usize].cases[c];
+        let (name, payload) = (case.name.clone(), case.payload.clone());
+        let fields: Vec<&str> = case.fields.iter().map(String::as_str).collect();
+        let slots = case_slots(&args, &fields);
+        if slots.is_none() {
+            self.case_arity(e, &name, payload.len(), args.len());
+        }
+        Some((payload, slots?))
+    }
+
+    /// E0309 for arguments that do not fill the payload of case `name`.
+    fn case_arity(&mut self, e: &SyntaxNode, name: &str, takes: usize, found: usize) {
+        let message = if takes == found {
+            format!("the arguments of case `{name}` do not match its fields")
+        } else {
+            format!("case `{name}` takes {}, found {found}", plural(takes))
+        };
+        self.diags.push(Diagnostic::error(
+            "E0309",
+            message,
+            child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l)),
+        ));
+    }
+
     /// The type of `e` when it constructs a case of a generic enum (`None`,
     /// `Some(1)`), or None when it does not. The type arguments come from
     /// `want` when it is an instance of that enum, otherwise from the
@@ -14209,15 +14390,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .filter_map(|x| x.into_token())
             .filter(|t| !t.kind().is_trivia())
             .collect();
+        let mut fixed = None;
         let (tok, (g, c)) = match toks.as_slice() {
             [t] if t.kind() == K::IDENT => (t.clone(), self.generic_case(t.text())?),
-            // `Option.Some`: the enum named, as long as no local or item
-            // takes the name.
-            [q, dot, t] if q.kind() == K::IDENT && dot.kind() == K::DOT && t.kind() == K::IDENT => {
-                if self.lookup(q.text()).is_some() {
+            // `Option.Some`: the enum named, directly or through an alias.
+            [.., dot, t] if dot.kind() == K::DOT && t.kind() == K::IDENT => {
+                let recv = callee.children().find(|c| is_expr(c.kind()))?;
+                let CaseHead::Generic(g, instance) = self.case_head(&recv)? else {
                     return None;
-                }
-                let &g = self.generic_ids.get(q.text())?;
+                };
+                fixed = instance;
                 let c = self.generics[g as usize]
                     .cases
                     .iter()
@@ -14238,6 +14420,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             _ => None,
         };
+        let want = fixed.or(want);
         let Some(args) = args else {
             if !fields.is_empty() {
                 // A payload case named without a call: not typed here.
@@ -14265,33 +14448,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 None => Ty::Unknown,
             });
         };
-        // Each argument's payload field: positional, or named (§4.6).
-        let mut slots = Vec::new();
-        let mut positional = 0;
-        for a in &args {
-            let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
-            let slot = match label {
-                Some(l) => fields.iter().position(|(n, _)| n == l.text()),
-                None => {
-                    positional += 1;
-                    Some(positional - 1).filter(|&k| k < fields.len())
-                }
-            };
-            slots.push(slot);
-        }
-        if args.len() != fields.len() || slots.contains(&None) {
+        let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+        let Some(slots) = case_slots(&args, &names) else {
             for a in &args {
                 self.walk(a);
             }
-            let n = plural(fields.len());
-            let name = tok.text();
-            self.diags.push(Diagnostic::error(
-                "E0309",
-                format!("case `{name}` takes {n}, found {}", args.len()),
-                child(e, K::ARG_LIST).map_or_else(|| span(e), |l| span(&l)),
-            ));
+            self.case_arity(e, tok.text(), fields.len(), args.len());
             return Some(Ty::Unknown);
-        }
+        };
         let values: Vec<Option<SyntaxNode>> = args
             .iter()
             .map(|a| a.children().find(|c| is_expr(c.kind())))
@@ -14304,10 +14468,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         if let Some(id) = want {
             let payload = self.enums[id as usize].cases[c].payload.clone();
-            for (v, k) in values.iter().zip(&slots) {
-                let (Some(v), Some(k)) = (v, k) else { continue };
-                let t = self.expr_as(v, payload[*k]);
-                self.expect(payload[*k], t, v);
+            for (v, &k) in values.iter().zip(&slots) {
+                let Some(v) = v else { continue };
+                let t = self.expr_as(v, payload[k]);
+                self.expect(payload[k], t, v);
             }
             return Some(Ty::Enum(id));
         }
@@ -14318,15 +14482,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let mut blocked = false;
         let mut typed = Vec::new();
         let mut built = Vec::new();
-        for (v, k) in values.iter().zip(&slots) {
-            let (Some(v), Some(k)) = (v, k) else { continue };
+        for (v, &k) in values.iter().zip(&slots) {
+            let Some(v) = v else { continue };
             let t = if self.lambdas > 0 && self.prelude_some_calls.contains(&span(e)) {
                 self.expr_as(v, Ty::Unknown)
             } else {
                 self.expr(v)
             };
-            built.push((*k, t, v.clone()));
-            if let Some(p) = fields[*k].1 {
+            built.push((k, t, v.clone()));
+            if let Some(p) = fields[k].1 {
                 if t == Ty::IntLit && inferred[p].is_none() {
                     self.literal_range(Int::I64, v);
                 }
@@ -14338,7 +14502,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     None => blocked = true,
                 }
             } else {
-                typed.push((*k, t, v.clone()));
+                typed.push((k, t, v.clone()));
             }
         }
         let Some(args) = inferred.into_iter().collect::<Option<Vec<Ty>>>() else {
@@ -16649,6 +16813,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             all.push(*ret);
             self.foreign_params(&all)
         });
+        let case = sig
+            .is_none()
+            .then(|| self.case_payload(e, expected))
+            .flatten();
         let mut arg_tys: Vec<Option<(Ty, SyntaxNode)>> = vec![None; args.len()];
         let mut slots = Vec::new();
         let mut nth = 0;
@@ -16705,7 +16873,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.subst(raw, &foreign, &HashMap::new())
             };
             let mut fold_callback = None;
-            if sig.is_none() {
+            let payload = case.as_ref().map(|(payload, at)| payload[at[index]]);
+            if let Some(payload) = payload {
+                want = payload;
+            } else if sig.is_none() {
                 if let Some((method, slots, _)) = &method {
                     let sig = &self.method_signatures[*method].args;
                     let slot = slots[index] + 1;
@@ -16769,6 +16940,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 (found, v.clone())
             });
+            if let (Some(payload), Some((found, at))) = (payload, &t) {
+                self.expect_owned(payload, *found, at);
+            }
             if let (Some(callback), Some((found, at))) = (fold_callback, &t) {
                 if !found.is_opaque() {
                     self.expect(callback, *found, at);
@@ -17154,6 +17328,32 @@ fn uses_meaningfully(body: &SyntaxNode, name: &str) -> bool {
             }
             !(p.kind() == K::LET_STMT && p.children().any(|c| c.kind() == K::WILDCARD_PAT))
         })
+}
+
+/// Each argument's place in a case's payload, positional or named (§4.6).
+/// None unless the arguments fill every field once.
+fn case_slots(args: &[SyntaxNode], fields: &[&str]) -> Option<Vec<usize>> {
+    if args.len() != fields.len() {
+        return None;
+    }
+    let mut filled = vec![false; fields.len()];
+    let mut positional = 0;
+    let mut slots = Vec::with_capacity(args.len());
+    for a in args {
+        let label = first_token(a, K::COLON).and_then(|_| first_token(a, K::IDENT));
+        let slot = match label {
+            Some(l) => fields.iter().position(|n| *n == l.text())?,
+            None => {
+                positional += 1;
+                positional - 1
+            }
+        };
+        if std::mem::replace(filled.get_mut(slot)?, true) {
+            return None;
+        }
+        slots.push(slot);
+    }
+    Some(slots)
 }
 
 /// The candidate closest to `name` by edit distance, if close enough.

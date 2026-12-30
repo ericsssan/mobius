@@ -1070,3 +1070,137 @@ fn an_alias_parameter_names_no_error_set() {
         }
     }
 }
+
+// ---- §4.6: constructing a case, by its enum or an alias of it ----
+
+const ENUMS: &str = "enum E { X, Y(v: i64), P(a: i64, b: bool) }
+type A = E
+type B = A
+enum G<T> { One(v: T), Nil }
+type GI = G<i64>
+type GA<T> = G<T>
+type O = Option<i64>
+";
+
+/// The codes for `body` declared after the enums and their aliases.
+fn built(body: &str) -> Vec<&'static str> {
+    codes(&format!("{ENUMS}{body}\n"))
+}
+
+#[test]
+fn a_case_payload_has_its_declared_type() {
+    for body in [
+        "fn f() E = E.Y(true)",
+        "fn f() E = E.Y(\"s\")",
+        "fn f() E = E.P(a: 1, b: 2)",
+        "fn f() A = A.Y(true)",
+        "fn f() B = B.Y(true)",
+        "fn f() E = Y(true)",
+        "fn f() A = Y(true)",
+        "fn f() !E = E.Y(true)",
+        "fn f() {\n    let x = E.Y(true)\n}",
+        "fn f() {\n    let x = A.Y(true)\n}",
+        "fn f() GI = GI.One(true)",
+        "fn f() GA<i64> = GA.One(true)",
+        "fn f() {\n    let x = GI.One(true)\n}",
+        "fn f() O = O.Some(true)",
+    ] {
+        assert_eq!(built(body), ["E0401"], "{body}");
+    }
+}
+
+#[test]
+fn a_case_the_enum_does_not_declare_is_unknown() {
+    for body in [
+        "fn f() E = E.Zz",
+        "fn f() E = E.Zz(1)",
+        "fn f() A = A.Zz",
+        "fn f() A = A.Zz(1)",
+        "fn f() {\n    let x = B.Zz\n}",
+        "fn f() G<i64> = G.Zz",
+        "fn f() GI = GI.Zz(1)",
+        "fn f() GA<i64> = GA.Zz",
+        "fn f() O = O.Zz",
+    ] {
+        assert_eq!(built(body), ["E0308"], "{body}");
+    }
+}
+
+#[test]
+fn a_case_takes_each_payload_field_once() {
+    for body in [
+        "fn f() E = E.Y()",
+        "fn f() E = E.Y(1, 2)",
+        "fn f() E = E.X(1)",
+        "fn f() E = E.P(a: 1, c: true)",
+        "fn f() E = E.P(a: 1, a: 2)",
+        "fn f() A = A.Y(1, 2)",
+        "fn f() A = Y(1, 2)",
+        "fn f() {\n    let x = A.Y(1, 2)\n}",
+        "fn f() GI = GI.One(1, 2)",
+        "fn f() GA<i64> = GA.One()",
+    ] {
+        assert_eq!(built(body), ["E0309"], "{body}");
+    }
+}
+
+#[test]
+fn well_formed_cases_are_accepted() {
+    for body in [
+        "fn f() E = E.Y(v: 1)",
+        "fn f() E = E.X()",
+        "fn f() E = E.P(b: true, a: 1)",
+        "fn f() A = A.P(1, b: true)",
+        "fn f() !A = A.Y(1)",
+        "fn f() !E = Y(1)",
+        "fn f() List<E> = [Y(1), A.Y(2), B.X]",
+        "fn f(c: bool) E = if c { Y(1) } else { A.X }",
+        "fn take(e: E) {}\nfn f() {\n    take(Y(1))\n    take(e: A.Y(2))\n}",
+        "fn Y(v: bool) E = E.X\nfn f() E = Y(true)",
+        "fn f(E: String) i64 = E.len()",
+        "impl E {\n    fn make(n: i64) E = E.Y(n)\n}\nfn f() A = A.make(1)",
+        "fn f() G<i64> = GI.One(1)",
+        "fn f() G<i64> = GA.One(1)",
+        "fn f() GA<bool> = GA.One(true)",
+        "fn f() {\n    let x = GA.One(1)\n    let y = GI.Nil\n}",
+        "fn f() O = O.Some(1)",
+        "fn f() O = O.None",
+        "enum U { W(v: u8), F(f: fn(i64) i64) }\ntype AU = U\nfn f() U = AU.W(200)\n\
+         fn g() U = AU.F((x) => x)",
+    ] {
+        assert_eq!(built(body), NONE, "{body}");
+    }
+}
+
+#[test]
+fn imported_cases_are_checked() {
+    let lib = "pub enum E { X, Y(v: i64) }\npub type A = E\n";
+    let check = |main: &str| {
+        let sources = [("lib", lib), ("main", main)].map(|(name, src)| ModuleSource {
+            path: format!("{name}.mob"),
+            package: "app".into(),
+            name: name.to_string(),
+            src: src.to_string(),
+        });
+        check_package(&sources)
+            .iter()
+            .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+            .collect::<Vec<_>>()
+    };
+    for (body, code) in [
+        ("fn f() lib.E = lib.E.Y(true)", "E0401"),
+        ("fn f() lib.E = lib.A.Y(true)", "E0401"),
+        ("type B = lib.E\nfn f() B = B.Y(true)", "E0401"),
+        ("fn f() lib.E = lib.E.Zz", "E0308"),
+        ("fn f() lib.E = lib.A.Zz(1)", "E0308"),
+        ("fn f() lib.E = lib.E.Y(1, 2)", "E0309"),
+    ] {
+        assert_eq!(
+            check(&format!("import app.lib\n{body}\n")),
+            [code],
+            "{body}"
+        );
+    }
+    let valid = "import app.lib\nfn f() lib.E = lib.E.Y(1)\nfn g() lib.E = lib.A.X\n";
+    assert_eq!(check(valid), NONE);
+}
