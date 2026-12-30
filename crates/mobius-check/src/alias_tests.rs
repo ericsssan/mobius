@@ -1054,3 +1054,19 @@ pub enum E { X }
     }
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
+
+#[test]
+fn an_alias_parameter_names_no_error_set() {
+    for param in ["T", "Er"] {
+        let decls =
+            format!("error Er {{ A, B }}\nerror Other {{ A, B }}\ntype Same<{param}> = {param}\n");
+        for use_ in [
+            "fn f() { let x: Other = Same.A }",
+            "fn f() Other!i64 { return Same.A }",
+            "fn g(x: i64) {}\nfn f() {\n    let x = Same.A\n    g(x)\n}",
+        ] {
+            let source = format!("{decls}{use_}\n");
+            assert_eq!(codes(&source), NONE, "{source}");
+        }
+    }
+}

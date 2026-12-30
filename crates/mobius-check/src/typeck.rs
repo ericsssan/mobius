@@ -4647,7 +4647,14 @@ impl Checker<'_> {
     /// The key of what the alias `written`, used at `at`, names at the end
     /// of its chain, type arguments aside.
     fn alias_head(&self, at: &SyntaxNode, written: &str) -> Option<String> {
-        let (_, module, path) = self.alias_end(at, written)?;
+        let (end, module, path) = self.alias_end(at, written)?;
+        // A parameter names no declaration.
+        if end
+            .parent()
+            .is_some_and(|p| own_generics(&p).contains(&path))
+        {
+            return None;
+        }
         Some(match self.pkg.member(module, &path) {
             Some((m, name)) => self.qualify(m, name),
             None if self.pkg.item(module, &path).is_some() => self.qualify(module, &path),
