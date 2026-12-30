@@ -1016,8 +1016,23 @@ struct AliasSummary {
     /// Parameters whose argument is a type argument of a declared generic
     /// type, then of a collection.
     stored: [BTreeSet<usize>; 2],
+    /// Parameters whose argument is still there after expansion. Value
+    /// parameters always count, and so do those of an alias with no end.
+    kept: BTreeSet<usize>,
     /// Whether the target is `&str` or `str`.
     is_str: bool,
+}
+
+impl AliasSummary {
+    /// Where solving starts: every argument is kept until the expansion
+    /// shows otherwise, so a cycle of aliases discards none.
+    fn unsolved(target: &SyntaxNode) -> Self {
+        let params = target.parent().map_or(0, |p| own_generics(&p).len());
+        AliasSummary {
+            kept: (0..params).collect(),
+            ..Default::default()
+        }
+    }
 }
 
 /// A single case (variant) of an enum.
@@ -1432,7 +1447,8 @@ struct Checker<'a> {
     alias_targets: HashMap<String, SyntaxNode>,
     /// Keyed by alias target, so each alias is summarised once.
     alias_summaries: HashMap<SyntaxNode, AliasSummary>,
-    /// Nodes already reported with E0703: nothing inside one reports again.
+    /// Nodes already reported with E0703, and arguments an alias discards:
+    /// nothing inside one reports it.
     borrow_reports: HashSet<SyntaxNode>,
     enums: Vec<EnumDef>,
     enum_ids: HashMap<String, u32>,
@@ -4017,6 +4033,9 @@ impl Checker<'_> {
     /// (E0703). No instance is built.
     fn check_types(&mut self, root: &SyntaxNode) {
         for n in root.descendants() {
+            self.skip_discarded_args(&n);
+        }
+        for n in root.descendants() {
             self.check_type_args(&n);
             self.check_stored_args(&n);
             match n.kind() {
@@ -4375,6 +4394,26 @@ impl Checker<'_> {
         }
     }
 
+    /// An argument that an alias discards is not part of the expanded
+    /// type, so no borrow in it is stored (§7.2).
+    fn skip_discarded_args(&mut self, n: &SyntaxNode) {
+        let Some(args) = child(n, K::GENERIC_ARGS) else {
+            return;
+        };
+        let Some(written) = self.applied_name(n) else {
+            return;
+        };
+        let scope = self.scope_mod();
+        let Some((target, module)) = self.alias_named(n, written.trim(), scope) else {
+            return;
+        };
+        self.summarise_aliases(target.clone(), module);
+        let kept = &self.alias_summaries[&target].kept;
+        let args = args.children().filter(|c| is_type(c.kind())).enumerate();
+        self.borrow_reports
+            .extend(args.filter(|(i, _)| !kept.contains(i)).map(|(_, a)| a));
+    }
+
     /// E0703 for a struct field or a case payload that holds a borrow.
     fn check_stored_field(&mut self, f: &SyntaxNode) {
         let Some(t) = f.children().find(|c| is_type(c.kind())) else {
@@ -4388,8 +4427,9 @@ impl Checker<'_> {
         let direct = in_struct
             .then(|| {
                 std::iter::once(t.clone()).chain(t.descendants()).find(|d| {
-                    matches!(d.kind(), K::REF_TYPE | K::SLICE_TYPE)
-                        || (d.kind() == K::PATH_TYPE && d.text().to_string().trim() == "str")
+                    (matches!(d.kind(), K::REF_TYPE | K::SLICE_TYPE)
+                        || (d.kind() == K::PATH_TYPE && d.text().to_string().trim() == "str"))
+                        && !d.ancestors().any(|a| self.borrow_reports.contains(&a))
                 })
             })
             .flatten();
@@ -4578,7 +4618,7 @@ impl Checker<'_> {
             return;
         }
         self.alias_summaries
-            .insert(target.clone(), AliasSummary::default());
+            .insert(target.clone(), AliasSummary::unsolved(&target));
         let mut found = vec![(target, scope)];
         let mut users: HashMap<SyntaxNode, Vec<(SyntaxNode, usize)>> = HashMap::new();
         let mut i = 0;
@@ -4594,7 +4634,7 @@ impl Checker<'_> {
                     .push((target.clone(), scope));
                 if !self.alias_summaries.contains_key(&next) {
                     self.alias_summaries
-                        .insert(next.clone(), AliasSummary::default());
+                        .insert(next.clone(), AliasSummary::unsolved(&next));
                     found.push((next, module));
                 }
             }
@@ -4621,13 +4661,25 @@ impl Checker<'_> {
         let params = target.parent().map_or_else(Vec::new, |p| own_generics(&p));
         let held = [false, true].map(|element| self.held(target, scope, element, &params));
         let mut stored: [BTreeSet<usize>; 2] = Default::default();
-        for n in target.descendants().filter(|d| d.kind() == K::PATH_TYPE) {
-            let (Some(args), Some(path)) = (child(&n, K::GENERIC_ARGS), child(&n, K::PATH)) else {
+        let mut kept: BTreeSet<usize> = target
+            .parent()
+            .and_then(|p| child(&p, K::GENERIC_PARAMS))
+            .into_iter()
+            .flat_map(|g| g.children().enumerate())
+            .filter(|(_, p)| first_token(p, K::COMPTIME_KW).is_some())
+            .map(|(i, _)| i)
+            .collect();
+        for n in self.kept_paths(target, scope) {
+            let Some(path) = child(&n, K::PATH) else {
+                continue;
+            };
+            let written = path.text().to_string();
+            let written = written.trim();
+            kept.extend(params.iter().position(|p| p == written));
+            let Some(args) = child(&n, K::GENERIC_ARGS) else {
                 continue;
             };
             let args: Vec<SyntaxNode> = args.children().filter(|c| is_type(c.kind())).collect();
-            let written = path.text().to_string();
-            let written = written.trim();
             let params_of = |a: &SyntaxNode, element| self.held(a, scope, element, &params).params;
             if matches!(written, "List" | "Map" | "Set") {
                 for a in &args {
@@ -4655,8 +4707,31 @@ impl Checker<'_> {
         AliasSummary {
             held,
             stored,
+            kept,
             is_str,
         }
+    }
+
+    /// The path types in the written type `t` that remain once its aliases,
+    /// which must be summarised, are expanded.
+    fn kept_paths(&self, t: &SyntaxNode, scope: usize) -> Vec<SyntaxNode> {
+        let mut out = Vec::new();
+        let mut todo = vec![t.clone()];
+        while let Some(t) = todo.pop() {
+            if t.kind() == K::PATH_TYPE {
+                out.push(t.clone());
+                if let Some((target, _)) = self.alias_target(&t, scope) {
+                    let kept = &self.alias_summaries[&target].kept;
+                    if let Some(args) = child(&t, K::GENERIC_ARGS) {
+                        let args = args.children().filter(|c| is_type(c.kind())).enumerate();
+                        todo.extend(args.filter(|(i, _)| kept.contains(i)).map(|(_, a)| a));
+                    }
+                    continue;
+                }
+            }
+            todo.extend(t.children());
+        }
+        out
     }
 
     /// The borrows the written type `t` holds, taking `params` as open. An

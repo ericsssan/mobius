@@ -11041,6 +11041,59 @@ fn unstored_borrows_and_fn_signatures_are_accepted() {
     }
 }
 
+const DISCARD: &str = "struct W<T> { value: T }
+type Ph<T> = i64
+type A<T> = Ph<W<T>>
+type AA<T> = A<List<T>>
+type Fst<T, U> = T
+type Sig<T> = fn(T)
+type Via<T> = Id<Ph<T>>
+type Id<T> = T
+";
+
+#[test]
+fn arguments_an_alias_discards_are_accepted() {
+    for source in [
+        "fn g(x: A<&i64>, y: AA<&i64>, z: Via<&i64>) {}",
+        "fn g(x: Ph<W<&i64>>, y: Ph<List<&i64>>, z: W<A<&i64>>) {}",
+        "fn g(x: List<A<&i64>>, y: Fst<i64, W<&i64>>) {}",
+        "struct S { x: Ph<&i64>, y: Ph<str>, z: Ph<[]i64> }",
+        "struct S { x: A<&i64>, y: (Ph<&i64>, W<Ph<&i64>>) }",
+        "struct S { x: Fst<i64, &i64>, y: Ph<fn(&i64)>, z: Id<Ph<&i64>> }",
+        "enum E { P(x: A<&i64>, y: Ph<W<&i64>>) }",
+        "type B = Ph<W<&i64>>",
+        "const C: A<&i64> = 1",
+        "fn g() {\n    type X = A<&i64>\n}",
+    ] {
+        assert_eq!(codes(&format!("{DISCARD}{source}\n")), NONE, "{source}");
+    }
+}
+
+#[test]
+fn borrows_an_alias_keeps_are_still_reported() {
+    for source in [
+        "struct S { x: Id<&i64> }",
+        "struct S { x: Fst<&i64, i64> }",
+        "struct S { x: Sig<&i64> }",
+        "struct S { x: (Ph<&i64>, &i64) }",
+        "struct S { x: W<Id<&i64>> }",
+        "enum E { P(x: Via<i64>, y: Id<&i64>) }",
+        "fn g(x: W<Fst<&i64, i64>>) {}",
+        "fn g(x: Ph<i64>, y: W<&i64>) {}",
+        "type K<T> = Id<W<T>>\nfn g(x: K<&i64>) {}",
+        "type K<T, U> = Fst<List<U>, T>\nfn g(x: K<i64, &i64>) {}",
+        "type K<T> = (Ph<T>, List<T>)\nfn g(x: K<&i64>) {}",
+        "type C<T> = C<T>\nstruct S { x: C<&i64> }",
+        "type C<T> = D<T>\ntype D<T> = C<T>\nstruct S { x: D<&i64> }",
+    ] {
+        assert_eq!(
+            codes(&format!("{DISCARD}{source}\n")),
+            ["E0703"],
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn an_inner_declaration_hides_an_outer_local_alias() {
     let source = "fn g() {
