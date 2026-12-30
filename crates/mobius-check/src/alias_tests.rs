@@ -905,14 +905,20 @@ fn an_error_case_through_an_alias_is_a_value_of_the_set() {
 }
 
 #[test]
-fn wide_types_are_checked_quickly() {
-    let wide = vec!["i64"; 2000].join(", ");
-    let mut source = String::new();
-    for i in 0..100 {
-        source.push_str(&format!("fn f{i}(x: ({wide})) {{}}\n"));
-    }
-    let start = std::time::Instant::now();
-    assert_eq!(codes(&source), NONE);
-    // Quadratic in the width, this takes minutes.
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+fn checking_time_grows_in_line_with_the_width_of_a_type() {
+    // The fastest of three, so that other tests running now matter less.
+    let time = |width: usize| {
+        let wide = vec!["i64"; width].join(", ");
+        let source =
+            format!("fn f(x: ({wide})) {{}}\nfn g(x: ({wide})) {{}}\nstruct S {{ x: ({wide}) }}\n");
+        let run = || {
+            let start = std::time::Instant::now();
+            assert_eq!(codes(&source), NONE);
+            start.elapsed()
+        };
+        run().min(run()).min(run())
+    };
+    let (narrow, wide) = (time(500), time(4000));
+    // Eight times the width: about 8 times as long if linear, 64 if quadratic.
+    assert!(wide < narrow * 24, "{narrow:?} then {wide:?}");
 }
