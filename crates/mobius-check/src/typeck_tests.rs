@@ -5020,6 +5020,107 @@ fn f(c: bool, u: u8, s: String) {{ {lambda} }}\n"
 }
 
 #[test]
+fn a_call_with_a_list_argument_is_compared_by_its_type() {
+    let check = |item: &str| {
+        let src = format!(
+            "error LE {{ Bad }}
+enum K {{ A }}
+enum W<T> {{ V(h: T) }}
+fn stop() never = panic(\"a\")
+fn one() i64 = 1
+fn len(xs: &List<i64>) i64 = 1
+fn text(xs: List<i64>) String = \"a\".toString()
+fn real(xs: &List<i64>) Option<fn() i64> = Some(one)
+{item}\n"
+        );
+        (codes(&src), src)
+    };
+    for (one, other) in [
+        ("Some(1)", "len(&[1])"),
+        ("K.A", "text([1])"),
+        ("[Some(1)]", "[text([1])]"),
+    ] {
+        for (a, b) in [(one, other), (other, one)] {
+            for last in [format!("return {b}"), b.to_string()] {
+                let (found, src) = check(&format!(
+                    "fn f(c: bool) {{ let g = () => {{ if c {{ return {a} }}\n{last} }} }}"
+                ));
+                assert_eq!(found, ["E0401"], "{src}");
+            }
+        }
+    }
+    for body in [
+        "let o: LE!Option<u8> = q.look() catch len(&[1])",
+        "let o: Option<i64> = if c { q.look() } else { len(&[1]) }",
+        "let o: K = if c { q.look() } else { text([1]) }",
+        "let o: Option<u8> = q.look() catch Some(text([1]))",
+        "let o: Option<List<u8>> = q.look() catch Some([\"a\"])",
+        "let o: Option<List<u8>> = q.look() catch Some([300])",
+        "let o: W<List<u8>> = q.look() catch W.V([\"a\"])",
+    ] {
+        let (found, src) = check(&format!("fn f<T>(c: bool, q: T) {{ {body} }}"));
+        assert_eq!(found, ["E0401"], "{src}");
+    }
+    for body in [
+        "let o: W<List<u8>> = q.look() catch W.V([1])",
+        "let o: Option<Option<List<u8>>> = q.look() catch Some(Some([1]))",
+        "let o: LE!Option<List<Option<u8>>> = q.look() catch Some([Some(1), None])",
+        "let o: Option<u8> = q.look() catch q.make([1])",
+        "let g = () => { if c { return Some([u]) }\nSome([1]) }",
+    ] {
+        let (found, src) = check(&format!("fn f<T>(c: bool, u: u8, q: T) {{ {body} }}"));
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
+    // `h` may be `one`, and the type of `u.look()` is not known.
+    for (a, b) in [
+        ("Some(stop)", "real(&[1])"),
+        ("Some(stop)", "return real(&[1])"),
+        ("real(&[1])", "Some(stop)"),
+        ("u.look()", "Some(stop)"),
+    ] {
+        let (found, src) = check(&format!(
+            "fn f(c: bool, u: &K) never {{
+let g = () => {{ if c {{ return {a} }}\n{b} }}
+match g() {{ Some(h) => h(), None => panic(\"a\") }} }}"
+        ));
+        assert_eq!(found, ["E0401"], "{src}");
+    }
+}
+
+#[test]
+fn a_lambda_may_return_several_types_for_a_trait_object() {
+    let (a, b) = ("A { n: 1 }", "B { m: 1 }");
+    for body in [
+        format!("{{ if c {{ return {a} }}\nreturn {b} }}"),
+        format!("{{ if c {{ return {a} }}\n{b} }}"),
+        format!("{{ if c {{ {a} }} else {{ return {b} }} }}"),
+        format!("{{ match c {{ true => return {a}, false => return {b} }} }}"),
+    ] {
+        for place in [
+            "run(c => BODY)",
+            "let h = Holder { f: c => BODY }",
+            "let g: fn(bool) dyn Show = c => BODY",
+        ] {
+            let place = place.replace("BODY", &body);
+            let src = format!(
+                "trait Show {{ fn show(self: &Self) i64 }}
+struct A {{ n: i64 }}
+struct B {{ m: i64 }}
+impl Show for A {{ fn show(self: &Self) i64 = 1 }}
+impl Show for B {{ fn show(self: &Self) i64 = 2 }}
+struct Holder {{ f: fn(bool) dyn Show }}
+fn run(f: fn(bool) dyn Show) {{ }}
+fn runo(f: fn(bool) Option<dyn Show>) {{ }}
+fn f() {{ {place} }}
+fn g() {{ runo(c => {{ if c {{ return Some({a}) }}\nSome({b}) }}) }}\n"
+            );
+            let found = codes(&src);
+            assert!(found.is_empty(), "{src}\n{found:?}");
+        }
+    }
+}
+
+#[test]
 fn a_generic_call_without_a_source_fits_a_normal_type() {
     for item in [
         "fn f() i64 { fail() }",

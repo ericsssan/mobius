@@ -2945,7 +2945,7 @@ fn written_iterator_adapter_results_keep_identity_only_for_supported_forms() {
         ),
         (
             "let",
-            "filter(x => { if true { return (1, 2) }\n true })",
+            "filter(x => { if true { return 1 }\n true })",
             "map(x => x)",
             &["E0701"][..],
         ),

@@ -1739,6 +1739,9 @@ struct Checker<'a> {
     /// their modules, and the signatures read from them so far.
     method_decls: HashMap<(String, String), Vec<(usize, SyntaxNode)>>,
     method_sigs: HashMap<(String, String), Option<Rc<FnSig>>>,
+    /// The lambda arguments whose expected result is a type parameter that the
+    /// call has to solve.
+    result_param_lambdas: HashSet<Span>,
     /// The operands of the current lambda's `return`s, with their types where
     /// known.
     lambda_returns: Vec<(Option<Ty>, SyntaxNode)>,
@@ -2073,6 +2076,7 @@ pub(crate) fn check_module(
         declared_results: HashMap::new(),
         method_decls: HashMap::new(),
         method_sigs: HashMap::new(),
+        result_param_lambdas: HashSet::new(),
         lambda_returns: Vec::new(),
         open_matches: HashSet::new(),
         bind_copy: HashMap::new(),
@@ -6705,9 +6709,10 @@ impl Checker<'_> {
         }
         let ret = match ret_want {
             Ty::Unknown | Ty::Ref(_) => {
-                // A method such as `forEach` may ignore the last value.
-                let ignored = opaque && returns.iter().any(|(t, _)| *t == Some(Ty::Void));
-                let report = ret_want == Ty::Unknown && !method_arg && !ignored;
+                // An expected result such as `dyn Trait` has no type here, and
+                // the returns need not agree on one.
+                let report = (expected.is_none() && !method_arg)
+                    || self.result_param_lambdas.contains(&span(e));
                 self.lambda_result(returns, found, operand.as_ref(), report)
             }
             r => r,
@@ -8004,14 +8009,23 @@ impl Checker<'_> {
             (Ty::Int(int), _) if mobius_syntax::integer_literal(value).is_some() => {
                 literal_fits(int, Some(value.clone()))
             }
-            // The items of a list in a case are not compared.
-            (Ty::Enum(_), K::CALL_EXPR)
-                if value.descendants().any(|n| n.kind() == K::LIST_EXPR) =>
-            {
-                true
+            (Ty::Enum(id), _) if self.inferred_cases.contains_key(&span(value)) => {
+                self.case_literals_fit(id, &self.inferred_cases[&span(value)])
             }
             _ => self.fits(want, self.value_type(value)) || self.literals_fit(want, value),
         })
+    }
+
+    /// Whether a generic enum case that was checked without the expected type
+    /// fits the enum `id`, with the literals in its arguments.
+    fn case_literals_fit(&self, id: u32, built: &InferredCase) -> bool {
+        let def = &self.enums[id as usize];
+        def.generic.as_ref().is_some_and(|g| g.0 == built.generic)
+            && built.args.iter().all(|(field, found, arg)| {
+                let want = def.cases[built.case].payload[*field];
+                (*found != Ty::IntLit && self.fits(want, *found))
+                    || self.literal_branch_fits(want, arg)
+            })
     }
 
     fn note_branches(&mut self, e: &SyntaxNode, branches: &[(Ty, SyntaxNode)]) {
@@ -8933,7 +8947,8 @@ impl Checker<'_> {
         if let Some(value) = value.filter(|_| !matches!(tail, Ty::Never | Ty::Void)) {
             returns.push((self.known_return(tail, value), value.clone()));
         }
-        let fallback = if tail == Ty::Never {
+        // Beside a return of unknown type, the last value does not prove `never`.
+        let fallback = if tail == Ty::Never || self.never_unproven(tail, Ty::Unknown) {
             Ty::Unknown
         } else {
             tail.defaulted()
@@ -18455,6 +18470,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             } else {
                 self.subst(raw, &foreign, &HashMap::new())
             };
+            if let (Ty::Func(f), Some(v)) = (raw, &v) {
+                if matches!(self.fn_tys[f as usize].ret, Ty::Param(p) if foreign.contains(&p)) {
+                    let mut lambdas = Vec::new();
+                    tails(v, &mut lambdas);
+                    self.result_param_lambdas.extend(lambdas.iter().map(span));
+                }
+            }
             let mut fold_callback = None;
             let payload = case.as_ref().map(|(payload, at)| payload[at[index]]);
             if let Some(payload) = payload {
