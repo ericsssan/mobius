@@ -696,6 +696,8 @@ Known gaps in the M1 checker:
 ### 7.4 Aliasing rules (checked per function, flow-sensitive)
 - While a `&mut` borrow of a place is live, no other borrow of that place (or overlapping place) may be used, and the owner may not be read, written, or moved (E0708).
 - While any `&` borrow is live, the place may not be mutated or moved (E0709).
+- An exclusive reference is lent, not copied or moved. A new name for `r: &mut T` borrows from `r`: `let a = r`, an assignment `a = r`, a pattern or loop variable, a tuple, list or `Option` that holds `r`, a closure that uses `r`, or a call result tied to `r`. While the new name is used later, `r` may not be read, written, passed on or lent again (E0708); after its last use `r` works again. This holds along a chain (`let a = r`, then `let b = a`). A new name with a written shared type (`let a: &T = r`) only reads, so `r` may still be read but not written (E0709). A binding that is given another reference stops holding the first one.
+- The arguments of a call are held until the call: `both(r, r)` for two `&mut` parameters is E0708. Passing `r` to several calls one after another is fine.
 - A borrow is live from creation through its last use, including uses through a result or alias that carries it (non-lexical). A returned borrow (7.3) keeps its source parameter's argument borrowed for as long as the result is live.
 - Disjoint fields of the same struct may be borrowed independently (`&mut a.x` and `&a.y`). Index projections never count as disjoint: `&mut v[i]` conflicts with `&v[j]` for any `i`, `j`.
 - A method receiver is borrowed for the call: mutably when the method takes `&mut self` (for std types: `push`, `pop`, `insert`, `remove`, `iterMut`, `getMut`, `clear`, `sort`, ...), shared otherwise. A `for` loop keeps what its iterable borrows borrowed through the whole loop, and `if let` / `match` bindings hold what the scrutinee borrows.
@@ -715,10 +717,18 @@ var u = User.new(n)
 let m = &mut u
 let n2 = &u          // ✗ E0708 `u` is mutably borrowed
 m.rename(x)
+
+fn birthday(r: &mut User) {
+    let a = r
+    r.age = 1        // ✗ E0708 `a` holds the value (used on next line)
+    a.age = 2        // last use of `a`
+    r.age = 3        // ✓ `r` works again
+}
 ```
 
 Known gaps in the M1 checker:
-- Liveness is judged on the source text: a borrow is live at a point if a binding holding it is used later in the text, except in another branch of the same `if` or `match`, or anywhere in an enclosing loop the holder was declared outside of. Paths that leave a branch early (`return`, `break`) are not taken into account, and a holder reassigned before its later use still counts as holding its old borrows: such programs are rejected though valid.
+- Liveness is judged on the source text: a borrow is live at a point if a binding holding it is used later in the text, except in another branch of the same `if` or `match`, or anywhere in an enclosing loop the holder was declared outside of. Paths that leave a branch early (`return`, `break`) are not taken into account, and a holder reassigned before its later use still counts as holding its old borrows: such programs are rejected though valid. A value lent by an exclusive reference follows the paths of the function and does not have these limits.
+- A tuple or list holds everything its elements borrow: after `let t = (r, q)`, a use of `t.1` also counts as a use of what `r` lent.
 - A lambda bound to a local borrows every outer binding it names, except names bound anywhere inside the lambda (its parameters, `let`s, patterns): such a name is excluded across the whole lambda, even where an outer binding of the same name is used before the inner one is declared, so that use is not counted as a borrow.
 - Two-phase borrows are not modelled: a mutating call whose argument uses a live borrow of the receiver (`v.push(r.len())` with `r = &v`) is rejected.
 
@@ -1039,7 +1049,7 @@ let p: Pair<&str, i64> = ...                // ✗ E0703
 
 - `const NAME = expr` and `comptime { ... }` blocks evaluate at compile time.
 - `comptime` parameters must be known at compile time and may be types (`comptime T: type`) or values.
-- In a `comptime` block, a local variable may be a generic argument only when an earlier `let name = literal` in the same block gives it an integer, `bool`, `char` or `f64` literal of the parameter's type and in its range; it fills a `comptime` value parameter of a declared generic type written in the type annotation of a `let` or `var` in that block; and no other declaration in scope uses its name or the name of that type. Without an annotation an integer literal is an `i64`. Other local variables, and any local variable as a generic argument of a call, are refused (E0315). A `const`, an imported name or a `comptime` parameter is refused too where a `let` or `var` in the block has the same name.
+- In a `comptime` block, a local variable may be a generic argument only when an earlier `let name = literal` in the same block gives it an integer, `bool`, `char` or `f64` literal of the parameter's type and in its range; it fills a `comptime` value parameter of a declared generic type written in the type annotation of a `let` or `var` in that block, on its own or as a type argument of another type, but not inside an array, slice, tuple, borrow or function type; and no other declaration in scope uses its name or the name of that type. Without an annotation an integer literal is an `i64`. Other local variables, and any local variable as a generic argument of a call, are refused (E0315). A `const`, an imported name or a `comptime` parameter is refused too where a `let` or `var` in the block has the same name.
 - Comptime code may call only `pure fn`s (§3.1), of any effect set, so it does no I/O and uses no capabilities, native-package calls or process operations (E1403). Evaluation has a step limit (default 10,000,000 steps) and a memory cap (default 256 MiB); E1402 when either is exceeded. "No I/O" also means comptime code cannot embed or import files or read environment variables.
 - Comptime reflection (the only reflection): `@typeInfo(T)` returns field/case descriptions; there is no runtime reflection.
 - Code generation: a comptime function may return a type or functions. `@derive(Debug, Eq, Hash, Clone)` on a struct/enum calls std comptime derive functions. Derive treats capability, `Pid` and `Inbox` fields as the copy handles they are (the §3.1 exemption): `Clone` copies the handle, `Eq`/`Hash` use its identity (the hash is deterministic per run seed), and `Debug` prints only the kind (`Fs(..)`, `Pid(#3)`), never paths or grants; the `#n` is stable only in deterministic tests, so outside them `Debug` prints `Pid(..)` and `assertSnapshot` of a value holding a `Pid` stays stable. No macros.

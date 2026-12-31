@@ -105,6 +105,9 @@ pub(super) const STD_MUTATING: &[&str] = &[
     "extend", "truncate", "set", "swap", "retain",
 ];
 
+/// Name of the binding that stands for an evaluated part of an expression.
+const PART: &str = "<part>";
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum LoanKind {
     Shared,
@@ -123,6 +126,9 @@ pub(super) struct Loan {
     kind: LoanKind,
     iterator_only: bool,
     view_role: ViewRole,
+    /// The borrowed binding is an exclusive reference that lends its value.
+    /// Uses after a conflicting access are found along the walked paths.
+    lent: bool,
     at: Span,
 }
 
@@ -138,6 +144,7 @@ struct LoopLoanOrigin {
     holder_only: bool,
     iterator_only: bool,
     view_role: ViewRole,
+    broken: bool,
     at: Span,
 }
 
@@ -204,6 +211,8 @@ pub(super) enum ViewRole {
 
 #[derive(Clone, Debug)]
 pub(super) struct MethodInfo {
+    /// Per parameter after `self`, as in [`FnSig::params`].
+    pub(super) params: Vec<(Option<String>, Option<bool>, bool)>,
     pub(super) mode: SelfMode,
     pub(super) ret_carry: bool,
     pub(super) result_storage: Storage,
@@ -241,6 +250,14 @@ impl FnSig {
     }
 }
 
+/// Positions in the per-function records where a lambda body starts.
+#[derive(Clone, Copy)]
+pub(super) struct LambdaRecords {
+    breaks: usize,
+    uses: usize,
+    captured_loans: usize,
+}
+
 /// The per-function borrow records.
 #[derive(Default)]
 pub(super) struct Borrows {
@@ -251,6 +268,12 @@ pub(super) struct Borrows {
     /// Holder uses: binding, position, node and loans held at that use.
     pub(super) uses: Vec<(usize, Span, SyntaxNode, Vec<usize>)>,
     pub(super) accesses: Vec<Access>,
+    /// Accesses to a binding whose value is lent: loan and access.
+    breaks: Vec<(usize, usize)>,
+    /// The first holder use that follows such an access: holder and position.
+    lent_conflicts: HashMap<(usize, usize), (usize, Span)>,
+    /// Loans given to a captured reference binding inside a lambda.
+    captured_loans: Vec<(usize, usize)>,
     /// A holder outliving the owner of a loan it holds: holder, loan,
     /// end of the owner's scope.
     pub(super) escapes: Vec<(usize, usize, usize)>,
@@ -392,6 +415,17 @@ fn overlap(a: &[String], b: &[String]) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// What an access to the borrowed place of `loan` breaks while it is live.
+fn conflict_code(loan: &Loan, access: Acc) -> Option<&'static str> {
+    match (loan.kind, access) {
+        // A new reference in the holder leaves the lent value alone.
+        (_, Acc::Rebind) if loan.lent && loan.holder_only => None,
+        (LoanKind::Mut, _) => Some("E0708"),
+        (LoanKind::Shared, Acc::Write | Acc::Rebind | Acc::Move | Acc::Mut) => Some("E0709"),
+        _ => None,
+    }
+}
+
 fn is_loop(k: K) -> bool {
     matches!(k, K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR)
 }
@@ -503,6 +537,315 @@ impl Mover<'_> {
                 .contains(&self.vars[v].decl)
     }
 
+    /// `v` is an exclusive reference whose value a new name borrows from it
+    /// (§7.4). Checked iterator items, Option references and String
+    /// references follow their own access facts.
+    pub(super) fn lends(&self, v: usize) -> bool {
+        self.reference_holder(v)
+            && self.vars[v].storage.iterator_access().is_none()
+            && !self.reference_option_holder(v)
+            && {
+                let value = self.binding_borrow_value(v).unwrap_or_default();
+                // A written `&mut T` counts even where the access of the value
+                // is not known.
+                let written = self.vars[v].ty.as_ref().is_some_and(|ty| {
+                    ty.kind() == K::REF_TYPE
+                        && super::ref_access(ty) == Some(BorrowAccess::Exclusive)
+                });
+                !value.string_reference
+                    && !value.opaque_string_reference
+                    && (written || value.access == Some(BorrowAccess::Exclusive))
+            }
+    }
+
+    /// How the position of `e`, an exclusive reference used by value, takes
+    /// it: as a new exclusive or shared reference, or only its value (`None`).
+    pub(super) fn lend_access(&self, e: &SyntaxNode) -> Option<BorrowAccess> {
+        const LEND: Option<BorrowAccess> = Some(BorrowAccess::Exclusive);
+        let written = |ty: &SyntaxNode| {
+            if !carrying(ty) {
+                None
+            } else if ty.descendants_with_tokens().any(|t| t.kind() == K::AMP_MUT) {
+                LEND
+            } else {
+                Some(BorrowAccess::Shared)
+            }
+        };
+        let mut at = e.clone();
+        loop {
+            if self.facts.scalar_reference_reads.contains(&span(&at)) {
+                return None;
+            }
+            let Some(parent) = at.parent() else {
+                return LEND;
+            };
+            match parent.kind() {
+                K::PAREN_EXPR | K::TUPLE_EXPR | K::LIST_EXPR | K::MATCH_ARM => {}
+                K::EXPR_STMT | K::BLOCK => {
+                    if at.next_sibling().is_some() {
+                        return None;
+                    }
+                }
+                K::IF_EXPR if at.kind() != K::BLOCK && at.kind() != K::IF_EXPR => return None,
+                K::IF_EXPR => {}
+                K::BIN_EXPR if first_token(&parent, K::PIPE_GT).is_none() => return None,
+                // Reading through the reference, unless `at` is a value that holds it.
+                K::INTERPOLATION | K::FIELD_EXPR | K::INDEX_EXPR | K::PREFIX_EXPR
+                    if strip_parens(&at) == strip_parens(e) =>
+                {
+                    return None;
+                }
+                K::LET_STMT | K::VAR_STMT => {
+                    let ty = self.expanded(parent.children().find(|c| c.kind().is_type()));
+                    return ty.as_ref().map_or(LEND, written);
+                }
+                K::ASSIGN_STMT => {
+                    let target = exprs(&parent).next()?;
+                    if target == at || first_token(&parent, K::EQ).is_none() {
+                        return None;
+                    }
+                    if let Some((ty, _)) = self.written_ty(&target) {
+                        return written(&ty);
+                    }
+                    return match self.place(&target) {
+                        Some((v, path)) if path.is_empty() => {
+                            if !self.reference_holder(v) && !self.borrowish(v) {
+                                None
+                            } else {
+                                self.binding_borrow_value(v)
+                                    .and_then(|value| value.access)
+                                    .or(LEND)
+                            }
+                        }
+                        _ => LEND,
+                    };
+                }
+                K::ARG => {
+                    let call = parent.parent()?.parent()?;
+                    let callee = strip_parens(&exprs(&call).next()?);
+                    if let Some(&access) = self
+                        .facts
+                        .reference_method_args
+                        .get(&span(&strip_parens(&at)))
+                    {
+                        return Some(access);
+                    }
+                    let index = parent
+                        .parent()?
+                        .children()
+                        .filter(|c| c.kind() == K::ARG)
+                        .position(|c| c == parent)?;
+                    if callee.kind() == K::LAMBDA
+                        || self.place(&callee).is_some_and(|(_, f)| f.is_empty())
+                    {
+                        let params = self.function_value_access(&callee);
+                        return params.get(index).copied().flatten().or(LEND);
+                    }
+                    if callee.kind() == K::FIELD_EXPR && self.module_fn(&callee).is_none() {
+                        return self.method_arg_access(&callee, &parent, index);
+                    }
+                    let name = self.module_fn(&callee).or_else(|| {
+                        (callee.kind() == K::PATH_EXPR)
+                            .then(|| callee.text().to_string().trim().to_string())
+                    });
+                    let Some(name) = name else {
+                        return LEND;
+                    };
+                    if let Some(sig) = self.sigs.get(&name) {
+                        let slot = self.facts.named_call_arg_slots.get(&span(&parent));
+                        if slot.is_none() && first_token(&parent, K::COLON).is_some() {
+                            // The call does not fit the signature.
+                            return Some(BorrowAccess::Shared);
+                        }
+                        let param = sig.params.get(slot.copied().unwrap_or(index));
+                        return match param.and_then(|p| p.1) {
+                            Some(false) => Some(BorrowAccess::Shared),
+                            _ => LEND,
+                        };
+                    }
+                    if name == "print" {
+                        return None;
+                    }
+                    at = call;
+                    continue;
+                }
+                _ => return LEND,
+            }
+            at = parent;
+        }
+    }
+
+    /// How a method or associated function takes its argument `arg`, when it
+    /// is an exclusive reference.
+    fn method_arg_access(
+        &self,
+        callee: &SyntaxNode,
+        arg: &SyntaxNode,
+        index: usize,
+    ) -> Option<BorrowAccess> {
+        let lend = Some(BorrowAccess::Exclusive);
+        let (Some(recv), Some(method)) = (exprs(callee).next(), super::last_ident(callee)) else {
+            return lend;
+        };
+        let recv = strip_parens(&recv);
+        let named_type = (recv.kind() == K::PATH_EXPR && self.place(&recv).is_none())
+            .then(|| self.canon(recv.text().to_string().trim()));
+        let info = named_type
+            .and_then(|ty| self.method_infos.get(&(ty, method.clone())).cloned())
+            .or_else(|| self.method_info(&recv, &method));
+        let Some(info) = info else {
+            // A std method that gives an owned result only reads its
+            // argument, unless it stores it in the receiver.
+            return if OWNED_RESULT.contains(&method.as_str())
+                && !STD_MUTATING.contains(&method.as_str())
+            {
+                Some(BorrowAccess::Shared)
+            } else {
+                lend
+            };
+        };
+        let param = if first_token(arg, K::COLON).is_some() {
+            let name = first_token(arg, K::IDENT);
+            info.params.iter().find(|p| {
+                name.as_ref()
+                    .is_some_and(|n| p.0.as_deref() == Some(n.text()))
+            })
+        } else {
+            info.params.get(index)
+        };
+        match param.and_then(|p| p.1) {
+            Some(false) => Some(BorrowAccess::Shared),
+            _ => lend,
+        }
+    }
+
+    /// Whether a part of an expression keeps this source until the whole
+    /// expression has been evaluated.
+    fn kept_by_part(&self, source: &Src) -> bool {
+        match source.source_roles().0 {
+            Src::Place(v, _, mutable) | Src::Reborrow(v, _, mutable) => *mutable || self.lends(*v),
+            Src::Loan(id) => {
+                let loan = &self.bw.loans[*id];
+                loan.lent || loan.kind == LoanKind::Mut
+            }
+            _ => false,
+        }
+    }
+
+    /// Hold what `part` borrows while the rest of its call or literal `whole`
+    /// is evaluated.
+    pub(super) fn hold_part(&mut self, part: &SyntaxNode, whole: &SyntaxNode) -> Option<usize> {
+        let mut sources = self.srcs(part);
+        sources.retain(|source| self.kept_by_part(source));
+        if sources.is_empty() || self.state.dead {
+            return None;
+        }
+        let id = self.vars.len();
+        let start = span(whole).start;
+        self.declare(PART, false, None, None);
+        // No name refers to it.
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.pop();
+        }
+        self.vars[id].decl = start..start;
+        self.hold(id, &sources, span(part), false);
+        Some(id)
+    }
+
+    /// The end of a call or literal, where all its parts are used together.
+    pub(super) fn use_parts(&mut self, parts: &[usize], whole: &SyntaxNode) {
+        for &id in parts {
+            self.holder_use(id, whole);
+            if let Some((_, at, _, _)) = self.bw.uses.last_mut() {
+                *at = at.end.saturating_sub(1)..at.end;
+            }
+            self.state.holds.remove(&id);
+        }
+    }
+
+    /// The reference binding `v` gets a new reference: what was lent through
+    /// the old one no longer restricts it.
+    pub(super) fn end_lending(&mut self, v: usize) {
+        let loans = &self.bw.loans;
+        for held in self.state.holds.values_mut() {
+            held.retain(|&id| {
+                let loan = &loans[id];
+                !(loan.lent && loan.holder_only && loan.owner == Some(v))
+            });
+        }
+    }
+
+    /// Storing into a part of `v` adds what an exclusive reference lent to
+    /// the stored value.
+    pub(super) fn hold_stored(&mut self, v: usize, mut srcs: Vec<Src>, at: Span) {
+        srcs.retain(|source| self.any_lent(std::slice::from_ref(source)));
+        if srcs.is_empty() || self.state.dead {
+            return;
+        }
+        let before = self.state.holds.get(&v).cloned().unwrap_or_default();
+        let broken = self.state.broken.clone();
+        self.hold(v, &srcs, at, false);
+        self.state.broken = broken;
+        let held = self.state.holds.entry(v).or_default();
+        self.bw
+            .captured_loans
+            .extend(held.iter().map(|&id| (v, id)));
+        for id in before {
+            if !held.contains(&id) {
+                held.push(id);
+            }
+        }
+    }
+
+    /// Keep the loans a lambda body gives a captured reference binding.
+    pub(super) fn hold_captured(&mut self, v: usize, srcs: &[Src], at: Span) {
+        self.hold(v, srcs, at, false);
+        let held = self.state.holds.get(&v).into_iter().flatten();
+        self.bw.captured_loans.extend(held.map(|&id| (v, id)));
+        self.state.storage_replacements.insert(v);
+    }
+
+    pub(super) fn lambda_records(&self) -> LambdaRecords {
+        LambdaRecords {
+            breaks: self.bw.breaks.len(),
+            uses: self.bw.uses.len(),
+            captured_loans: self.bw.captured_loans.len(),
+        }
+    }
+
+    /// Bring what a lambda body does to lent values into the state around
+    /// it. The body may run more than once, so its accesses also reach its
+    /// own earlier uses of captured names.
+    pub(super) fn end_lambda_lending(&mut self, start: LambdaRecords, var_base: usize) {
+        if self.state.dead {
+            return;
+        }
+        for &(v, loan) in &self.bw.captured_loans[start.captured_loans..] {
+            if v < var_base {
+                let held = self.state.holds.entry(v).or_default();
+                if !held.contains(&loan) {
+                    held.push(loan);
+                }
+            }
+        }
+        for &(loan, access) in &self.bw.breaks[start.breaks..] {
+            for (&holder, held) in &self.state.holds {
+                if held.contains(&loan) {
+                    let broken = self.state.broken.entry((holder, loan)).or_default();
+                    broken.insert(access);
+                }
+            }
+            for (holder, at, _, held) in &self.bw.uses[start.uses..] {
+                if *holder < var_base && held.contains(&loan) {
+                    self.bw
+                        .lent_conflicts
+                        .entry((access, loan))
+                        .or_insert_with(|| (*holder, at.clone()));
+                }
+            }
+        }
+    }
+
     fn holder_source(&self, v: usize, path: Vec<String>, mutable: bool) -> Src {
         // Only positive reference evidence makes this a reborrow. An
         // aggregate can carry loans independently of its own storage.
@@ -517,12 +860,15 @@ impl Mover<'_> {
     /// the state around it.
     pub(super) fn holds_of(&self, v: usize) -> Vec<usize> {
         let mut out: Vec<usize> = self.state.holds.get(&v).cloned().unwrap_or_default();
-        for l in &self.lambdas {
-            if let Some(h) = l.outer.holds.get(&v) {
-                for x in h {
-                    if !out.contains(x) {
-                        out.push(*x);
-                    }
+        let mut inner = &self.state;
+        for l in self.lambdas.iter().rev() {
+            if inner.storage_replacements.contains(&v) {
+                break;
+            }
+            inner = &l.outer;
+            for x in inner.holds.get(&v).into_iter().flatten() {
+                if !out.contains(x) {
+                    out.push(*x);
                 }
             }
         }
@@ -534,13 +880,16 @@ impl Mover<'_> {
         self.vars[v].borrow || self.vars[v].carry || !self.holds_of(v).is_empty()
     }
 
-    /// Every loan active now, with its holders.
-    fn active(&self) -> Vec<(usize, Vec<usize>)> {
+    /// Every loan of `owner` active now, with its holders.
+    fn active(&self, owner: usize) -> Vec<(usize, Vec<usize>)> {
         let mut map: HashMap<usize, Vec<usize>> = HashMap::new();
         let states = std::iter::once(&self.state).chain(self.lambdas.iter().map(|l| &l.outer));
         for s in states {
             for (h, ls) in &s.holds {
                 for l in ls {
+                    if self.bw.loans[*l].owner != Some(owner) {
+                        continue;
+                    }
                     let e = map.entry(*l).or_default();
                     if !e.contains(h) {
                         e.push(*h);
@@ -558,7 +907,8 @@ impl Mover<'_> {
         if self.state.dead {
             return;
         }
-        let active = self.active();
+        let owner = self.collection_alias_source(v);
+        let active = self.active(owner);
         if active.is_empty() {
             return;
         }
@@ -566,6 +916,17 @@ impl Mover<'_> {
             self.state.condition_accesses.insert(self.bw.accesses.len());
         }
         let mut active = active;
+        let id = self.bw.accesses.len();
+        for (l, holders) in &active {
+            let loan = &self.bw.loans[*l];
+            if loan.lent && overlap(&loan.path, &path) && conflict_code(loan, kind).is_some() {
+                for &holder in holders {
+                    let broken = self.state.broken.entry((holder, *l)).or_default();
+                    broken.insert(id);
+                }
+                self.bw.breaks.push((*l, id));
+            }
+        }
         if !self.bw.string_reborrow_parents.is_empty() {
             let current = self.holds_of(v);
             active.retain(|(loan, _)| {
@@ -580,7 +941,7 @@ impl Mover<'_> {
             });
         }
         self.bw.accesses.push(Access {
-            v: self.collection_alias_source(v),
+            v: owner,
             path,
             kind,
             node: node.clone(),
@@ -589,11 +950,63 @@ impl Mover<'_> {
         });
     }
 
+    /// A use of `v` keeps the values lent to it locked until here: every
+    /// conflicting access on a path to this point is an error.
+    pub(super) fn lent_use(&mut self, v: usize, held: &[usize], at: Span) {
+        if self.state.dead {
+            return;
+        }
+        for &loan in held {
+            let states =
+                std::iter::once(&self.state).chain(self.lambdas.iter().map(|lambda| &lambda.outer));
+            for &access in states
+                .filter_map(|state| state.broken.get(&(v, loan)))
+                .flatten()
+            {
+                self.bw
+                    .lent_conflicts
+                    .entry((access, loan))
+                    .or_insert_with(|| (v, at.clone()));
+            }
+        }
+    }
+
+    /// The part of a tuple literal that a tuple pattern binds to `name`.
+    pub(super) fn literal_part(
+        init: &SyntaxNode,
+        pat: &SyntaxNode,
+        name: &Span,
+    ) -> Option<SyntaxNode> {
+        let init = strip_parens(init);
+        if init.kind() != K::TUPLE_EXPR || pat.kind() != K::TUPLE_PAT {
+            return None;
+        }
+        let parts: Vec<_> = exprs(&init).collect();
+        if parts.len() != pat.children().count() {
+            return None;
+        }
+        let (part, sub) = parts
+            .into_iter()
+            .zip(pat.children())
+            .find(|(_, sub)| contains(sub, name))?;
+        Self::literal_part(&part, &sub, name).or(Some(part))
+    }
+
+    /// Whether `sources` come from a value lent by an exclusive reference.
+    pub(super) fn any_lent(&self, sources: &[Src]) -> bool {
+        sources.iter().any(|source| match source.source_roles().0 {
+            Src::Place(v, _, _) | Src::Reborrow(v, _, _) => self.lends(*v),
+            Src::Loan(id) => self.bw.loans[*id].lent,
+            _ => false,
+        })
+    }
+
     /// Record a holder use for liveness and check whether a loan it carries
     /// has outlived its owner or temporary.
     pub(super) fn holder_use(&mut self, v: usize, at: &SyntaxNode) {
         let held = self.holds_of(v);
         self.bw.uses.push((v, span(at), at.clone(), held.clone()));
+        self.lent_use(v, &held, span(at));
         if !self.state.dead {
             for &l in &held {
                 let end = std::iter::once(&self.state)
@@ -644,12 +1057,24 @@ impl Mover<'_> {
             let held = self.holds_of(v);
             if !held.is_empty() {
                 // Keep the contained loans and record access to the holder.
-                let mut out: Vec<Src> = held.into_iter().map(Src::Loan).collect();
+                let mut out: Vec<Src> = held
+                    .into_iter()
+                    .map(|id| {
+                        let loan = &self.bw.loans[id];
+                        match loan.owner {
+                            // A shared view only reads the values its source was lent.
+                            Some(owner) if loan.lent && loan.holder_only && !mutable => {
+                                Src::Reborrow(owner, loan.path.clone(), false)
+                            }
+                            _ => Src::Loan(id),
+                        }
+                    })
+                    .collect();
                 out.push(self.holder_source(v, f, mutable));
                 return out;
             }
             if self.reference_holder(v) {
-                if self.iterator_view_access(&e) == Some(BorrowAccess::Exclusive) {
+                if self.lends(v) || self.iterator_view_access(&e) == Some(BorrowAccess::Exclusive) {
                     // The external referent has no local source loan, but a
                     // child view still restricts its checked parent holder.
                     return vec![Src::Ext, self.holder_source(v, f, mutable)];
@@ -776,7 +1201,18 @@ impl Mover<'_> {
             // borrows, §7.2). An iterator in a tuple can still carry the
             // tuple binding's retained source loans.
             if !f.is_empty() && !self.iterator_storage(&e) {
-                return Vec::new();
+                // A reference in a tuple slot keeps what was lent to it.
+                let mut held = self.holds_of(v);
+                held.retain(|&id| self.bw.loans[id].lent);
+                if held.is_empty() || !self.expression_storage(&e).is_reference() {
+                    return Vec::new();
+                }
+                return held.into_iter().map(Src::Loan).collect();
+            }
+            if f.is_empty() && self.lends(v) {
+                return self.lend_access(&e).map_or_else(Vec::new, |a| {
+                    self.borrow_of(&e, a == BorrowAccess::Exclusive)
+                });
             }
             let held = self.holds_of(v);
             if !held.is_empty() {
@@ -859,8 +1295,16 @@ impl Mover<'_> {
                 }
                 out
             }
+            // A reference taken out of a tuple literal or result.
+            K::FIELD_EXPR if self.expression_storage(&e).is_reference() => {
+                let mut out = exprs(&e).next().map_or_else(Vec::new, |b| self.srcs(&b));
+                if !self.any_lent(&out) {
+                    out.clear();
+                }
+                out
+            }
             K::LAMBDA => self.lambda_srcs(&e),
-            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK => self
+            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK | K::LOOP_EXPR => self
                 .branch_sources
                 .get(&span(&e))
                 .cloned()
@@ -1232,7 +1676,7 @@ impl Mover<'_> {
         let mut srcs = self.srcs(arg);
         // Reborrow the holder itself as long as the result is live.
         if let Some((v, path)) = self.place(arg) {
-            if path.is_empty() && !self.holds_of(v).is_empty() {
+            if path.is_empty() && !self.lends(v) && !self.holds_of(v).is_empty() {
                 srcs.insert(0, self.holder_source(v, Vec::new(), mutable));
             }
         }
@@ -1322,6 +1766,13 @@ impl Mover<'_> {
             }
             seen.push(v);
             let mutable = e.descendants().any(|x| {
+                if x.kind() == K::PATH_EXPR
+                    && self.lends(v)
+                    && self.place(&x).is_some_and(|(w, _)| w == v)
+                    && self.lend_access(&x) == Some(BorrowAccess::Exclusive)
+                {
+                    return true;
+                }
                 let target = match x.kind() {
                     K::ASSIGN_STMT => exprs(&x).next(),
                     K::PREFIX_EXPR if super::ref_access(&x) == Some(BorrowAccess::Exclusive) => {
@@ -1352,13 +1803,20 @@ impl Mover<'_> {
             Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).cloned(),
             Some(Owner::Std | Owner::StdIter) => None,
             Some(Owner::Cap) => Some(MethodInfo {
+                params: Vec::new(),
                 mode: SelfMode::Value,
                 ret_carry: false,
                 result_storage: Storage::Unknown,
             }),
             None => {
                 let all = self.method_names.get(m)?;
+                let first = &all.first()?.params;
                 Some(MethodInfo {
+                    params: if all.iter().all(|i| i.params == *first) {
+                        first.clone()
+                    } else {
+                        Vec::new()
+                    },
                     mode: if all.iter().any(|i| i.mode == SelfMode::Mut) {
                         SelfMode::Mut
                     } else if all.iter().any(|i| i.mode == SelfMode::Shared) {
@@ -1409,6 +1867,7 @@ impl Mover<'_> {
             },
             iterator_only: false,
             view_role: ViewRole::Derived,
+            lent: false,
             at: at.clone(),
         });
         self.hold(h, &[Src::Loan(id)], at, false);
@@ -1426,6 +1885,9 @@ impl Mover<'_> {
             .storage
             .iter()
             .any(|(&binding, storage)| binding < outer_bindings && storage.contains_iterator())
+            && !self.state.holds.iter().any(|(&binding, held)| {
+                binding < outer_bindings && held.iter().any(|&id| self.bw.loans[id].lent)
+            })
         {
             return false;
         }
@@ -1444,6 +1906,7 @@ impl Mover<'_> {
                     holder_only: loan.holder_only,
                     iterator_only: loan.iterator_only,
                     view_role: loan.view_role,
+                    broken: self.state.broken.contains_key(&(holder, id)),
                     at: loan.at.clone(),
                 });
             }
@@ -1476,6 +1939,7 @@ impl Mover<'_> {
                         kind: if *m { LoanKind::Mut } else { LoanKind::Shared },
                         iterator_only,
                         view_role: view_role.unwrap_or(ViewRole::Derived),
+                        lent: self.lends(*v),
                         at: at.clone(),
                     });
                 }
@@ -1507,6 +1971,7 @@ impl Mover<'_> {
                         kind: LoanKind::Temp,
                         iterator_only,
                         view_role: view_role.unwrap_or(ViewRole::Derived),
+                        lent: false,
                         at: sp.clone(),
                     });
                 }
@@ -1529,6 +1994,9 @@ impl Mover<'_> {
                 self.state.expired_loans.entry(id).or_insert(end);
             }
         }
+        self.state
+            .broken
+            .retain(|(holder, loan), _| *holder != h || ids.contains(loan));
         if ids.is_empty() {
             self.state.holds.remove(&h);
         } else {
@@ -1883,21 +2351,68 @@ impl Mover<'_> {
         Some((start..after, proven_end))
     }
 
+    /// `r` used while another name holds its value.
+    fn lent_conflict(
+        &self,
+        code: &'static str,
+        a: &Access,
+        loan: &Loan,
+        holder: usize,
+        later: &Span,
+    ) -> Diagnostic {
+        let place = self.render(a.v, &a.path);
+        let owner = self.render(a.v, &loan.path);
+        let name = &self.vars[a.v].name;
+        let (holder, last) = if self.vars[holder].name == PART {
+            (
+                "an earlier part of this expression".to_string(),
+                "the whole expression has been evaluated",
+            )
+        } else {
+            (format!("`{}`", self.vars[holder].name), "its last use")
+        };
+        let verb = match a.kind {
+            Acc::Read | Acc::Shared => "use",
+            Acc::Write | Acc::Rebind => "write",
+            Acc::Move => "move",
+            Acc::Mut => "lend",
+        };
+        let how = if loan.kind == LoanKind::Mut {
+            "holds"
+        } else {
+            "reads"
+        };
+        Diagnostic::error(
+            code,
+            format!("cannot {verb} `{place}` while {holder} {how} the value of `{owner}`"),
+            span(&a.node),
+        )
+        .with_label(loan.at.clone(), format!("`{owner}` is lent here"))
+        .with_label(later.clone(), format!("{holder} is used here"))
+        .with_note(format!(
+            "{holder} {how} the value until {last}; after that `{name}` can be used again (spec §7.4)"
+        ))
+    }
+
     /// Judge the function's records (called at its end).
     pub(super) fn finish_borrows(&mut self) {
         let bw = std::mem::take(&mut self.bw);
         let mut out = Vec::new();
-        for a in &bw.accesses {
+        for (id, a) in bw.accesses.iter().enumerate() {
             for (l, holders) in &a.active {
                 let loan = &bw.loans[*l];
                 if loan.owner != Some(a.v) || !overlap(&loan.path, &a.path) {
                     continue;
                 }
-                let code = match (loan.kind, a.kind) {
-                    (LoanKind::Mut, _) => "E0708",
-                    (LoanKind::Shared, Acc::Write | Acc::Rebind | Acc::Move | Acc::Mut) => "E0709",
-                    _ => continue,
+                let Some(code) = conflict_code(loan, a.kind) else {
+                    continue;
                 };
+                if loan.lent {
+                    if let Some((holder, later)) = bw.lent_conflicts.get(&(id, *l)) {
+                        out.push(self.lent_conflict(code, a, loan, *holder, later));
+                    }
+                    continue;
+                }
                 let requires_same_loan = self.facts.checked_string_reborrows.contains_key(&loan.at);
                 let region = self.later_use_region(a, loan);
                 let mut conflict = false;
@@ -2119,6 +2634,7 @@ mod iteration_tests {
             kind: LoanKind::Shared,
             iterator_only: false,
             view_role: ViewRole::Derived,
+            lent: false,
             at: 2..3,
         };
         let mut state = State {

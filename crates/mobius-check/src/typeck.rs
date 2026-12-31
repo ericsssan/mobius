@@ -1758,6 +1758,7 @@ struct Checker<'a> {
     scalar_referents: HashMap<Span, Ty>,
     scalar_reference_reads: HashSet<Span>,
     owned_pattern_bindings: std::collections::HashSet<Span>,
+    scalar_pattern_bindings: HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
@@ -1910,6 +1911,8 @@ pub struct Facts {
     /// Scalar bindings whose iterator slot type has no reference access.
     /// Loan checking still requires ownership evidence from the slot storage.
     pub owned_pattern_bindings: std::collections::HashSet<Span>,
+    /// Names bound by a pattern to a number, `bool`, `char` or distinct value.
+    pub(crate) scalar_pattern_bindings: HashSet<Span>,
     /// While-let conditions that produce an owned prelude Option.
     pub owned_while_conditions: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
@@ -2079,6 +2082,7 @@ pub(crate) fn check_module(
         scalar_referents: HashMap::new(),
         scalar_reference_reads: HashSet::new(),
         owned_pattern_bindings: std::collections::HashSet::new(),
+        scalar_pattern_bindings: HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
@@ -2173,6 +2177,7 @@ pub(crate) fn check_module(
         scalar_reference_reads: c.scalar_reference_reads,
         exclusive_scalar_referents: c.scalar_referents.into_keys().collect(),
         owned_pattern_bindings: c.owned_pattern_bindings,
+        scalar_pattern_bindings: c.scalar_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
@@ -4456,7 +4461,7 @@ impl Checker<'_> {
             tspan(name),
         )
         .with_note(
-            "a local variable is accepted only for a `comptime` value parameter of a declared generic type, written in the type annotation of a `let` or `var`",
+            "a local variable is accepted only for a `comptime` value parameter of a declared generic type, written in the type annotation of a `let` or `var` and not inside an array, slice, tuple, borrow or function type",
         )
         .with_note(
             "an earlier `let` (not `var`) in the same `comptime` block must give it a literal of the parameter's type, within its range, and nothing else in scope may declare its name or the name of that type",
@@ -11704,6 +11709,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         self.record_type(at, ty);
     }
 
+    fn record_scalar_pattern(&mut self, name: &SyntaxToken, ty: Ty) {
+        if Self::scalar_copies(ty) {
+            self.scalar_pattern_bindings.insert(tspan(name));
+        }
+    }
+
     fn expression_item(&self, e: &SyntaxNode, ty: Ty) -> Option<IteratorItem> {
         if let Some(IteratorValue::Item(item)) = self.iterator_value(e) {
             return Some(item);
@@ -14411,6 +14422,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 let copy = self.copy_of(ty);
                 self.bind_copy.insert(tspan(&tok), copy);
+                self.record_scalar_pattern(&tok, ty);
                 self.record_type(tspan(&tok), ty);
                 self.bind(tok.text(), ty);
             }
@@ -14453,6 +14465,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     if let Some(tok) = first_token(pat, K::IDENT) {
                         let copy = self.copy_of(ty);
                         self.bind_copy.insert(tspan(&tok), copy);
+                        self.record_scalar_pattern(&tok, ty);
                         self.record_type(tspan(&tok), ty);
                         self.bind(tok.text(), ty);
                     }

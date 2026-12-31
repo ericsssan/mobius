@@ -1310,7 +1310,7 @@ fn checked_set_lookups_preserve_shared_loans_and_copy_evidence() {
             }
             let copied = format!(
                 "fn f(xs: &mut Set<i64>) {{\n let alias = xs\n{}\n}}",
-                scope.replace("ACTION", "xs.clear()\n alias.clear()\n use(item)")
+                scope.replace("ACTION", "alias.clear()\n xs.clear()\n use(item)")
             );
             assert_eq!(codes(&copied), NONE, "{copied}");
         }
@@ -1724,7 +1724,7 @@ fn checked_list_payloads_keep_loans_through_receiver_aliases() {
                 (String::new(), format!("{receiver}.push(mk())"), vec![]),
             ] {
                 let source = format!(
-                    "fn f(xs: &mut List<User>) {{\n let alias = xs\n let sibling = xs\n if let Some(item) = alias.{lookup} {{\n {before}\n show(item)\n {after}\n }}\n}}"
+                    "fn f(xs: &mut List<User>) {{\n let alias = xs\n let sibling = alias\n if let Some(item) = sibling.{lookup} {{\n {before}\n show(item)\n {after}\n }}\n}}"
                 );
                 assert_eq!(codes(&source), expected, "{source}");
             }
@@ -9653,7 +9653,7 @@ fn checked_collection_receiver_access_keeps_tuple_lookup_and_query_loans_distinc
             "let present = alias.containsKey(0)",
             "m.clear()",
             "print(present)",
-            &NONE[..],
+            &["E0708"][..],
         ),
         (
             "let (item, _) = alias.getMut(0)!",
@@ -11139,4 +11139,400 @@ fn a_wide_alias_is_summarised_once_per_change() {
         let source = format!("type B = {borrow}\ntype W = ({wide})\nstruct S {{ x: W }}\n");
         assert_eq!(codes(&source), expected, "{borrow}");
     }
+}
+
+// ---- §7.4 lending an exclusive reference ----
+
+const LEND: &str = "struct Two { a: User, b: User }
+enum Event { Count(n: i64), Added(u: User), Empty }
+fn both(a: &mut User, b: &mut User) {}
+fn mixed(a: &mut User, b: &User) {}
+fn relay(u: &mut User) &mut User = u
+fn view(u: &mut User) &User = u
+fn pair(u: &mut User) (&mut User, i64) = (u, 1)
+fn reset(e: &mut Event) {}
+fn touch(n: &mut i64) {}
+fn cond() bool = true
+fn load() !i64 = 1
+fn run(g: fn()) {}
+";
+
+/// Check each body in a function with exclusive references `r` and `q`.
+fn lend_cases(cases: &[(&str, &[&str])]) {
+    for (body, expected) in cases {
+        let source =
+            format!("{LEND}fn f(r: &mut User, q: &mut User, n: &mut i64) {{\n{body}\n}}\n");
+        assert_eq!(codes(&source), *expected, "{body}");
+    }
+}
+
+#[test]
+fn lent_reference_is_locked_until_the_last_use_of_the_new_name() {
+    for conflict in [
+        "bump(r)",
+        "show(r)",
+        "print(r.age)",
+        "r.age = 1",
+        "r.age += 1",
+        "r.greet()",
+        "r.rename(\"x\".toString())",
+        "let c = r",
+        "let c = &r",
+        "let c = &mut r",
+        "let c = (r, 1)",
+        "if cond() { r.age = 1 }",
+        "if r.age == 1 {}",
+        "{ let c = r\n bump(c) }",
+        "let z = load() catch { r.age = 1\n 2 }",
+        "let z = load() catch e => { r.age = 1\n 2 }",
+        "run(() => { bump(r) })",
+        "run(() => { run(() => { r.age = 1 }) })",
+    ] {
+        for lend in [
+            "let a = r",
+            "let a = (r)",
+            "var a = r",
+            "let a: &mut User = r",
+            "var a: &mut User = r",
+            "var a = q\n a = r",
+            "var a: &mut User = q\n a = r",
+            "let a = { r }",
+            "let a = if cond() { r } else { q }",
+            "let a = match 1 { 1 => r, _ => q }",
+            "let a = loop { break r }",
+            "let b = r\n let a = b",
+            "let a = relay(r)",
+            "let a = relay(relay(r))",
+            "let (a, k) = (r, 1)",
+            "let (a, k) = pair(r)",
+            "let t = (r, 1)\n let a = t.0",
+            "let a = Some(r)!",
+            "let a = Some(r).unwrapOr(q)",
+            "var a = q\n run(() => { a = r })",
+        ] {
+            lend_cases(&[
+                (&format!("{lend}\n {conflict}\n a.age = 2"), &["E0708"]),
+                (&format!("{lend}\n a.age = 2\n {conflict}"), &[]),
+            ]);
+        }
+    }
+}
+
+#[test]
+fn two_names_of_an_exclusive_reference_cannot_be_used_in_turn() {
+    lend_cases(&[
+        ("let a = r\n let b = r\n bump(a)\n bump(b)", &["E0708"]),
+        ("let a = r\n let b = r\n bump(b)\n bump(a)", &["E0708"]),
+        (
+            "let a: &mut User = r\n let b: &mut User = r\n bump(b)\n bump(a)",
+            &["E0708"],
+        ),
+        ("let a = r\n let b = a\n a.age = 1\n bump(b)", &["E0708"]),
+        (
+            "let a = r\n let b = a\n let c = b\n r.age = 1\n bump(c)",
+            &["E0708"],
+        ),
+        ("let a = n\n let b = n\n touch(a)\n touch(b)", &["E0708"]),
+        ("let a = n\n print(n)\n touch(a)", &["E0708"]),
+        ("let t = (r, r)", &["E0708"]),
+        ("let o = Some(r)\n r.age = 1\n bump(o!)", &["E0708"]),
+        (
+            "if let Some(x) = Some(r) { r.age = 1\n bump(x) }",
+            &["E0708"],
+        ),
+        ("match r { x => { r.age = 1\n bump(x) } }", &["E0708"]),
+        ("for u in [r, q] { r.age = 1\n bump(u) }", &["E0708"]),
+        ("let l = [r]\n r.age = 1\n print(l.len())", &["E0708"]),
+        ("let a = r\n bump(a)\n let b = r\n bump(b)\n bump(r)", &[]),
+        ("let a = r\n let b = a\n bump(b)\n bump(a)\n bump(r)", &[]),
+        ("let a = r\n let b = r", &[]),
+        ("let (a, b) = (r, q)\n bump(a)\n r.age = 1\n bump(b)", &[]),
+        ("let v: i64 = n\n touch(n)\n print(v)", &[]),
+        ("bump(r)\n bump(r)\n r.age = 1\n bump(r)", &[]),
+    ]);
+}
+
+#[test]
+fn lent_match_payloads_restrict_the_payload_name() {
+    for scope in [
+        "match o { Some(r) => { BODY }, None => {} }",
+        "if let Some(r) = o { BODY }",
+        "while let Some(r) = o { BODY\n break }",
+    ] {
+        for (body, expected) in [
+            ("let a = r\n let b = r\n bump(a)\n bump(b)", &["E0708"][..]),
+            ("let a = r\n r.age = 1\n bump(a)", &["E0708"]),
+            ("both(r, r)", &["E0708"]),
+            ("let a = r\n bump(a)\n bump(r)", &NONE),
+        ] {
+            let source = format!(
+                "{LEND}fn f(o: Option<&mut User>) {{ {} }}",
+                scope.replace("BODY", body)
+            );
+            assert_eq!(codes(&source), expected, "{source}");
+        }
+    }
+    for (body, expected) in [
+        (
+            "match e { Added(u) => { reset(e)\n show(u) }, _ => {} }",
+            &["E0708"][..],
+        ),
+        (
+            "match e { Added(u) => { show(u)\n reset(e) }, _ => {} }",
+            &NONE,
+        ),
+        (
+            "match e { Count(n) => { reset(e)\n print(n) }, _ => {} }",
+            &NONE,
+        ),
+        ("if let Count(n) = e { reset(e)\n print(n) }", &NONE),
+    ] {
+        let source = format!("{LEND}fn f(e: &mut Event) {{ {body} }}");
+        assert_eq!(codes(&source), expected, "{source}");
+    }
+}
+
+#[test]
+fn lent_references_follow_the_paths_of_the_function() {
+    lend_cases(&[
+        // Branches and early exits.
+        ("if cond() { let a = r\n bump(a) } else { bump(r) }", &[]),
+        ("let a = r\n if cond() { bump(a) } else { bump(r) }", &[]),
+        (
+            "let a = r\n if cond() { bump(a) } else { bump(r) }\n bump(a)",
+            &["E0708"],
+        ),
+        (
+            "let a = r\n match 1 { 1 => { bump(r) }, _ => {} }\n bump(a)",
+            &["E0708"],
+        ),
+        (
+            "let a = r\n if cond() { r.age = 1\n return }\n bump(a)",
+            &[],
+        ),
+        (
+            "let a = r\n if cond() { bump(a)\n return }\n r.age = 1",
+            &[],
+        ),
+        (
+            "let a = r\n if cond() { return }\n r.age = 1\n bump(a)",
+            &["E0708"],
+        ),
+        // Loops.
+        (
+            "let a = r\n for i in 0..3 { bump(a)\n r.age = 1 }",
+            &["E0708"],
+        ),
+        ("let a = r\n while cond() { bump(a)\n bump(r) }", &["E0708"]),
+        (
+            "let a = r\n loop { bump(a)\n if cond() { break }\n bump(r) }",
+            &["E0708"],
+        ),
+        (
+            "let a = r\n while cond() { if cond() { bump(r)\n continue }\n bump(a) }",
+            &["E0708"],
+        ),
+        (
+            "let a = r\n loop { if cond() { bump(r)\n break }\n bump(a) }",
+            &[],
+        ),
+        ("for i in 0..3 { let a = r\n bump(a)\n r.age = 1 }", &[]),
+        (
+            "var a = q\n for i in 0..3 { bump(a)\n r.age = 1\n a = r }",
+            &[],
+        ),
+        (
+            "var a = q\n var b = a\n while cond() { bump(b)\n r.age = 1\n b = a\n a = r }",
+            &["E0708", "E0708"],
+        ),
+        // A name that gets another reference stops holding the first one.
+        ("var a = r\n bump(a)\n a = q\n r.age = 1\n bump(a)", &[]),
+        (
+            "var a = r\n if cond() { a = q }\n r.age = 1\n bump(a)",
+            &["E0708"],
+        ),
+        ("var a = r\n a = relay(a)\n bump(a)\n bump(r)", &[]),
+        (
+            "var a = q\n let c = a\n a = r\n q.age = 1\n bump(c)",
+            &["E0708"],
+        ),
+        ("var a = q\n let c = a\n a = r\n bump(a)\n bump(c)", &[]),
+        (
+            "var a = q\n { let c = r\n a = c }\n r.age = 1\n bump(a)",
+            &["E0708"],
+        ),
+        // A deferred use runs at the end of the block.
+        ("let a = r\n defer bump(a)\n r.age = 1", &["E0708"]),
+        ("defer bump(r)\n let a = r\n bump(a)", &[]),
+    ]);
+}
+
+#[test]
+fn closures_and_calls_hold_the_references_they_are_given() {
+    lend_cases(&[
+        ("let g = () => { bump(r) }\n r.age = 1\n g()", &["E0708"]),
+        (
+            "let g = () => { bump(r) }\n let h = () => { bump(r) }\n g()\n h()",
+            &["E0708"],
+        ),
+        (
+            "let g = () => { print(r.age) }\n r.age = 1\n g()",
+            &["E0709"],
+        ),
+        (
+            "let g = () => { print(r.age) }\n show(r)\n g()\n r.age = 1",
+            &[],
+        ),
+        ("let g = () => { bump(r) }\n g()\n r.age = 1", &[]),
+        ("let a = r\n run(() => { bump(a)\n r.age = 1 })", &["E0708"]),
+        (
+            "run(() => { let a = r\n let b = r\n bump(a)\n bump(b) })",
+            &["E0708"],
+        ),
+        ("run(() => { let a = r\n bump(a)\n r.age = 1 })", &[]),
+        ("both(r, r)", &["E0708"]),
+        ("both(a: r, b: r)", &["E0708"]),
+        ("both(relay(r), relay(r))", &["E0708"]),
+        ("let a = r\n both(a, r)", &["E0708"]),
+        ("mixed(r, r)", &["E0708"]),
+        ("mixed(r, &r)", &["E0708"]),
+        ("both(r, q)\n both(q, r)", &[]),
+        ("let a = view(r)\n r.age = 1\n show(a)", &["E0708"]),
+    ]);
+}
+
+#[test]
+fn stored_and_replaced_references_stay_lent() {
+    lend_cases(&[
+        (
+            "var l = [q]\n l.push(r)\n r.age = 1\n print(l.len())",
+            &["E0708"],
+        ),
+        (
+            "var l = [q]\n l[0] = r\n r.age = 1\n print(l.len())",
+            &["E0708"],
+        ),
+        ("var l = [q]\n l.push(r)\n print(l.len())\n r.age = 1", &[]),
+        (
+            "var t = (r, 1)\n t.0 = q\n q.age = 1\n let a = t.0\n bump(a)",
+            &["E0708"],
+        ),
+        (
+            "let g = relay\n var a = r\n a = g(q)\n let b = a\n a.age = 1\n bump(b)",
+            &["E0708"],
+        ),
+        (
+            "let g = relay\n let a: &mut User = g(r)\n let b = a\n a.age = 1\n bump(b)",
+            &["E0708"],
+        ),
+    ]);
+}
+
+#[test]
+fn method_parameters_decide_how_a_reference_is_lent() {
+    let items = "struct Cell<T> { v: T }
+impl<T> Cell<T> {
+    fn look(self: &Cell<T>, a: &User, b: &User) {}
+    fn swap(self: &Cell<T>, a: &mut User, b: &mut User) {}
+}
+struct Plain { n: i64 }
+impl Plain {
+    fn look(self: &Plain, a: &User, b: &User) {}
+    fn swap(self: &Plain, a: &mut User, b: &mut User) {}
+    fn lookAt(a: &User, b: &User) {}
+    fn swapAt(a: &mut User, b: &mut User) {}
+}
+impl Two { fn merge(self: &mut Two, o: &mut Two) {} }
+";
+    for (call, exclusive) in [
+        ("c.look", false),
+        ("p.look", false),
+        ("Plain.lookAt", false),
+        ("c.swap", true),
+        ("p.swap", true),
+        ("Plain.swapAt", true),
+    ] {
+        let check = |body: &str| {
+            codes(&format!(
+                "{LEND}{items}fn f(r: &mut User, q: &mut User, c: &Cell<i64>, p: &Plain) {{\n{body}\n}}"
+            ))
+        };
+        let twice: &[&str] = if exclusive { &["E0708"] } else { &NONE };
+        assert_eq!(check(&format!("{call}(r, r)")), twice, "{call}");
+        assert_eq!(
+            check(&format!("{call}(r, q)\n {call}(q, r)")),
+            NONE,
+            "{call}"
+        );
+        assert_eq!(
+            check(&format!("let a = r\n {call}(r, q)\n bump(a)")),
+            ["E0708"],
+            "{call}"
+        );
+    }
+    let merge = |arg: &str| {
+        codes(&format!(
+            "{LEND}{items}fn f(r: &mut Two, q: &mut Two) {{ r.merge({arg}) }}"
+        ))
+    };
+    assert_eq!(merge("r"), ["E0708"]);
+    assert_eq!(merge("q"), NONE);
+}
+
+#[test]
+fn shared_views_of_an_exclusive_reference_allow_reads() {
+    lend_cases(&[
+        (
+            "let a: &User = r\n show(r)\n let b: &User = r\n show(a)\n show(b)",
+            &[],
+        ),
+        ("let a: &User = r\n r.age = 1\n show(a)", &["E0709"]),
+        ("let a: &User = r\n bump(r)\n show(a)", &["E0709"]),
+        (
+            "let a: &User = r\n let b = r\n bump(b)\n show(a)",
+            &["E0709"],
+        ),
+        ("let b = r\n let a: &User = b\n show(r)\n show(a)", &[]),
+        (
+            "let b = r\n let a: &User = b\n r.age = 1\n show(a)",
+            &["E0709"],
+        ),
+    ]);
+    let shared = "fn f(r: &User) { let a = r\n let b = r\n show(a)\n show(b)\n show(r) }";
+    assert_eq!(codes(shared), NONE);
+    let fields = |body: &str| codes(&format!("{LEND}fn f(r: &mut Two) {{ {body} }}"));
+    assert_eq!(
+        fields("let a = &mut r.a\n let b = &mut r.b\n both(a, b)"),
+        NONE
+    );
+    assert_eq!(
+        fields("let a = &mut r.a\n let b = r\n b.a.age = 1\n bump(a)"),
+        ["E0708"]
+    );
+}
+
+#[test]
+fn lent_reference_message_names_the_holder() {
+    let source = format!("{PRELUDE}fn f(r: &mut User) {{\n let a = r\n r.age = 1\n bump(a)\n}}\n");
+    let found = check_source(&source).diagnostics;
+    let [d] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert_eq!(
+        d.message,
+        "cannot write `r.age` while `a` holds the value of `r`"
+    );
+    let labels: Vec<_> = d
+        .labels
+        .iter()
+        .map(|l| (&source[l.span.clone()], l.message.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [("let a = r", "`r` is lent here"), ("a", "`a` is used here"),]
+    );
+    assert_eq!(
+        d.notes,
+        ["`a` holds the value until its last use; after that `r` can be used again (spec §7.4)"]
+    );
 }

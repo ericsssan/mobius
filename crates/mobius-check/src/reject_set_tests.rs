@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 63;
+const REJECTED_COUNT: usize = 67;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 51;
+const STILL_ACCEPTED_COUNT: usize = 47;
 
 struct Case {
     name: &'static str,
@@ -83,6 +83,15 @@ const REJECTED: &[Case] = &[
     case("two_aliases_of_mut_option_parameter", 139, "E0701", MUTS,
         "fn f(o: Option<&mut User>) { let a = o\nlet b = o\nbump(a!)\nbump(b!) }",
         "fn f(o: Option<&mut User>) { let a = o\nbump(a!) }"),
+    case("two_mut_aliases_of_parameter", 139, "E0708", MUTS,
+        "fn f(r: &mut User) { let a = r\nlet b = r\nbump(a)\nbump(b) }",
+        "fn f(r: &mut User) { let a = r\nbump(a) }"),
+    case("original_used_while_alias_live", 139, "E0708", MUTS,
+        "fn f(r: &mut User) { let a = r\nbump(r)\nbump(a) }",
+        "fn f(r: &mut User) { let a = r\nbump(a) }"),
+    case("two_mut_aliases_of_match_payload", 139, "E0708", MUTS,
+        "fn f(o: Option<&mut User>) { match o { Some(r) => { let a = r\nlet b = r\nbump(a)\nbump(b) }, None => {} } }",
+        "fn f(o: Option<&mut User>) { match o { Some(r) => { let a = r\nbump(a) }, None => {} } }"),
 
     // #150
     case("captured_tuple_write_direct_let_call", 150, "E0707", CLOSURES,
@@ -248,6 +257,9 @@ const REJECTED: &[Case] = &[
     case("owned_from_reference_alias", 153, "E0702", OWN,
         "type R = &User\nfn f(u: R) { own(u) }",
         "type R = &User\nfn f(u: R) { own(u.clone()) }"),
+    case("owned_catch_fallback", 153, "E0702", OWN,
+        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u }",
+        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u.clone() }"),
 
     // #196
     case("value_as_option_type_argument", 196, "E0308", NONE,
@@ -283,17 +295,6 @@ const REJECTED: &[Case] = &[
 
 #[rustfmt::skip]
 const STILL_ACCEPTED: &[Case] = &[
-    // #139
-    case("two_mut_aliases_of_parameter", 139, "E0701", MUTS,
-        "fn f(r: &mut User) { let a = r\nlet b = r\nbump(a)\nbump(b) }",
-        "fn f(r: &mut User) { let a = r\nbump(a) }"),
-    case("original_used_while_alias_live", 139, "E0701", MUTS,
-        "fn f(r: &mut User) { let a = r\nbump(r)\nbump(a) }",
-        "fn f(r: &mut User) { let a = r\nbump(a) }"),
-    case("two_mut_aliases_of_match_payload", 139, "E0701", MUTS,
-        "fn f(o: Option<&mut User>) { match o { Some(r) => { let a = r\nlet b = r\nbump(a)\nbump(b) }, None => {} } }",
-        "fn f(o: Option<&mut User>) { match o { Some(r) => { let a = r\nbump(a) }, None => {} } }"),
-
     // #150
     case("captured_tuple_write_inline_closure", 150, "E0707", CLOSURES,
         "fn f(o: &User) {\nvar p = (o, mk())\n{\nlet owner = mk()\nrun(() => { p.0 = &owner })\n}\nlet (a, b) = p\nprint(a.age)\n}",
@@ -392,9 +393,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("owned_named_pass_through_call", 153, "E0702", OWN,
         "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(x: u)) }",
         "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(x: u.clone())) }"),
-    case("owned_catch_fallback", 153, "E0702", OWN,
-        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u }",
-        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u.clone() }"),
     case("owned_from_list_field", 153, "E0702", OWN,
         "struct P { items: List<User> }\nfn f(p: &P) { for u in p.items.iter() { own(u) } }",
         "struct P { items: List<User> }\nfn f(p: &P) { for u in p.items.iter() { show(u) } }"),
