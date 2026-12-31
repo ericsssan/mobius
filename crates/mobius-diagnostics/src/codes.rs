@@ -220,7 +220,8 @@ recursive type (spec §4.7).",
 `let` in the same `comptime` block gives it a literal of the parameter's type, within its range: \
 `let size: usize = 4`, then `let b: List<Buffer<size>> = []`. The argument must fill a `comptime` \
 value parameter of a declared generic type, written in the type annotation of a `let` or `var` in \
-that block, and nothing else in scope may declare the name or the name of the type. Rename the \
+that block and not inside an array, slice, tuple, borrow or function type (`[]Buffer<size>` is refused), and \
+nothing else in scope may declare the name or the name of the type. Rename the \
 other declaration, or move the `let` into the block (spec §14).",
     },
     CodeInfo {
@@ -328,7 +329,9 @@ owned value, borrow from a parameter, or declare the owner in the outer scope.",
         code: "E0708",
         title: "place used while mutably borrowed",
         explain: "While a `&mut` borrow of a place is live, the place cannot be read, written, moved \
-or borrowed again, also not through another `&mut` (spec §7.4). A borrow is live from where it is \
+or borrowed again, also not through another `&mut` (spec §7.4). An exclusive reference is lent the \
+same way: after `let a = r` with `r: &mut T`, `a` holds the value and `r` cannot be used until the \
+last use of `a`; then `r` works again. A borrow is live from where it is \
 made to its last use, also on a later loop iteration. Method results such as `xs.getMut(0)` and \
 `xs.iterMut()` borrow their receiver mutably. Fix: finish using the borrow first.",
     },
@@ -339,7 +342,8 @@ made to its last use, also on a later loop iteration. Method results such as `xs
 a method taking `&mut self`, such as `push`), borrowed `&mut` or moved (spec §7.4). Results of \
 `iter`, `get`, `first` and similar methods borrow their receiver, so `let r = xs.get(0)` keeps \
 `xs` borrowed while `r` is used. Disjoint fields may be borrowed independently; an index borrows \
-the whole collection. Fix: finish using the borrow first, or clone the value.",
+the whole collection. `let a: &T = r` on an exclusive `r` is such a borrow: `r` can be read \
+but not written until the last use of `a`. Fix: finish using the borrow first, or clone the value.",
     },
     CodeInfo {
         code: "E0712",

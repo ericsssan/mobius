@@ -233,6 +233,8 @@ struct State {
     slots: HashMap<usize, Slot>,
     /// No path reaches here (after `return`, `break`, `continue`).
     dead: bool,
+    /// Every path here has panicked. Only conflicts with lent values use this.
+    ended: bool,
     /// Current tuple and iterator storage, tracked through rebinding and control-flow joins.
     storage: HashMap<usize, Storage>,
     /// Captured bindings written on any path, or fully replaced on every path.
@@ -246,6 +248,9 @@ struct State {
     expired_loans: HashMap<usize, usize>,
     /// Borrow accesses on paths that reach this point inside a while-let.
     condition_accesses: HashSet<usize>,
+    /// Per holder and loan of a lent value, the accesses that conflict with
+    /// it on a path that reaches here.
+    broken: HashMap<(usize, usize), HashSet<usize>>,
 }
 
 /// How a call's result can carry one of its arguments.
@@ -276,6 +281,14 @@ struct BorrowValue {
 }
 
 impl BorrowValue {
+    fn is_reference(&self) -> bool {
+        self.is_shared_reference() || self.access == Some(BorrowAccess::Exclusive)
+    }
+
+    fn is_shared_reference(&self) -> bool {
+        self.access == Some(BorrowAccess::Shared) && self.read_only && !self.wrapped
+    }
+
     fn restrict(&mut self, source: Option<Self>) {
         if let Some(source) = source {
             self.checked |= source.checked;
@@ -371,6 +384,7 @@ fn join(a: State, mut b: State) -> State {
         return a;
     }
     let mut out = a;
+    out.ended &= b.ended;
     out.storage.retain(|id, storage| {
         if let Some(other) = b.storage.get(id) {
             *storage = storage.common(other);
@@ -383,6 +397,9 @@ fn join(a: State, mut b: State) -> State {
     out.storage_replacements
         .retain(|id| b.storage_replacements.contains(id));
     out.expired_loans.extend(b.expired_loans);
+    for (held, accesses) in b.broken {
+        out.broken.entry(held).or_default().extend(accesses);
+    }
     out.condition_accesses.extend(b.condition_accesses);
     out.borrow_values.retain(|v, value| {
         if let Some(joined) = BorrowValue::join(Some(*value), b.borrow_values.remove(v)) {
@@ -655,6 +672,8 @@ enum Mode {
 
 struct LoopCtx {
     breaks: Vec<State>,
+    /// The values given to `break` and what they borrow.
+    values: Vec<(Option<BorrowValue>, Vec<borrows::Src>)>,
     conts: Vec<State>,
     /// Defer frames open outside the loop.
     frames: usize,
@@ -937,6 +956,12 @@ impl Mover<'_> {
                         if let Some(n) = first_token(&f, K::IDENT) {
                             let ret = self.expanded(ret_type(&f));
                             let info = MethodInfo {
+                                params: borrows::fn_sig(
+                                    &f,
+                                    self.shadow(self.prefix.as_deref()),
+                                    self.pkg,
+                                )
+                                .params,
                                 mode: self_mode(&f, self.pkg).unwrap_or(SelfMode::Value),
                                 ret_carry: ret.as_ref().is_some_and(borrows::carrying),
                                 result_storage: ret.as_ref().map_or(Storage::Unknown, |ty| {
@@ -1268,6 +1293,12 @@ impl Mover<'_> {
         if let Some(c) = self.facts.bind_copy.get(&tspan(t)).copied().flatten() {
             return Some(c);
         }
+        self.case_payload_copy(t)
+    }
+
+    /// Whether the written payload type of the declared case that `t` binds
+    /// copies. A payload holds no borrow (spec §7.2).
+    fn case_payload_copy(&self, t: &SyntaxToken) -> Option<bool> {
         let pat = t.parent()?;
         let case = pat.parent().filter(|c| c.kind() == K::CASE_PAT)?;
         let name = child(&case, K::PATH)?
@@ -1317,6 +1348,7 @@ impl Mover<'_> {
     fn block_with_tail_mode(&mut self, b: &SyntaxNode, mode: Mode) -> Option<SyntaxNode> {
         self.scopes.push(Vec::new());
         self.cx.frames.push(Vec::new());
+        let first = self.vars.len();
         let stmts: Vec<_> = b.children().collect();
         let mut tail = None;
         for (i, s) in stmts.iter().enumerate() {
@@ -1350,6 +1382,9 @@ impl Mover<'_> {
                 }
                 _ => {}
             }
+            if !last {
+                self.end_unused_lending(&span(s));
+            }
         }
         let value = tail.as_ref().and_then(|e| self.borrow_value(e));
         self.branch_values.insert(span(b), value);
@@ -1372,6 +1407,9 @@ impl Mover<'_> {
             let inner: Vec<usize> = scope.iter().map(|x| x.1).collect();
             self.scope_end(&inner, span(b).end);
         }
+        let mut state = std::mem::take(&mut self.state);
+        self.end_local_lending(&mut state, first);
+        self.state = state;
         tail
     }
 
@@ -1923,6 +1961,12 @@ impl Mover<'_> {
             })
             .unwrap_or_default();
         let borrow_value = init.as_ref().and_then(|e| self.borrow_value(e));
+        borrow_init |= borrow_value.is_some_and(|v| v.is_reference())
+            && init.as_ref().is_some_and(|e| {
+                let mut results = Vec::new();
+                borrows::tails(e, &mut results);
+                results.iter().any(|e| e.kind() == K::LOOP_EXPR)
+            });
         if let Some(e) = init
             .as_ref()
             .filter(|_| borrow_value.is_some_and(|v| v.checked))
@@ -1986,7 +2030,17 @@ impl Mover<'_> {
                         .is_some_and(|e| self.place(e).is_some_and(|(v, _)| self.vars[v].borrow)));
             let mut bindings = HashMap::new();
             storage.project(p, &mut bindings);
-            for t in binders(p) {
+            let tokens = binders(p);
+            let split = !single && self.any_lent(&srcs);
+            let part_srcs: Vec<_> = tokens
+                .iter()
+                .map(|t| {
+                    let init = init.as_ref().filter(|_| split)?;
+                    let part = Self::literal_part(init, p, &tspan(t))?;
+                    Some(self.srcs(&part))
+                })
+                .collect();
+            for (t, part_srcs) in tokens.into_iter().zip(part_srcs) {
                 let id = if single {
                     let fn_arg_access = init
                         .as_ref()
@@ -1999,7 +2053,10 @@ impl Mover<'_> {
                     let copy = ty.as_ref().and_then(syn_copy);
                     let id = self.declare(t.text(), borrow, copy, ty_name.clone());
                     self.written(id, ty.as_ref());
-                    self.vars[id].checked_collection_alias_of = collection_alias_of;
+                    // A name an exclusive reference is lent to is not the same
+                    // place: its loan restricts the source.
+                    self.vars[id].checked_collection_alias_of =
+                        collection_alias_of.filter(|&source| !self.lends(source));
                     if let Some(access) = fn_arg_access {
                         self.vars[id].fn_arg_access = access;
                     }
@@ -2070,7 +2127,7 @@ impl Mover<'_> {
                 self.vars[id].mutable = var_kw || mut_ty;
                 self.vars[id].carry = ty.as_ref().is_some_and(borrows::carrying);
                 if !owned_slot {
-                    self.hold(id, &srcs, span(s), true);
+                    self.hold(id, part_srcs.as_ref().unwrap_or(&srcs), span(s), true);
                 }
             }
         }
@@ -2281,7 +2338,10 @@ impl Mover<'_> {
                 ..BorrowValue::default()
             });
         }
-        if matches!(expr.kind(), K::IF_EXPR | K::MATCH_EXPR | K::BLOCK) {
+        if matches!(
+            expr.kind(),
+            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK | K::LOOP_EXPR
+        ) {
             return self.branch_values.get(&span(&expr)).copied().flatten();
         }
         if matches!(expr.kind(), K::CAST_EXPR | K::UNWRAP_EXPR)
@@ -2524,13 +2584,21 @@ impl Mover<'_> {
         let mut srcs = value.as_ref().map(|v| self.srcs(v)).unwrap_or_default();
         let borrow_value = value.as_ref().and_then(|e| self.borrow_value(e));
         let reborrow = reborrow.filter(|_| borrow_value.is_some_and(|v| v.string_reference));
+        // `(r) = v` writes the value `r` refers to.
+        let through = target.kind() == K::PAREN_EXPR;
         let target = strip_parens(&target);
+        let rebinds = plain
+            && !through
+            && self
+                .place(&target)
+                .is_some_and(|(v, path)| path.is_empty() && self.lends(v));
         if let Some((v, fields)) = self.place(&target) {
             if !fields.is_empty() && self.checked_access(v).is_some() {
                 self.check_mut_borrow(v, &target);
             }
             let access = if fields.is_empty()
                 && (reborrow.is_some()
+                    || rebinds
                     || self.facts.string_reference_replacements.contains(&span(s)))
             {
                 Acc::Rebind
@@ -2544,6 +2612,9 @@ impl Mover<'_> {
             }
         }
         match self.place(&target) {
+            Some((v, fields)) if plain && through && fields.is_empty() && self.lends(v) => {
+                self.check_use(v, &fields, &target);
+            }
             Some((v, fields)) if plain => {
                 if fields.is_empty() {
                     self.state.slots.remove(&v);
@@ -2555,6 +2626,10 @@ impl Mover<'_> {
                         self.state
                             .storage
                             .insert(v, Storage::IteratorReference(access));
+                    }
+                    if rebinds && rhs.access.is_none() {
+                        // It still holds a `&mut T`.
+                        rhs.access = Some(BorrowAccess::Exclusive);
                     }
                     rhs.string_reference = reborrow.is_some();
                     rhs.opaque_string_reference =
@@ -2569,6 +2644,11 @@ impl Mover<'_> {
                             srcs.extend(self.fallback_result_srcs(e));
                         }
                         self.hold(v, &srcs, span(s), true);
+                    } else if rebinds {
+                        self.hold_captured(v, &srcs, span(s));
+                    }
+                    if rebinds && !self.captured(v) {
+                        self.end_lending(v);
                     }
                 } else {
                     // Assigning a field restores it; the rest of the binding
@@ -2595,7 +2675,9 @@ impl Mover<'_> {
                             self.holds_of(v)
                         };
                         srcs.extend(held.into_iter().map(borrows::Src::Loan));
-                        self.hold(v, &srcs, span(s), true);
+                        self.hold_more(v, &srcs, span(s), true);
+                    } else {
+                        self.hold_stored(v, srcs, span(s));
                     }
                 }
                 if let Some(value) = &value {
@@ -2613,6 +2695,9 @@ impl Mover<'_> {
                 self.bw.next_acc = Some(Acc::Write);
                 self.expr(&target, Mode::Read);
                 self.bw.next_acc = None;
+                if let Some((v, _)) = self.borrow_place(&target) {
+                    self.hold_stored(v, srcs, span(s));
+                }
             }
         }
     }
@@ -2899,6 +2984,13 @@ impl Mover<'_> {
         };
         let acc = match self.bw.next_acc.take() {
             Some(a) => a,
+            None if mode != Mode::Read
+                && fields.is_empty()
+                && self.lends(v)
+                && self.lend_access(e) == Some(BorrowAccess::Exclusive) =>
+            {
+                Acc::Mut
+            }
             None if mode == Mode::Read || copy == Some(true) => Acc::Read,
             None => Acc::Move,
         };
@@ -2985,6 +3077,11 @@ impl Mover<'_> {
         }
         if is_return {
             self.check_return(e);
+        }
+        if self.facts.never_exprs.contains(&span(e)) {
+            // Nothing after a panic runs, `defer`s included (§11).
+            self.state.ended = true;
+            self.state.broken.clear();
         }
         if self.facts.exclusive_values.contains(&span(e)) {
             self.check_exclusive(e);
@@ -3167,6 +3264,13 @@ impl Mover<'_> {
                 for x in exprs(e) {
                     self.expr(&x, Mode::Move);
                 }
+                let value = exprs(e).next();
+                if let Some(x) = value.filter(|_| !self.state.dead && !self.state.ended) {
+                    let value = (self.borrow_value(&x), self.srcs(&x));
+                    if let Some(l) = self.cx.loops.last_mut() {
+                        l.values.push(value);
+                    }
+                }
                 let from = self.cx.loops.last().map_or(0, |l| l.frames);
                 let saved = self.state.clone();
                 self.run_exits(from, false);
@@ -3185,7 +3289,12 @@ impl Mover<'_> {
                 if let Some(l) = it.find(|c| is_expr(c.kind())) {
                     self.expr(&l, Mode::Move);
                 }
-                if let Some(h) = child(e, K::CATCH_HANDLER) {
+                if let Some(fallback) = it.find(|c| is_expr(c.kind())) {
+                    let before = self.state.clone();
+                    self.expr(&fallback, Mode::Move);
+                    let after = std::mem::take(&mut self.state);
+                    self.state = join(before, after);
+                } else if let Some(h) = child(e, K::CATCH_HANDLER) {
                     let before = self.state.clone();
                     self.scopes.push(Vec::new());
                     if let Some(b) = first_token(&h, K::IDENT) {
@@ -3278,15 +3387,18 @@ impl Mover<'_> {
                 }
             }
             K::LIST_EXPR | K::TUPLE_EXPR => {
+                let mut parts = Vec::new();
                 for item in e.children() {
                     if is_expr(item.kind()) {
                         self.expr(&item, Mode::Own);
+                        parts.extend(self.hold_part(&item, e));
                     } else if item.kind() == K::SPREAD {
                         for value in exprs(&item) {
                             self.expr(&value, Mode::Own);
                         }
                     }
                 }
+                self.use_parts(&parts, e);
             }
             _ => {
                 for c in e.children() {
@@ -3540,6 +3652,7 @@ impl Mover<'_> {
         let mut fn_name = None;
         let mut fn_arg_access = Vec::new();
         let mut read_only_receiver = None;
+        let mut receiver: Option<(usize, Vec<String>, Acc, SyntaxNode)> = None;
         if let Some(c) = &callee {
             let c = strip_parens(c);
             match c.kind() {
@@ -3638,6 +3751,10 @@ impl Mover<'_> {
                         {
                             self.bw.next_acc = Some(Acc::Shared);
                         }
+                        receiver = self.borrow_place(&recv).map(|(v, path)| {
+                            let access = if mutates { Acc::Write } else { Acc::Shared };
+                            (v, path, access, recv.clone())
+                        });
                         let owns_receiver = consuming
                             && method.as_deref().is_some_and(|method| {
                                 self.method_info(&recv, method)
@@ -3698,6 +3815,17 @@ impl Mover<'_> {
         let Some(args) = child(e, K::ARG_LIST) else {
             return;
         };
+        let mut parts = Vec::new();
+        // A std method such as `push` keeps its argument in the receiver.
+        let stores = receiver.as_ref().is_some_and(|(_, _, access, recv)| {
+            *access == Acc::Write
+                && callee
+                    .as_ref()
+                    .and_then(|c| last_ident(&strip_parens(c)))
+                    .is_some_and(|m| self.method_info(recv, &m).is_none())
+        });
+        let mut stored = Vec::new();
+        let several = receiver.is_some() || args.children().nth(1).is_some();
         for (i, a) in args.children().filter(|c| c.kind() == K::ARG).enumerate() {
             let Some(x) = exprs(&a).next() else {
                 continue;
@@ -3834,6 +3962,25 @@ impl Mover<'_> {
                     self.check_exclusive(&x);
                 }
             }
+            if several {
+                parts.extend(self.hold_part(&x, e));
+            }
+            if stores {
+                stored.extend(self.srcs(&x));
+            }
+        }
+        if !parts.is_empty() {
+            // The call uses the receiver together with its arguments.
+            if let Some((v, path, access, node)) = &receiver {
+                self.access(*v, path.clone(), *access, node);
+            }
+        }
+        self.use_parts(&parts, e);
+        if let Some((v, _, _, node)) = receiver {
+            // The arguments are evaluated before the method takes its receiver.
+            let held = self.holds_of(v);
+            self.lent_use(v, &held, span(&node));
+            self.hold_stored(v, stored, span(e));
         }
         for write in storage_writes.into_iter().flatten() {
             let v = write.binding;
@@ -3851,15 +3998,12 @@ impl Mover<'_> {
             if !write.replaces {
                 loans.extend(self.state.holds.get(&v).into_iter().flatten().copied());
             }
-            self.hold(
-                v,
-                &loans
-                    .into_iter()
-                    .map(borrows::Src::Loan)
-                    .collect::<Vec<_>>(),
-                span(e),
-                true,
-            );
+            let loans: Vec<_> = loans.into_iter().map(borrows::Src::Loan).collect();
+            if write.replaces {
+                self.hold(v, &loans, span(e), true);
+            } else {
+                self.hold_more(v, &loans, span(e), true);
+            }
             if self.captured(v) {
                 self.state.storage_writes.insert(v);
                 if write.replaces {
@@ -3942,6 +4086,7 @@ impl Mover<'_> {
         view_items: Option<&[borrows::Src]>,
     ) -> (Option<CallbackResult>, Vec<StorageWrite>) {
         let first_access = self.bw.accesses.len();
+        let records = self.lambda_records();
         let outer = std::mem::take(&mut self.state);
         self.state.borrow_values = outer.borrow_values.clone();
         self.state.storage = outer.storage.clone();
@@ -4071,6 +4216,7 @@ impl Mover<'_> {
         });
         self.cx = cx;
         self.state = outer;
+        self.end_lambda_lending(records, l.var_base);
         // Conservatively associate accesses in the lambda with its creation path.
         if !self.state.dead && self.cx.loops.iter().any(|l| l.tracks_condition) {
             self.state
@@ -4173,7 +4319,7 @@ impl Mover<'_> {
         let mut start = None;
         let mut yielded = Vec::new();
         for (before, after, value) in branches {
-            if !after.dead {
+            if !after.dead && !after.ended {
                 yielded.push(value);
             }
             start.get_or_insert(before);
@@ -4192,11 +4338,10 @@ impl Mover<'_> {
                 out = join(out, s);
             }
         }
-        self.branch_values.insert(
-            span(e),
-            yielded.into_iter().reduce(BorrowValue::join).flatten(),
-        );
-        self.branch_sources.insert(span(e), sources);
+        let value = yielded.into_iter().reduce(BorrowValue::join).flatten();
+        self.branch_values.insert(span(e), value);
+        self.branch_sources
+            .insert(span(e), self.yielded_sources(value, sources));
         self.branch_storage.insert(
             span(e),
             storage
@@ -4218,6 +4363,7 @@ impl Mover<'_> {
     /// Declare a pattern's bindings; they hold what the matched value
     /// borrows (a temporary lives through the whole `if`, `match` or `for`).
     fn declare_binders(&mut self, p: &SyntaxNode, srcs: &[borrows::Src], storage: Storage) {
+        let lent = self.any_lent(srcs);
         self.check_borrowed_struct_patterns(p);
         let mut bindings = HashMap::new();
         storage.project(p, &mut bindings);
@@ -4232,7 +4378,14 @@ impl Mover<'_> {
                 .cloned()
                 .or_else(|| bindings.remove(&at))
                 .unwrap_or_default();
-            let owned = self.owned_pattern_slot(&at, &storage);
+            // A copy value inside a lent value is copied out of it. A pattern that
+            // is only a name is a new name for the reference.
+            let owned = self.owned_pattern_slot(&at, &storage)
+                || (lent
+                    && p.kind() != K::IDENT_PAT
+                    && storage == Storage::Unknown
+                    && (self.facts.scalar_pattern_bindings.contains(&at)
+                        || self.case_payload_copy(&t) == Some(true)));
             self.set_storage(id, storage);
             self.establish_iterator_item_access(id);
             self.vars[id].decl = at.clone();
@@ -4379,17 +4532,17 @@ impl Mover<'_> {
                     }
                 }
             }
-            let after = std::mem::take(&mut self.state);
+            let mut after = std::mem::take(&mut self.state);
+            self.end_local_lending(&mut after, first_binding);
             out = Some(match out {
                 None => after,
                 Some(o) => join(o, after),
             });
         }
-        self.branch_values.insert(
-            span(e),
-            yielded.into_iter().reduce(BorrowValue::join).flatten(),
-        );
-        self.branch_sources.insert(span(e), sources);
+        let value = yielded.into_iter().reduce(BorrowValue::join).flatten();
+        self.branch_values.insert(span(e), value);
+        self.branch_sources
+            .insert(span(e), self.yielded_sources(value, sources));
         self.branch_storage.insert(
             span(e),
             storage
@@ -4602,6 +4755,7 @@ impl Mover<'_> {
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
+            values: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),
             tracks_condition: false,
@@ -4621,12 +4775,14 @@ impl Mover<'_> {
                 });
             }
             self.scopes.push(Vec::new());
+            let mut iterator = None;
             if !srcs.is_empty() {
                 if let Some(b) = &body {
                     // The loop's iterator, used again at the end of the body.
                     let it = self.declare("<for>", false, None, None);
                     self.vars[it].decl = span(e).start..span(e).start;
                     self.hold(it, &srcs, span(e), false);
+                    iterator = Some(it);
                     let end = span(b).end;
                     self.bw.uses.push((
                         it,
@@ -4645,9 +4801,18 @@ impl Mover<'_> {
             self.scopes.pop();
             let conts = std::mem::take(&mut self.cx.loops.last_mut().expect("loop").conts);
             let mut end = std::mem::take(&mut self.state);
-            for c in conts {
+            for mut c in conts {
+                self.end_local_lending(&mut c, outer_bindings);
                 end = join(end, c);
             }
+            if let Some(it) = iterator {
+                // The next iteration takes another item.
+                self.state = end;
+                let held = self.holds_of(it);
+                self.lent_use(it, &held, span(e));
+                end = std::mem::take(&mut self.state);
+            }
+            self.end_local_lending(&mut end, outer_bindings);
             if e.kind() == K::FOR_EXPR {
                 exit = Some(match exit {
                     None => end.clone(),
@@ -4662,8 +4827,12 @@ impl Mover<'_> {
             replay = true;
         }
         let l = self.cx.loops.pop().expect("loop");
+        let (value, sources) = self.break_value(l.values, &span(e));
+        self.branch_values.insert(span(e), value);
+        self.branch_sources.insert(span(e), sources);
         let mut out = exit;
-        for b in l.breaks {
+        for mut b in l.breaks {
+            self.end_local_lending(&mut b, outer_bindings);
             out = Some(match out {
                 None => b,
                 Some(x) => join(x, b),
@@ -4673,6 +4842,27 @@ impl Mover<'_> {
             dead: true,
             ..State::default()
         });
+    }
+
+    /// What a `loop` gives: a reference only when every `break` gives one, and
+    /// an exclusive one only when all of them are exclusive.
+    fn break_value(
+        &mut self,
+        values: Vec<(Option<BorrowValue>, Vec<borrows::Src>)>,
+        at: &Span,
+    ) -> (Option<BorrowValue>, Vec<borrows::Src>) {
+        let reference = |value: Option<BorrowValue>| value.is_some_and(|v| v.is_reference());
+        if values.is_empty() || !values.iter().all(|(value, _)| reference(*value)) {
+            let sources = values
+                .into_iter()
+                .flat_map(|(_, sources)| sources)
+                .collect();
+            return (None, self.unproven_sources(sources, at));
+        }
+        let (values, sources): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+        let value = values.into_iter().reduce(BorrowValue::join).flatten();
+        let sources = sources.into_iter().flatten().collect();
+        (value, self.yielded_sources(value, sources))
     }
 
     fn while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode, pattern: &SyntaxNode) {
@@ -4690,6 +4880,7 @@ impl Mover<'_> {
         };
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
+            values: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),
             tracks_condition: true,
