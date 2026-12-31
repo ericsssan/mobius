@@ -4866,6 +4866,99 @@ fn messages_name_the_borrow() {
     assert_eq!(d.labels.len(), 2);
 }
 
+#[test]
+fn borrow_conflict_labels_earliest_reachable_use() {
+    for (borrow, uses, code) in [
+        ("&mut s", "b.clear()\n    b.clear()\n    a.clear()", "E0708"),
+        (
+            "&s",
+            "print(b.len())\n    print(a.len())\n    print(b.len())",
+            "E0709",
+        ),
+    ] {
+        let src = format!(
+            "fn f() {{\n    var s = \"a\".toString()\n    let a = {borrow}\n    let b = a\n    s.clear()\n    {uses}\n}}\n"
+        );
+        let conflict = src.find("s.clear()").unwrap();
+        let first_use = src.find("b.").unwrap();
+        for _ in 0..32 {
+            let result = check_source(&src);
+            let [diagnostic] = result.diagnostics.as_slice() else {
+                panic!("expected one diagnostic, got {:?}", result.diagnostics);
+            };
+            assert_eq!(diagnostic.code, code);
+            assert_eq!(diagnostic.span, conflict..conflict + 1);
+            let witness = &diagnostic.labels[1];
+            assert_eq!(witness.message, "borrow used later here");
+            assert_eq!(witness.span, first_use..first_use + 1);
+        }
+    }
+}
+
+#[test]
+fn borrow_conflict_omits_unproven_later_use() {
+    for (setup, flow, code, origin, conflict) in [
+        (
+            "var s = \"a\".toString()\nlet a = &mut s\nlet b = a",
+            "loop { b.clear()\ns.clear()\nbreak }\na.clear()",
+            "E0708",
+            "let a = &mut s",
+            "s.clear()",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner\nlet alias = holder",
+            "while flag { show(holder)\nowner.age = 1\nholder = &other }\nshow(alias)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner\nlet alias = holder",
+            "if flag { owner.age = 1\nholder = &other }\nshow(holder)\nshow(alias)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner\nlet alias = holder",
+            "owner.age = 1\nholder = &other\nshow(holder)\nshow(alias)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet other = mk()\nvar holder = &owner",
+            "owner.age = 1\nholder = &other\nshow(holder)",
+            "E0709",
+            "var holder = &owner",
+            "owner.age = 1",
+        ),
+        (
+            "var owner = mk()\nlet holder = &owner",
+            "while flag { show(holder)\nowner.age = 1\nshow(holder) }",
+            "E0709",
+            "let holder = &owner",
+            "owner.age = 1",
+        ),
+    ] {
+        let src = format!("{PRELUDE}fn f(flag: bool) {{\n{setup}\n{flow}\n}}\n");
+        let result = check_source(&src);
+        let [diagnostic] = result.diagnostics.as_slice() else {
+            panic!("expected one diagnostic, got {:?}", result.diagnostics);
+        };
+        assert_eq!(diagnostic.code, code);
+        assert_eq!(diagnostic.span.start, src.find(conflict).unwrap());
+        let [label] = diagnostic.labels.as_slice() else {
+            panic!(
+                "expected only the borrow origin, got {:?}",
+                diagnostic.labels
+            );
+        };
+        let start = src.find(origin).unwrap();
+        assert_eq!(label.span, start..start + origin.len());
+    }
+}
+
 // ---- reborrows through a holder ----
 
 #[test]
@@ -10814,7 +10907,6 @@ type RR = R
 type Pair = (i64, R)
 type Name = str
 type Tup<T> = (T, &i64)
-type Loop = List<Loop>
 type Cb = escaping fn(&User) bool
 ";
 
@@ -10863,7 +10955,7 @@ fn borrows_outside_storage_are_accepted() {
         "fn g(x: &W<i64>, y: Box<String>, z: Iter<&User>) {}",
         "fn g(x: Option<R>) {}",
         "fn g<T>(x: W<T>, y: Box<T>) {}",
-        "struct S { x: Box<i64>, y: Loop, z: Cb }",
+        "struct S { x: Box<i64>, z: Cb }",
         "struct S<R> { x: R, y: List<R> }",
         "enum E { A(x: fn(i64) i64) }",
         "enum E { A(x: escaping fn(&User) bool) }",
@@ -10883,7 +10975,6 @@ type B<T> = W<T>
 type Id<T> = T
 type Ph<T> = i64
 type Sig<T> = fn(W<T>)
-type Rec<T> = List<Rec<(T, T)>>
 type Tup<T> = (T, i64)
 type R = &i64
 type F = fn(&i64) bool
@@ -10934,7 +11025,6 @@ fn unstored_borrows_and_fn_signatures_are_accepted() {
         "fn g(x: L<i64>, y: B<String>, z: Ph<&i64>) {}",
         "fn g(x: Id<&i64>, y: Tup<&i64>) {}",
         "fn g(x: List<Ph<&i64>>, y: W<Ph<R>>) {}",
-        "fn g(x: Rec<i64>) {}",
         "enum E { A(x: Ph<&i64>) }",
         "enum E { A(x: fn(&i64) bool, y: F) }",
         "enum E { A(x: (i64, fn(i64) &i64)) }",
@@ -10945,6 +11035,75 @@ fn unstored_borrows_and_fn_signatures_are_accepted() {
         "const C: S<i64> = \"a\"",
     ] {
         assert_eq!(codes(&format!("{GENERIC}{source}\n")), NONE, "{source}");
+    }
+}
+
+const DISCARD: &str = "struct W<T> { value: T }
+type Ph<T> = i64
+type A<T> = Ph<W<T>>
+type AA<T> = A<List<T>>
+type Fst<T, U> = T
+type Sig<T> = fn(T)
+type Via<T> = Id<Ph<T>>
+type Id<T> = T
+";
+
+#[test]
+fn arguments_an_alias_discards_are_accepted() {
+    for source in [
+        "fn g(x: A<&i64>, y: AA<&i64>, z: Via<&i64>) {}",
+        "fn g(x: Ph<W<&i64>>, y: Ph<List<&i64>>, z: W<A<&i64>>) {}",
+        "fn g(x: List<A<&i64>>, y: Fst<i64, W<&i64>>) {}",
+        "struct S { x: Ph<&i64>, y: Ph<str>, z: Ph<[]i64> }",
+        "struct S { x: A<&i64>, y: (Ph<&i64>, W<Ph<&i64>>) }",
+        "struct S { x: Fst<i64, &i64>, y: Ph<fn(&i64)>, z: Id<Ph<&i64>> }",
+        "enum E { P(x: A<&i64>, y: Ph<W<&i64>>) }",
+        "type B = Ph<W<&i64>>",
+        "const C: A<&i64> = 1",
+        "fn g() {\n    type X = A<&i64>\n}",
+    ] {
+        assert_eq!(codes(&format!("{DISCARD}{source}\n")), NONE, "{source}");
+    }
+}
+
+#[test]
+fn borrows_an_alias_keeps_are_still_reported() {
+    for source in [
+        "struct S { x: Id<&i64> }",
+        "struct S { x: Fst<&i64, i64> }",
+        "struct S { x: Sig<&i64> }",
+        "struct S { x: (Ph<&i64>, &i64) }",
+        "struct S { x: W<Id<&i64>> }",
+        "enum E { P(x: Via<i64>, y: Id<&i64>) }",
+        "fn g(x: W<Fst<&i64, i64>>) {}",
+        "fn g(x: Ph<i64>, y: W<&i64>) {}",
+        "type K<T> = Id<W<T>>\nfn g(x: K<&i64>) {}",
+        "type K<T, U> = Fst<List<U>, T>\nfn g(x: K<i64, &i64>) {}",
+        "type K<T> = (Ph<T>, List<T>)\nfn g(x: K<&i64>) {}",
+    ] {
+        assert_eq!(
+            codes(&format!("{DISCARD}{source}\n")),
+            ["E0703"],
+            "{source}"
+        );
+    }
+    // An alias in a cycle has no expansion to discard anything from.
+    for source in [
+        "type C<T> = C<T>\nstruct S { x: C<&i64> }",
+        "type C<T> = D<T>\ntype D<T> = C<T>\nstruct S { x: D<&i64> }",
+        "type C<T> = C<i64>\nstruct S { x: C<&i64> }",
+        "type C<T> = D<T>\ntype D<T> = C<i64>\nstruct S { x: C<&i64> }",
+        "type C<T> = D<T>\ntype D<T> = C<i64>\nstruct S { x: D<&i64> }",
+        "type C<T, U> = C<U, i64>\nstruct S { x: C<i64, &i64> }",
+        "type C<T> = Ph<C<T>>\nstruct S { x: C<&i64> }",
+        "type C<T> = C<i64>\ntype E<T> = C<i64>\nstruct S { x: E<&i64> }",
+        "type C<T> = C<i64>\ntype E<T> = C<i64>\nstruct S { w: C<i64>, x: E<&i64> }",
+    ] {
+        assert_eq!(
+            codes(&format!("{DISCARD}{source}\n")),
+            ["E0314", "E0703"],
+            "{source}"
+        );
     }
 }
 
@@ -10971,4 +11130,13 @@ fn long_alias_chains_are_summarised_once() {
         ));
     }
     assert_eq!(codes(&source), NONE);
+}
+
+#[test]
+fn a_wide_alias_is_summarised_once_per_change() {
+    let wide = vec!["B"; 1000].join(", ");
+    for (borrow, expected) in [("&i64", &["E0703"][..]), ("i64", &NONE[..])] {
+        let source = format!("type B = {borrow}\ntype W = ({wide})\nstruct S {{ x: W }}\n");
+        assert_eq!(codes(&source), expected, "{borrow}");
+    }
 }

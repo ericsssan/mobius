@@ -19,8 +19,8 @@ use mobius_syntax::{SyntaxKind as K, SyntaxNode};
 use crate::modules::Pkg;
 
 use super::{
-    BorrowAccess, Mover, Owner, SelfMode, Storage, child, exprs, first_token, is_expr, is_type,
-    ret_type, self_mode, span, strip_parens,
+    BorrowAccess, Mover, Owner, SelfMode, Storage, child, exprs, first_token, is_expr, ret_type,
+    self_mode, span, strip_parens,
 };
 
 /// Std methods whose result borrows the receiver (spec §7.7, issue #41).
@@ -293,9 +293,9 @@ pub(crate) fn carrying(t: &SyntaxNode) -> bool {
             head == "str"
                 || head == "Iter"
                 || child(t, K::GENERIC_ARGS)
-                    .is_some_and(|g| g.children().any(|c| is_type(c.kind()) && carrying(&c)))
+                    .is_some_and(|g| g.children().any(|c| c.kind().is_type() && carrying(&c)))
         }
-        _ => t.children().any(|c| is_type(c.kind()) && carrying(&c)),
+        _ => t.children().any(|c| c.kind().is_type() && carrying(&c)),
     }
 }
 
@@ -1798,6 +1798,91 @@ impl Mover<'_> {
         self.push(d);
     }
 
+    /// A bounded straight-line region from an explicit borrow to a later use.
+    /// The holder must also be initialized inside this region.
+    fn later_use_region(&self, access: &Access, loan: &Loan) -> Option<(Span, usize)> {
+        const NODE_BUDGET: usize = 128;
+        let statement = access
+            .node
+            .ancestors()
+            .take(NODE_BUDGET)
+            .find(|node| node.parent().is_some_and(|block| block.kind() == K::BLOCK))?;
+        let body = statement.parent()?.parent()?;
+        if body.kind() != K::FN_DECL {
+            return None;
+        }
+
+        let mut remaining = NODE_BUDGET;
+        let mut straight_line = |stmt: &SyntaxNode, origin: bool| {
+            for node in stmt.descendants() {
+                let Some(next) = remaining.checked_sub(1) else {
+                    return false;
+                };
+                remaining = next;
+                if self.facts.never_exprs.contains(&span(&node)) {
+                    return false;
+                }
+                match node.kind() {
+                    K::LET_STMT
+                    | K::VAR_STMT
+                    | K::EXPR_STMT
+                    | K::IDENT_PAT
+                    | K::PATH_TYPE
+                    | K::REF_TYPE
+                    | K::PATH
+                    | K::PATH_EXPR
+                    | K::PAREN_EXPR
+                    | K::FIELD_EXPR
+                    | K::CALL_EXPR
+                    | K::ARG_LIST
+                    | K::ARG
+                    | K::LITERAL => {}
+                    K::PREFIX_EXPR
+                        if origin
+                            && (first_token(&node, K::AMP).is_some()
+                                || first_token(&node, K::AMP_MUT).is_some()) => {}
+                    K::ASSIGN_STMT
+                        if node == statement
+                            && exprs(&node).next().as_ref() == Some(&access.node) => {}
+                    _ => return false,
+                }
+            }
+            true
+        };
+
+        // A joined or replayed loan origin cannot certify the incoming state.
+        let mut before = statement.clone();
+        let start = loop {
+            let at = span(&before);
+            let origin = at == loan.at;
+            if !straight_line(&before, origin) {
+                return None;
+            }
+            if origin {
+                let init = strip_parens(&exprs(&before).next()?);
+                if !matches!(before.kind(), K::LET_STMT | K::VAR_STMT)
+                    || init.kind() != K::PREFIX_EXPR
+                    || (first_token(&init, K::AMP).is_none()
+                        && first_token(&init, K::AMP_MUT).is_none())
+                {
+                    return None;
+                }
+                break at.start;
+            }
+            before = before.prev_sibling()?;
+        };
+
+        let mut proven_end = span(&statement).end;
+        let after = proven_end;
+        for stmt in std::iter::successors(statement.next_sibling(), SyntaxNode::next_sibling) {
+            if !straight_line(&stmt, false) {
+                break;
+            }
+            proven_end = span(&stmt).end;
+        }
+        Some((start..after, proven_end))
+    }
+
     /// Judge the function's records (called at its end).
     pub(super) fn finish_borrows(&mut self) {
         let bw = std::mem::take(&mut self.bw);
@@ -1813,21 +1898,41 @@ impl Mover<'_> {
                     (LoanKind::Shared, Acc::Write | Acc::Rebind | Acc::Move | Acc::Mut) => "E0709",
                     _ => continue,
                 };
-                let later = holders.iter().find_map(|h| {
-                    let decl = self.vars[*h].decl.clone();
-                    bw.uses
-                        .iter()
-                        .find(|(u, at, node, loans)| {
-                            u == h
-                                && (!self.facts.checked_string_reborrows.contains_key(&loan.at)
-                                    || loans.contains(l))
-                                && reaches(a, at, node, &decl)
+                let requires_same_loan = self.facts.checked_string_reborrows.contains_key(&loan.at);
+                let region = self.later_use_region(a, loan);
+                let mut conflict = false;
+                let mut later: Option<&Span> = None;
+                for (h, at, node, loans) in &bw.uses {
+                    if !holders.contains(h) {
+                        continue;
+                    }
+                    let same_loan = loans.contains(l);
+                    if requires_same_loan && !same_loan {
+                        continue;
+                    }
+                    let decl = &self.vars[*h].decl;
+                    // Keep the existing conflict decision even when the label is unproven.
+                    if !conflict {
+                        conflict = reaches(a, at, node, decl);
+                        if conflict && region.is_none() {
+                            break;
+                        }
+                    }
+                    if same_loan
+                        && later.is_none_or(|best| (at.start, at.end) < (best.start, best.end))
+                        && region.as_ref().is_some_and(|(before, end)| {
+                            decl.start >= before.start
+                                && decl.end <= before.end
+                                && at.start >= before.end
+                                && at.end <= *end
                         })
-                        .map(|(_, at, _, _)| at.clone())
-                });
-                let Some(later) = later else {
+                    {
+                        later = Some(at);
+                    }
+                }
+                if !conflict {
                     continue;
-                };
+                }
                 let place = self.render(a.v, &a.path);
                 let owner = self.render(a.v, &loan.path);
                 let verb = match a.kind {
@@ -1847,15 +1952,17 @@ impl Mover<'_> {
                 } else {
                     "while a `&` borrow is live, the place cannot be mutated or moved (spec §7.4)"
                 };
-                let d = Diagnostic::error(
+                let mut d = Diagnostic::error(
                     code,
                     format!("cannot {verb} `{place}` while `{owner}` is {how}"),
                     span(&a.node),
                 )
                 .with_label(loan.at.clone(), format!("`{owner}` {how} here"))
-                .with_label(later, "borrow used later here")
                 .with_note(rule)
                 .with_note("a borrow is live until its last use: finish using it first, or clone the value");
+                if let Some(later) = later {
+                    d = d.with_label(later.clone(), "borrow used later here");
+                }
                 out.push(d);
             }
         }

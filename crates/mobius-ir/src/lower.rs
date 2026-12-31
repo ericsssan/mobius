@@ -281,20 +281,6 @@ fn name_of(n: &SyntaxNode) -> String {
         .unwrap_or_default()
 }
 
-fn is_type(k: K) -> bool {
-    matches!(
-        k,
-        K::PATH_TYPE
-            | K::REF_TYPE
-            | K::SLICE_TYPE
-            | K::ARRAY_TYPE
-            | K::TUPLE_TYPE
-            | K::FN_TYPE
-            | K::DYN_TYPE
-            | K::ERROR_UNION_TYPE
-    )
-}
-
 fn is_pat(k: K) -> bool {
     matches!(
         k,
@@ -419,6 +405,16 @@ fn int_ty(name: &str) -> Option<IntTy> {
 impl Lower {
     fn unsupported(&mut self, at: &SyntaxNode, what: &str) {
         self.unsupported_span(span(at), what);
+    }
+
+    /// E0309 for arguments that do not fill what `at` calls.
+    fn bad_arguments(&mut self, at: &SyntaxNode) {
+        let d = Diagnostic::error(
+            "E0309",
+            "the arguments do not match the parameters of the call",
+            span(at),
+        );
+        self.diags.push((self.module, d));
     }
 
     fn unsupported_span(&mut self, at: Span, what: &str) {
@@ -571,7 +567,7 @@ impl Lower {
                 let name = name_of(&item);
                 match item.kind() {
                     K::DISTINCT_DECL => {
-                        let base = item.children().find(|c| is_type(c.kind()));
+                        let base = item.children().find(|c| c.kind().is_type());
                         if let Some(i) = base.and_then(|t| int_ty(t.text().to_string().trim())) {
                             let ty = Ty::Distinct(m, name.clone(), i);
                             self.type_names.insert((m, name), TypeRef::Ty(ty));
@@ -624,7 +620,7 @@ impl Lower {
                 for f in list.children().filter(|c| c.kind() == K::FIELD) {
                     let ty = f
                         .children()
-                        .find(|c| is_type(c.kind()))
+                        .find(|c| c.kind().is_type())
                         .map(|t| self.ty(&t))
                         .unwrap_or(Err(()));
                     fields.push((name_of(&f), ty.unwrap_or(Ty::Void)));
@@ -660,10 +656,10 @@ impl Lower {
                         self.declare_fn(m, &item, None, &name);
                     }
                     K::IMPL_DECL => {
-                        let Some(t) = item.children().find(|c| is_type(c.kind())) else {
+                        let Some(t) = item.children().find(|c| c.kind().is_type()) else {
                             continue;
                         };
-                        if item.children().filter(|c| is_type(c.kind())).count() > 1
+                        if item.children().filter(|c| c.kind().is_type()).count() > 1
                             || child(&item, K::GENERIC_PARAMS).is_some()
                         {
                             self.unsupported(&item, "a trait or generic `impl`");
@@ -693,7 +689,7 @@ impl Lower {
                 for f in fl.children().filter(|c| c.kind() == K::FIELD) {
                     let ty = f
                         .children()
-                        .find(|c| is_type(c.kind()))
+                        .find(|c| c.kind().is_type())
                         .map(|t| self.ty(&t))
                         .unwrap_or(Err(()));
                     fields.push((name_of(&f), ty.unwrap_or(Ty::Void)));
@@ -817,7 +813,7 @@ impl Lower {
                         }
                         let ty = p
                             .children()
-                            .find(|c| is_type(c.kind()))
+                            .find(|c| c.kind().is_type())
                             .map(|t| self.ty(&t))
                             .unwrap_or(Err(()))
                             .unwrap_or(Ty::Void);
@@ -831,7 +827,7 @@ impl Lower {
         let ret = match child(f, K::RET_TYPE) {
             Some(r) => r
                 .children()
-                .find(|c| is_type(c.kind()))
+                .find(|c| c.kind().is_type())
                 .map(|t| self.ty(&t))
                 .unwrap_or(Err(()))
                 .ok()
@@ -879,7 +875,7 @@ impl Lower {
                     self.unsupported(n, "a `&mut` type");
                     return Err(());
                 }
-                let inner = n.children().find(|c| is_type(c.kind())).ok_or(())?;
+                let inner = n.children().find(|c| c.kind().is_type()).ok_or(())?;
                 self.ty(&inner)
             }
             K::TUPLE_TYPE if n.children().next().is_none() => Ok(Ty::Void),
@@ -890,7 +886,7 @@ impl Lower {
                 for e in n.children_with_tokens() {
                     match e {
                         rowan::NodeOrToken::Token(t) if t.kind() == K::BANG => seen_bang = true,
-                        rowan::NodeOrToken::Node(c) if is_type(c.kind()) => {
+                        rowan::NodeOrToken::Node(c) if c.kind().is_type() => {
                             if seen_bang {
                                 ok = Some(self.ty(&c)?);
                             } else {
@@ -923,7 +919,7 @@ impl Lower {
         let path = child(n, K::PATH).ok_or(())?;
         let parts = idents(&path);
         let gen_args: Vec<SyntaxNode> = child(n, K::GENERIC_ARGS)
-            .map(|g| g.children().filter(|c| is_type(c.kind())).collect())
+            .map(|g| g.children().filter(|c| c.kind().is_type()).collect())
             .unwrap_or_default();
         let (module, name) = match parts.as_slice() {
             [one] => (self.module, one.text().to_string()),
@@ -962,7 +958,7 @@ impl Lower {
                 self.unsupported(n, "a refined type alias");
                 return Err(());
             }
-            let t = a.children().find(|c| is_type(c.kind())).ok_or(())?;
+            let t = a.children().find(|c| c.kind().is_type()).ok_or(())?;
             let saved = self.module;
             self.module = module;
             self.alias_depth += 1;

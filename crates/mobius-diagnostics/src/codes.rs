@@ -165,7 +165,8 @@ lambda used as a default is its own function, so its body may use the capabiliti
         title: "unknown name",
         explain: "The name, or type name, is not a local binding, a parameter, an item of this file, \
 an import, a generic parameter or a built-in. Check the spelling (the fix suggests a close name in scope), declare it with `let`/`var` \
-before its use, or import it (spec §3, §15).",
+before its use, or import it (spec §3, §15). `Self` is available in functions declared in an \
+impl or trait (spec §6.1–§6.2).",
     },
     CodeInfo {
         code: "E0309",
@@ -193,17 +194,24 @@ are rejected the same way (spec §4.6).",
     CodeInfo {
         code: "E0312",
         title: "type alias expands to too large a type",
-        explain: "The borrow rules read a written type with its aliases written out. An alias that \
-mentions a borrow and expands past 8,192 parts, 128 levels or 128 nested aliases, or takes more than 65,536 steps to expand, is rejected: \
+        explain: "A written type is checked with its aliases written out. One that \
+expands past 8,192 parts, 128 levels or 128 nested aliases, or takes more than 65,536 steps to expand, is rejected: \
 usually aliases that repeat their argument, such as `type P<T> = (T, T)` nested many times. Name a \
 struct instead (spec §4.7).",
     },
     CodeInfo {
         code: "E0313",
-        title: "recursive struct layout",
-        explain: "A struct has no finite size if one of its fields contains the same struct by value, \
+        title: "recursive aggregate layout",
+        explain: "A struct, enum or error set has no finite size if it contains itself by value, \
 whether directly or through other fields or payloads. An owned collection such as `List<Node>` \
-can hold recursive children (spec §4.5).",
+can hold recursive values (spec §4.5).",
+    },
+    CodeInfo {
+        code: "E0314",
+        title: "type alias refers to itself",
+        explain: "An alias is another name for its target, so one that reaches itself, directly or \
+through other aliases, as in `type A = List<A>`, names no type. Declare a struct or enum for a \
+recursive type (spec §4.7).",
     },
     CodeInfo {
         code: "E0401",
@@ -272,10 +280,12 @@ lambda may run more than once, so its body cannot give a captured value away. Fi
     CodeInfo {
         code: "E0703",
         title: "borrow in a field or element",
-        explain: "A struct field, an enum or error payload, a `List`, `Map` or `Set` element, a \
-type argument of a generic struct or enum, or a `const` owns its value, so its type cannot be or \
-contain a borrow (`&T`, `&mut T`, `[]T`, `&str` or an iterator), also through a `type` alias; a \
-`const` may hold only a `&str` string literal. A collection element or a `const` cannot be a \
+        explain: "The spec prohibits borrow types (`&T`, `&mut T`, `[]T` or `&str`) and \
+borrow-carrying types, including borrow-carrying iterators, in struct fields, enum or error \
+payloads, `List`, `Map` or `Set` element types, and type arguments of declared generic structs or \
+enums, including through a `type` alias. In a `const`, the only permitted borrow is an `&str` \
+string literal. The current checker reports E0703 for violations in only some statically checked \
+positions. A collection element or a `const` cannot be a \
 non-escaping `fn` either. Store an owned type such as `String` or `List<T>`, and for a function \
 element use `escaping fn(..)`, which owns its captures (spec §7.2).",
     },

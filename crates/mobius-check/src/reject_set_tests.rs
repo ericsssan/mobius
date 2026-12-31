@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 61;
+const REJECTED_COUNT: usize = 63;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 53;
+const STILL_ACCEPTED_COUNT: usize = 51;
 
 struct Case {
     name: &'static str,
@@ -273,6 +273,12 @@ const REJECTED: &[Case] = &[
         "struct Buffer<T, comptime N: usize> { items: [N]T }\n",
         "fn f<T, comptime N: usize>(buf: List<Buffer<T, N>>, wrong: List<N>) {}",
         "fn f<T, comptime N: usize>(buf: List<Buffer<T, N>>, good: List<T>) {}"),
+    case("owned_push_to_alias_typed_list", 153, "E0702", OWN,
+        "type Users = List<User>\nfn f(u: &User) { var xs: Users = []\nxs.push(u) }",
+        "type Users = List<User>\nfn f(u: &User) { var xs: Users = []\nxs.push(u.clone()) }"),
+    case("owned_return_in_alias_typed_list", 153, "E0702", OWN,
+        "type Users = List<User>\nfn f(u: &User) Users { return [u] }",
+        "type Users = List<User>\nfn f(u: &User) Users { return [u.clone()] }"),
 ];
 
 #[rustfmt::skip]
@@ -362,12 +368,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("owned_as_ref_payload", 153, "E0702", OWN,
         "fn f(o: Option<User>) { own(o.asRef()!) }",
         "fn f(o: Option<User>) { show(o.asRef()!) }"),
-    case("owned_push_to_alias_typed_list", 153, "E0702", OWN,
-        "type Users = List<User>\nfn f(u: &User) { var xs: Users = []\nxs.push(u) }",
-        "type Users = List<User>\nfn f(u: &User) { var xs: Users = []\nxs.push(u.clone()) }"),
-    case("owned_return_in_alias_typed_list", 153, "E0702", OWN,
-        "type Users = List<User>\nfn f(u: &User) Users { return [u] }",
-        "type Users = List<User>\nfn f(u: &User) Users { return [u.clone()] }"),
     case("stored_push_after_empty_list", 153, "E0702", OWN,
         "fn f(u: &User) { var xs = []\nxs.push(u) }",
         "fn f(u: &User) { var xs = []\nxs.push(u.clone()) }"),

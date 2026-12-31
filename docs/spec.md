@@ -244,6 +244,7 @@ let first = loop {
 - Named and default arguments: any parameter may be passed by name; positional arguments must precede named ones (E0303); parameters with defaults may be omitted. Defaults are evaluated at each call. Passing more arguments than parameters, or leaving a parameter without a default unfilled, is E0309. A name that is not a parameter is E0308; a parameter passed twice (positionally and by name, or by name twice) is E0310.
 - No function overloading: one name per scope (E0302).
 - Every name must resolve to a local binding, a parameter, an item, an import, a generic parameter or a built-in; an unknown name or type name is E0308 (the fix suggests a close name in scope). Type names are checked wherever a type is written, type arguments included. The built-in traits (§6.5) and `Sendable` are known where a trait is named: a bound, `dyn`, or `impl Trait for Type`. Unknown members of std modules other than `std.fs`, `std.io`, `std.env` and `std.time` are not reported yet.
+- Types declared inside a body are not typed yet. Name checking recognizes a body-local struct in type arguments to `List`, `Set`, `Map` and generic structs. A direct annotation such as `let x: Local = ...` or an annotation using a generic enum such as `let o: Option<Local> = None` can report E0308.
 - A default value must have its parameter's type (E0401). It is evaluated at the call site, before the callee runs, so it may use items but not the other parameters (E0308). It must be constant or pure: `return` and `try` in a default are E0809, and it may not use capabilities or other effects: a value holding a capability in a default is E0307 (a lambda in a default is its own function and may use what it is passed); other effects in a default are not checked yet.
 - Lambdas: `x => expr`, `(a, b) => expr`, `(x: i32) => { ... }`, `() => expr`. There is no implicit `it` parameter, no trailing-lambda call syntax, and no `|x| expr` form (E0001).
 - A lambda is its own function. Where a function type `fn(A) R` is expected (an argument, an annotated `let`, a return value), a parameter without a type takes its type from `A` and the body must produce `R`; a parameter with a type must match `A` exactly, and the number of parameters must match. A wrong parameter count is a type mismatch (E0401), not a call arity error (E0309). Without an expected type, every parameter must be annotated (E0401, with a fix that adds placeholder annotations), the result is the body's type, and `try` in the body is E0401 because the lambda's error set is not known; give the binding a `fn` type. A lambda passed directly to a resolved standard adapter takes its parameter types from the checked receiver and the supported call signature (§4.8). A direct argument to a method without a resolved callback signature may still omit parameter annotations. Those parameters remain unknown unless the receiver supplies checked element evidence. Inside the body, `return`, `try` (E0803, E0804) and `errdefer` (E0808, and the type of `errdefer |e|`) refer to the lambda's return type, not the enclosing function's, and a discarded error union is E0807 as anywhere else.
@@ -356,7 +357,7 @@ let { name: n2, email, age } = User.new("Bo".toString())   // all fields named: 
 There are no implicit coercions besides `never`: a missing field value is written `None` and a present one `Some(x)` (§9).
 - A literal gives each field at most once (E0310) and every field without a default unless a `...old` spread supplies the rest (E0404); a struct declares each field name once, and a method in its `impl` may not share a field's name, since `s.f(x)` could mean either (E0302); a field name the struct does not declare, in a literal or in `x.f`, is E0308 (the fix suggests a close field name). Assigning to a field (`u.age = 41`) requires the binding that owns the struct to be `var` (E0301).
 - Fields are private to the module unless `pub`.
-- A struct must have a finite size. A struct that contains itself by value, directly or through other fields or payloads, is E0313. A recursive field can use an owned collection such as `List<Node>` to store its children. References and slices do not embed their referent, and the storage restrictions in §7.2 still apply.
+- Structs, enums and error sets must have a finite inline layout. A declaration that contains itself by value, directly or through other fields or payloads, is E0313. Tuples, `Option` and error unions store their components by value. A recursive field or payload can use an owned collection such as `List<Node>` to store its children. References, slices and function signatures do not embed the types they name. The storage restrictions in §7.2 still apply.
 - `@json("name")` before a struct field sets its JSON key for `@derive(Json)` (§18 `std.json`), so outside names that are keywords still map: `@json("type") kind: String`. Other derives ignore it; on a field whose type has its own derive, `@json` sets only the key under which the outer struct writes that field, and the field's value is encoded by its own type's derive. Keys are compared as exact decoded strings: case-sensitive, after JSON unescaping, with no Unicode normalisation; this applies both to uniqueness and to matching input keys when decoding. Rules, each violation E0418 (**[Later]**: the checker does not emit E0418 yet):
   - the argument is exactly one non-empty string literal (no template, no comptime expression); `@json` appears at most once per field;
   - keys are unique after renaming across all fields, renamed or not: `@json("isAdmin") note: String` beside `isAdmin: bool` is an error, so input can never write one field through another's name (mass assignment);
@@ -372,11 +373,13 @@ enum Shape { Circle(r: f64), Rect(w: f64, h: f64), Empty }
 let s = Shape.Circle(r: 1.0)     // or Circle(1.0) when the expected type is Shape
 ```
 Cases are referenced as `Shape.Circle` or, when the expected type is known (patterns, arguments, `let s: Shape = ...`), unqualified `Circle`. Enums are tagged unions; payload fields are named and may be passed positionally.
+Their payloads follow the finite inline layout rule in §4.5.
+For a non-generic enum, named directly or through an alias without type parameters, and for such an alias that gives a generic enum its type arguments, a direct call `Shape.Circle(...)` fills each payload field once (E0309), and the type of each argument is checked against its field (E0401). `Shape.Name` in an expression is E0308 when `Name` is neither a case of `Shape` nor a function that an `impl`, a trait or a built-in trait declares.
 
 Enums may take type parameters [M1; generic structs and functions are M2]: `enum Pair<A, B> { Both(a: A, b: B), Neither }`. Each use names its arguments (`Pair<i64, bool>`); payload fields of a case take the substituted types, and `match` checks exhaustiveness over them like any enum. A constructed case gets its arguments from the expected type (a `let` type, a parameter, a return type) or, failing that, from its payload (`Some(1)` is an `Option<i64>`). A bare `None` with no expected type takes the type of its sibling: the other branch of an `if` or other arms of a `match` (`if b { Some(1) } else { None }` is an `Option<i64>`), the other operand of `==` (`o == None`), or the first typed element of a list literal (`[a, None]`). A case whose type arguments neither fixes is E0401: `let x = None` with no expected type, `1 + None`, `None == None`, or `One(1)` for `enum P<A, B> { Both(a: A, b: B), One(a: A) }`. A use with the wrong number of type arguments (`Option<i64, bool>`) is E0309. The same applies to generic structs, to `List`, `Set` (one each) and `Map` (two), and to type arguments on a struct, enum, distinct type, alias or primitive that takes none (`i64<bool>`). A type that needs too many instances (a case that grows its own type arguments) is E0311, as is a generic struct whose fields name generic structs more than 32 deep. The latter is reported where the struct is named with type arguments in a signature, a `let` type, a field of a non-generic struct or an enum case (of a generic enum too), whether or not that declaration is used; the fields of a generic struct and an unused type alias do not report it. A case pattern matched against a value that is not that enum, such as `Some(None)` on an `Option<i64>`, is E0501.
 
 ### 4.7 Type aliases
-`type UserId = u64` is a transparent alias. A written type whose aliases mention a borrow and expand to more than 8,192 parts, 128 levels or 128 nested aliases, or take more than 65,536 steps to expand, is E0312.
+`type UserId = u64` is a transparent alias: a type annotation or cast that names an alias is checked as the alias's target, with type arguments in place of its parameters. Struct literals, enum and error-set cases and case patterns may name the target through an alias; a generic alias whose target is one of its parameters, heading a struct literal, builds the expected struct. An alias takes exactly as many type arguments as it declares (E0309). An alias that reaches itself, directly or through other aliases, is E0314; declare a struct or enum for a recursive type. A written type whose aliases expand to more than 8,192 parts, 128 levels or 128 nested aliases, or take more than 65,536 steps to expand, is E0312.
 
 A module can declare an integer-backed distinct type. The declaration has its own type identity, including when two modules declare the same name with the same representation. The ordinary visibility and import rules apply (§15). `distinct` is contextual at the start of a module item and remains available as an identifier elsewhere.
 
@@ -560,6 +563,8 @@ u.greet()
 u.rename("Bo".toString())
 ```
 Methods with a reference receiver auto-borrow it (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
+
+`Self` names the implementing type inside functions declared in an `impl` or a trait (§6.2). A use outside those contexts is E0308, including in a struct field, enum payload or error-set payload.
 
 ### 6.2 Traits
 ```
@@ -794,7 +799,16 @@ pub error LoadError {
     PermissionDenied,
 }
 ```
-Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801). Only sets declared with `error` may appear before `!`; an `enum`, a struct, a primitive or a type alias there is E0401; when the alias resolves (through any number of aliases) to an error set, the fix inlines it. A set listed twice (`A | A!T`) is warning W0801, whose fix removes the repeat.
+Error sets compose with `|`: `LoadError | FsError` is the union of their cases (case names must not collide, E0801). Only sets declared with `error` may appear before `!`. A set listed twice (`A | A!T`) is warning W0801, whose fix removes the repeat.
+Error-set payloads follow the finite inline layout rule in §4.5.
+
+The checker reports E0401 before `!` for locally declared non-generic structs and enums, type aliases (imported ones included), and types such as `i64`, `f64`, `String` and `List<i64>`. It also reports fully applied local generic structs and enums. An alias of an error set does not count as an error set in this position. With `type X = Er` and `type Y = X`, the fix for `Y!i32` replaces `Y` with `X`. With `type X = m.Er`, the diagnostic for `X!i32` has no fix.
+
+Examples outside this diagnostic's current coverage include:
+
+- tuples, `()`, `dyn T`, `&T`, `f32`, and standard-library types such as `time.Instant` and `time.Duration`;
+- bare trait names, and generic types written without arguments, such as `S!i32` for a generic struct `S` or `List!i32`;
+- a struct's own type parameter in a field type, as in `struct W<T> { f: T!i32 }`, or in a field's function type, and an enum's or trait's own type parameter in a payload or method signature, respectively.
 
 ### 8.2 Error unions
 `E!T` is "either an error of set `E` or a value of `T`". `!T` (no set) means **inferred** error set and is allowed only as the return type of a private function (E0802 on `pub`, and E0802 anywhere else: a parameter, a `let` type, a field or a function type has no body to infer from). Exception: `main` may use `!T`. The success type `T` may not itself be an error set or an error union (`LoadError!LoadError`, `LoadError!(FsError!i32)` are E0401); list every set before `!`.
@@ -1260,12 +1274,13 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, effectful impl of a `pure` trait method (§3.1), or a capability used in a default argument (§3) | remove the effect |
-| E0308 | unknown name or type name (§3), incl. another parameter in a default | the closest name in scope |
+| E0308 | unknown name or type name (§3), incl. another parameter in a default, or an unknown enum case in an expression | the closest name in scope |
 | E0309 | wrong number of arguments or type arguments (§3, §4.6) | |
 | E0310 | argument or struct field given more than once (§3, §4.5) | |
 | E0311 | generic type nests too deep, or too many generic enum instances (§4.6) | |
 | E0312 | type alias expands to too large a type (§4.7) | name a struct instead |
-| E0313 | a struct contains itself by value (§4.5) | |
+| E0313 | a struct, enum or error set contains itself by value (§4.5) | |
+| E0314 | type alias refers to itself (§4.7) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0404 | struct literal missing a field without a default (§4.5) | add the field or a `...old` spread |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |
