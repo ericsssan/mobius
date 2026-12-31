@@ -6534,3 +6534,43 @@ fn comptime_let_arguments_and_imported_names() {
     );
     assert_eq!(check(" as size", "size.take<size>()"), ["E0315"]);
 }
+
+#[test]
+fn never_is_proved_through_an_imported_module() {
+    let lib = "pub error LE { NotFound, Bad(path: String) }
+pub enum En { A, B(n: i64) }
+pub struct S { pub k: i64 }
+impl S {
+pub fn new() S = S { k: 1 }
+pub fn stop() never { panic(\"a\") }
+pub fn fail(self: &Self) never { panic(\"a\") }
+pub fn len(self: &Self) i64 { 1 }
+}
+impl En { pub fn fail(self: &Self) never { panic(\"a\") } }
+";
+    let check = |item: &str| {
+        let main = format!("import app.h\n{item}\n");
+        all(&[("app", "main", &main), ("app", "h", lib)])
+    };
+    for item in [
+        "fn f() h.LE!never { return h.LE.NotFound }",
+        "fn f() h.LE!never { return h.LE.Bad(path: \"a\".toString()) }",
+        "fn f() h.LE!never { h.LE.Bad(path: \"a\".toString()) }",
+        "fn f(e: h.LE) h.LE!never { return e }",
+        "fn f() never { h.S.stop() }",
+        "fn f() never { let s = h.S.new()\ns.fail() }",
+        "fn f() never { h.S.new().fail() }",
+        "fn f(e: h.En) never { e.fail() }",
+        "fn f(e: &h.En) never { e.fail() }",
+        "type A = h.S\nfn f() never { A.stop() }",
+    ] {
+        assert_eq!(check(item), NONE, "{item}");
+    }
+    for item in [
+        "fn f() never { h.S.new() }",
+        "fn f(s: &h.S) never { s.len() }",
+        "fn f() h.LE!never { h.S.new() }",
+    ] {
+        assert!(check(item).contains(&"E0401"), "{item}");
+    }
+}

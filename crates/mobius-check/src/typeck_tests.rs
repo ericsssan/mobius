@@ -4645,7 +4645,7 @@ fn never_says_what_can_end() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(
         found[0].message,
-        "mismatched types: expected never, but this can end"
+        "mismatched types: expected never, but this is not shown to diverge"
     );
     assert_eq!(
         found[0].notes,
@@ -4693,6 +4693,139 @@ fn never_accepts_what_diverges() {
         "impl S {\nfn a(self: &Self, n: i64) never { stop() }\nfn b(self: &Self) never { self.a(1) }\n}\nfn f(s: &S) never { s.a(1) }\nfn g(s: S) never { s.b() }",
     ] {
         let (src, found) = never_diagnostics(items);
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
+}
+
+const NEVER_METHODS: &str = "error LE { NotFound, Bad(path: String), Code(n: i64) }
+enum En { A, B(n: i64) }
+struct R { k: i64 }
+trait T { fn halt(self: &Self) never { stop() } }
+impl T for S { }
+type Alias = S
+impl S {
+fn new() Self = S { k: 1 }
+fn fail(self: &Self) never { stop() }
+fn quit() never { stop() }
+fn g(a: never) never { a }
+fn calls(g: fn() never) never { g() }
+fn m(self: &Self, x: never) never { x }
+}
+impl R { fn stat() LE!i64 { 1 } }
+impl En {
+fn quit() never { stop() }
+fn fail(self: &Self) never { stop() }
+fn again(self: &Self) never { self.fail() }
+}
+impl LE { fn fail(self: &Self) never { stop() } }
+fn any() !i64 = 1
+fn boom(n: i64) never { stop() }
+fn conjure<T>() T { panic(\"x\") }
+";
+
+#[test]
+fn never_accepts_declared_results() {
+    for items in [
+        "fn f(p: String) LE!never { return LE.Bad(path: p) }",
+        "fn f(p: String) LE!never = LE.Bad(path: p)",
+        "fn f(p: String, c: bool) LE!never { if c { LE.Bad(path: p) } else { LE.NotFound } }",
+        "fn f(o: Option<i64>) LE!never { if let Some(x) = o { LE.Code(x) } else { LE.NotFound } }",
+        "fn f(e: En) never { e.fail() }",
+        "fn f(e: &En) never { e.fail() }",
+        "fn f(e: LE) never { e.fail() }",
+        "fn f() never { En.quit() }",
+        "fn f() never { S.new().fail() }",
+        "fn f() never { let s = S.new()\ns.fail() }",
+        "fn f(c: bool) never { let s = if c { S.new() } else { S.new() }\ns.fail() }",
+        "fn f() never { let s = loop { break S.new() }\ns.fail() }",
+        "fn f(o: &Option<En>) never { if let Some(e) = o { e.fail() } else { stop() } }",
+        "fn f(s: S) never { s.halt() }",
+        "fn f(s: &S) never { s.halt() }",
+        "fn f() never { Alias.quit() }",
+        "fn f() never { Alias.new().fail() }",
+        "fn f() never { 1 |> boom() }",
+        "fn f() never { S.new() |> S.fail() }",
+        "fn f(s: &str) never { match s.parse<i64>() { ok(v) => stop(), error e => stop() } }",
+        "fn f() never { match R.stat() { ok(v) => stop(), error e => stop() } }",
+        "fn f() !never { match any() { ok(_) => stop(), error e => e } }",
+        "fn f() !never { match R.stat() { ok(_) => stop(), error e => return e } }",
+        "fn f() !never { R.stat() catch e => return e\nstop() }",
+        "fn f() LE!never { let n = try R.stat()\nstop() }",
+        "fn f() never { R.stat() catch e => e.fail()\nstop() }",
+        "fn f() never { let g = () => { return stop() }\nrun(g) }",
+        "fn f(c: bool) never { let g = () => { if c { return stop() }\npanic(\"a\") }\nrun(g) }",
+        "fn f() never { conjure() }",
+        "fn f() never { let v: never = conjure()\nv }",
+        "fn f(p: String) LE!never { return LE.Bad(path: p).clone() }",
+        "fn f() never { S.new().clone().fail() }",
+    ] {
+        let (src, found) = never_diagnostics(&format!("{NEVER_METHODS}{items}"));
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
+}
+
+#[test]
+fn never_refuses_unproven_calls_and_exits() {
+    for items in [
+        // `break` in a loop header leaves the loop around it.
+        "fn f() never { loop { while { break\ntrue } { } } }",
+        "fn f() never { loop { for x in { break\n0..3 } { } } }",
+        "fn f(o: Option<i64>) never { loop { while let Some(x) = { break\no } { } } }",
+        "fn f() never { S.g(1) }",
+        "fn f() never { S.g(for x in 0..0 { }) }",
+        "fn f() never { S.calls(() => { for x in 0..0 { } }) }",
+        "fn f(s: S) never { s.m(1) }",
+        "fn f(s: &S) never { s.m(1) }",
+        "fn f(s: S) never { S.m(s, 1) }",
+        "fn f() never { S.g() }",
+        "fn f() never { 1 |> S.g() }",
+        "fn f() never { 1 |> take() }",
+        "fn f() never { assert(true, stop()) }",
+        "fn f() never { S.new() }",
+        "fn f() never { R.stat()! }",
+        "fn f() never { R.stat() catch stop() }",
+        // The handler gives a `never` or diverges (spec §8.4).
+        "fn g() LE!never { return LE.NotFound }\nfn f() { g() catch e => print(e) }",
+        "fn f() LE!never { R.stat() }",
+        "fn f() never { let g = () => { return 1 }\ng() }",
+        "fn f() never { let g = () => { return }\nrun(g) }",
+        "fn f() never { let g = () => { return LE.NotFound }\nrun(g) }",
+        "fn f() never { var s = S.new()\ns = R { k: 1 }\ns.fail() }",
+        "fn f(s: &str) never { match s.parse<i64>() { ok(1) => stop(), error e => stop() } }",
+        "fn f(s: &str) never { match s.parse<i64>() { ok(v) => stop() } }",
+    ] {
+        let (src, found) = never_diagnostics(&format!("{NEVER_METHODS}{items}"));
+        assert!(found.iter().any(|d| d.code == "E0401"), "{src}\n{found:?}");
+    }
+}
+
+#[test]
+fn a_lambda_that_returns_has_the_type_of_its_operands() {
+    for body in [
+        "let s: &str = if c { g() } else { 5 }",
+        "let n: i64 = if c { g() } else { S { k: 1 } }",
+        "let s: &str = loop { if c { break g() }\nbreak 5 }",
+        "let v = if c { g() } else { 5 }\nlet s: &str = v",
+        "text(g() + 5)",
+        "text(g())",
+    ] {
+        let (src, found) = never_diagnostics(&format!(
+            "fn text(s: &str) {{ }}\nfn f(c: bool) {{\nlet g = () => {{ return 1 }}\n{body}\n}}"
+        ));
+        assert_eq!(
+            found.iter().map(|d| d.code).collect::<Vec<_>>(),
+            ["E0401"],
+            "{src}"
+        );
+    }
+    for body in [
+        "let g = () => { return 1 }\nlet n: i64 = g()",
+        "let g = (x: u8) => { if c { return 1 }\nreturn x }\nlet n: u8 = g(2)",
+        "let g = () => { return \"a\" }\ntext(g())",
+    ] {
+        let (src, found) = never_diagnostics(&format!(
+            "fn text(s: &str) {{ }}\nfn f(c: bool) {{\n{body}\n}}"
+        ));
         assert!(found.is_empty(), "{src}\n{found:?}");
     }
 }
