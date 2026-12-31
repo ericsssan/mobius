@@ -4961,6 +4961,65 @@ fn a_lambda_with_several_returns_joins_them() {
 }
 
 #[test]
+fn the_returns_of_a_lambda_have_one_type() {
+    let check = |lambda: &str| {
+        let src = format!(
+            "fn call<X>(f: fn() X) X {{ f() }}
+fn fallible() !i64 = 1
+fn f(c: bool, u: u8, s: String) {{ {lambda} }}\n"
+        );
+        (check_source(&src).diagnostics, src)
+    };
+    for (one, other) in [
+        ("1", "fallible()"),
+        ("1", "u"),
+        ("Some(1)", "Some(u)"),
+        ("[1]", "[u]"),
+        ("1", "panic(\"a\")"),
+        ("1", "(1, 2)"),
+        ("\"a\"", "(1, 2)"),
+    ] {
+        for (a, b) in [(one, other), (other, one)] {
+            for lambda in [
+                format!("let g = () => {{ if c {{ return {a} }}\nreturn {b} }}"),
+                format!("let g = () => {{ if c {{ return {a} }}\n{b} }}"),
+            ] {
+                let (found, src) = check(&lambda);
+                assert!(found.is_empty(), "{src}\n{found:?}");
+            }
+        }
+    }
+    for lambda in [
+        "let g = () => { if c { return 1 }\nreturn \"a\" }",
+        "let g = () => { if c { return 1 }\n\"a\" }",
+        "let g = () => { if c { return (1, 2) }\nif u == 1 { return 1 }\nreturn \"a\" }",
+        "let n: i64 = 1 + call(() => { if c { return 1 }\nreturn \"a\" })",
+        "let g: fn() i64 = () => { if c { return 1 }\nreturn \"a\" }",
+    ] {
+        let (found, src) = check(lambda);
+        assert_eq!(found.len(), 1, "{src}\n{found:?}");
+        assert_eq!(found[0].code, "E0401");
+        assert_eq!(&src[found[0].span.clone()], "\"a\"");
+        assert!(
+            found[0].message.ends_with("expected i64, found &str"),
+            "{found:?}"
+        );
+    }
+    let (found, src) = check("[1].forEach(n => { if c { return }\nn })");
+    assert!(found.is_empty(), "{src}\n{found:?}");
+    // No conversion that the lambda would not have with an expected type.
+    for (one, other) in [("1", ""), ("1", "Some(1)"), ("\"a\"", "\"b\".toString()")] {
+        for (a, b) in [(one, other), (other, one)] {
+            let (found, src) = check(&format!(
+                "let g = () => {{ if c {{ return {a} }}\nreturn {b} }}"
+            ));
+            assert_eq!(found.len(), 1, "{src}\n{found:?}");
+            assert_eq!(found[0].code, "E0401");
+        }
+    }
+}
+
+#[test]
 fn a_generic_call_without_a_source_fits_a_normal_type() {
     for item in [
         "fn f() i64 { fail() }",
@@ -4973,8 +5032,6 @@ fn a_generic_call_without_a_source_fits_a_normal_type() {
 }
 
 const UNTYPED_BRANCHES: &str = "struct S { n: i64 }
-struct Own { n: i64 }
-impl Own { fn dflt(self: &Self, s: &str) i64 = self.n }
 fn take(n: i64) { }
 ";
 
@@ -4991,7 +5048,7 @@ fn untyped_branches(other: &str) -> Vec<String> {
         "loop { if c { break (1, 2) }\nbreak OTHER }",
         "q.look() catch OTHER",
         "q.look() catch e => OTHER",
-        "q.look().unwrapOr(OTHER)",
+        "p.unwrapOr(OTHER)",
     ]
     .iter()
     .map(|value| value.replace("OTHER", other))
@@ -5003,7 +5060,7 @@ fn a_branch_without_a_type_does_not_hide_a_wrong_one() {
     let check = |value: &str, place: &str| {
         let place = place.replace("VALUE", value);
         let src = format!(
-            "{UNTYPED_BRANCHES}fn f<T>(c: bool, d: bool, o: Option<i64>, q: T) i64 {{ {place} }}\n"
+            "{UNTYPED_BRANCHES}fn f<T>(c: bool, d: bool, o: Option<i64>, p: Option<T>, q: T) i64 {{ {place} }}\n"
         );
         (codes(&src), src)
     };
@@ -5015,7 +5072,7 @@ fn a_branch_without_a_type_does_not_hide_a_wrong_one() {
         "take(VALUE)\n1",
         "let s = S { n: VALUE }\n1",
         "let xs: List<i64> = [VALUE]\n1",
-        "let g: fn(T) i64 = (q) => VALUE\n1",
+        "let g: fn(T, Option<T>) i64 = (q, p) => VALUE\n1",
     ] {
         for value in untyped_branches("\"a\"") {
             let (found, src) = check(&value, place);
@@ -5026,23 +5083,13 @@ fn a_branch_without_a_type_does_not_hide_a_wrong_one() {
             assert!(found.is_empty(), "{src}\n{found:?}");
         }
     }
-    for value in ["q.look() catch [\"a\"]", "q.look().unwrapOr([300])"] {
+    for value in ["q.look() catch [\"a\"]", "p.unwrapOr([300])"] {
         let (found, src) = check(value, "let xs: List<u8> = VALUE\n1");
         assert_eq!(found, ["E0401"], "{src}");
     }
-    for (lambda, value) in [
-        (
-            "{ if d { return 1 }\nreturn \"a\" }",
-            "if c { g() } else { 5 }",
-        ),
-        ("{ return (1, 2) }", "if c { g() } else { 5 }"),
-    ] {
-        let (found, src) = check(
-            value,
-            &format!("let g = () => {lambda}\nlet v: bool = VALUE\n1"),
-        );
-        assert_eq!(found, ["E0401"], "{src}");
-    }
+    let place = "let g = () => { return (1, 2) }\nlet v: bool = VALUE\n1";
+    let (found, src) = check("if c { g() } else { 5 }", place);
+    assert_eq!(found, ["E0401"], "{src}");
 }
 
 #[test]
@@ -5054,20 +5101,24 @@ fn branches_beside_an_untyped_one_take_the_expected_type() {
         "let o: Option<u8> = loop { if c { break q.look() }\nbreak Some(1) }",
         "let o: Option<u8> = q.look() catch Some(1)",
         "let xs: List<u8> = q.look() catch [1]",
-        "let xs: List<List<u8>> = q.look().unwrapOr([[1], []])",
+        "let xs: List<List<u8>> = p.unwrapOr([[1], []])",
+        "let o: LE!Option<u8> = q.look() catch Some(1)",
+        "let o: LE!Option<u8> = if c { q.look() catch Some(1) } else { None }",
+        "let xs: LE!List<u8> = q.look() catch [1]",
         "let xs: List<Option<u8>> = loop { if c { break q.look() }\nbreak [Some(1), None] }",
         "let o: Option<List<u8>> = q.look() catch Some([1])",
         "let n: i64 = if c { q.look() } else { return }",
         "let n: i64 = q.look() catch panic(\"a\")",
         "if c { q.look() } else { 1 }\nprint(\"a\")",
-        // A method of the package named like the std one.
-        "let n: i64 = q.look().dflt(\"a\")",
+        // A method named like the std one.
+        "let n: u8 = b.unwrapOr(\"a\")",
     ] {
-        let src = format!("{UNTYPED_BRANCHES}fn f<T>(c: bool, q: T) {{ {body} }}\n");
+        let src = format!(
+            "{UNTYPED_BRANCHES}error LE {{ Bad }}
+trait Src {{ fn unwrapOr(self: &Self, s: &str) u8 }}
+fn f<T, B: Src>(c: bool, p: Option<T>, q: T, b: B) {{ {body} }}\n"
+        );
         let found = codes(&src);
         assert!(found.is_empty(), "{src}\n{found:?}");
     }
-    let own = UNTYPED_BRANCHES.replace("dflt", "unwrapOr");
-    let src = format!("{own}fn f<T>(q: T) {{ let n: i64 = q.look().unwrapOr(\"a\") }}\n");
-    assert!(codes(&src).is_empty(), "{src}");
 }

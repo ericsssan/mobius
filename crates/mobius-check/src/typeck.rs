@@ -1739,8 +1739,9 @@ struct Checker<'a> {
     /// their modules, and the signatures read from them so far.
     method_decls: HashMap<(String, String), Vec<(usize, SyntaxNode)>>,
     method_sigs: HashMap<(String, String), Option<Rc<FnSig>>>,
-    /// The operands of the current lambda's `return`s; None for an error.
-    lambda_returns: Vec<Option<Ty>>,
+    /// The operands of the current lambda's `return`s, with their types where
+    /// known.
+    lambda_returns: Vec<(Option<Ty>, SyntaxNode)>,
     /// Non-enum matches with values that no arm covers.
     open_matches: HashSet<Span>,
     /// Per pattern binding (its name token): whether the bound type is copy.
@@ -6703,9 +6704,12 @@ impl Checker<'_> {
             self.contextual_lambda_bodies.insert(span(e), found);
         }
         let ret = match ret_want {
-            // The body diverges by returning: the result is what it returns.
-            Ty::Unknown | Ty::Ref(_) if found == Ty::Never => self.returned_type(&returns),
-            Ty::Unknown | Ty::Ref(_) => found.defaulted(),
+            Ty::Unknown | Ty::Ref(_) => {
+                // A method such as `forEach` may ignore the last value.
+                let ignored = opaque && returns.iter().any(|(t, _)| *t == Some(Ty::Void));
+                let report = ret_want == Ty::Unknown && !method_arg && !ignored;
+                self.lambda_result(returns, found, operand.as_ref(), report)
+            }
             r => r,
         };
         let params = params.into_iter().map(Ty::defaulted).collect();
@@ -7990,6 +7994,9 @@ impl Checker<'_> {
         let mut results = Vec::new();
         tails(branch, &mut results);
         results.iter().all(|value| match (want, value.kind()) {
+            (Ty::Union(u), _) if !self.fits(want, self.value_type(value)) => {
+                self.literal_branch_fits(self.unions[u as usize].ok, value)
+            }
             (Ty::List(l), K::LIST_EXPR) => value
                 .children()
                 .filter(|c| is_expr(c.kind()))
@@ -8815,11 +8822,17 @@ impl Checker<'_> {
         }
     }
 
-    /// `o.unwrapOr(x)` gives `x` where the type of `o` is not known.
+    /// `o.unwrapOr(x)` may give `x`, also where the type `o` holds is not known.
     fn note_fallback(&mut self, call: &SyntaxNode, callee: &SyntaxNode) {
         let std = callee.kind() == K::FIELD_EXPR
             && first_token(callee, K::IDENT).is_some_and(|name| name.text() == "unwrapOr")
-            && !self.method_decls.keys().any(|(_, name)| name == "unwrapOr");
+            && callee
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|recv| {
+                    let t = self.receiver_type(&recv);
+                    self.is_prelude_option(t) || matches!(t, Ty::Union(_))
+                });
         let Some(value) = first_call_argument(call).filter(|_| std) else {
             return;
         };
@@ -8896,20 +8909,70 @@ impl Checker<'_> {
         Ty::Union(self.union(set, Ty::Never))
     }
 
-    /// The result of a lambda whose body ends in `return`: the type that all
-    /// its operands have.
-    fn returned_type(&mut self, returns: &[Option<Ty>]) -> Ty {
-        let mut result = Ty::Never;
-        for returned in returns {
-            match *returned {
-                Some(t) if !t.is_opaque() => match self.join_branches(result, t, true) {
-                    Some(joined) => result = joined,
-                    None => return Ty::Unknown,
-                },
-                _ => return Ty::Unknown,
-            }
+    /// The type of a value that a lambda returns. An error value has the type
+    /// of a union that is not known here.
+    fn known_return(&self, found: Ty, value: &SyntaxNode) -> Option<Ty> {
+        let t = if found.is_opaque() {
+            self.value_type(value)
+        } else {
+            found
+        };
+        let error = self.is_error(t) || Self::ungroup_expr(value).kind() == K::ERROR_EXPR;
+        (!error && self.fully_known(t)).then_some(t)
+    }
+
+    /// The result of a lambda without an expected one: the type that all the
+    /// values it returns fit, or unknown if one of them has no known type.
+    fn lambda_result(
+        &mut self,
+        mut returns: Vec<(Option<Ty>, SyntaxNode)>,
+        tail: Ty,
+        value: Option<&SyntaxNode>,
+        report: bool,
+    ) -> Ty {
+        if let Some(value) = value.filter(|_| !matches!(tail, Ty::Never | Ty::Void)) {
+            returns.push((self.known_return(tail, value), value.clone()));
         }
-        result.defaulted()
+        let fallback = if tail == Ty::Never {
+            Ty::Unknown
+        } else {
+            tail.defaulted()
+        };
+        let mut result = Ty::Never;
+        let mut known = tail != Ty::Void && !tail.is_opaque();
+        for (i, (t, value)) in returns.iter().enumerate() {
+            let Some(t) = *t else {
+                known = false;
+                continue;
+            };
+            known &= !t.is_opaque();
+            let joined = if result.is_opaque() || t.is_opaque() {
+                None
+            } else {
+                self.join_branches(result, t, true)
+            };
+            result = if let Some(joined) = joined {
+                joined
+            } else if self.return_fits(result, t, value) {
+                result
+            } else if returns[..i]
+                .iter()
+                .all(|(have, value)| have.is_none_or(|have| self.return_fits(t, have, value)))
+            {
+                t
+            } else {
+                if report {
+                    self.type_mismatch(result.defaulted(), t.defaulted(), value);
+                }
+                return fallback;
+            };
+        }
+        if known { result.defaulted() } else { fallback }
+    }
+
+    /// Whether a lambda with the result `want` may return `value`.
+    fn return_fits(&self, want: Ty, have: Ty, value: &SyntaxNode) -> bool {
+        self.fits(want, have) || have != Ty::Void && self.literal_branch_fits(want, value)
     }
 
     /// The non-generic enum whose case `recv.name` is, and whether the case
@@ -9750,18 +9813,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     Ty::Void
                 };
                 if self.lambdas > 0 {
-                    let known = match &operand {
-                        Some(v) if found.is_opaque() => {
-                            let t = self.value_type(v);
-                            if self.fully_known(t) { t } else { Ty::Unknown }
-                        }
-                        _ => found,
-                    };
-                    let error = self.is_error(known)
-                        || operand
-                            .as_ref()
-                            .is_some_and(|v| Self::ungroup_expr(v).kind() == K::ERROR_EXPR);
-                    self.lambda_returns.push((!error).then_some(known));
+                    let at = operand.as_ref().unwrap_or(e);
+                    let known = self.known_return(found, at);
+                    self.lambda_returns.push((known, at.clone()));
                     self.lambda_returns_fit &=
                         !self.ret.is_opaque() && self.result_operand_fits(self.ret, found, operand);
                 }

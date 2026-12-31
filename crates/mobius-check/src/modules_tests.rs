@@ -1974,7 +1974,7 @@ fn checked_list_map_requires_return_evidence_for_stored_callbacks() {
         ("(n: i64) => n > 0", &["E0401"][..]),
         ("positive", &["E0401"][..]),
         (
-            "(n: i64) => {\n if n > 0 { return n }\n false\n }",
+            "(n: i64) => {\n if n > 0 { return (1, 2) }\n false\n }",
             NONE.as_slice(),
         ),
     ] {
@@ -2945,7 +2945,7 @@ fn written_iterator_adapter_results_keep_identity_only_for_supported_forms() {
         ),
         (
             "let",
-            "filter(x => { if true { return 1 }\n true })",
+            "filter(x => { if true { return (1, 2) }\n true })",
             "map(x => x)",
             &["E0701"][..],
         ),
@@ -2985,7 +2985,7 @@ fn stored_iterator_predicates_require_checked_return_evidence() {
             &["E0701"][..],
         ),
         (
-            "pred = (x: &i64) => { if true { return 1 }\n true }",
+            "pred = (x: &i64) => { if true { return (1, 2) }\n true }",
             "alias: fn(&i64) bool = pred",
             &["E0701"][..],
         ),
