@@ -2432,9 +2432,13 @@ impl Checker<'_> {
             return None;
         }
         let owner = self.pkg.origin(n).ancestors().find(|a| {
-            matches!(a.kind(), K::FN_DECL | K::IMPL_DECL)
+            matches!(a.kind(), K::FN_DECL | K::IMPL_DECL | K::TRAIT_DECL)
                 && own_generics(a).iter().any(|g| g == text)
         })?;
+        // Each impl gives a trait's parameter its own type.
+        if owner.kind() == K::TRAIT_DECL {
+            return Some(Ty::Unknown);
+        }
         let i = match self
             .tparams
             .iter()
@@ -6908,15 +6912,12 @@ impl Checker<'_> {
             .filter(|c| !c.kind().is_type() && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        let stable = single
+            && (!mutable
+                || first_token(&pats[0], K::IDENT)
+                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())));
         // Assignments to a name of unknown type are not checked.
-        let known = if single
-            && first_token(&pats[0], K::IDENT)
-                .is_some_and(|name| !mutable || Self::binding_is_unrebound(s, name.text()))
-        {
-            known
-        } else {
-            Ty::Unknown
-        };
+        let known = if stable { known } else { Ty::Unknown };
         if single
             && written.is_none()
             && init
@@ -6933,12 +6934,9 @@ impl Checker<'_> {
                 .and_then(|t| self.written_receiver_value(t))
                 .filter(|v| !mutable || matches!(v, IteratorValue::Cursor(_)))
                 .or_else(|| {
-                    (written.is_none()
-                        && (!mutable
-                            || first_token(&pats[0], K::IDENT)
-                                .is_some_and(|name| Self::binding_is_unrebound(s, name.text()))))
-                    .then(|| init.as_ref().and_then(|e| self.iterator_value(e)))
-                    .flatten()
+                    (written.is_none() && stable)
+                        .then(|| init.as_ref().and_then(|e| self.iterator_value(e)))
+                        .flatten()
                 })
         } else {
             None
@@ -6960,10 +6958,6 @@ impl Checker<'_> {
         } else {
             None
         };
-        let stable = single
-            && (!mutable
-                || first_token(&pats[0], K::IDENT)
-                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())));
         let valid = !self.diags[start_diags..]
             .iter()
             .any(|d| d.severity == Severity::Error);
@@ -8656,7 +8650,21 @@ impl Checker<'_> {
                         local.ty
                     }
                 }),
-            (K::PAREN_EXPR, Some(inner)) => self.value_type(&inner),
+            (K::PAREN_EXPR | K::COMPTIME_EXPR, Some(inner)) => self.value_type(&inner),
+            (K::PREFIX_EXPR, Some(inner)) if ref_access(e).is_some() => {
+                // Enough to find the methods of a struct behind `&`.
+                match self.value_type(&inner) {
+                    t @ Ty::Struct(_) => t,
+                    _ => Ty::Unknown,
+                }
+            }
+            (K::STRUCT_LIT, Some(head)) => {
+                let path: String = head.text().to_string().split_whitespace().collect();
+                let name = self
+                    .alias_head(&head, &path)
+                    .unwrap_or_else(|| self.canon(&path));
+                self.open_instance(&name)
+            }
             (K::BLOCK, _) => match e.last_child() {
                 Some(s) if s.kind() == K::EXPR_STMT => s
                     .children()
@@ -8807,22 +8815,20 @@ impl Checker<'_> {
         Ty::Union(self.union(set, Ty::Never))
     }
 
-    /// The result of a lambda whose body ends in `return`.
+    /// The result of a lambda whose body ends in `return`: the type that all
+    /// its operands have.
     fn returned_type(&mut self, returns: &[Option<Ty>]) -> Ty {
         let mut result = Ty::Never;
-        let mut unknown = false;
         for returned in returns {
             match *returned {
-                None => return Ty::Unknown,
-                Some(t) if t.is_opaque() => unknown = true,
-                Some(t) => result = self.join_branches(result, t, true).unwrap_or(result),
+                Some(t) if !t.is_opaque() => match self.join_branches(result, t, true) {
+                    Some(joined) => result = joined,
+                    None => return Ty::Unknown,
+                },
+                _ => return Ty::Unknown,
             }
         }
-        if unknown && result == Ty::Never {
-            Ty::Unknown
-        } else {
-            result.defaulted()
-        }
+        result.defaulted()
     }
 
     /// The non-generic enum whose case `recv.name` is, and whether the case
@@ -8910,6 +8916,22 @@ impl Checker<'_> {
         Some((self.declared_signature(owner, method)?, 0))
     }
 
+    /// The generic type `name` with unknown type arguments, enough to find
+    /// its methods.
+    fn open_instance(&mut self, name: &str) -> Ty {
+        if let Some(count) = self.generic_structs.get(name).map(|s| s.params.len()) {
+            return self
+                .struct_instance(name, vec![Ty::Unknown; count])
+                .map_or(Ty::Unknown, Ty::Struct);
+        }
+        let Some(&g) = self.generic_ids.get(name) else {
+            return Ty::Unknown;
+        };
+        let count = self.generics[g as usize].params.len();
+        self.instantiate(g, vec![Ty::Unknown; count])
+            .map_or(Ty::Unknown, Ty::Enum)
+    }
+
     /// The signature of `owner`'s function `name`, if it is declared once.
     fn declared_signature(&mut self, owner: String, name: String) -> Option<Rc<FnSig>> {
         let key = (owner, name);
@@ -8924,8 +8946,22 @@ impl Checker<'_> {
                     .get(&key.0)
                     .map(|&id| Ty::Struct(id))
                     .or_else(|| self.enum_ids.get(&key.0).map(|&id| Ty::Enum(id)))
-                    .unwrap_or(Ty::Unknown);
-                let env = std::mem::replace(&mut self.env, vec![("Self".to_string(), owner)]);
+                    .unwrap_or_else(|| self.open_instance(&key.0));
+                // The parameters of the impl or trait are not filled in here.
+                let own = own_generics(&f);
+                let params = f
+                    .ancestors()
+                    .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+                    .and_then(|n| child(&n, K::GENERIC_PARAMS))
+                    .into_iter()
+                    .flat_map(|params| params.children().collect::<Vec<_>>())
+                    .filter_map(|p| Some(first_token(&p, K::IDENT)?.text().to_string()))
+                    .filter(|name| !own.contains(name))
+                    .map(|name| (name, Ty::Unknown));
+                let env = std::iter::once(("Self".to_string(), owner))
+                    .chain(params)
+                    .collect();
+                let env = std::mem::replace(&mut self.env, env);
                 let cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
                 let (sig, _) = self.with_discarded_diagnostics(|c| c.signature(&f));
                 self.cur = cur;
@@ -8969,8 +9005,17 @@ impl Checker<'_> {
             }
         }
         let foreign = self.foreign_params(&[sig.ret]);
+        // `self` holds no value of a method's own type parameter.
+        let mut params = sig.params.clone();
+        if sig
+            .names
+            .first()
+            .is_some_and(|n| n.as_deref() == Some("self"))
+        {
+            params[0] = Ty::Void;
+        }
         let ret = match sig.ret {
-            Ty::Param(p) if self.generic_never(p, &sig.params, &filled) => Ty::Never,
+            Ty::Param(p) if self.generic_never(p, &params, &filled) => Ty::Never,
             ret => self.subst(ret, &foreign, &HashMap::new()),
         };
         self.declared_results.insert(span(e), ret);
@@ -9009,10 +9054,18 @@ impl Checker<'_> {
     /// that mentions `p` takes a diverging value or a function returning
     /// `never`.
     fn generic_never(&self, p: u32, params: &[Ty], filled: &[(usize, Ty)]) -> bool {
+        let (owner, name) = &self.tparams[p as usize];
+        // The value of an `impl`'s parameter may come from `self`.
+        if owner.kind() != K::FN_DECL {
+            return false;
+        }
         let mut sources = 0;
         for (i, &param) in params.iter().enumerate() {
             if !self.mentions_params(param, &[p]) {
-                continue;
+                if self.fully_known(param) {
+                    continue;
+                }
+                return false;
             }
             let Some(&(_, found)) = filled.iter().find(|(slot, _)| *slot == i) else {
                 return false;
@@ -9033,7 +9086,6 @@ impl Checker<'_> {
             sources += 1;
         }
         // Without a source, only a bound could supply the value.
-        let (owner, name) = &self.tparams[p as usize];
         sources > 0
             || child(owner, K::GENERIC_PARAMS).is_some_and(|params| {
                 params.children().any(|n| {
@@ -9041,6 +9093,34 @@ impl Checker<'_> {
                         && child(&n, K::BOUND).is_none()
                 })
             })
+    }
+
+    /// Whether no part of `t` is unknown.
+    fn fully_known(&self, t: Ty) -> bool {
+        match t {
+            Ty::Unknown => false,
+            Ty::Ref(r) => self.fully_known(self.refs[r as usize].1),
+            Ty::List(l) => self.fully_known(self.lists[l as usize]),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                self.fully_known(k) && self.fully_known(v)
+            }
+            Ty::Union(u) => self.fully_known(self.unions[u as usize].ok),
+            Ty::Func(f) => {
+                let f = &self.fn_tys[f as usize];
+                self.fully_known(f.ret) && f.params.iter().all(|&t| self.fully_known(t))
+            }
+            Ty::Enum(id) => self.enums[id as usize]
+                .generic
+                .as_ref()
+                .is_none_or(|(_, args)| args.iter().all(|&t| self.fully_known(t))),
+            Ty::Struct(id) => self
+                .struct_instances
+                .iter()
+                .filter(|(_, known)| **known == id)
+                .all(|((_, args), _)| args.iter().all(|&t| self.fully_known(t))),
+            _ => true,
+        }
     }
 
     /// Whether `expected` promises `never` where the type of `found` is not
@@ -9595,7 +9675,10 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 };
                 if self.lambdas > 0 {
                     let known = match &operand {
-                        Some(v) if found.is_opaque() => self.value_type(v),
+                        Some(v) if found.is_opaque() => {
+                            let t = self.value_type(v);
+                            if self.fully_known(t) { t } else { Ty::Unknown }
+                        }
                         _ => found,
                     };
                     let error = self.is_error(known)

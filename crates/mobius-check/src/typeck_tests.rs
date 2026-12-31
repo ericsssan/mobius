@@ -4829,3 +4829,127 @@ fn a_lambda_that_returns_has_the_type_of_its_operands() {
         assert!(found.is_empty(), "{src}\n{found:?}");
     }
 }
+
+const NEVER_GENERICS: &str = "struct B<T> { v: T }
+impl<T> B<T> {
+fn die(self: &Self) never = panic(\"b\")
+fn me(self: &Self) Self = todo()
+fn mk(v: T) B<T> = B { v: v }
+fn with(self, v: T) Self = B { v: v }
+fn get(self) T { self.v }
+fn any<U>(self: &Self) U { panic(\"b\") }
+fn other<U>(self) U { panic(\"b\") }
+}
+enum G<T> { A(v: T), C }
+impl<T> G<T> {
+fn die(self: &Self) never = panic(\"g\")
+fn mk(v: T) Self = G.A(v)
+}
+struct W<T> { b: B<T> }
+type Al<X> = B<X>
+struct R { n: i64 }
+impl R { fn die(self: &Self) i64 = 1 }
+struct T { n: i64 }
+impl T { fn die(self: &Self) never = panic(\"t\") }
+trait Tr<T> {
+fn same(self: &Self, x: T) T { x }
+fn boxed(self: &Self) B<T> = todo()
+fn halt(self: &Self, x: T) never { panic(\"h\") }
+}
+impl Tr<R> for R { }
+fn fail<U>() U { panic(\"x\") }
+fn first<U>(t: (U, i64)) U { t.0 }
+fn pick<U>(f: fn() U, t: (U, i64)) U { t.0 }
+fn stop() never { panic(\"s\") }
+fn run(g: fn() never) never { g() }
+fn fallible() !i64 = 1
+fn text(s: &str) { }
+fn two<U>(a: U, b: U) { }
+";
+
+fn never_generics(items: &str) -> Vec<&'static str> {
+    codes(&format!("{NEVER_GENERICS}{items}\n"))
+}
+
+#[test]
+fn never_methods_are_found_without_the_type_arguments() {
+    for body in [
+        "B { v: 1 }.die()",
+        "let b = B { v: 1 }\nb.die()",
+        "let b = B { v: 1 }\nb.me().die()",
+        "let b = B { v: 1 }\nlet r = &b\nr.die()",
+        "B.mk(1).die()",
+        "B.mk(1).with(2).with(3).die()",
+        "Al { v: 1 }.die()",
+        "let w = W { b: B { v: 1 } }\nw.b.die()",
+        "G.mk(1).die()",
+        "R { n: 1 }.halt(R { n: 2 })",
+        "fail()",
+        "B { v: 1 }.any()",
+        "B { v: 1 }.other()",
+    ] {
+        let found = never_generics(&format!("fn f() never {{ {body} }}"));
+        assert!(found.is_empty(), "{body}\n{found:?}");
+    }
+}
+
+#[test]
+fn a_type_parameter_that_is_not_filled_in_proves_nothing() {
+    for item in [
+        "fn f(b: B<i64>) never { b.get() }",
+        "fn f(b: B<i64>) never { B.get(b) }",
+        "fn f(b: B<i64>) never { b |> B.get() }",
+        "fn f(b: B<fn() i64>) fn() never { b.get() }",
+        "fn f() never { B { v: 1 }.get() }",
+        "fn f() never { let v = first((1, 2))\nv }",
+        "fn f() never { (1, 2) |> first() }",
+        "fn f() never { let v = pick(stop, (1, 2))\nv }",
+        // A struct named like the trait's parameter is not that parameter.
+        "fn f(r: R) never { r.same(R { n: 1 }).die() }",
+        "fn f(r: R) never { r.boxed().v.die() }",
+        "trait Go<T> { fn go(self: &Self, x: T) never { x.die() } }",
+    ] {
+        assert_eq!(never_generics(item), ["E0401"], "{item}");
+    }
+}
+
+#[test]
+fn a_lambda_that_returns_proves_never_only_by_its_operands() {
+    for body in [
+        "g()",
+        "let x = g()\nx",
+        "run(g)",
+        "loop { break g() }",
+        "let xs = [g]\nxs[0]()",
+        "match Some(g) { Some(h) => h(), None => stop() }",
+        "if let Some(h) = Some(g) { run(h) } else { stop() }",
+        "let b = B { v: g }\nb.v()",
+    ] {
+        for operand in ["1", "(1, 2)", "error.Bad", "0..1"] {
+            let item = format!("fn f() never {{ let g = () => {{ return {operand} }}\n{body} }}");
+            assert!(never_generics(&item).contains(&"E0401"), "{item}");
+        }
+    }
+}
+
+#[test]
+fn a_lambda_with_several_returns_joins_them() {
+    for body in [
+        "let g = () => { if c { return 1 }\nreturn fallible() }\nlet n: i64 = g() catch e => 0",
+        "let g = () => { if c { return fallible() }\nreturn 1 }\nlet n: i64 = g() catch e => 0",
+        "let g = () => { return 1 }\nlet k = () => { return 2 }\nlet xs = [g, k]\ntwo(g, k)",
+        "let g = () => { if c { return B.mk(1) }\nreturn B { v: 2 } }\nlet b: B<i64> = g()",
+        "let g = () => { if c { return B { v: 2 } }\nreturn B.mk(1) }\nlet b: B<i64> = g()",
+        "let g = () => { return Al { v: 2 } }\nlet b: B<i64> = g()",
+    ] {
+        let found = never_generics(&format!("fn f(c: bool) {{ {body} }}"));
+        assert!(found.is_empty(), "{body}\n{found:?}");
+    }
+    for body in [
+        "let g = () => { return 1 }\nlet n: u8 = g()",
+        "let g = () => { return comptime { 1 } }\nlet s: &str = if c { g() } else { 5 }",
+    ] {
+        let found = never_generics(&format!("fn f(c: bool) {{ {body} }}"));
+        assert_eq!(found, ["E0401"], "{body}");
+    }
+}
