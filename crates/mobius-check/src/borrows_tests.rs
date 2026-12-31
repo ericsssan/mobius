@@ -11533,6 +11533,360 @@ fn lent_reference_message_names_the_holder() {
     );
     assert_eq!(
         d.notes,
-        ["`a` holds the value until its last use; after that `r` can be used again (spec §7.4)"]
+        ["use `a` here, or move this after the last use of `a` (spec §7.4)"]
     );
+}
+
+#[test]
+fn a_mix_of_exclusive_and_shared_references_is_not_exclusive() {
+    let check = |body: &str| {
+        let source = format!(
+            "{LEND}fn fail(u: &mut User) !&mut User = u\n\
+             fn f(q: &mut User, r: &mut User, s: &User, g: fn(&mut User) &User) {{\n{body}\n}}\n"
+        );
+        codes(&source)
+    };
+    for name in [
+        "let a = loop { if cond() { break q }\n break s }",
+        "let a = loop { if cond() { break s }\n break q }",
+        "let a = loop { if cond() { break q }\n break g(q) }",
+        "let a = loop { let z = loop { if cond() { break q }\n break s }\n break z }",
+        "let (a, k) = loop { if cond() { break (q, 1) }\n break (s, 2) }",
+        "let a = Some(s).unwrapOr(q)",
+        "let a = Some(q).unwrapOr(s)",
+        "let a = Some(s).or(Some(q))!",
+        "let (a, k) = if cond() { (q, 1) } else { (s, 2) }",
+        "let (a, k) = ((if cond() { q } else { s }), 1)",
+        "let t = if cond() { (q, 1) } else { (s, 2) }\n let a = t.0",
+        "let a = fail(q) catch s",
+        "let a = if cond() { q } else { s }",
+        "let b = if cond() { q } else { s }\n let a = b",
+    ] {
+        assert_eq!(
+            check(&format!("{name}\n bump(&mut a)")),
+            ["E0301"],
+            "{name}"
+        );
+    }
+    for list in ["[q, s]", "[s, q]"] {
+        let body = format!("for a in {list} {{ bump(&mut a) }}");
+        assert_eq!(check(&body), ["E0301"], "{list}");
+    }
+    assert_eq!(
+        check("let a = loop { if cond() { break q }\n break s }\n bump(a)"),
+        ["E0401"]
+    );
+    // An owned value next to a lent one is not exclusive either.
+    assert_eq!(
+        check("let t = (q, s.age)\n let (a, k) = t\n touch(&mut k)"),
+        ["E0301"]
+    );
+    for name in [
+        "let a = loop { if cond() { break q }\n break r }",
+        "let a = if cond() { q } else { r }",
+        "let a = q",
+    ] {
+        assert_eq!(check(&format!("{name}\n bump(&mut a)\n q.age = 1")), NONE);
+    }
+    // The mix only reads `q`.
+    for name in [
+        "let a = loop { if cond() { break q }\n break s }",
+        "let a = if cond() { q } else { s }",
+        "let a = match 1 { 1 => q, _ => s }",
+        "let a = Some(s).unwrapOr(q)",
+    ] {
+        assert_eq!(
+            check(&format!("{name}\n show(q)\n show(a)")),
+            NONE,
+            "{name}"
+        );
+        assert_eq!(
+            check(&format!("{name}\n bump(q)\n show(a)")),
+            ["E0709"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_value_keeps_the_borrows_of_its_breaks() {
+    for (body, expected) in [
+        (
+            "let a = &mut u\n let x = loop { break a }\n u.age = 1\n bump(x)",
+            &["E0708"][..],
+        ),
+        (
+            "let x = loop { break (&mut u) }\n u.age = 1\n bump(x)",
+            &["E0708"],
+        ),
+        (
+            "let a = &u\n let x = loop { break a }\n u.age = 1\n show(x)",
+            &["E0709"],
+        ),
+        (
+            "let a = &mut u\n let x = loop { break loop { break a } }\n u.age = 1\n bump(x)",
+            &["E0708"],
+        ),
+        (
+            "let a = &mut u\n let x = loop { break a }\n bump(x)\n u.age = 1",
+            &[],
+        ),
+    ] {
+        let source = format!("{LEND}fn f(v: User) {{\nvar u = v\n{body}\n}}\n");
+        assert_eq!(codes(&source), expected, "{body}");
+    }
+    lend_cases(&[
+        (
+            "let a = loop { break r }\n let b = a\n bump(a)\n bump(b)",
+            &["E0708"],
+        ),
+        (
+            "let a = if cond() { loop { break r } } else { q }\n let b = a\n bump(a)\n bump(b)",
+            &["E0708"],
+        ),
+        (
+            "let a = loop { break r }\n let b = a\n bump(b)\n bump(a)\n bump(r)",
+            &[],
+        ),
+        (
+            "let (a, k) = loop { break (r, 1) }\n r.age = 1\n a.age = 2",
+            &["E0708"],
+        ),
+        (
+            "let o = loop { break Some(r) }\n r.age = 1\n let a = o!\n a.age = 2",
+            &["E0708"],
+        ),
+        (
+            "let l = loop { break [r] }\n bump(r)\n print(l.len())",
+            &["E0708"],
+        ),
+        (
+            "let (a, k) = loop { break (r, 1) }\n a.age = 2\n r.age = 1",
+            &[],
+        ),
+        (
+            "let t = loop { break (r, q.age) }\n let (a, k) = t\n touch(k)",
+            &["E0712"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_number_read_through_a_reference_is_not_lent() {
+    let check = |body: &str| {
+        let source = format!(
+            "{LEND}struct Pt {{ x: i64 }}\nstruct Bag {{ items: List<i64> }}\nstruct Gen<T> {{ v: T }}\n\
+             enum Num {{ Is(x: i64), No }}\n\
+             fn f(n: &mut i64, o: &mut i64, xs: &mut List<i64>, st: &mut Set<i64>, m: &mut Map<i64, i64>, p: &mut Pt, h: &mut Bag) {{\n{body}\n}}\n"
+        );
+        codes(&source)
+    };
+    for (store, read) in [
+        ("let t = Pt { x: n }", "t.x"),
+        ("let t = Pt { x: if cond() { n } else { o } }", "t.x"),
+        ("let t = Gen { v: n }", "t.v"),
+        ("xs.push(n)", "xs.len()"),
+        ("xs.insert(0, n)", "xs.len()"),
+        ("xs[0] = n", "xs[0]"),
+        ("var l = [0]\n l[0] = n", "l[0]"),
+        ("var l = [0]\n l.push(n)", "l.len()"),
+        ("let l = [1, n]", "l.len()"),
+        ("let l: List<i64> = [n]", "l.len()"),
+        ("h.items.push(n)", "h.items.len()"),
+        ("p.x = n", "p.x"),
+        ("st.insert(n)", "st.len()"),
+        ("m.insert(n, n)", "m.len()"),
+        (
+            "let e = Num.Is(n)\n let k = match e { Is(x) => x, No => 0 }",
+            "k",
+        ),
+        (
+            "let e = Is(n)\n let k = match e { Is(x) => x, No => 0 }",
+            "k",
+        ),
+        ("let k = if cond() { n } else { 1 }", "k"),
+        ("let k = if cond() { n } else { p.x }", "k"),
+        ("let k = if cond() { n } else { o + 1 }", "k"),
+        ("let k = match 1 { 1 => 2, _ => n }", "k"),
+        ("let k = loop { if cond() { break 1 }\n break n }", "k"),
+        ("let k = load() catch n", "k"),
+    ] {
+        assert_eq!(
+            check(&format!("{store}\n touch(n)\n print({read})")),
+            NONE,
+            "{store}"
+        );
+    }
+    for (store, read) in [
+        ("let k = n", "k"),
+        ("let l = [n]", "l.len()"),
+        ("let l = [n, o]", "l.len()"),
+        ("let t = (n, 1)", "t.0"),
+        ("var l = [o]\n l.push(n)", "l.len()"),
+        ("var l = [o]\n l[0] = n", "l.len()"),
+        ("let k = if cond() { n } else { o }", "k"),
+        ("let t = (o, 1)\n let k = if cond() { n } else { t.0 }", "k"),
+        ("let k = loop { if cond() { break o }\n break n }", "k"),
+    ] {
+        assert_eq!(
+            check(&format!("{store}\n touch(n)\n print({read})")),
+            ["E0708"],
+            "{store}"
+        );
+    }
+}
+
+#[test]
+fn a_path_that_panics_does_not_use_a_lent_value_again() {
+    lend_cases(&[
+        (
+            "let a = r\n if cond() { bump(r)\n panic(\"x\") }\n bump(a)",
+            &[],
+        ),
+        (
+            "let a = r\n if cond() { bump(a) } else { bump(r)\n todo() }\n bump(a)",
+            &[],
+        ),
+        (
+            "let a = r\n match 1 { 1 => { bump(r)\n panic(\"x\") }, _ => {} }\n bump(a)",
+            &[],
+        ),
+        (
+            "let a = r\n while cond() { bump(r)\n panic(\"x\") }\n bump(a)",
+            &[],
+        ),
+        (
+            "let a = r\n let z = load() catch { bump(r)\n panic(\"x\") }\n bump(a)",
+            &[],
+        ),
+        (
+            "let a = r\n defer bump(a)\n if cond() { bump(r)\n panic(\"x\") }",
+            &[],
+        ),
+        (
+            "let a = r\n if cond() { bump(r)\n bump(a)\n panic(\"x\") }",
+            &["E0708"],
+        ),
+        (
+            "let a = r\n while cond() { bump(r)\n if cond() { panic(\"x\") } }\n bump(a)",
+            &["E0708"],
+        ),
+        (
+            "let a = r\n if cond() { bump(r) }\n bump(a)\n panic(\"x\")",
+            &["E0708"],
+        ),
+        (
+            "let a = if cond() { r } else { panic(\"x\") }\n r.age = 1\n a.age = 1",
+            &["E0708"],
+        ),
+    ]);
+    // A function of the package with that name returns.
+    let source = format!(
+        "{LEND}fn panic(s: &str) {{}}\nfn f(r: &mut User) {{\n let a = r\n if cond() {{ bump(r)\n panic(\"x\") }}\n bump(a)\n}}\n"
+    );
+    assert_eq!(codes(&source), ["E0708"]);
+}
+
+#[test]
+fn a_receiver_is_held_while_its_arguments_are_evaluated() {
+    let prelude = "impl User { fn setAge(self: &mut User, n: i64) {}\n fn plus(self: &User, n: i64) i64 = n }\n\
+                   fn ageOf(u: &User) i64 = u.age\nfn grow(u: &mut User) i64 = u.age\n";
+    for (body, expected) in [
+        ("let a = r\n a.setAge(ageOf(r))", &["E0708"][..]),
+        ("let a = r\n a.setAge(r.age)", &["E0708"]),
+        ("let a: &User = r\n print(a.plus(grow(r)))", &["E0709"]),
+        ("let a: &User = r\n print(a.plus(ageOf(r)))", &[]),
+        ("r.setAge(ageOf(r))\n r.setAge(r.age)", &[]),
+        ("let a = r\n a.setAge(ageOf(a))", &[]),
+    ] {
+        let source = format!("{LEND}{prelude}fn f(r: &mut User) {{\n{body}\n}}\n");
+        assert_eq!(codes(&source), expected, "{body}");
+    }
+    let source = "fn f(xs: &mut List<u64>) {\n xs.push(xs.len())\n xs.push(xs[0])\n}\n";
+    assert_eq!(codes(source), NONE);
+}
+
+#[test]
+fn a_conflict_is_kept_after_the_names_in_it_end() {
+    lend_cases(&[
+        (
+            "var x = q\n { let t = r\n x = t\n bump(t) }\n bump(x)",
+            &["E0708"],
+        ),
+        (
+            "var x = q\n while cond() { let t = r\n x = t\n bump(t) }\n bump(x)",
+            &["E0708"],
+        ),
+        ("var x = q\n { let t = r\n x = t }\n bump(x)\n bump(r)", &[]),
+        (
+            "var x = q\n while cond() { let t = r\n x = t }\n bump(x)",
+            &[],
+        ),
+        (
+            "let a = r\n let b = a\n let c = b\n bump(a)\n print(1)\n bump(c)",
+            &["E0708"],
+        ),
+        (
+            "let a = r\n let b = a\n { let a = q\n bump(a) }\n bump(r)\n bump(b)",
+            &["E0708"],
+        ),
+        ("let a = r\n defer bump(a)\n bump(r)\n print(1)", &["E0708"]),
+    ]);
+}
+
+#[test]
+fn many_names_of_one_reference_are_checked_quickly() {
+    let mut chain = String::from("let a0 = r\n");
+    let mut loops = String::new();
+    for i in 1..1500 {
+        chain.push_str(&format!("let a{i} = a{}\n", i - 1));
+    }
+    chain.push_str("bump(r)\nbump(a1499)");
+    for i in 0..400 {
+        loops.push_str(&format!(
+            "let a{i} = r\nfor x{i} in 0..3 {{ bump(a{i}) }}\n"
+        ));
+    }
+    let mut live = String::from("let b0 = r\n");
+    for i in 1..300 {
+        live.push_str(&format!("let b{i} = b{}\n", i - 1));
+    }
+    for i in (0..300).rev() {
+        live.push_str(&format!("bump(b{i})\n"));
+    }
+    lend_cases(&[(&chain, &["E0708"]), (&loops, &[]), (&live, &[])]);
+}
+
+#[test]
+fn lent_reference_notes_say_what_to_do() {
+    let note = |body: &str| {
+        let source = format!(
+            "{PRELUDE}{LEND}fn aged(u: &mut User, n: i64) {{}}\nfn f(r: &mut User) {{\n{body}\n}}\n"
+        );
+        let found = check_source(&source).diagnostics;
+        let [d] = found.as_slice() else {
+            panic!("{body}: {found:?}");
+        };
+        d.notes.join("\n")
+    };
+    for (body, expected) in [
+        (
+            "both(r, r)",
+            "a call cannot take `r` twice: pass it to one parameter, or make separate calls (spec §7.4)",
+        ),
+        (
+            "aged(r, r.age)",
+            "a call cannot take `r` and use it in another argument: do that before the call and pass the result (spec §7.4)",
+        ),
+        (
+            "let t = (r, r)",
+            "one value cannot hold `r` twice: use it in one place only (spec §7.4)",
+        ),
+        (
+            "let a: &User = r\n r.age = 1\n show(a)",
+            "move this after the last use of `a` (spec §7.4)",
+        ),
+    ] {
+        assert_eq!(note(body), expected, "{body}");
+    }
 }

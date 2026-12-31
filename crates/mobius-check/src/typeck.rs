@@ -1759,6 +1759,8 @@ struct Checker<'a> {
     scalar_reference_reads: HashSet<Span>,
     owned_pattern_bindings: std::collections::HashSet<Span>,
     scalar_pattern_bindings: HashSet<Span>,
+    scalar_slots: HashSet<Span>,
+    scalar_values: HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
     record_types: bool,
@@ -1913,6 +1915,11 @@ pub struct Facts {
     pub owned_pattern_bindings: std::collections::HashSet<Span>,
     /// Names bound by a pattern to a number, `bool`, `char` or distinct value.
     pub(crate) scalar_pattern_bindings: HashSet<Span>,
+    /// Expressions stored where the declared type is a number, `bool`,
+    /// `char` or distinct value, so a reference there is only read.
+    pub(crate) scalar_slots: HashSet<Span>,
+    /// Expressions that give such a value and not a reference to one.
+    pub(crate) scalar_values: HashSet<Span>,
     /// While-let conditions that produce an owned prelude Option.
     pub owned_while_conditions: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
@@ -2083,6 +2090,8 @@ pub(crate) fn check_module(
         scalar_reference_reads: HashSet::new(),
         owned_pattern_bindings: std::collections::HashSet::new(),
         scalar_pattern_bindings: HashSet::new(),
+        scalar_slots: HashSet::new(),
+        scalar_values: HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
         types: Vec::new(),
@@ -2178,6 +2187,8 @@ pub(crate) fn check_module(
         exclusive_scalar_referents: c.scalar_referents.into_keys().collect(),
         owned_pattern_bindings: c.owned_pattern_bindings,
         scalar_pattern_bindings: c.scalar_pattern_bindings,
+        scalar_slots: c.scalar_slots,
+        scalar_values: c.scalar_values,
         owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
         hidden_exprs: c.hidden_exprs,
@@ -7542,6 +7553,9 @@ impl Checker<'_> {
             }
         }
         if let Some(v) = value {
+            if !matches!(target.kind(), K::PATH_EXPR | K::PAREN_EXPR) {
+                self.record_slot(target_ty, &v);
+            }
             let owned = self.owned_place(&target, target_ty);
             match &reference_expectation {
                 Some(ReferenceExpectation::Tuple(item)) => self.record_tuple_use(*item, &v),
@@ -8520,10 +8534,41 @@ impl Checker<'_> {
             self.never_exprs.insert(span(e));
         }
         self.record_reference_value(e, t);
+        self.record_scalar_value(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
         t
+    }
+
+    fn record_scalar_value(&mut self, e: &SyntaxNode, ty: Ty) {
+        let at = span(e);
+        let value = (ty == Ty::IntLit || Self::scalar_copies(ty))
+            && matches!(
+                e.kind(),
+                K::LITERAL
+                    | K::BIN_EXPR
+                    | K::CAST_EXPR
+                    | K::PREFIX_EXPR
+                    | K::PATH_EXPR
+                    | K::FIELD_EXPR
+                    | K::INDEX_EXPR
+                    | K::CALL_EXPR
+            )
+            && !self.reference_values.contains(&at)
+            && !self.scalar_referents.contains_key(&at);
+        if value {
+            self.scalar_values.insert(at);
+        } else {
+            self.scalar_values.remove(&at);
+        }
+    }
+
+    /// `value` is stored where the declared type is `ty`.
+    fn record_slot(&mut self, ty: Ty, value: &SyntaxNode) {
+        if Self::scalar_copies(ty) {
+            self.scalar_slots.insert(span(value));
+        }
     }
 
     fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
@@ -8778,6 +8823,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 for c in e.children() {
                     if is_expr(c.kind()) {
                         let t = self.expr_as(&c, el);
+                        self.record_slot(el, &c);
                         self.expect(el, t, &c);
                     } else {
                         self.walk(&c);
@@ -9482,6 +9528,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     ),
             );
         } else if let Some(b) = &body {
+            self.record_slot(ok, b);
             self.expect_owned(ok, bt, b);
         }
         ok
@@ -9573,6 +9620,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         for (v, k) in typed {
             let (Some(v), Some(k)) = (v, k) else { continue };
             let t = self.expr_as(&v, payload[k]);
+            self.record_slot(payload[k], &v);
             self.expect_owned(payload[k], t, &v);
         }
         Ty::Enum(s)
@@ -9869,7 +9917,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             self.ownerships.insert(span(&c), ownership);
                         }
                     }
-                    self.expect_owned(want, found, value.as_ref().unwrap_or(&c));
+                    let stored = value.as_ref().unwrap_or(&c);
+                    self.record_slot(want, stored);
+                    self.expect_owned(want, found, stored);
                 }
                 K::SPREAD => {
                     spread = true;
@@ -14835,6 +14885,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         for (v, k) in values.zip(slots) {
             let Some(v) = v else { continue };
             let t = self.expr_as(&v, payload[k]);
+            self.record_slot(payload[k], &v);
             self.expect_owned(payload[k], t, &v);
         }
         true
@@ -14966,6 +15017,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             for (v, &k) in values.iter().zip(&slots) {
                 let Some(v) = v else { continue };
                 let t = self.expr_as(v, payload[k]);
+                self.record_slot(payload[k], v);
                 self.expect(payload[k], t, v);
             }
             return Some(Ty::Enum(id));
@@ -15010,6 +15062,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
         for (k, t, v) in typed {
             let p = self.enums[id as usize].cases[c].payload[k];
+            self.record_slot(p, &v);
             self.expect_owned(p, t, &v);
         }
         let case = InferredCase {
@@ -17010,7 +17063,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         } else {
             self.ownership_of(&holder).content
         };
-        if content != Held::Owned {
+        if matches!(content, Held::Borrowed(_)) {
             return;
         }
         let owned = match (receiver, method.as_str()) {
@@ -17028,7 +17081,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
         for (expected, arg) in owned.into_iter().zip(args) {
             if let Some((_, value)) = arg {
-                self.record_borrowed_use(expected, value);
+                self.record_slot(expected, value);
+                if content == Held::Owned {
+                    self.record_borrowed_use(expected, value);
+                }
             }
         }
     }
@@ -17435,6 +17491,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 (found, v.clone())
             });
             if let (Some(payload), Some((found, at))) = (payload, &t) {
+                self.record_slot(payload, at);
                 self.expect_owned(payload, *found, at);
             }
             if let (Some(callback), Some((found, at))) = (fold_callback, &t) {

@@ -233,6 +233,8 @@ struct State {
     slots: HashMap<usize, Slot>,
     /// No path reaches here (after `return`, `break`, `continue`).
     dead: bool,
+    /// Every path here has panicked. Only conflicts with lent values use this.
+    ended: bool,
     /// Current tuple and iterator storage, tracked through rebinding and control-flow joins.
     storage: HashMap<usize, Storage>,
     /// Captured bindings written on any path, or fully replaced on every path.
@@ -279,6 +281,14 @@ struct BorrowValue {
 }
 
 impl BorrowValue {
+    fn is_reference(&self) -> bool {
+        self.is_shared_reference() || self.access == Some(BorrowAccess::Exclusive)
+    }
+
+    fn is_shared_reference(&self) -> bool {
+        self.access == Some(BorrowAccess::Shared) && self.read_only && !self.wrapped
+    }
+
     fn restrict(&mut self, source: Option<Self>) {
         if let Some(source) = source {
             self.checked |= source.checked;
@@ -374,6 +384,7 @@ fn join(a: State, mut b: State) -> State {
         return a;
     }
     let mut out = a;
+    out.ended &= b.ended;
     out.storage.retain(|id, storage| {
         if let Some(other) = b.storage.get(id) {
             *storage = storage.common(other);
@@ -661,8 +672,8 @@ enum Mode {
 
 struct LoopCtx {
     breaks: Vec<State>,
-    /// What an exclusive reference lent to the values given to `break`.
-    lent: Vec<borrows::Src>,
+    /// The values given to `break` and what they borrow.
+    values: Vec<(Option<BorrowValue>, Vec<borrows::Src>)>,
     conts: Vec<State>,
     /// Defer frames open outside the loop.
     frames: usize,
@@ -1337,6 +1348,7 @@ impl Mover<'_> {
     fn block_with_tail_mode(&mut self, b: &SyntaxNode, mode: Mode) -> Option<SyntaxNode> {
         self.scopes.push(Vec::new());
         self.cx.frames.push(Vec::new());
+        let first = self.vars.len();
         let stmts: Vec<_> = b.children().collect();
         let mut tail = None;
         for (i, s) in stmts.iter().enumerate() {
@@ -1370,6 +1382,9 @@ impl Mover<'_> {
                 }
                 _ => {}
             }
+            if !last {
+                self.end_unused_lending(&span(s));
+            }
         }
         let value = tail.as_ref().and_then(|e| self.borrow_value(e));
         self.branch_values.insert(span(b), value);
@@ -1392,6 +1407,9 @@ impl Mover<'_> {
             let inner: Vec<usize> = scope.iter().map(|x| x.1).collect();
             self.scope_end(&inner, span(b).end);
         }
+        let mut state = std::mem::take(&mut self.state);
+        self.end_local_lending(&mut state, first);
+        self.state = state;
         tail
     }
 
@@ -1943,6 +1961,12 @@ impl Mover<'_> {
             })
             .unwrap_or_default();
         let borrow_value = init.as_ref().and_then(|e| self.borrow_value(e));
+        borrow_init |= borrow_value.is_some_and(|v| v.is_reference())
+            && init.as_ref().is_some_and(|e| {
+                let mut results = Vec::new();
+                borrows::tails(e, &mut results);
+                results.iter().any(|e| e.kind() == K::LOOP_EXPR)
+            });
         if let Some(e) = init
             .as_ref()
             .filter(|_| borrow_value.is_some_and(|v| v.checked))
@@ -2314,7 +2338,10 @@ impl Mover<'_> {
                 ..BorrowValue::default()
             });
         }
-        if matches!(expr.kind(), K::IF_EXPR | K::MATCH_EXPR | K::BLOCK) {
+        if matches!(
+            expr.kind(),
+            K::IF_EXPR | K::MATCH_EXPR | K::BLOCK | K::LOOP_EXPR
+        ) {
             return self.branch_values.get(&span(&expr)).copied().flatten();
         }
         if matches!(expr.kind(), K::CAST_EXPR | K::UNWRAP_EXPR)
@@ -2648,7 +2675,7 @@ impl Mover<'_> {
                             self.holds_of(v)
                         };
                         srcs.extend(held.into_iter().map(borrows::Src::Loan));
-                        self.hold(v, &srcs, span(s), true);
+                        self.hold_more(v, &srcs, span(s), true);
                     } else {
                         self.hold_stored(v, srcs, span(s));
                     }
@@ -3051,6 +3078,11 @@ impl Mover<'_> {
         if is_return {
             self.check_return(e);
         }
+        if self.facts.never_exprs.contains(&span(e)) {
+            // Nothing after a panic runs, `defer`s included (§11).
+            self.state.ended = true;
+            self.state.broken.clear();
+        }
         if self.facts.exclusive_values.contains(&span(e)) {
             self.check_exclusive(e);
         }
@@ -3232,12 +3264,12 @@ impl Mover<'_> {
                 for x in exprs(e) {
                     self.expr(&x, Mode::Move);
                 }
-                let lent: Vec<_> = exprs(e)
-                    .flat_map(|x| self.srcs(&x))
-                    .filter(|source| self.any_lent(std::slice::from_ref(source)))
-                    .collect();
-                if let Some(l) = self.cx.loops.last_mut().filter(|_| !self.state.dead) {
-                    l.lent.extend(lent);
+                let value = exprs(e).next();
+                if let Some(x) = value.filter(|_| !self.state.dead && !self.state.ended) {
+                    let value = (self.borrow_value(&x), self.srcs(&x));
+                    if let Some(l) = self.cx.loops.last_mut() {
+                        l.values.push(value);
+                    }
                 }
                 let from = self.cx.loops.last().map_or(0, |l| l.frames);
                 let saved = self.state.clone();
@@ -3944,7 +3976,10 @@ impl Mover<'_> {
             }
         }
         self.use_parts(&parts, e);
-        if let Some((v, ..)) = receiver {
+        if let Some((v, _, _, node)) = receiver {
+            // The arguments are evaluated before the method takes its receiver.
+            let held = self.holds_of(v);
+            self.lent_use(v, &held, span(&node));
             self.hold_stored(v, stored, span(e));
         }
         for write in storage_writes.into_iter().flatten() {
@@ -3963,15 +3998,12 @@ impl Mover<'_> {
             if !write.replaces {
                 loans.extend(self.state.holds.get(&v).into_iter().flatten().copied());
             }
-            self.hold(
-                v,
-                &loans
-                    .into_iter()
-                    .map(borrows::Src::Loan)
-                    .collect::<Vec<_>>(),
-                span(e),
-                true,
-            );
+            let loans: Vec<_> = loans.into_iter().map(borrows::Src::Loan).collect();
+            if write.replaces {
+                self.hold(v, &loans, span(e), true);
+            } else {
+                self.hold_more(v, &loans, span(e), true);
+            }
             if self.captured(v) {
                 self.state.storage_writes.insert(v);
                 if write.replaces {
@@ -4287,7 +4319,7 @@ impl Mover<'_> {
         let mut start = None;
         let mut yielded = Vec::new();
         for (before, after, value) in branches {
-            if !after.dead {
+            if !after.dead && !after.ended {
                 yielded.push(value);
             }
             start.get_or_insert(before);
@@ -4306,11 +4338,10 @@ impl Mover<'_> {
                 out = join(out, s);
             }
         }
-        self.branch_values.insert(
-            span(e),
-            yielded.into_iter().reduce(BorrowValue::join).flatten(),
-        );
-        self.branch_sources.insert(span(e), sources);
+        let value = yielded.into_iter().reduce(BorrowValue::join).flatten();
+        self.branch_values.insert(span(e), value);
+        self.branch_sources
+            .insert(span(e), self.yielded_sources(value, sources));
         self.branch_storage.insert(
             span(e),
             storage
@@ -4501,17 +4532,17 @@ impl Mover<'_> {
                     }
                 }
             }
-            let after = std::mem::take(&mut self.state);
+            let mut after = std::mem::take(&mut self.state);
+            self.end_local_lending(&mut after, first_binding);
             out = Some(match out {
                 None => after,
                 Some(o) => join(o, after),
             });
         }
-        self.branch_values.insert(
-            span(e),
-            yielded.into_iter().reduce(BorrowValue::join).flatten(),
-        );
-        self.branch_sources.insert(span(e), sources);
+        let value = yielded.into_iter().reduce(BorrowValue::join).flatten();
+        self.branch_values.insert(span(e), value);
+        self.branch_sources
+            .insert(span(e), self.yielded_sources(value, sources));
         self.branch_storage.insert(
             span(e),
             storage
@@ -4724,7 +4755,7 @@ impl Mover<'_> {
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
-            lent: Vec::new(),
+            values: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),
             tracks_condition: false,
@@ -4770,7 +4801,8 @@ impl Mover<'_> {
             self.scopes.pop();
             let conts = std::mem::take(&mut self.cx.loops.last_mut().expect("loop").conts);
             let mut end = std::mem::take(&mut self.state);
-            for c in conts {
+            for mut c in conts {
+                self.end_local_lending(&mut c, outer_bindings);
                 end = join(end, c);
             }
             if let Some(it) = iterator {
@@ -4780,6 +4812,7 @@ impl Mover<'_> {
                 self.lent_use(it, &held, span(e));
                 end = std::mem::take(&mut self.state);
             }
+            self.end_local_lending(&mut end, outer_bindings);
             if e.kind() == K::FOR_EXPR {
                 exit = Some(match exit {
                     None => end.clone(),
@@ -4794,9 +4827,12 @@ impl Mover<'_> {
             replay = true;
         }
         let l = self.cx.loops.pop().expect("loop");
-        self.branch_sources.insert(span(e), l.lent);
+        let (value, sources) = self.break_value(l.values, &span(e));
+        self.branch_values.insert(span(e), value);
+        self.branch_sources.insert(span(e), sources);
         let mut out = exit;
-        for b in l.breaks {
+        for mut b in l.breaks {
+            self.end_local_lending(&mut b, outer_bindings);
             out = Some(match out {
                 None => b,
                 Some(x) => join(x, b),
@@ -4806,6 +4842,27 @@ impl Mover<'_> {
             dead: true,
             ..State::default()
         });
+    }
+
+    /// What a `loop` gives: a reference only when every `break` gives one, and
+    /// an exclusive one only when all of them are exclusive.
+    fn break_value(
+        &mut self,
+        values: Vec<(Option<BorrowValue>, Vec<borrows::Src>)>,
+        at: &Span,
+    ) -> (Option<BorrowValue>, Vec<borrows::Src>) {
+        let reference = |value: Option<BorrowValue>| value.is_some_and(|v| v.is_reference());
+        if values.is_empty() || !values.iter().all(|(value, _)| reference(*value)) {
+            let sources = values
+                .into_iter()
+                .flat_map(|(_, sources)| sources)
+                .collect();
+            return (None, self.unproven_sources(sources, at));
+        }
+        let (values, sources): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+        let value = values.into_iter().reduce(BorrowValue::join).flatten();
+        let sources = sources.into_iter().flatten().collect();
+        (value, self.yielded_sources(value, sources))
     }
 
     fn while_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode, pattern: &SyntaxNode) {
@@ -4823,7 +4880,7 @@ impl Mover<'_> {
         };
         self.cx.loops.push(LoopCtx {
             breaks: Vec::new(),
-            lent: Vec::new(),
+            values: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),
             tracks_condition: true,

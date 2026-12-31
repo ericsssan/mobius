@@ -342,7 +342,8 @@ made to its last use, also on a later loop iteration. Method results such as `xs
 a method taking `&mut self`, such as `push`), borrowed `&mut` or moved (spec §7.4). Results of \
 `iter`, `get`, `first` and similar methods borrow their receiver, so `let r = xs.get(0)` keeps \
 `xs` borrowed while `r` is used. Disjoint fields may be borrowed independently; an index borrows \
-the whole collection. Fix: finish using the borrow first, or clone the value.",
+the whole collection. `let a: &T = r` on an exclusive `r` is such a borrow: `r` can be read \
+but not written until the last use of `a`. Fix: finish using the borrow first, or clone the value.",
     },
     CodeInfo {
         code: "E0712",
