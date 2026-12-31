@@ -4249,6 +4249,249 @@ fn compile_time_values_are_known_as_generic_arguments() {
     }
 }
 
+const COMPTIME_ARGUMENT_ITEMS: &str = "struct Buffer<comptime N: usize> {}
+struct Pair { size: usize, other: usize }
+struct Owner {}
+struct Flag<comptime B: bool> {}
+struct Letter<comptime C: char> {}
+struct Ratio<comptime F: f64> {}
+struct Wide<comptime W: i64> {}
+enum Choice<comptime N: usize> { A, B }
+pure fn take<comptime N: usize>() {}
+pure fn kind<T>() {}
+fn plain<comptime N: usize>() {}
+";
+
+/// Checks each body with `USE` replaced by a written type, and by a call,
+/// which is always refused.
+fn check_comptime_arguments(bodies: &[&str], accepted: bool) {
+    for body in bodies {
+        let written = body.replace("USE", "let xs: List<Buffer<size>> = []");
+        check_comptime_argument(&written, accepted);
+        check_comptime_argument(&body.replace("USE", "take<size>()"), false);
+    }
+}
+
+fn check_comptime_argument(body: &str, accepted: bool) {
+    let src = format!(
+        "{COMPTIME_ARGUMENT_ITEMS}fn f(runtime: usize, all: List<usize>, pair: Pair) {{\n{body}\n}}"
+    );
+    if accepted {
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+        return;
+    }
+    let result = check_source(&src);
+    let refusals = result
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.code == "E0315"
+                && d.message
+                    .ends_with("cannot be used as a generic argument here")
+        })
+        .count();
+    assert_eq!(refusals, 1, "{src}: {:?}", result.diagnostics);
+    assert!(
+        !result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.starts_with("cannot find")),
+        "{src}: {:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn a_literal_let_in_the_same_comptime_block_is_a_generic_argument() {
+    check_comptime_arguments(
+        &[
+            "comptime {\n let size: usize = 4\n USE\n}",
+            "comptime {\n let size: usize = (4)\n let other = runtime\n USE\n}",
+            "comptime {\n let size: usize = 4\n let {size: other, ..} = pair\n USE\n}",
+            "comptime {\n let size: usize = 4\n let [..] = all\n USE\n}",
+            "comptime {\n let size: usize = 4\n { fn size() usize { 2 } }\n USE\n}",
+            "{ fn size() usize { 2 } }\ncomptime {\n let size: usize = 4\n USE\n}",
+            "for other in all {\n comptime {\n let size: usize = 4\n USE\n }\n}",
+        ],
+        true,
+    );
+    for body in [
+        "comptime {\n let size: usize = 4\n let size: List<Buffer<size>> = []\n}",
+        "comptime {\n let size: usize = 4\n var xs: List<Choice<size>> = []\n}",
+        "comptime {\n let size: usize = 4\n { struct Buffer {} }\n let xs: List<Buffer<size>> = []\n}",
+        "comptime {\n let on = true\n let xs: List<Flag<on>> = []\n}",
+        "comptime {\n let c: char = 'c'\n let xs: List<Letter<c>> = []\n}",
+        "comptime {\n let half = 0.5\n let xs: List<Ratio<half>> = []\n}",
+        "comptime {\n let size = -4\n let xs: List<Wide<size>> = []\n}",
+    ] {
+        check_comptime_argument(body, true);
+    }
+}
+
+#[test]
+fn a_comptime_let_is_not_an_argument_of_a_call() {
+    for usage in [
+        "take<size>()",
+        "take<size>(1, 2, 3)",
+        "let x: bool = take<size>()",
+        "plain<size>()",
+        "kind<size>()",
+        "kind<Buffer<size>>()",
+        "let x = [take<size>()]",
+    ] {
+        let body = format!("comptime {{\n let size: usize = 4\n {usage}\n}}");
+        check_comptime_argument(&body, false);
+    }
+}
+
+#[test]
+fn a_comptime_argument_needs_a_literal_of_the_parameter_type() {
+    check_comptime_arguments(
+        &[
+            "comptime {\n let size: usize = runtime\n USE\n}",
+            "comptime {\n let size: usize = 2 + 2\n USE\n}",
+            "comptime {\n let size: i64 = 4\n USE\n}",
+            "comptime {\n let size = 4\n USE\n}",
+            "comptime {\n let size = true\n USE\n}",
+            "comptime {\n let size: usize = -1\n USE\n}",
+            "comptime {\n let size: usize = 99999999999999999999999\n USE\n}",
+            "comptime {\n var size: usize = 4\n USE\n}",
+            "comptime {\n let var size: usize = 4\n USE\n}",
+        ],
+        false,
+    );
+    for usage in [
+        "let xs: List<Flag<size>> = []",
+        "let xs: List<size> = []",
+        "let xs: Option<size> = None",
+    ] {
+        check_comptime_argument(
+            &format!("comptime {{\n let size: usize = 4\n {usage}\n}}"),
+            false,
+        );
+    }
+}
+
+#[test]
+fn a_comptime_argument_must_be_declared_in_the_same_block() {
+    check_comptime_arguments(
+        &[
+            "let size: usize = 4\ncomptime { USE }",
+            "comptime {\n let size: usize = 4\n if true { USE }\n}",
+            "comptime {\n let size: usize = 4\n comptime { USE }\n}",
+            "comptime {\n let size: usize = 4\n let g = () => { USE }\n}",
+        ],
+        false,
+    );
+    for body in [
+        "comptime {\n let xs: List<Buffer<size>> = []\n let size: usize = 4\n}",
+        "comptime {\n take<size>()\n let size: usize = 4\n}",
+        "comptime { let size: usize = 4 }\nlet xs: List<Buffer<size>> = []",
+    ] {
+        let src = format!("{COMPTIME_ARGUMENT_ITEMS}fn f() {{\n{body}\n}}");
+        let result = check_source(&src);
+        assert_eq!(codes(&src), ["E0308"], "{src}");
+        assert_eq!(
+            result.diagnostics[0].message, "cannot find type `size` in this scope",
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn another_declaration_of_a_comptime_argument_name_refuses_it() {
+    check_comptime_arguments(
+        &[
+            "comptime {\n let size: usize = 4\n let size = runtime\n USE\n}",
+            "comptime {\n let size: usize = 4\n let size: usize = 5\n USE\n}",
+            "comptime {\n let size: usize = 4\n var size = runtime\n USE\n}",
+            "comptime {\n let size: usize = 4\n const size: usize = 5\n USE\n}",
+            "comptime {\n let size: usize = 4\n let (size, other) = (runtime, 0)\n USE\n}",
+            "comptime {\n let size: usize = 4\n let {size, ..} = pair\n USE\n}",
+            "comptime {\n let size: usize = 4\n let [...size] = all\n USE\n}",
+            "comptime {\n let size: usize = 4\n match all { [...size] => { USE } }\n}",
+            "comptime {\n let size: usize = 4\n for [...size] in [all] { USE }\n}",
+            "comptime {\n let size: usize = 4\n if let [...size] = all { USE }\n}",
+            "comptime {\n let size: usize = 4\n while let [...size] = all { USE }\n}",
+            "comptime {\n let size: usize = 4\n if let Some(size) = Some(runtime) { USE }\n}",
+            "comptime {\n let size: usize = 4\n fn size() usize { 2 }\n USE\n}",
+            "comptime {\n let size: usize = 4\n USE\n fn size() usize { 2 }\n}",
+            "comptime {\n let size: usize = 4\n USE\n}\nfn size() usize { 2 }",
+            "let size = runtime\ncomptime {\n let size: usize = 4\n USE\n}",
+            "let [...size] = all\ncomptime {\n let size: usize = 4\n USE\n}",
+            "match all { [...size] => { comptime {\n let size: usize = 4\n USE\n} } }",
+            "for [...size] in [all] { comptime {\n let size: usize = 4\n USE\n} }",
+            "if let [...size] = all { comptime {\n let size: usize = 4\n USE\n} }",
+            "while let [...size] = all { comptime {\n let size: usize = 4\n USE\n} }",
+            "let g = (size: usize) => { comptime {\n let size: usize = 4\n USE\n} }",
+        ],
+        false,
+    );
+    for item in ["const size: usize = 3", "struct size {}", "fn size() {}"] {
+        for usage in ["let xs: List<Buffer<size>> = []", "take<size>()"] {
+            let src = format!(
+                "{COMPTIME_ARGUMENT_ITEMS}{item}\nfn f() {{ comptime {{\n let size: usize = 4\n {usage}\n}} }}"
+            );
+            assert_eq!(codes(&src), ["E0315"], "{src}");
+        }
+    }
+    check_comptime_arguments(
+        &[
+            "const size: usize = 3\ncomptime {\n let size: usize = 4\n USE\n}",
+            "const size: usize = 3\ncomptime {\n var size = runtime\n USE\n}",
+            "comptime {\n let size: usize = 4\n {\n const size: usize = 5\n USE\n }\n}",
+        ],
+        false,
+    );
+    let src = format!(
+        "{COMPTIME_ARGUMENT_ITEMS}fn f(comptime size: usize) {{ comptime {{\n let size: usize = 4\n let xs: List<Buffer<size>> = []\n}} }}"
+    );
+    assert_eq!(codes(&src), ["E0315"], "{src}");
+}
+
+#[test]
+fn another_declaration_of_the_type_name_refuses_a_comptime_argument() {
+    const USE: &str = "let size: usize = 4\n let xs: List<Buffer<size>> = []";
+    for body in [
+        format!("comptime {{\n struct Buffer<comptime B: bool> {{}}\n {USE}\n}}"),
+        format!("comptime {{\n {USE}\n struct Buffer<comptime B: bool> {{}}\n}}"),
+        format!("struct Buffer {{}}\ncomptime {{\n {USE}\n}}"),
+        format!("comptime {{\n fn Buffer() {{}}\n {USE}\n}}"),
+        format!("let [...Buffer] = all\ncomptime {{\n {USE}\n}}"),
+        format!("match all {{ [...Buffer] => {{ comptime {{\n {USE}\n}} }} }}"),
+    ] {
+        check_comptime_argument(&body, false);
+    }
+    let src = format!(
+        "{COMPTIME_ARGUMENT_ITEMS}fn f<comptime Buffer: usize>() {{ comptime {{\n {USE}\n}} }}"
+    );
+    assert!(codes(&src).contains(&"E0315"), "{src}: {:?}", codes(&src));
+}
+
+#[test]
+fn methods_and_references_do_not_refuse_a_comptime_argument() {
+    let src = format!(
+        "{COMPTIME_ARGUMENT_ITEMS}const LIMIT: usize = 4
+impl Owner {{
+    fn size(self) usize {{ 1 }}
+    fn Buffer(self, size: usize) {{}}
+    fn g(self, xs: List<Buffer<LIMIT>>) {{
+        comptime {{
+            let size: usize = 4
+            let ys: List<Buffer<size>> = []
+        }}
+    }}
+}}"
+    );
+    assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
+}
+
+#[test]
+fn a_comptime_let_does_not_hide_a_type_parameter() {
+    let src = "fn f<T>() { comptime {\n let T: usize = 4\n let xs: List<T> = []\n} }";
+    assert_eq!(codes(src), Vec::<&str>::new());
+}
+
 #[test]
 fn type_arguments_keep_enclosing_type_parameters() {
     for src in [

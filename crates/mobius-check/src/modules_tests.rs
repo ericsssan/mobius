@@ -6515,3 +6515,22 @@ fn stored_borrows_are_found_through_imported_aliases() {
         );
     }
 }
+
+#[test]
+fn comptime_let_arguments_and_imported_names() {
+    let library = "pub struct Buffer<comptime N: usize> {}\npub fn take<comptime N: usize>() {}\npub const LIMIT: usize = 4";
+    let check = |import: &str, usage: &str| {
+        let main = format!(
+            "import app.lib{import}\nfn f() {{\n    comptime {{\n        let size: usize = 4\n        {usage}\n    }}\n}}"
+        );
+        all(&[("app", "lib", library), ("app", "main", &main)])
+    };
+    assert_eq!(check("", "let xs: List<lib.Buffer<size>> = []"), NONE);
+    assert_eq!(check("", "lib.take<size>()"), ["E0315"]);
+    // The import has the name of the `let`.
+    assert_eq!(
+        check(" as size", "let xs: List<size.Buffer<size>> = []"),
+        ["E0315"]
+    );
+    assert_eq!(check(" as size", "size.take<size>()"), ["E0315"]);
+}
