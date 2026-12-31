@@ -214,6 +214,16 @@ through other aliases, as in `type A = List<A>`, names no type. Declare a struct
 recursive type (spec §4.7).",
     },
     CodeInfo {
+        code: "E0315",
+        title: "name not usable as a generic argument",
+        explain: "In compile-time code, a local variable is a generic argument only when an earlier \
+`let` in the same `comptime` block gives it a literal of the parameter's type, within its range: \
+`let size: usize = 4`, then `let b: List<Buffer<size>> = []`. The argument must fill a `comptime` \
+value parameter of a declared generic type, written in the type annotation of a `let` or `var` in \
+that block, and nothing else in scope may declare the name or the name of the type. Rename the \
+other declaration, or move the `let` into the block (spec §14).",
+    },
+    CodeInfo {
         code: "E0401",
         title: "mismatched types",
         explain: "A value's type differs from the type required here. There are no implicit \

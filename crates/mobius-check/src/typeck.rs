@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
-use rowan::{NodeOrToken, WalkEvent};
+use rowan::NodeOrToken;
 
 use crate::aliases::{builtin_from_alias, from_alias, takes_generics};
 use crate::modules::{Pkg, Vis, vis_of};
@@ -437,107 +437,129 @@ fn comptime_binding(n: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
     })
 }
 
-/// The declarations in the bodies and signatures around `n` that may give
-/// `name` a meaning there. A name counts unless its position is known to be
-/// a reference or a label, so an unlisted binding form is included.
-fn enclosing_declarations(n: &SyntaxNode, name: &str) -> Vec<SyntaxNode> {
-    let start = n.text_range().start();
-    let mut found = Vec::new();
-    for scope in n.ancestors().skip(1) {
-        match scope.kind() {
-            K::BLOCK => found.extend(scope.children().filter(|c| match c.kind() {
-                // A `let` is not in scope before its end.
-                K::LET_STMT | K::VAR_STMT => {
-                    c.text_range().end() <= start
-                        && c.first_child().is_some_and(|p| may_declare(&p, name))
-                }
-                _ => item_declares(c, name),
-            })),
-            // A `let` around `n` is not in scope yet, and methods need a receiver.
-            K::SOURCE_FILE
-            | K::ITEM_LIST
-            | K::LET_STMT
-            | K::VAR_STMT
-            | K::EXPR_STMT
-            | K::COMPTIME_EXPR => {}
-            _ if may_declare(&scope, name) => found.push(scope),
-            _ => {}
-        }
-    }
-    found
-}
+/// For each name, the scopes that may give it a meaning and the declarations
+/// that do. A name counts unless its position is known to be a reference or a
+/// label, so an unlisted binding form is included.
+#[derive(Default)]
+struct DeclaredNames(HashMap<String, HashMap<SyntaxNode, Vec<SyntaxNode>>>);
 
-/// Whether `name` is written in `n`, outside the scopes nested in it, where
-/// it is not known to be a reference or a label.
-fn may_declare(n: &SyntaxNode, name: &str) -> bool {
-    let mut walk = n.preorder_with_tokens();
-    while let Some(event) = walk.next() {
-        let WalkEvent::Enter(element) = event else {
-            continue;
-        };
-        match element {
-            NodeOrToken::Node(inner) => {
-                if inner != *n
-                    && matches!(
-                        inner.kind(),
-                        K::BLOCK | K::ITEM_LIST | K::LAMBDA | K::MATCH_ARM
-                    )
-                {
-                    walk.skip_subtree();
+impl DeclaredNames {
+    fn new(root: &SyntaxNode) -> Self {
+        let mut names = Self::default();
+        for element in root.descendants_with_tokens() {
+            match element {
+                NodeOrToken::Node(scope) => {
+                    if matches!(scope.kind(), K::BLOCK | K::SOURCE_FILE) {
+                        for declaration in scope.children() {
+                            names.add_statement(&scope, &declaration);
+                        }
+                    }
                 }
-            }
-            NodeOrToken::Token(t) => {
-                let is_use = |p: SyntaxNode| match p.kind() {
-                    K::PATH | K::PATH_EXPR | K::FIELD_EXPR | K::FIELD_INIT | K::ARG => true,
-                    // `{name: pattern}` binds only what the pattern does.
-                    K::FIELD_PAT => p.first_child().is_some(),
-                    _ => false,
-                };
-                if t.kind() == K::IDENT && t.text() == name && !t.parent().is_some_and(is_use) {
-                    return true;
-                }
+                NodeOrToken::Token(t) => names.add_header_name(&t),
             }
         }
+        names
     }
-    false
-}
 
-/// Whether the item or statement `n`, other than a `let` or `var`, may
-/// declare `name` in the scope that holds it.
-fn item_declares(n: &SyntaxNode, name: &str) -> bool {
-    match n.kind() {
-        K::EXPR_STMT | K::ASSIGN_STMT | K::DEFER_STMT | K::IMPL_DECL | K::TEST_DECL => false,
-        _ => match crate::modules::item_name(n) {
-            Some(t) => t.text() == name,
-            None => n
-                .descendants_with_tokens()
+    fn add(&mut self, name: &str, scope: &SyntaxNode, declaration: &SyntaxNode) {
+        let found = self
+            .0
+            .entry(name.to_string())
+            .or_default()
+            .entry(scope.clone())
+            .or_default();
+        if found.last() != Some(declaration) {
+            found.push(declaration.clone());
+        }
+    }
+
+    /// What the statement or item `n` declares in the block or file around it.
+    fn add_statement(&mut self, scope: &SyntaxNode, n: &SyntaxNode) {
+        let idents = |n: &SyntaxNode| {
+            n.descendants_with_tokens()
                 .filter_map(|e| e.into_token())
-                .any(|t| t.kind() == K::IDENT && t.text() == name),
-        },
+                .filter(|t| t.kind() == K::IDENT)
+        };
+        match n.kind() {
+            K::EXPR_STMT | K::ASSIGN_STMT | K::DEFER_STMT | K::IMPL_DECL | K::TEST_DECL => {}
+            K::LET_STMT | K::VAR_STMT => {
+                if let Some(pattern) = n.first_child() {
+                    for t in idents(&pattern).filter(may_declare) {
+                        self.add(t.text(), scope, n);
+                    }
+                }
+            }
+            _ => match crate::modules::item_name(n) {
+                Some(t) => self.add(t.text(), scope, n),
+                None => {
+                    for t in idents(n) {
+                        self.add(t.text(), scope, n);
+                    }
+                }
+            },
+        }
+    }
+
+    /// A name in a signature, a loop, a match arm or the like may be bound in
+    /// each node around it, up to the scope that closes it.
+    fn add_header_name(&mut self, t: &SyntaxToken) {
+        if t.kind() != K::IDENT || !may_declare(t) {
+            return;
+        }
+        for scope in t.parent_ancestors() {
+            match scope.kind() {
+                // Methods need a receiver.
+                K::BLOCK | K::ITEM_LIST | K::SOURCE_FILE => return,
+                K::LET_STMT | K::VAR_STMT | K::EXPR_STMT | K::COMPTIME_EXPR => {}
+                closing => {
+                    self.add(t.text(), &scope, &scope);
+                    if matches!(closing, K::LAMBDA | K::MATCH_ARM) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The declarations of `name` in the scopes around `n`, those at the top
+    /// of the file last.
+    fn around(&self, n: &SyntaxNode, name: &str) -> Vec<&SyntaxNode> {
+        let Some(scopes) = self.0.get(name) else {
+            return Vec::new();
+        };
+        let start = n.text_range().start();
+        n.ancestors()
+            .skip(1)
+            .filter_map(|scope| scopes.get(&scope))
+            .flatten()
+            // A `let` is not in scope before its end.
+            .filter(|d| {
+                !matches!(d.kind(), K::LET_STMT | K::VAR_STMT) || d.text_range().end() <= start
+            })
+            .collect()
     }
 }
 
-/// The compile-time block that holds the generic argument `n` in one of its
-/// own statements: in the written type of a `let` or `var`, or in a call that
-/// is the whole statement or initializer.
-fn argument_block(n: &SyntaxNode) -> Option<SyntaxNode> {
-    let owner = n.parent()?.parent()?;
-    let is_let = |s: &SyntaxNode| matches!(s.kind(), K::LET_STMT | K::VAR_STMT);
-    let stmt = match owner.kind() {
-        K::PATH_TYPE => owner
-            .ancestors()
-            .find(|a| !matches!(a.kind(), K::PATH_TYPE | K::GENERIC_ARGS))
-            .filter(is_let),
-        K::PATH_EXPR => owner
-            .parent()
-            .filter(|call| call.kind() == K::CALL_EXPR)?
-            .parent()
-            .filter(|s| is_let(s) || s.kind() == K::EXPR_STMT),
-        _ => None,
-    }?;
-    stmt.parent().filter(|b| {
-        b.kind() == K::BLOCK && b.parent().is_some_and(|p| p.kind() == K::COMPTIME_EXPR)
+/// Whether the name `t` is not known to be a reference or a label.
+fn may_declare(t: &SyntaxToken) -> bool {
+    t.parent().is_none_or(|p| match p.kind() {
+        K::PATH | K::PATH_EXPR | K::FIELD_EXPR | K::FIELD_INIT | K::ARG => false,
+        // `{name: pattern}` binds only what the pattern does.
+        K::FIELD_PAT => p.first_child().is_none(),
+        _ => true,
     })
+}
+
+/// The compile-time block that has the generic argument `n` in the written
+/// type of one of its own `let` or `var` statements.
+fn argument_block(n: &SyntaxNode) -> Option<SyntaxNode> {
+    n.ancestors()
+        .find(|a| !matches!(a.kind(), K::PATH_TYPE | K::GENERIC_ARGS))
+        .filter(|s| matches!(s.kind(), K::LET_STMT | K::VAR_STMT))?
+        .parent()
+        .filter(|b| {
+            b.kind() == K::BLOCK && b.parent().is_some_and(|p| p.kind() == K::COMPTIME_EXPR)
+        })
 }
 
 /// The checker has no general evaluation of type-valued expressions. Only
@@ -1601,6 +1623,8 @@ struct Checker<'a> {
     /// (code, span) of diagnostics reported from code that runs more than
     /// once over the same node, such as type lowering.
     reported: std::collections::HashSet<(&'static str, Span)>,
+    /// The names declared in the checked module, from their first use.
+    declared_names: Option<DeclaredNames>,
     /// Callees `fs.subdir`, `fs.readOnly`: the capability their call
     /// returns (narrowing keeps the kind, §10).
     cap_rets: HashMap<Span, Ty>,
@@ -1964,6 +1988,7 @@ pub(crate) fn check_module(
         instance_count: 0,
         loose: 0,
         reported: std::collections::HashSet::new(),
+        declared_names: None,
         cap_rets: HashMap::new(),
         in_default: false,
         in_test: false,
@@ -4314,21 +4339,26 @@ impl Checker<'_> {
         let lone_argument = parts.len() == 1
             && child(n, K::GENERIC_ARGS).is_none()
             && n.parent().is_some_and(|p| p.kind() == K::GENERIC_ARGS);
-        let local = if lone_argument && n.ancestors().any(|a| a.kind() == K::COMPTIME_EXPR) {
-            enclosing_declarations(n, name)
-        } else {
-            Vec::new()
-        };
-        let in_comptime_let = local.iter().any(|d| {
-            matches!(d.kind(), K::LET_STMT | K::VAR_STMT)
-                && d.ancestors().any(|a| a.kind() == K::COMPTIME_EXPR)
-        });
-        if in_comptime_let {
-            if let Some(param) = self.value_parameter(n) {
-                if !self.is_literal_argument(n, name, &local, &param) {
+        let mut names_local = false;
+        if lone_argument && n.ancestors().any(|a| a.kind() == K::COMPTIME_EXPR) {
+            let names = self
+                .declared_names
+                .take()
+                .unwrap_or_else(|| DeclaredNames::new(&self.pkg.mods[self.me].root));
+            let around = names.around(n, name);
+            names_local = around.iter().any(|d| {
+                d.text_range().contains_range(n.text_range())
+                    || d.parent().is_some_and(|p| p.kind() != K::SOURCE_FILE)
+            });
+            let refused = self.refuses_comptime_let(n, name, &around, &names);
+            self.declared_names = Some(names);
+            match refused {
+                Some(true) => {
                     self.refuse_local_argument(n, head);
+                    return;
                 }
-                return;
+                Some(false) => return,
+                None => {}
             }
         }
         if self.type_only_argument(n) && self.names_comptime_value(n, &parts) {
@@ -4374,7 +4404,7 @@ impl Checker<'_> {
         {
             return;
         }
-        if !local.is_empty() {
+        if names_local {
             self.refuse_local_argument(n, head);
             return;
         }
@@ -4417,59 +4447,82 @@ impl Checker<'_> {
         self.diags.push(d);
     }
 
-    /// E0308 for a generic argument that names a local declaration but is not
+    /// E0315 for a generic argument that names a local declaration but is not
     /// one [`Self::is_literal_argument`] accepts.
     fn refuse_local_argument(&mut self, n: &SyntaxNode, name: &SyntaxToken) {
         let d = Diagnostic::error(
-            "E0308",
+            "E0315",
             format!("`{}` cannot be used as a generic argument here", name.text()),
             tspan(name),
         )
         .with_note(
-            "a local name is accepted only for a `comptime` value parameter of a generic type written in a `let` or `var`, or of a `pure` function of this module called directly",
+            "a local variable is accepted only for a `comptime` value parameter of a declared generic type, written in the type annotation of a `let` or `var`",
         )
         .with_note(
-            "an earlier `let` in the same `comptime` block must give it a literal of the parameter's type, and nothing else in scope may declare its name or the name of that type or function",
+            "an earlier `let` (not `var`) in the same `comptime` block must give it a literal of the parameter's type, within its range, and nothing else in scope may declare its name or the name of that type",
         );
         self.report_once(n, d);
     }
 
+    /// Whether the argument `n` is refused, when a `let` or `var` in a
+    /// compile-time block declares its name. None leaves it to the ordinary
+    /// checks: no such declaration, or the name is that of a type.
+    fn refuses_comptime_let(
+        &self,
+        n: &SyntaxNode,
+        name: &str,
+        around: &[&SyntaxNode],
+        names: &DeclaredNames,
+    ) -> Option<bool> {
+        around
+            .iter()
+            .filter(|d| matches!(d.kind(), K::LET_STMT | K::VAR_STMT))
+            .find(|d| d.ancestors().any(|a| a.kind() == K::COMPTIME_EXPR))?;
+        if let Some(param) = self.value_parameter(n) {
+            return Some(!self.is_literal_argument(n, name, around, names, &param));
+        }
+        // A constant or a module of the same name does not stand in for it.
+        let names_value = around.iter().any(|d| d.kind() == K::CONST_DECL)
+            || self.is_module_name(name)
+            || comptime_binding(n, name).is_some_and(|b| first_token(&b, K::COMPTIME_KW).is_some());
+        names_value.then_some(true)
+    }
+
     /// Whether `name`, written as the argument `n` for `param`, can only be a
-    /// scalar literal of the right type. `local` holds the declarations of
+    /// scalar literal of the right type. `around` holds the declarations of
     /// `name` around `n`.
     fn is_literal_argument(
         &self,
         n: &SyntaxNode,
         name: &str,
-        local: &[SyntaxNode],
+        around: &[&SyntaxNode],
+        names: &DeclaredNames,
         param: &SyntaxNode,
     ) -> bool {
-        let [binding] = local else { return false };
+        let [binding] = around else { return false };
         let Some(block) = argument_block(n) else {
             return false;
         };
-        let at_top = |name: &str| {
-            let root = &self.pkg.mods[self.me].root;
-            root.children().filter(|i| item_declares(i, name)).count()
-        };
-        let owner = n.parent().and_then(|args| args.parent());
-        let Some(callee) = owner.and_then(|o| path_idents(&o).into_iter().next()) else {
+        let Some(owner) = n
+            .parent()
+            .and_then(|args| path_idents(&args.parent()?).into_iter().next())
+        else {
             return false;
         };
-        let callee = callee.text();
+        let [declared] = names.around(n, owner.text())[..] else {
+            return false;
+        };
         binding.kind() == K::LET_STMT
             && binding.parent().as_ref() == Some(&block)
             // The pattern is the name alone, without `var`.
             && child(binding, K::IDENT_PAT)
                 .and_then(|p| single_ident(&p))
                 .is_some_and(|t| t.text() == name)
-            && at_top(name) == 0
-            && !self.known_type_name(n, name)
-            && at_top(callee) == 1
-            && !BUILTIN_FNS.contains(&callee)
-            && !AMBIENT_FNS.contains(&callee)
-            && !matches!(callee, "Some" | "None")
-            && enclosing_declarations(n, callee).is_empty()
+            && prim(name).is_none()
+            && !STD_TYPES.contains(&name)
+            && !self.items.contains_key(name)
+            && !self.generic_ids.contains_key(name)
+            && declared.parent().is_some_and(|p| p.kind() == K::SOURCE_FILE)
             && self.literal_comptime_argument(binding, param)
     }
 
@@ -4562,7 +4615,7 @@ impl Checker<'_> {
     }
 
     /// The compile-time value parameter that the argument `n` fills, of a
-    /// declared generic type or of a pure function in this module.
+    /// declared generic type or of a function named directly.
     fn value_parameter(&self, n: &SyntaxNode) -> Option<SyntaxNode> {
         let args = n.parent().filter(|a| a.kind() == K::GENERIC_ARGS)?;
         let owner = args.parent()?;
@@ -4579,9 +4632,10 @@ impl Checker<'_> {
                     }
                 }
             }
-            K::PATH_EXPR => self.pkg.item(self.me, written).filter(|item| {
-                item.kind() == K::FN_DECL && first_token(item, K::PURE_KW).is_some()
-            })?,
+            K::PATH_EXPR => self
+                .pkg
+                .item(self.me, written)
+                .filter(|item| item.kind() == K::FN_DECL)?,
             _ => return None,
         };
         let index = args

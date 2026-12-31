@@ -1039,6 +1039,7 @@ let p: Pair<&str, i64> = ...                // ✗ E0703
 
 - `const NAME = expr` and `comptime { ... }` blocks evaluate at compile time.
 - `comptime` parameters must be known at compile time and may be types (`comptime T: type`) or values.
+- In a `comptime` block, a local variable may be a generic argument only when an earlier `let name = literal` in the same block gives it an integer, `bool`, `char` or `f64` literal of the parameter's type and in its range; it fills a `comptime` value parameter of a declared generic type written in the type annotation of a `let` or `var` in that block; and no other declaration in scope uses its name or the name of that type. Without an annotation an integer literal is an `i64`. Other local variables, and any local variable as a generic argument of a call, are refused (E0315). A `const`, an imported name or a `comptime` parameter is refused too where a `let` or `var` in the block has the same name.
 - Comptime code may call only `pure fn`s (§3.1), of any effect set, so it does no I/O and uses no capabilities, native-package calls or process operations (E1403). Evaluation has a step limit (default 10,000,000 steps) and a memory cap (default 256 MiB); E1402 when either is exceeded. "No I/O" also means comptime code cannot embed or import files or read environment variables.
 - Comptime reflection (the only reflection): `@typeInfo(T)` returns field/case descriptions; there is no runtime reflection.
 - Code generation: a comptime function may return a type or functions. `@derive(Debug, Eq, Hash, Clone)` on a struct/enum calls std comptime derive functions. Derive treats capability, `Pid` and `Inbox` fields as the copy handles they are (the §3.1 exemption): `Clone` copies the handle, `Eq`/`Hash` use its identity (the hash is deterministic per run seed), and `Debug` prints only the kind (`Fs(..)`, `Pid(#3)`), never paths or grants; the `#n` is stable only in deterministic tests, so outside them `Debug` prints `Pid(..)` and `assertSnapshot` of a value holding a `Pid` stays stable. No macros.
@@ -1281,6 +1282,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0312 | type alias expands to too large a type (§4.7) | name a struct instead |
 | E0313 | a struct, enum or error set contains itself by value (§4.5) | |
 | E0314 | type alias refers to itself (§4.7) | |
+| E0315 | a local variable in `comptime` code that is not usable as a generic argument (§14) | |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0404 | struct literal missing a field without a default (§4.5) | add the field or a `...old` spread |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |

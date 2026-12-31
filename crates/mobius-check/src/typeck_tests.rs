@@ -4252,19 +4252,23 @@ fn compile_time_values_are_known_as_generic_arguments() {
 const COMPTIME_ARGUMENT_ITEMS: &str = "struct Buffer<comptime N: usize> {}
 struct Pair { size: usize, other: usize }
 struct Owner {}
+struct Flag<comptime B: bool> {}
+struct Letter<comptime C: char> {}
+struct Ratio<comptime F: f64> {}
+struct Wide<comptime W: i64> {}
+enum Choice<comptime N: usize> { A, B }
 pure fn take<comptime N: usize>() {}
-pure fn flag<comptime B: bool>() {}
-pure fn letter<comptime C: char>() {}
 pure fn kind<T>() {}
 fn plain<comptime N: usize>() {}
 ";
 
-/// Checks each body with `USE` replaced by a call and by a written type.
+/// Checks each body with `USE` replaced by a written type, and by a call,
+/// which is always refused.
 fn check_comptime_arguments(bodies: &[&str], accepted: bool) {
     for body in bodies {
-        for usage in ["take<size>()", "let xs: List<Buffer<size>> = []"] {
-            check_comptime_argument(&body.replace("USE", usage), accepted);
-        }
+        let written = body.replace("USE", "let xs: List<Buffer<size>> = []");
+        check_comptime_argument(&written, accepted);
+        check_comptime_argument(&body.replace("USE", "take<size>()"), false);
     }
 }
 
@@ -4281,7 +4285,7 @@ fn check_comptime_argument(body: &str, accepted: bool) {
         .diagnostics
         .iter()
         .filter(|d| {
-            d.code == "E0308"
+            d.code == "E0315"
                 && d.message
                     .ends_with("cannot be used as a generic argument here")
         })
@@ -4312,13 +4316,31 @@ fn a_literal_let_in_the_same_comptime_block_is_a_generic_argument() {
         true,
     );
     for body in [
-        "comptime {\n let size: usize = 4\n let size = take<size>()\n}",
-        "comptime {\n let size: usize = 4\n { fn take(x: usize) {} }\n take<size>()\n}",
-        "{ fn take(x: usize) {} }\ncomptime {\n let size: usize = 4\n take<size>()\n}",
-        "comptime {\n let on = true\n flag<on>()\n}",
-        "comptime {\n let c: char = 'c'\n letter<c>()\n}",
+        "comptime {\n let size: usize = 4\n let size: List<Buffer<size>> = []\n}",
+        "comptime {\n let size: usize = 4\n var xs: List<Choice<size>> = []\n}",
+        "comptime {\n let size: usize = 4\n { struct Buffer {} }\n let xs: List<Buffer<size>> = []\n}",
+        "comptime {\n let on = true\n let xs: List<Flag<on>> = []\n}",
+        "comptime {\n let c: char = 'c'\n let xs: List<Letter<c>> = []\n}",
+        "comptime {\n let half = 0.5\n let xs: List<Ratio<half>> = []\n}",
+        "comptime {\n let size = -4\n let xs: List<Wide<size>> = []\n}",
     ] {
         check_comptime_argument(body, true);
+    }
+}
+
+#[test]
+fn a_comptime_let_is_not_an_argument_of_a_call() {
+    for usage in [
+        "take<size>()",
+        "take<size>(1, 2, 3)",
+        "let x: bool = take<size>()",
+        "plain<size>()",
+        "kind<size>()",
+        "kind<Buffer<size>>()",
+        "let x = [take<size>()]",
+    ] {
+        let body = format!("comptime {{\n let size: usize = 4\n {usage}\n}}");
+        check_comptime_argument(&body, false);
     }
 }
 
@@ -4339,9 +4361,7 @@ fn a_comptime_argument_needs_a_literal_of_the_parameter_type() {
         false,
     );
     for usage in [
-        "flag<size>()",
-        "kind<size>()",
-        "plain<size>()",
+        "let xs: List<Flag<size>> = []",
         "let xs: List<size> = []",
         "let xs: Option<size> = None",
     ] {
@@ -4364,8 +4384,9 @@ fn a_comptime_argument_must_be_declared_in_the_same_block() {
         false,
     );
     for body in [
+        "comptime {\n let xs: List<Buffer<size>> = []\n let size: usize = 4\n}",
         "comptime {\n take<size>()\n let size: usize = 4\n}",
-        "comptime { let size: usize = 4 }\ntake<size>()",
+        "comptime { let size: usize = 4 }\nlet xs: List<Buffer<size>> = []",
     ] {
         let src = format!("{COMPTIME_ARGUMENT_ITEMS}fn f() {{\n{body}\n}}");
         let result = check_source(&src);
@@ -4407,38 +4428,44 @@ fn another_declaration_of_a_comptime_argument_name_refuses_it() {
         false,
     );
     for item in ["const size: usize = 3", "struct size {}", "fn size() {}"] {
-        let src = format!(
-            "{COMPTIME_ARGUMENT_ITEMS}{item}\nfn f() {{ comptime {{\n let size: usize = 4\n take<size>()\n}} }}"
-        );
-        assert_eq!(codes(&src), ["E0308"], "{src}");
+        for usage in ["let xs: List<Buffer<size>> = []", "take<size>()"] {
+            let src = format!(
+                "{COMPTIME_ARGUMENT_ITEMS}{item}\nfn f() {{ comptime {{\n let size: usize = 4\n {usage}\n}} }}"
+            );
+            assert_eq!(codes(&src), ["E0315"], "{src}");
+        }
     }
+    check_comptime_arguments(
+        &[
+            "const size: usize = 3\ncomptime {\n let size: usize = 4\n USE\n}",
+            "const size: usize = 3\ncomptime {\n var size = runtime\n USE\n}",
+            "comptime {\n let size: usize = 4\n {\n const size: usize = 5\n USE\n }\n}",
+        ],
+        false,
+    );
+    let src = format!(
+        "{COMPTIME_ARGUMENT_ITEMS}fn f(comptime size: usize) {{ comptime {{\n let size: usize = 4\n let xs: List<Buffer<size>> = []\n}} }}"
+    );
+    assert_eq!(codes(&src), ["E0315"], "{src}");
 }
 
 #[test]
-fn another_declaration_of_the_called_name_refuses_a_comptime_argument() {
+fn another_declaration_of_the_type_name_refuses_a_comptime_argument() {
+    const USE: &str = "let size: usize = 4\n let xs: List<Buffer<size>> = []";
     for body in [
-        "comptime {\n let size: usize = 4\n fn take(x: usize) {}\n take<size>()\n}",
-        "comptime {\n let size: usize = 4\n take<size>()\n fn take(x: usize) {}\n}",
-        "fn take(x: usize) {}\ncomptime {\n let size: usize = 4\n take<size>()\n}",
-        "comptime {\n let size: usize = 4\n take<size>()\n}\nfn take(x: usize) {}",
-        "comptime {\n let size: usize = 4\n let take = runtime\n take<size>()\n}",
-        "comptime {\n let size: usize = 4\n let [...take] = all\n take<size>()\n}",
-        "let [...take] = all\ncomptime {\n let size: usize = 4\n take<size>()\n}",
-        "match all { [...take] => { comptime {\n let size: usize = 4\n take<size>()\n} } }",
-        "for [...take] in [all] { comptime {\n let size: usize = 4\n take<size>()\n} }",
-        "if let [...take] = all { comptime {\n let size: usize = 4\n take<size>()\n} }",
-        "while let [...take] = all { comptime {\n let size: usize = 4\n take<size>()\n} }",
-        "let g = (take: usize) => { comptime {\n let size: usize = 4\n take<size>()\n} }",
-        "comptime {\n let size: usize = 4\n struct Buffer<comptime B: bool> {}\n let xs: List<Buffer<size>> = []\n}",
+        format!("comptime {{\n struct Buffer<comptime B: bool> {{}}\n {USE}\n}}"),
+        format!("comptime {{\n {USE}\n struct Buffer<comptime B: bool> {{}}\n}}"),
+        format!("struct Buffer {{}}\ncomptime {{\n {USE}\n}}"),
+        format!("comptime {{\n fn Buffer() {{}}\n {USE}\n}}"),
+        format!("let [...Buffer] = all\ncomptime {{\n {USE}\n}}"),
+        format!("match all {{ [...Buffer] => {{ comptime {{\n {USE}\n}} }} }}"),
     ] {
-        check_comptime_argument(body, false);
+        check_comptime_argument(&body, false);
     }
-    for name in ["todo", "print", "Some"] {
-        let src = format!(
-            "pure fn {name}<comptime N: usize>() {{}}\nfn f() {{ comptime {{\n let size: usize = 4\n {name}<size>()\n}} }}"
-        );
-        assert!(codes(&src).contains(&"E0308"), "{src}");
-    }
+    let src = format!(
+        "{COMPTIME_ARGUMENT_ITEMS}fn f<comptime Buffer: usize>() {{ comptime {{\n {USE}\n}} }}"
+    );
+    assert!(codes(&src).contains(&"E0315"), "{src}: {:?}", codes(&src));
 }
 
 #[test]
@@ -4447,11 +4474,10 @@ fn methods_and_references_do_not_refuse_a_comptime_argument() {
         "{COMPTIME_ARGUMENT_ITEMS}const LIMIT: usize = 4
 impl Owner {{
     fn size(self) usize {{ 1 }}
-    fn take(self, size: usize) {{}}
+    fn Buffer(self, size: usize) {{}}
     fn g(self, xs: List<Buffer<LIMIT>>) {{
         comptime {{
             let size: usize = 4
-            take<size>()
             let ys: List<Buffer<size>> = []
         }}
     }}
