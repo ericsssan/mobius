@@ -12,6 +12,7 @@
 //! here. Names, though, are resolved everywhere.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
@@ -721,6 +722,12 @@ pub(super) fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
     n.children().find(|c| c.kind() == kind)
 }
 
+/// Whether a name pattern is capitalised, as a case name is.
+fn names_capital(pat: &SyntaxNode) -> bool {
+    first_token(pat, K::IDENT)
+        .is_some_and(|t| t.text().starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
 /// The pattern of a match arm: its first child that is neither the guard
 /// nor the body.
 fn arm_pattern(arm: &SyntaxNode) -> Option<SyntaxNode> {
@@ -989,6 +996,7 @@ enum ReferenceExpectation {
     Tuple(IteratorItem),
 }
 
+#[derive(Clone)]
 struct FnSig {
     params: Vec<Ty>,
     ret_ownership: Ownership,
@@ -1370,6 +1378,8 @@ struct Local {
     ty: Ty,
     /// The `let` keyword, for the E0301 fix.
     let_kw: Option<Span>,
+    /// The type of the value, when `ty` leaves it unknown.
+    declared: Ty,
     let_aggregate: Option<LetAggregate>,
     /// An `errdefer |e|` binding whose error set is not known yet: any use
     /// is rejected until inferred and multi-set bindings are typed.
@@ -1718,6 +1728,25 @@ struct Checker<'a> {
     /// type is not known. Read by the move checker.
     expr_copy: HashMap<Span, Option<bool>>,
     never_exprs: HashSet<Span>,
+    /// The type of each checked expression, where it is known.
+    value_types: HashMap<Span, Ty>,
+    /// The branches of each expression that has no type because one of them
+    /// has none, with their types.
+    untyped_joins: HashMap<Span, Vec<(Ty, SyntaxNode)>>,
+    /// The declared result of each call that the checker does not type.
+    declared_results: HashMap<Span, Ty>,
+    /// The functions declared under each type name and method name, with
+    /// their modules, and the signatures read from them so far.
+    method_decls: HashMap<(String, String), Vec<(usize, SyntaxNode)>>,
+    method_sigs: HashMap<(String, String), Option<Rc<FnSig>>>,
+    /// The lambda arguments whose expected result is a type parameter that the
+    /// call has to solve.
+    result_param_lambdas: HashSet<Span>,
+    /// The operands of the current lambda's `return`s, with their types where
+    /// known.
+    lambda_returns: Vec<(Option<Ty>, SyntaxNode)>,
+    /// Non-enum matches with values that no arm covers.
+    open_matches: HashSet<Span>,
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     option_case_patterns: std::collections::HashSet<Span>,
@@ -2042,6 +2071,14 @@ pub(crate) fn check_module(
         lambda_returns_fit: true,
         expr_copy: HashMap::new(),
         never_exprs: HashSet::new(),
+        value_types: HashMap::new(),
+        untyped_joins: HashMap::new(),
+        declared_results: HashMap::new(),
+        method_decls: HashMap::new(),
+        method_sigs: HashMap::new(),
+        result_param_lambdas: HashSet::new(),
+        lambda_returns: Vec::new(),
+        open_matches: HashSet::new(),
         bind_copy: HashMap::new(),
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
@@ -2404,9 +2441,13 @@ impl Checker<'_> {
             return None;
         }
         let owner = self.pkg.origin(n).ancestors().find(|a| {
-            matches!(a.kind(), K::FN_DECL | K::IMPL_DECL)
+            matches!(a.kind(), K::FN_DECL | K::IMPL_DECL | K::TRAIT_DECL)
                 && own_generics(a).iter().any(|g| g == text)
         })?;
+        // Each impl gives a trait's parameter its own type.
+        if owner.kind() == K::TRAIT_DECL {
+            return Some(Ty::Unknown);
+        }
         let i = match self
             .tparams
             .iter()
@@ -5681,6 +5722,50 @@ impl Checker<'_> {
     /// would mean either one (§4.5). The struct is the type after `for` in
     /// a trait impl, found by its path name so generic structs count too.
     /// Each clashing name is reported once, however many impls repeat it.
+    /// List the default methods of the trait that `item` implements for
+    /// `owner`, except those the impl replaces.
+    fn default_methods(&mut self, item: &SyntaxNode, owner: &str) {
+        let Some(end) = first_token(item, K::FOR_KW).map(|t| t.text_range().start()) else {
+            return;
+        };
+        let scope = self.scope_mod();
+        let Some((module, decl)) = item
+            .children()
+            .find(|c| c.kind().is_type() && c.text_range().end() <= end)
+            .and_then(|t| child(&t, K::PATH))
+            .and_then(|p| {
+                let path = p.text().to_string();
+                let path = path.trim();
+                let (module, name) = match path.split_once('.') {
+                    Some((alias, name)) => (*self.pkg.mods[scope].aliases.get(alias)?, name),
+                    None => (scope, path),
+                };
+                Some((module, self.pkg.item(module, name)?))
+            })
+            .filter(|(_, decl)| decl.kind() == K::TRAIT_DECL)
+        else {
+            return;
+        };
+        let methods = |n: &SyntaxNode| -> Vec<(String, SyntaxNode)> {
+            n.children()
+                .filter(|c| c.kind() == K::ITEM_LIST)
+                .flat_map(|l| l.children())
+                .filter(|f| f.kind() == K::FN_DECL)
+                .filter_map(|f| Some((first_token(&f, K::IDENT)?.text().to_string(), f)))
+                .collect()
+        };
+        let written = methods(item);
+        for (name, f) in methods(&decl) {
+            let has_body = child(&f, K::BLOCK).is_some() || child(&f, K::FN_BODY).is_some();
+            if has_body && !written.iter().any(|(n, _)| *n == name) {
+                self.method_decls
+                    .entry((owner.to_string(), name))
+                    .or_default()
+                    .push((module, f));
+            }
+        }
+    }
+
     fn method_field_clash(&mut self, root: &SyntaxNode, item: &SyntaxNode) {
         // The type after `for` in a trait impl, through `&` and other
         // wrappers; otherwise the impl's own type.
@@ -5728,6 +5813,11 @@ impl Checker<'_> {
                                 .get(&key)
                                 .is_none_or(|other| other.mode == Some(*mode))
                         });
+                    let module = self.scope_mod();
+                    self.method_decls
+                        .entry(key.clone())
+                        .or_default()
+                        .push((module, f.clone()));
                     self.method_vis.insert(
                         key,
                         MethodDecl {
@@ -5741,6 +5831,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.default_methods(item, &sname);
         let Some(decl) = root.children().find(|d| {
             d.kind() == K::STRUCT_DECL && first_token(d, K::IDENT).is_some_and(|t| t.text() == bare)
         }) else {
@@ -6051,6 +6142,7 @@ impl Checker<'_> {
                             mutable,
                             ty: *ty,
                             let_kw: None,
+                            declared: Ty::Unknown,
                             let_aggregate: None,
                             untyped_err: false,
                             assignment_ref: written_ref,
@@ -6256,6 +6348,7 @@ impl Checker<'_> {
                         mutable: false,
                         ty,
                         let_kw: None,
+                        declared: Ty::Unknown,
                         let_aggregate: None,
                         untyped_err,
                         assignment_ref: None,
@@ -6554,6 +6647,7 @@ impl Checker<'_> {
         let saved = std::mem::replace(&mut self.ret, ret_want);
         let saved_infer = std::mem::replace(&mut self.infer_ret, expected.is_none() && !method_arg);
         let saved_returns_fit = std::mem::replace(&mut self.lambda_returns_fit, true);
+        let saved_returns = std::mem::take(&mut self.lambda_returns);
         let opaque = lambda_argument(e)
             .and_then(|arg| arg.parent()?.parent())
             .filter(|call| call.kind() == K::CALL_EXPR)
@@ -6578,6 +6672,7 @@ impl Checker<'_> {
             None => (Ty::Void, None),
         };
         self.lambdas -= 1;
+        let returns = std::mem::replace(&mut self.lambda_returns, saved_returns);
         self.ret = saved;
         self.infer_ret = saved_infer;
         self.opaque_callback = saved_opaque;
@@ -6613,7 +6708,13 @@ impl Checker<'_> {
             self.contextual_lambda_bodies.insert(span(e), found);
         }
         let ret = match ret_want {
-            Ty::Unknown | Ty::Ref(_) => found.defaulted(),
+            Ty::Unknown | Ty::Ref(_) => {
+                // An expected result such as `dyn Trait` has no type here, and
+                // the returns need not agree on one.
+                let report = (expected.is_none() && !method_arg)
+                    || self.result_param_lambdas.contains(&span(e));
+                self.lambda_result(returns, found, operand.as_ref(), report)
+            }
             r => r,
         };
         let params = params.into_iter().map(Ty::defaulted).collect();
@@ -6818,11 +6919,18 @@ impl Checker<'_> {
             (None, None) => Ownership::default(),
         };
         let let_kw = first_token(s, K::LET_KW).map(|t| tspan(&t));
+        let known = init.as_ref().map_or(Ty::Unknown, |e| self.value_type(e));
         let pats: Vec<_> = s
             .children()
             .filter(|c| !c.kind().is_type() && !is_expr(c.kind()))
             .collect();
         let single = pats.len() == 1 && pats[0].kind() == K::IDENT_PAT;
+        let stable = single
+            && (!mutable
+                || first_token(&pats[0], K::IDENT)
+                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())));
+        // Assignments to a name of unknown type are not checked.
+        let known = if stable { known } else { Ty::Unknown };
         if single
             && written.is_none()
             && init
@@ -6839,12 +6947,9 @@ impl Checker<'_> {
                 .and_then(|t| self.written_receiver_value(t))
                 .filter(|v| !mutable || matches!(v, IteratorValue::Cursor(_)))
                 .or_else(|| {
-                    (written.is_none()
-                        && (!mutable
-                            || first_token(&pats[0], K::IDENT)
-                                .is_some_and(|name| Self::binding_is_unrebound(s, name.text()))))
-                    .then(|| init.as_ref().and_then(|e| self.iterator_value(e)))
-                    .flatten()
+                    (written.is_none() && stable)
+                        .then(|| init.as_ref().and_then(|e| self.iterator_value(e)))
+                        .flatten()
                 })
         } else {
             None
@@ -6866,10 +6971,6 @@ impl Checker<'_> {
         } else {
             None
         };
-        let stable = single
-            && (!mutable
-                || first_token(&pats[0], K::IDENT)
-                    .is_some_and(|name| Self::binding_is_unrebound(s, name.text())));
         let valid = !self.diags[start_diags..]
             .iter()
             .any(|d| d.severity == Severity::Error);
@@ -7210,6 +7311,7 @@ impl Checker<'_> {
                         mutable,
                         ty,
                         let_kw: let_kw.clone(),
+                        declared: known,
                         let_aggregate: let_aggregate.clone(),
                         untyped_err: false,
                         assignment_ref,
@@ -7847,6 +7949,11 @@ impl Checker<'_> {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
             }
+            let reported = self.diags.len();
+            self.expect_diverges(expected, found, at);
+            if found == Ty::Unknown && self.diags.len() == reported {
+                self.expect_branches(expected, at);
+            }
             return;
         }
         // Behind a borrow, a generic case's literals have not taken their
@@ -7855,6 +7962,78 @@ impl Checker<'_> {
             return;
         }
         self.type_mismatch(expected, found, at);
+    }
+
+    /// Check the branches of `at`, which has no type, that do have one.
+    fn expect_branches(&mut self, expected: Ty, at: &SyntaxNode) {
+        if matches!(expected, Ty::Unknown | Ty::Void | Ty::Never) {
+            return;
+        }
+        let mut at = Self::ungroup_expr(at);
+        while at.kind() == K::BLOCK {
+            let last = at.children().last().and_then(|s| {
+                if s.kind() == K::EXPR_STMT {
+                    s.children().find(|c| is_expr(c.kind()))
+                } else {
+                    Some(s).filter(|s| is_expr(s.kind()))
+                }
+            });
+            let Some(last) = last else { return };
+            at = Self::ungroup_expr(&last);
+        }
+        for (t, branch) in self
+            .untyped_joins
+            .get(&span(&at))
+            .cloned()
+            .unwrap_or_default()
+        {
+            if self.fits(expected, t) || !self.literal_branch_fits(expected, &branch) {
+                self.expect(expected, t, &branch);
+            }
+        }
+    }
+
+    /// Whether the literals of a branch that was checked without the expected
+    /// type, such as a `break` value, fit `want`.
+    fn literal_branch_fits(&self, want: Ty, branch: &SyntaxNode) -> bool {
+        let mut results = Vec::new();
+        tails(branch, &mut results);
+        results.iter().all(|value| match (want, value.kind()) {
+            (Ty::Union(u), _) if !self.fits(want, self.value_type(value)) => {
+                self.literal_branch_fits(self.unions[u as usize].ok, value)
+            }
+            (Ty::List(l), K::LIST_EXPR) => value
+                .children()
+                .filter(|c| is_expr(c.kind()))
+                .all(|item| self.literal_branch_fits(self.lists[l as usize], &item)),
+            (Ty::Int(int), _) if mobius_syntax::integer_literal(value).is_some() => {
+                literal_fits(int, Some(value.clone()))
+            }
+            (Ty::Enum(id), _) if self.inferred_cases.contains_key(&span(value)) => {
+                self.case_literals_fit(id, &self.inferred_cases[&span(value)])
+            }
+            _ => self.fits(want, self.value_type(value)) || self.literals_fit(want, value),
+        })
+    }
+
+    /// Whether a generic enum case that was checked without the expected type
+    /// fits the enum `id`, with the literals in its arguments.
+    fn case_literals_fit(&self, id: u32, built: &InferredCase) -> bool {
+        let def = &self.enums[id as usize];
+        def.generic.as_ref().is_some_and(|g| g.0 == built.generic)
+            && built.args.iter().all(|(field, found, arg)| {
+                let want = def.cases[built.case].payload[*field];
+                (*found != Ty::IntLit && self.fits(want, *found))
+                    || self.literal_branch_fits(want, arg)
+            })
+    }
+
+    fn note_branches(&mut self, e: &SyntaxNode, branches: &[(Ty, SyntaxNode)]) {
+        if branches.iter().any(|(t, _)| t.is_opaque()) {
+            self.untyped_joins.insert(span(e), branches.to_vec());
+        } else {
+            self.untyped_joins.remove(&span(e));
+        }
     }
 
     fn destination_expectation(&mut self, written: &SyntaxNode) -> Option<ReferenceExpectation> {
@@ -7922,6 +8101,9 @@ impl Checker<'_> {
         value: &SyntaxNode,
         check_pointee: bool,
     ) {
+        if self.fits(expected, found) {
+            self.expect_diverges(expected, found, value);
+        }
         // A tuple's slots are not compared below, but their modes are.
         if let Some(reference @ ReferenceExpectation::Tuple(_)) = reference {
             self.require_exclusive(reference, value);
@@ -8502,6 +8684,7 @@ impl Checker<'_> {
                 self.checked_expression_items.remove(&span(e));
             }
         }
+        self.record_value_type(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
@@ -8515,10 +8698,768 @@ impl Checker<'_> {
             self.never_exprs.insert(span(e));
         }
         self.record_reference_value(e, t);
+        self.record_value_type(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
         t
+    }
+
+    fn record_value_type(&mut self, e: &SyntaxNode, t: Ty) {
+        let t = if t.is_opaque() {
+            self.declared_type(e)
+        } else {
+            t
+        };
+        if t.is_opaque() {
+            self.value_types.remove(&span(e));
+        } else {
+            self.value_types.insert(span(e), t);
+        }
+    }
+
+    fn value_type(&self, e: &SyntaxNode) -> Ty {
+        self.value_types
+            .get(&span(e))
+            .copied()
+            .unwrap_or(Ty::Unknown)
+    }
+
+    /// The type that declarations give `e`, which the checker does not type.
+    /// Used to prove `never` and to find methods.
+    fn declared_type(&mut self, e: &SyntaxNode) -> Ty {
+        let inner = e.children().find(|c| is_expr(c.kind()));
+        match (e.kind(), inner) {
+            (K::PATH_EXPR, _) => single_ident(e)
+                .and_then(|name| self.lookup(name.text()))
+                .map_or(Ty::Unknown, |local| {
+                    if local.ty == Ty::Unknown {
+                        local.declared
+                    } else {
+                        local.ty
+                    }
+                }),
+            (K::PAREN_EXPR | K::COMPTIME_EXPR, Some(inner)) => self.value_type(&inner),
+            (K::PREFIX_EXPR, Some(inner)) if ref_access(e).is_some() => {
+                // Enough to find the methods of a struct behind `&`.
+                match self.value_type(&inner) {
+                    t @ Ty::Struct(_) => t,
+                    _ => Ty::Unknown,
+                }
+            }
+            (K::STRUCT_LIT, Some(head)) => {
+                let path: String = head.text().to_string().split_whitespace().collect();
+                let name = self
+                    .alias_head(&head, &path)
+                    .unwrap_or_else(|| self.canon(&path));
+                self.open_instance(&name)
+            }
+            (K::BLOCK, _) => match e.last_child() {
+                Some(s) if s.kind() == K::EXPR_STMT => s
+                    .children()
+                    .find(|c| is_expr(c.kind()))
+                    .map_or(Ty::Unknown, |x| self.value_type(&x)),
+                Some(x) if is_expr(x.kind()) => self.value_type(&x),
+                _ => Ty::Unknown,
+            },
+            (K::IF_EXPR, _) => {
+                let mut branches: Vec<_> = e.children().filter(|c| is_expr(c.kind())).collect();
+                if child(e, K::LET_COND).is_none() {
+                    branches.remove(0);
+                }
+                if branches.len() == 2 {
+                    self.shared_type(&branches)
+                } else {
+                    Ty::Unknown
+                }
+            }
+            (K::MATCH_EXPR, _) => {
+                let bodies: Vec<_> = e
+                    .children()
+                    .filter(|c| c.kind() == K::MATCH_ARM)
+                    .filter_map(|arm| arm.children().filter(|c| is_expr(c.kind())).last())
+                    .collect();
+                let t = self.shared_type(&bodies);
+                // No arm may run, so errors in all of them prove nothing.
+                if self.is_error(t) && self.open_matches.contains(&span(e)) {
+                    Ty::Unknown
+                } else {
+                    t
+                }
+            }
+            (K::FIELD_EXPR, Some(recv)) => {
+                let Some(name) = first_token(e, K::IDENT) else {
+                    return Ty::Unknown;
+                };
+                if let Some((id, payload)) = self.named_case(&recv, name.text()) {
+                    return if payload { Ty::Unknown } else { Ty::Enum(id) };
+                }
+                match self.receiver_type(&recv) {
+                    Ty::Struct(id) => self.structs[id as usize]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == name.text())
+                        .map_or(Ty::Unknown, |f| f.ty),
+                    _ => Ty::Unknown,
+                }
+            }
+            (K::CALL_EXPR, Some(callee)) => {
+                if let Some(&t) = self.declared_results.get(&span(e)) {
+                    return t;
+                }
+                let callee = Self::ungroup_expr(&callee);
+                let case = callee
+                    .children()
+                    .find(|c| is_expr(c.kind()))
+                    .zip(first_token(&callee, K::IDENT))
+                    .filter(|_| callee.kind() == K::FIELD_EXPR)
+                    .and_then(|(recv, name)| self.named_case(&recv, name.text()));
+                if let Some((id, _)) = case {
+                    return Ty::Enum(id);
+                }
+                self.cloned_type(e, &callee)
+            }
+            (K::BIN_EXPR | K::LOOP_EXPR, _) => self
+                .declared_results
+                .get(&span(e))
+                .copied()
+                .unwrap_or(Ty::Unknown),
+            (K::UNWRAP_EXPR, Some(inner)) => self.success_type(&inner),
+            (K::PREFIX_EXPR, Some(inner)) if first_token(e, K::TRY_KW).is_some() => {
+                self.success_type(&inner)
+            }
+            // The fallback may give a value where the call gives none.
+            (K::CATCH_EXPR, Some(inner)) => Some(self.success_type(&inner))
+                .filter(|&t| !self.never_unproven(t, Ty::Unknown))
+                .unwrap_or(Ty::Unknown),
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// `o.unwrapOr(x)` may give `x`, also where the type `o` holds is not known.
+    fn note_fallback(&mut self, call: &SyntaxNode, callee: &SyntaxNode) {
+        let std = callee.kind() == K::FIELD_EXPR
+            && first_token(callee, K::IDENT).is_some_and(|name| name.text() == "unwrapOr")
+            && callee
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|recv| {
+                    let t = self.receiver_type(&recv);
+                    self.is_prelude_option(t) || matches!(t, Ty::Union(_))
+                });
+        let Some(value) = first_call_argument(call).filter(|_| std) else {
+            return;
+        };
+        if let Some(&[t]) = self.call_args.get(&span(call)).map(Vec::as_slice) {
+            self.untyped_joins.insert(span(call), vec![(t, value)]);
+        }
+    }
+
+    /// The type of `x.clone()` where `x` has no `clone` of its own.
+    fn cloned_type(&mut self, call: &SyntaxNode, callee: &SyntaxNode) -> Ty {
+        let clone = callee.kind() == K::FIELD_EXPR
+            && first_token(callee, K::IDENT).is_some_and(|name| name.text() == "clone")
+            && child(call, K::ARG_LIST).is_some_and(|args| args.children().next().is_none());
+        let Some(recv) = callee
+            .children()
+            .find(|c| is_expr(c.kind()))
+            .filter(|_| clone)
+        else {
+            return Ty::Unknown;
+        };
+        if self.declared_callee(callee).is_some() {
+            return Ty::Unknown;
+        }
+        match self.receiver_type(&recv) {
+            t @ (Ty::Struct(_) | Ty::Enum(_)) => t,
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// The type all of `values` that do not diverge have. A type that
+    /// promises `never` is left to `proves_never`.
+    fn shared_type(&self, values: &[SyntaxNode]) -> Ty {
+        let mut types = values
+            .iter()
+            .map(|v| self.value_type(v))
+            .filter(|&t| t != Ty::Never);
+        let Some(first) = types.next() else {
+            return Ty::Unknown;
+        };
+        if types.all(|t| t == first) && !self.never_unproven(first, Ty::Unknown) {
+            first
+        } else {
+            Ty::Unknown
+        }
+    }
+
+    /// What `e!` and `try e` give.
+    fn success_type(&self, e: &SyntaxNode) -> Ty {
+        match self.value_type(e) {
+            Ty::Union(u) => self.unions[u as usize].ok,
+            t => self.prelude_option_payload(t).unwrap_or(Ty::Unknown),
+        }
+    }
+
+    /// Whether `t` is an error, or a union that holds no success value.
+    fn is_error(&self, t: Ty) -> bool {
+        match t {
+            Ty::Enum(id) => self.enums[id as usize].error_set,
+            Ty::Union(u) => self.unions[u as usize].ok == Ty::Never,
+            _ => false,
+        }
+    }
+
+    /// The type of an error of union type `of`, or of an unknown one. An
+    /// error whose set is not known is a union without a success value.
+    fn declared_error(&mut self, of: Ty) -> Ty {
+        let set = match of {
+            Ty::Union(u) => match self.error_ty(u) {
+                Ty::Unknown => self.unions[u as usize].set.clone(),
+                known => return known,
+            },
+            _ => None,
+        };
+        Ty::Union(self.union(set, Ty::Never))
+    }
+
+    /// The type of a value that a lambda returns. An error value has the type
+    /// of a union that is not known here.
+    fn known_return(&self, found: Ty, value: &SyntaxNode) -> Option<Ty> {
+        let t = if found.is_opaque() {
+            self.value_type(value)
+        } else {
+            found
+        };
+        let error = self.is_error(t) || Self::ungroup_expr(value).kind() == K::ERROR_EXPR;
+        (!error && self.fully_known(t)).then_some(t)
+    }
+
+    /// The result of a lambda without an expected one: the type that all the
+    /// values it returns fit, or unknown if one of them has no known type.
+    fn lambda_result(
+        &mut self,
+        mut returns: Vec<(Option<Ty>, SyntaxNode)>,
+        tail: Ty,
+        value: Option<&SyntaxNode>,
+        report: bool,
+    ) -> Ty {
+        if let Some(value) = value.filter(|_| !matches!(tail, Ty::Never | Ty::Void)) {
+            returns.push((self.known_return(tail, value), value.clone()));
+        }
+        // Beside a return of unknown type, the last value does not prove `never`.
+        let fallback = if tail == Ty::Never || self.never_unproven(tail, Ty::Unknown) {
+            Ty::Unknown
+        } else {
+            tail.defaulted()
+        };
+        let mut result = Ty::Never;
+        let mut known = tail != Ty::Void && !tail.is_opaque();
+        for (i, (t, value)) in returns.iter().enumerate() {
+            let Some(t) = *t else {
+                known = false;
+                continue;
+            };
+            known &= !t.is_opaque();
+            let joined = if result.is_opaque() || t.is_opaque() {
+                None
+            } else {
+                self.join_branches(result, t, true)
+            };
+            result = if let Some(joined) = joined {
+                joined
+            } else if self.return_fits(result, t, value) {
+                result
+            } else if returns[..i]
+                .iter()
+                .all(|(have, value)| have.is_none_or(|have| self.return_fits(t, have, value)))
+            {
+                t
+            } else {
+                if report {
+                    self.type_mismatch(result.defaulted(), t.defaulted(), value);
+                }
+                return fallback;
+            };
+        }
+        if known { result.defaulted() } else { fallback }
+    }
+
+    /// Whether a lambda with the result `want` may return `value`.
+    fn return_fits(&self, want: Ty, have: Ty, value: &SyntaxNode) -> bool {
+        self.fits(want, have) || have != Ty::Void && self.literal_branch_fits(want, value)
+    }
+
+    /// The non-generic enum whose case `recv.name` is, and whether the case
+    /// has a payload.
+    fn named_case(&mut self, recv: &SyntaxNode, name: &str) -> Option<(u32, bool)> {
+        let CaseHead::Enum(id) = self.case_head(recv)? else {
+            return None;
+        };
+        let case = self.case_index(id, name)?;
+        Some((id, !self.enums[id as usize].cases[case].payload.is_empty()))
+    }
+
+    /// The type of a method's receiver, through references.
+    fn receiver_type(&mut self, recv: &SyntaxNode) -> Ty {
+        let recv = Self::ungroup_expr(recv);
+        if is_self(&recv) {
+            let owner = recv
+                .ancestors()
+                .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+                .and_then(|owner| implementing_type(&owner));
+            let Some(mut owner) = owner else {
+                return Ty::Unknown;
+            };
+            while owner.kind() == K::REF_TYPE {
+                let Some(inner) = owner.children().find(|c| c.kind().is_type()) else {
+                    return Ty::Unknown;
+                };
+                owner = inner;
+            }
+            return self.with_discarded_diagnostics(|c| c.lower(&owner)).0;
+        }
+        let known = match self.value_type(&recv) {
+            Ty::Unknown => self.declared_type(&recv),
+            t => t,
+        };
+        if !known.is_opaque() {
+            return known;
+        }
+        if let Some(t) = self.pointee_of(&recv).filter(|t| !t.is_opaque()) {
+            return t;
+        }
+        single_ident(&recv)
+            .and_then(|name| self.lookup(name.text()))
+            .and_then(|local| match local.reference_expectation {
+                Some(ReferenceExpectation::Direct { target, .. }) => target,
+                _ => None,
+            })
+            .map_or_else(|| self.deref_ty(known), |(_, t)| t)
+    }
+
+    /// The signature of the function `callee` names, a method or a function
+    /// of a type, and how many of its parameters the receiver fills.
+    fn declared_callee(&mut self, callee: &SyntaxNode) -> Option<(Rc<FnSig>, usize)> {
+        if callee.kind() != K::FIELD_EXPR {
+            return None;
+        }
+        let recv = callee.children().find(|c| is_expr(c.kind()))?;
+        let method = first_token(callee, K::IDENT)?.text().to_string();
+        let owner = match self.receiver_type(&recv) {
+            Ty::Struct(id) => Some(self.structs[id as usize].name.clone()),
+            Ty::Enum(id) => {
+                let def = &self.enums[id as usize];
+                Some(match &def.generic {
+                    Some((g, _)) => self.generics[*g as usize].name.clone(),
+                    None => def.name.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(owner) = owner {
+            return Some((self.declared_signature(owner, method)?, 1));
+        }
+        // `Type.method(...)`
+        if !matches!(recv.kind(), K::PATH_EXPR | K::FIELD_EXPR) {
+            return None;
+        }
+        let path: String = recv.text().to_string().split_whitespace().collect();
+        let root = path.split('.').next().unwrap_or(&path);
+        if self.lookup(root).is_some() {
+            return None;
+        }
+        let owner = self
+            .alias_head(&recv, &path)
+            .unwrap_or_else(|| self.canon(&path));
+        Some((self.declared_signature(owner, method)?, 0))
+    }
+
+    /// The generic type `name` with unknown type arguments, enough to find
+    /// its methods.
+    fn open_instance(&mut self, name: &str) -> Ty {
+        if let Some(count) = self.generic_structs.get(name).map(|s| s.params.len()) {
+            return self
+                .struct_instance(name, vec![Ty::Unknown; count])
+                .map_or(Ty::Unknown, Ty::Struct);
+        }
+        let Some(&g) = self.generic_ids.get(name) else {
+            return Ty::Unknown;
+        };
+        let count = self.generics[g as usize].params.len();
+        self.instantiate(g, vec![Ty::Unknown; count])
+            .map_or(Ty::Unknown, Ty::Enum)
+    }
+
+    /// The signature of `owner`'s function `name`, if it is declared once.
+    fn declared_signature(&mut self, owner: String, name: String) -> Option<Rc<FnSig>> {
+        let key = (owner, name);
+        if let Some(known) = self.method_sigs.get(&key) {
+            return known.clone();
+        }
+        let sig = match self.method_decls.get(&key).map(Vec::as_slice) {
+            Some([(module, f)]) => {
+                let (module, f) = (*module, f.clone());
+                let owner = self
+                    .struct_ids
+                    .get(&key.0)
+                    .map(|&id| Ty::Struct(id))
+                    .or_else(|| self.enum_ids.get(&key.0).map(|&id| Ty::Enum(id)))
+                    .unwrap_or_else(|| self.open_instance(&key.0));
+                // The parameters of the impl or trait are not filled in here.
+                let own = own_generics(&f);
+                let params = f
+                    .ancestors()
+                    .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+                    .and_then(|n| child(&n, K::GENERIC_PARAMS))
+                    .into_iter()
+                    .flat_map(|params| params.children().collect::<Vec<_>>())
+                    .filter_map(|p| Some(first_token(&p, K::IDENT)?.text().to_string()))
+                    .filter(|name| !own.contains(name))
+                    .map(|name| (name, Ty::Unknown));
+                let env = std::iter::once(("Self".to_string(), owner))
+                    .chain(params)
+                    .collect();
+                let env = std::mem::replace(&mut self.env, env);
+                let cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
+                let (sig, _) = self.with_discarded_diagnostics(|c| c.signature(&f));
+                self.cur = cur;
+                self.env = env;
+                Some(Rc::new(sig))
+            }
+            _ => None,
+        };
+        self.method_sigs.insert(key, sig.clone());
+        sig
+    }
+
+    /// Record the result that `sig` declares for a call the checker does not
+    /// type. The first `skip` parameters are filled already. Arguments for
+    /// parameters that promise `never` are checked; when they cannot be
+    /// matched, the call has no result to rely on.
+    fn declared_call(
+        &mut self,
+        e: &SyntaxNode,
+        sig: &FnSig,
+        skip: usize,
+        args: &[(Option<SyntaxToken>, Option<SyntaxNode>)],
+        clean: bool,
+    ) {
+        let promises: Vec<bool> = sig
+            .params
+            .iter()
+            .map(|&p| self.never_unproven(p, Ty::Unknown))
+            .collect();
+        let slots = argument_slots(sig, skip, args.iter().map(|(label, _)| label.as_ref()));
+        if slots.is_none() && promises.contains(&true) {
+            return;
+        }
+        let mut filled = Vec::new();
+        for (slot, (_, value)) in slots.iter().flatten().zip(args) {
+            let Some(value) = value else { continue };
+            let (param, found) = (sig.params[*slot], self.value_type(value));
+            filled.push((*slot, found));
+            if clean && promises[*slot] {
+                self.expect(param, found, value);
+            }
+        }
+        let foreign = self.foreign_params(&[sig.ret]);
+        let ret = match sig.ret {
+            Ty::Param(p) if self.generic_never(p, &sig.params, &filled) => Ty::Never,
+            ret => self.subst(ret, &foreign, &HashMap::new()),
+        };
+        self.declared_results.insert(span(e), ret);
+    }
+
+    /// `x |> f(a)` is `f(x, a)` (§2.1).
+    fn declared_pipe(&mut self, e: &SyntaxNode, value: &SyntaxNode, call: &SyntaxNode) {
+        self.declared_results.remove(&span(e));
+        let (Some(callee), Some(list)) = (
+            call.children().find(|c| is_expr(c.kind())),
+            child(call, K::ARG_LIST),
+        ) else {
+            return;
+        };
+        if call.kind() != K::CALL_EXPR || list.children().any(|c| c.kind() == K::SPREAD) {
+            return;
+        }
+        let name = self.module_callee(&callee).or_else(|| {
+            single_ident(&callee)
+                .map(|t| t.text().to_string())
+                .filter(|n| self.lookup(n).is_none())
+        });
+        let target = match name.and_then(|n| self.fns.get(&n)) {
+            Some(sig) => Some((Rc::new(sig.clone()), 0)),
+            None => self.declared_callee(&callee),
+        };
+        let Some((sig, skip)) = target else { return };
+        let args: Vec<_> = std::iter::once((None, Some(value.clone())))
+            .chain(call_arguments(&list))
+            .collect();
+        self.declared_call(e, &sig, skip, &args, true);
+    }
+
+    /// Whether the arguments solve the bare type parameter `p`, which a call
+    /// returns, as `never`: some parameters mention `p`, and each takes a
+    /// diverging value or a function returning `never`.
+    fn generic_never(&self, p: u32, params: &[Ty], filled: &[(usize, Ty)]) -> bool {
+        let (owner, name) = &self.tparams[p as usize];
+        // The value of an `impl`'s parameter may come from `self`.
+        if owner.kind() != K::FN_DECL {
+            return false;
+        }
+        let names = |n: &SyntaxNode| {
+            n.descendants()
+                .any(|t| t.kind() == K::PATH_TYPE && t.text().to_string().trim() == name)
+        };
+        // Another parameter's bound may give it a value, as `S: Src<T>` does.
+        if child(owner, K::GENERIC_PARAMS).is_some_and(|params| names(&params)) {
+            return false;
+        }
+        let written: Vec<_> = child(owner, K::PARAM_LIST)
+            .map(|list| list.children().collect())
+            .unwrap_or_default();
+        let mut sources = 0;
+        for (i, &param) in params.iter().enumerate() {
+            if !self.mentions_params(param, &[p]) {
+                // The type of a tuple, for one, is not known.
+                if written.get(i).is_some_and(names) {
+                    return false;
+                }
+                continue;
+            }
+            let Some(&(_, found)) = filled.iter().find(|(slot, _)| *slot == i) else {
+                return false;
+            };
+            let never = match (param, found) {
+                (Ty::Param(_), Ty::Never) => true,
+                (Ty::Func(want), Ty::Func(have)) => {
+                    let want = &self.fn_tys[want as usize];
+                    want.ret == Ty::Param(p)
+                        && self.fn_tys[have as usize].ret == Ty::Never
+                        && !want.params.iter().any(|&t| self.mentions_params(t, &[p]))
+                }
+                _ => false,
+            };
+            if !never {
+                return false;
+            }
+            sources += 1;
+        }
+        sources > 0
+    }
+
+    /// Whether no part of `t` is unknown.
+    fn fully_known(&self, t: Ty) -> bool {
+        match t {
+            Ty::Unknown => false,
+            Ty::Ref(r) => self.fully_known(self.refs[r as usize].1),
+            Ty::List(l) => self.fully_known(self.lists[l as usize]),
+            Ty::Map(m) => {
+                let (k, v) = self.maps[m as usize];
+                self.fully_known(k) && self.fully_known(v)
+            }
+            Ty::Union(u) => self.fully_known(self.unions[u as usize].ok),
+            Ty::Func(f) => {
+                let f = &self.fn_tys[f as usize];
+                self.fully_known(f.ret) && f.params.iter().all(|&t| self.fully_known(t))
+            }
+            Ty::Enum(id) => self.enums[id as usize]
+                .generic
+                .as_ref()
+                .is_none_or(|(_, args)| args.iter().all(|&t| self.fully_known(t))),
+            Ty::Struct(id) => self
+                .struct_instances
+                .iter()
+                .filter(|(_, known)| **known == id)
+                .all(|((_, args), _)| args.iter().all(|&t| self.fully_known(t))),
+            _ => true,
+        }
+    }
+
+    /// Whether `expected` promises `never` where the type of `found` is not
+    /// known, so that `fits` accepts it without proof.
+    fn never_unproven(&self, expected: Ty, found: Ty) -> bool {
+        let found = self.deref_ty(found);
+        match (self.deref_ty(expected), found) {
+            (Ty::Never, _) => found.is_opaque(),
+            (Ty::Func(a), Ty::Func(b)) => {
+                self.never_unproven(self.fn_tys[a as usize].ret, self.fn_tys[b as usize].ret)
+            }
+            (Ty::Func(a), _) if found.is_opaque() => {
+                self.never_unproven(self.fn_tys[a as usize].ret, found)
+            }
+            (Ty::Union(a), Ty::Union(b)) => {
+                self.never_unproven(self.unions[a as usize].ok, self.unions[b as usize].ok)
+            }
+            (Ty::Union(a), _) => self.never_unproven(self.unions[a as usize].ok, found),
+            (Ty::List(a), Ty::List(b)) => {
+                self.never_unproven(self.lists[a as usize], self.lists[b as usize])
+            }
+            (Ty::List(a), _) if found.is_opaque() => {
+                self.never_unproven(self.lists[a as usize], found)
+            }
+            (Ty::Map(a), Ty::Map(b)) => {
+                self.never_unproven(self.maps[a as usize].1, self.maps[b as usize].1)
+            }
+            (Ty::Map(a), _) if found.is_opaque() => {
+                self.never_unproven(self.maps[a as usize].1, found)
+            }
+            (Ty::Enum(a), _) if found.is_opaque() => self.enums[a as usize]
+                .generic
+                .as_ref()
+                .is_some_and(|(_, args)| args.iter().any(|&t| self.never_unproven(t, found))),
+            (Ty::Struct(a), _) if found.is_opaque() => self
+                .struct_instances
+                .iter()
+                .find(|(_, id)| **id == a)
+                .is_some_and(|((_, args), _)| args.iter().any(|&t| self.never_unproven(t, found))),
+            _ => false,
+        }
+    }
+
+    /// Whether every way through `e` diverges or gives a value whose type is
+    /// known to fit `expected`.
+    fn proves_never(&self, expected: Ty, e: &SyntaxNode) -> bool {
+        if let Some(&t) = self.value_types.get(&span(e)) {
+            if t == Ty::Never
+                || (self.fits(expected, t) && !self.never_unproven(expected, t))
+                || (matches!(self.deref_ty(expected), Ty::Union(_)) && self.is_error(t))
+            {
+                return true;
+            }
+        }
+        let exprs: Vec<_> = e.children().filter(|c| is_expr(c.kind())).collect();
+        let first_diverges = || {
+            exprs
+                .first()
+                .is_some_and(|x| self.proves_never(Ty::Never, x))
+        };
+        match e.kind() {
+            K::PAREN_EXPR => exprs
+                .first()
+                .is_some_and(|x| self.proves_never(expected, x)),
+            K::BLOCK => {
+                let mut stmts: Vec<_> = e.children().collect();
+                let last = stmts.pop();
+                last.is_some_and(|s| match s.kind() {
+                    K::EXPR_STMT => s
+                        .children()
+                        .find(|c| is_expr(c.kind()))
+                        .is_some_and(|x| self.proves_never(expected, &x)),
+                    k if is_expr(k) => self.proves_never(expected, &s),
+                    _ => self.statement_diverges(&s),
+                }) || stmts.iter().any(|s| self.statement_diverges(s))
+            }
+            K::IF_EXPR => {
+                let (cond, branches) = match child(e, K::LET_COND) {
+                    Some(c) => (c.children().find(|c| is_expr(c.kind())), &exprs[..]),
+                    None => (exprs.first().cloned(), exprs.get(1..).unwrap_or_default()),
+                };
+                cond.is_some_and(|c| self.proves_never(Ty::Never, &c))
+                    || (branches.len() == 2
+                        && branches.iter().all(|b| self.proves_never(expected, b)))
+            }
+            K::MATCH_EXPR => {
+                first_diverges()
+                    || (!self.open_matches.contains(&span(e)) && self.arms_prove(expected, e))
+            }
+            K::CATCH_EXPR => {
+                let handler = child(e, K::CATCH_HANDLER)
+                    .and_then(|h| h.children().find(|c| is_expr(c.kind())))
+                    .or_else(|| exprs.get(1).cloned());
+                first_diverges()
+                    || (exprs.first().is_some_and(|x| {
+                        let ok = self.success_type(x);
+                        self.fits(expected, ok) && !self.never_unproven(expected, ok)
+                    }) && handler.is_some_and(|x| self.proves_never(expected, &x)))
+            }
+            K::UNWRAP_EXPR | K::FOR_EXPR => first_diverges(),
+            K::CALL_EXPR => child(e, K::ARG_LIST).is_some_and(|args| {
+                // The message of `assert` may not be evaluated.
+                let assert = exprs
+                    .first()
+                    .and_then(single_ident)
+                    .is_some_and(|name| name.text() == "assert");
+                call_arguments(&args)
+                    .take(if assert { 1 } else { usize::MAX })
+                    .filter_map(|(_, x)| x)
+                    .any(|x| self.proves_never(Ty::Never, &x))
+            }),
+            K::ERROR_EXPR => matches!(self.deref_ty(expected), Ty::Union(_)),
+            _ => false,
+        }
+    }
+
+    fn statement_diverges(&self, s: &SyntaxNode) -> bool {
+        match s.kind() {
+            K::EXPR_STMT | K::LET_STMT | K::VAR_STMT => s
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|x| self.proves_never(Ty::Never, &x)),
+            k => is_expr(k) && self.proves_never(Ty::Never, s),
+        }
+    }
+
+    /// Whether an earlier statement of an enclosing block always diverges,
+    /// so that `e` is never evaluated.
+    fn unreachable(&self, e: &SyntaxNode) -> bool {
+        e.ancestors()
+            .take_while(|n| !matches!(n.kind(), K::LAMBDA | K::FN_DECL))
+            .filter(|n| n.parent().is_some_and(|p| p.kind() == K::BLOCK))
+            .any(|n| {
+                std::iter::successors(n.prev_sibling(), SyntaxNode::prev_sibling)
+                    .any(|s| self.statement_diverges(&s))
+            })
+    }
+
+    fn arms_prove(&self, expected: Ty, e: &SyntaxNode) -> bool {
+        let mut arms = e.children().filter(|c| c.kind() == K::MATCH_ARM).peekable();
+        arms.peek().is_some()
+            && arms.all(|arm| {
+                arm.children()
+                    .filter(|c| is_expr(c.kind()))
+                    .last()
+                    .is_some_and(|x| self.proves_never(expected, &x))
+            })
+    }
+
+    /// Report E0401 where `never` is promised and `value`, of unknown type,
+    /// is not shown to diverge.
+    fn expect_diverges(&mut self, expected: Ty, found: Ty, value: &SyntaxNode) {
+        if !self.never_unproven(expected, found)
+            || self.proves_never(expected, value)
+            || self.unreachable(value)
+        {
+            return;
+        }
+        let open_match = value
+            .descendants()
+            .any(|n| self.open_matches.contains(&span(&n)) && self.arms_prove(expected, &n));
+        let (what, note) = match self.deref_ty(expected) {
+            Ty::Func(_) => (
+                "this function is not shown to diverge",
+                "give the function a `never` return type, or end it with `panic(...)`",
+            ),
+            _ if open_match => (
+                "this is not shown to diverge",
+                "the `match` is not shown to cover every value; add a last arm `_ => panic(...)`",
+            ),
+            _ => (
+                "this is not shown to diverge",
+                "every path must diverge; end it with `panic(...)`",
+            ),
+        };
+        let d = Diagnostic::error(
+            "E0401",
+            format!(
+                "mismatched types: expected {}, but {what}",
+                self.tn(expected)
+            ),
+            span(value),
+        )
+        .with_note(note);
+        self.report_once(value, d);
     }
 
     fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
@@ -8887,6 +9828,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     Ty::Void
                 };
                 if self.lambdas > 0 {
+                    let at = operand.as_ref().unwrap_or(e);
+                    let known = self.known_return(found, at);
+                    self.lambda_returns.push((known, at.clone()));
                     self.lambda_returns_fit &=
                         !self.ret.is_opaque() && self.result_operand_fits(self.ret, found, operand);
                 }
@@ -8898,11 +9842,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 let in_loop = e
                     .ancestors()
                     .skip(1)
-                    .find(|a| {
-                        matches!(
-                            a.kind(),
-                            K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR | K::LAMBDA
-                        )
+                    .find(|a| match a.kind() {
+                        K::LOOP_EXPR | K::LAMBDA => true,
+                        // The header runs in the loop around this one.
+                        K::FOR_EXPR | K::WHILE_EXPR => a
+                            .last_child()
+                            .is_some_and(|body| body.text_range().contains_range(e.text_range())),
+                        _ => false,
                     })
                     .is_some_and(|a| a.kind() == K::LOOP_EXPR);
                 if e.kind() == K::BREAK_EXPR && in_loop && !self.breaks.is_empty() {
@@ -9128,6 +10074,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                             mutable: true,
                             ty: Ty::Unknown,
                             let_kw: None,
+                            declared: Ty::Unknown,
                             let_aggregate: None,
                             untyped_err: false,
                             assignment_ref: None,
@@ -9163,6 +10110,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                                 mutable: false,
                                 ty: Ty::Unknown,
                                 let_kw: None,
+                                declared: Ty::Unknown,
                                 let_aggregate: None,
                                 untyped_err: false,
                                 assignment_ref: None,
@@ -9440,6 +10388,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         self.scopes.push(HashMap::new());
         if let Some(n) = &name {
             self.bind(n, err);
+            let declared = self.declared_error(match lt {
+                Ty::Union(_) => lt,
+                _ => self.value_type(left),
+            });
+            if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(n)) {
+                local.declared = declared;
+            }
         }
         let empty = body.as_ref().is_some_and(|b| {
             matches!(b.kind(), K::BLOCK | K::TUPLE_EXPR) && b.children().next().is_none()
@@ -9478,6 +10433,9 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             );
         } else if let Some(b) = &body {
             self.expect_owned(ok, bt, b);
+            if ok == Ty::Unknown {
+                self.untyped_joins.insert(span(e), vec![(bt, b.clone())]);
+            }
         }
         ok
     }
@@ -13579,6 +14537,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 Some(args) if r.kind() == K::CALL_EXPR => self.walk(&args),
                 _ => self.walk(r),
             }
+            self.declared_pipe(e, l, r);
             return Ty::Unknown;
         }
         // `o == None`: a bare generic case takes the other operand's type.
@@ -13689,6 +14648,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             return result;
         }
+        self.declared_results.remove(&span(e));
+        if vals.iter().all(|(t, _)| *t != Ty::Void) {
+            let values: Vec<_> = vals.iter().map(|(_, v)| v.clone()).collect();
+            let shared = self.shared_type(&values);
+            self.declared_results.insert(span(e), shared);
+        }
+        self.note_branches(e, &vals);
         let mut ty = Ty::Never;
         let mut known = Ty::Never;
         for (t, v) in &vals {
@@ -13735,6 +14701,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 b.map(|b| (self.expr_as(b, want), b.clone())),
             ),
         };
+        if let (Some(t), Some((et, eb))) = (then, &els) {
+            self.note_branches(e, &[(t, parts[1].clone()), (*et, eb.clone())]);
+        }
         match (then, els) {
             (Some(t), Some((et, eb))) if matches!(want, Ty::Union(_)) => {
                 self.expect_owned(want, t, &parts[1]);
@@ -13767,6 +14736,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .find(|c| !is_expr(c.kind()) && !c.kind().is_type())
             {
                 self.declare_option_pattern(&pat, ty, payload, iterator);
+                let known = match cond.children().find(|c| is_expr(c.kind())) {
+                    Some(scrutinee) if ty.is_opaque() => self.receiver_type(&scrutinee),
+                    _ => ty,
+                };
+                self.declare_known(&pat, known);
                 self.declare_payload(&pat, held);
             }
             self.expr(&success);
@@ -13788,6 +14762,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .value_option_match_payload(e)
             .or_else(|| self.borrowed_match_payload(e));
         let held = self.scrutinee_payload(e);
+        let scrut_known = match e.children().find(|c| is_expr(c.kind())) {
+            Some(scrutinee) if scrut_ty.is_opaque() => self.receiver_type(&scrutinee),
+            _ => scrut_ty,
+        };
         let enum_id = match scrut_ty {
             Ty::Enum(id) => Some(id),
             Ty::Union(u) => Some(self.union_enum(u)),
@@ -13817,6 +14795,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.scopes.push(HashMap::new());
                 if let Some(pat) = arm_pattern(arm) {
                     self.declare_option_pattern(&pat, scrut_ty, borrowed_payload, iterator);
+                    self.declare_known(&pat, scrut_known);
                     self.declare_payload(&pat, held);
                 }
                 for c in arm.children() {
@@ -13848,6 +14827,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
 
         let Some(id) = enum_id else {
+            if !self.covers_all(&arms, scrut_known) {
+                self.open_matches.insert(span(e));
+            }
             // Patterns must still fit a known scrutinee type: a case
             // pattern cannot match an integer.
             let mut patterns_valid = true;
@@ -13858,8 +14840,17 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     }
                 }
             }
+            if patterns_valid {
+                self.note_branches(e, &bodies);
+            }
             if matches!(want, Ty::Union(_)) {
-                return as_union(self, &bodies);
+                let t = as_union(self, &bodies);
+                let open = self.open_matches.contains(&span(e));
+                return if open && self.never_unproven(want, Ty::Unknown) {
+                    Ty::Unknown
+                } else {
+                    t
+                };
             }
             if patterns_valid
                 && matches!(
@@ -13889,7 +14880,91 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if matches!(want, Ty::Union(_)) {
             return as_union(self, &bodies);
         }
+        self.note_branches(e, &bodies);
         self.join_match_bodies(&bodies)
+    }
+
+    /// Whether the arms of a match on a value that is not typed as an enum
+    /// cover every value.
+    fn covers_all(&mut self, arms: &[SyntaxNode], scrutinee: Ty) -> bool {
+        let ty = match self.deref_ty(scrutinee) {
+            Ty::Union(u) => Ty::Enum(self.union_enum(u)),
+            ty => ty,
+        };
+        // The patterns are only read here, not reported on.
+        let diags = std::mem::take(&mut self.diags);
+        let mut rows = Vec::new();
+        let mut bools = [false; 2];
+        let mut cases = HashSet::new();
+        // `ok(_)` and `error _`
+        let mut union = [false; 2];
+        for arm in arms {
+            let Some(pat) = arm_pattern(arm).filter(|_| child(arm, K::MATCH_GUARD).is_none())
+            else {
+                continue;
+            };
+            for lit in pat.descendants().filter(|p| p.kind() == K::LITERAL_PAT) {
+                bools[0] |= first_token(&lit, K::FALSE_KW).is_some();
+                bools[1] |= first_token(&lit, K::TRUE_KW).is_some();
+            }
+            let alts = if pat.kind() == K::OR_PAT {
+                pat.children().collect()
+            } else {
+                vec![pat.clone()]
+            };
+            for alt in alts {
+                let whole = case_fields(&alt).iter().all(|f| {
+                    matches!(f.kind(), K::WILDCARD_PAT | K::REST_PAT)
+                        || (f.kind() == K::IDENT_PAT && !names_capital(f))
+                });
+                if whole && matches!(alt.kind(), K::CASE_PAT | K::IDENT_PAT) {
+                    cases.extend(case_name(&alt).map(|t| t.text().to_string()));
+                }
+            }
+            if let (K::OK_PAT, [K::IDENT_PAT | K::WILDCARD_PAT]) = (
+                pat.kind(),
+                pat.children()
+                    .map(|c| c.kind())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            ) {
+                union[0] = true;
+            }
+            union[1] |= pat.kind() == K::ERROR_BIND_PAT;
+            // Without the enum, a bare case name looks like a binding.
+            let names_case = !matches!(ty, Ty::Enum(_))
+                && pat
+                    .descendants()
+                    .any(|p| p.kind() == K::IDENT_PAT && names_capital(&p));
+            if let Some(p) = self.lower_pattern(&pat, ty).filter(|_| !names_case) {
+                rows.push(vec![p]);
+            }
+        }
+        for d in std::mem::replace(&mut self.diags, diags) {
+            self.reported.remove(&(d.code, d.span));
+        }
+        (ty == Ty::Bool && bools == [true; 2])
+            || (ty.is_opaque() && (union == [true; 2] || self.covers_named_enums(&cases)))
+            || !self.useful(&rows, &[Pat::Wild], &[ty])
+    }
+
+    /// Whether `cases` holds all cases of every enum that has one of them,
+    /// so that a value of any of those enums is covered.
+    fn covers_named_enums(&self, cases: &HashSet<String>) -> bool {
+        let plain = self
+            .enums
+            .iter()
+            .filter(|d| d.generic.is_none())
+            .map(|d| d.cases.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let generic = self
+            .generics
+            .iter()
+            .map(|d| d.cases.iter().map(|(n, _)| n).collect());
+        let mut named = plain
+            .chain(generic)
+            .filter(|names| names.iter().any(|&n| cases.contains(n)))
+            .peekable();
+        named.peek().is_some() && named.all(|names| names.iter().all(|&n| cases.contains(n)))
     }
 
     fn declare_option_pattern(
@@ -14483,6 +15558,60 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
     }
 
+    /// Give the bindings of `pat`, already declared, the types that a value
+    /// of type `ty` has where the checker left them unknown.
+    fn declare_known(&mut self, pat: &SyntaxNode, ty: Ty) {
+        match pat.kind() {
+            K::IDENT_PAT => {
+                if let Some(local) = first_token(pat, K::IDENT).and_then(|name| {
+                    self.scopes
+                        .last_mut()
+                        .and_then(|scope| scope.get_mut(name.text()))
+                }) {
+                    local.declared = ty;
+                }
+            }
+            K::ERROR_BIND_PAT => {
+                let error = self.declared_error(ty);
+                if let Some(local) = first_token(pat, K::IDENT).and_then(|name| {
+                    self.scopes
+                        .last_mut()
+                        .and_then(|scope| scope.get_mut(name.text()))
+                }) {
+                    local.declared = error;
+                }
+            }
+            K::OK_PAT => {
+                let ok = match ty {
+                    Ty::Union(u) => self.unions[u as usize].ok,
+                    _ => Ty::Unknown,
+                };
+                for sub in pat.children() {
+                    self.declare_known(&sub, ok);
+                }
+            }
+            K::CASE_PAT => {
+                let payload = match ty {
+                    Ty::Enum(id) => case_name(pat)
+                        .and_then(|name| self.case_index(id, name.text()))
+                        .map_or_else(Vec::new, |c| {
+                            self.enums[id as usize].cases[c].payload.clone()
+                        }),
+                    _ => Vec::new(),
+                };
+                for (sub, k) in field_slots(&case_fields(pat), payload.len()) {
+                    self.declare_known(&sub, payload[k]);
+                }
+            }
+            K::OR_PAT => {
+                for alt in pat.children() {
+                    self.declare_known(&alt, ty);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn bind(&mut self, name: &str, ty: Ty) {
         self.declare(
             name,
@@ -14501,6 +15630,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 mutable: false,
                 ty,
                 let_kw: None,
+                declared: Ty::Unknown,
                 let_aggregate: None,
                 untyped_err: false,
                 assignment_ref: None,
@@ -15773,10 +16903,27 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         self.checked_string_results.remove(&span(e));
+        self.declared_results.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
+        if t == Ty::Unknown {
+            self.note_fallback(e, &c);
+        }
+        if t.is_opaque() && !self.declared_results.contains_key(&span(e)) {
+            if let (Some((sig, skip)), Some(list)) =
+                (self.declared_callee(&c), child(e, K::ARG_LIST))
+            {
+                if !list.children().any(|c| c.kind() == K::SPREAD) {
+                    let clean = !self.diags[start_diags..]
+                        .iter()
+                        .any(|d| d.severity == Severity::Error);
+                    let args: Vec<_> = call_arguments(&list).collect();
+                    self.declared_call(e, &sig, skip, &args, clean);
+                }
+            }
+        }
         if c.kind() == K::FIELD_EXPR
             && !self.diags[start_diags..]
                 .iter()
@@ -16293,31 +17440,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     fn method_argument_slots(sig: &FnSig, args: &[SyntaxNode]) -> Option<Vec<usize>> {
-        let mut filled = vec![false; sig.params.len() - 1];
-        let mut named = false;
-        let mut slots = Vec::with_capacity(args.len());
-        for (i, arg) in args.iter().enumerate() {
-            let slot = if first_token(arg, K::COLON).is_some() {
-                named = true;
-                let name = first_token(arg, K::IDENT)?;
-                sig.names[1..]
-                    .iter()
-                    .position(|n| n.as_deref() == Some(name.text()))?
-            } else if named {
-                return None;
-            } else {
-                i
-            };
-            if std::mem::replace(filled.get_mut(slot)?, true) {
-                return None;
-            }
-            slots.push(slot);
-        }
-        filled
-            .iter()
-            .zip(&sig.defaults[1..])
-            .all(|(filled, default)| *filled || *default)
-            .then_some(slots)
+        let labels: Vec<_> = args.iter().map(arg_label).collect();
+        let slots = argument_slots(sig, 1, labels.iter().map(Option::as_ref))?;
+        Some(slots.into_iter().map(|slot| slot - 1).collect())
     }
 
     /// Prove argument types for reference-mode evidence.
@@ -17279,6 +18404,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .flatten();
         let mut arg_tys: Vec<Option<(Ty, SyntaxNode)>> = vec![None; args.len()];
         let mut slots = Vec::new();
+        let mut filled = Vec::new();
         let mut nth = 0;
         let fold_callee = callee.as_ref().filter(|c| {
             sig.is_none()
@@ -17344,6 +18470,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             } else {
                 self.subst(raw, &foreign, &HashMap::new())
             };
+            if let (Ty::Func(f), Some(v)) = (raw, &v) {
+                if matches!(self.fn_tys[f as usize].ret, Ty::Param(p) if foreign.contains(&p)) {
+                    let mut lambdas = Vec::new();
+                    tails(v, &mut lambdas);
+                    self.result_param_lambdas.extend(lambdas.iter().map(span));
+                }
+            }
             let mut fold_callback = None;
             let payload = case.as_ref().map(|(payload, at)| payload[at[index]]);
             if let Some(payload) = payload {
@@ -17432,7 +18565,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
                 slots.push((p, *ty));
             }
+            if let (Some(slot), Some((ty, _))) = (slot, &t) {
+                filled.push((slot, *ty));
+            }
             arg_tys[index] = t;
+        }
+        if let Some((params, .., Ty::Param(p))) = &sig {
+            if !spread && foreign.contains(p) && self.generic_never(*p, params, &filled) {
+                self.declared_results.insert(span(e), Ty::Never);
+            }
         }
         self.call_args.insert(
             span(e),
@@ -17809,6 +18950,51 @@ fn uses_meaningfully(body: &SyntaxNode, name: &str) -> bool {
             }
             !(p.kind() == K::LET_STMT && p.children().any(|c| c.kind() == K::WILDCARD_PAT))
         })
+}
+
+/// The parameter of `sig` that each argument fills, by its label or its
+/// place, when the first `skip` are filled already. None unless each is
+/// filled once or has a default.
+fn argument_slots<'a>(
+    sig: &FnSig,
+    skip: usize,
+    labels: impl Iterator<Item = Option<&'a SyntaxToken>>,
+) -> Option<Vec<usize>> {
+    let mut filled = vec![false; sig.params.len()];
+    filled.get_mut(..skip)?.fill(true);
+    let mut named = false;
+    let mut slots = Vec::new();
+    for (i, label) in labels.enumerate() {
+        let slot = match label {
+            Some(label) => {
+                named = true;
+                sig.names[skip..]
+                    .iter()
+                    .position(|n| n.as_deref() == Some(label.text()))?
+                    + skip
+            }
+            None if named => return None,
+            None => i + skip,
+        };
+        if std::mem::replace(filled.get_mut(slot)?, true) {
+            return None;
+        }
+        slots.push(slot);
+    }
+    filled
+        .iter()
+        .zip(&sig.defaults)
+        .all(|(filled, default)| *filled || *default)
+        .then_some(slots)
+}
+
+/// The label and value of each argument.
+fn call_arguments(
+    list: &SyntaxNode,
+) -> impl Iterator<Item = (Option<SyntaxToken>, Option<SyntaxNode>)> + use<> {
+    list.children()
+        .filter(|a| a.kind() == K::ARG)
+        .map(|a| (arg_label(&a), a.children().find(|c| is_expr(c.kind()))))
 }
 
 /// The name of a named argument.

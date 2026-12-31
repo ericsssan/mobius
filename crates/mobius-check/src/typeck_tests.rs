@@ -3040,7 +3040,7 @@ fn f64_literals_and_match_payloads_check_return_types() {
 #[test]
 fn f64_match_preserves_unknown_and_integer_fallback() {
     let src = "fn f<T>(flag: bool, value: T) bool = match flag { true => 1.0, false => value.opaque() }\n";
-    assert!(codes(src).is_empty());
+    assert_eq!(codes(src), ["E0401"]);
     let src = "fn f(flag: bool) bool = match flag { true => 1, false => 2 }\n";
     assert!(codes(src).is_empty());
     let float_scrutinee = "fn f(value: f64) bool = match value { _ => 1.0 }\n";
@@ -4527,4 +4527,699 @@ fn unknown_qualified_type_name_has_no_fix() {
     let r = check_source("import std.fs\nfn f(a: fz.File) {}");
     assert_eq!(r.diagnostics.len(), 1);
     assert!(r.diagnostics[0].fixes.is_empty(), "{:?}", r.diagnostics[0]);
+}
+
+const NEVER_ITEMS: &str = "error Bad { Oops }
+struct S { k: i64 }
+struct Held { v: never }
+struct Boxed<T> { v: T }
+fn stop() never = panic(\"x\")
+fn run(g: fn() never) never { g() }
+fn take(x: never) never { x }
+fn id<T>(x: T) T = x
+fn call<T>(g: fn() T) T { g() }
+fn first<T>(g: fn() T, x: &T) T { g() }
+fn parse() Bad!never { error.Oops }
+";
+
+fn never_diagnostics(items: &str) -> (String, Vec<mobius_diagnostics::Diagnostic>) {
+    let src = format!("{NEVER_ITEMS}{items}\n");
+    let found = check_source(&src).diagnostics;
+    (src, found)
+}
+
+#[test]
+fn never_refuses_what_can_end() {
+    for items in [
+        "fn f() never { for x in 0..0 { } }",
+        "fn f() never = for x in 0..0 { }",
+        "fn f() never { return for x in 0..0 { } }",
+        "fn f() never { for x in 0..0 { stop() } }",
+        "fn f(o: Option<i64>) never { if let Some(x) = o { stop() } }",
+        "fn f(o: Option<i64>) never { if let Some(x) = o { stop() } else { } }",
+        "fn f(b: bool) never { if b { stop() } else { for x in 0..0 { } } }",
+        "fn f(n: i64) never { match n { 1 => stop(), _ => { } } }",
+        "impl S { fn a(self: &Self) never { for x in 0..0 { } } }",
+        "trait T { fn a(self: &Self) never { for x in 0..0 { } } }",
+        "fn f() never { let z: never = for x in 0..0 { }\nz }",
+        "fn f() never { take(for x in 0..0 { }) }",
+        "fn f() never { let h = Held { v: for x in 0..0 { } }\nh.v }",
+        "fn f() never { let xs: List<never> = [for x in 0..0 { }]\nxs[0] }",
+        "fn f() never = id(for x in 0..0 { })",
+        "fn f() never { let b: Boxed<never> = id(Boxed { v: for x in 0..0 { } })\nb.v }",
+        "fn f() never { let g = () => stop()\nfor x in 0..0 { } }",
+        "fn f(b: bool) never { let k = b && stop()\nfor x in 0..0 { } }",
+        // Refused by the type of the body.
+        "fn f() never { while true { } }",
+        "fn f(b: bool) never { if b { stop() } }",
+        "fn f(o: Option<i64>) never { match o { Some(x) => stop(), None => { } } }",
+        "fn f() never { }",
+        "fn f() never { return }",
+        "fn f() never { loop { break } }",
+    ] {
+        let (src, found) = never_diagnostics(items);
+        assert!(found.iter().any(|d| d.code == "E0401"), "{src}\n{found:?}");
+    }
+}
+
+#[test]
+fn never_refuses_functions_that_can_return() {
+    for body in [
+        "run(() => { for x in 0..0 { } })",
+        "run(() => { return for x in 0..0 { } })",
+        "let g: fn() never = () => { for x in 0..0 { } }\ng()",
+        "let g = () => { for x in 0..0 { } }\nrun(g)",
+        "let g = () => { return 1 }\nrun(g)",
+        "call(() => { for x in 0..0 { } })",
+        "call(() => 1)",
+        "first(stop, &1)",
+    ] {
+        let (src, found) = never_diagnostics(&format!("fn f() never {{\n{body}\n}}"));
+        assert!(found.iter().any(|d| d.code == "E0401"), "{src}\n{found:?}");
+    }
+}
+
+#[test]
+fn never_refuses_matches_that_leave_values_out() {
+    let enums = "enum Two { A, B }\nenum Three { A, B, C }\nstruct Row { e: Three }\n";
+    for items in [
+        "fn f(n: i64) never { match n { 1 => stop(), 2 => stop() } }",
+        "fn f(n: i64) never { match n { k if k > 3 => stop() } }",
+        "fn f(b: bool) never { match b { true => stop() } }",
+        "fn f(t: (i64, i64)) never { match t { (1, x) => stop() } }",
+        "fn f(o: &Option<i64>) never { match o { Some(x) => stop() } }",
+        "fn f(o: &Option<i64>) never { match o { Some(1) => stop(), None => stop() } }",
+        "fn f(r: &Row) never { match &r.e { A => stop(), B => stop() } }",
+        "fn f(n: i64) Bad!never { match n { 1 => error.Oops } }",
+    ] {
+        let (src, found) = never_diagnostics(&format!("{enums}{items}"));
+        assert_eq!(
+            found.iter().map(|d| d.code).collect::<Vec<_>>(),
+            ["E0401"],
+            "{src}"
+        );
+        assert!(found[0].notes[0].contains("`_ => panic(...)`"), "{found:?}");
+    }
+}
+
+#[test]
+fn never_refuses_an_unproven_success_or_payload() {
+    for items in [
+        "fn f() Bad!never { for x in 0..0 { } }",
+        "fn f() Bad!never { return for x in 0..0 { } }",
+        "fn f(o: Option<i64>) Bad!never { if let Some(x) = o { error.Oops } else { } }",
+        "fn f() Option<never> { for x in 0..0 { } }",
+    ] {
+        let (src, found) = never_diagnostics(items);
+        assert_eq!(
+            found.iter().map(|d| d.code).collect::<Vec<_>>(),
+            ["E0401"],
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn never_says_what_can_end() {
+    let (_, found) = never_diagnostics("fn f() never { for x in 0..0 { } }");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].message,
+        "mismatched types: expected never, but this is not shown to diverge"
+    );
+    assert_eq!(
+        found[0].notes,
+        ["every path must diverge; end it with `panic(...)`"]
+    );
+}
+
+#[test]
+fn never_accepts_what_diverges() {
+    for items in [
+        "fn f() never { panic(\"a\") }",
+        "fn f() never { todo() }",
+        "fn f() never { unimplemented() }",
+        "fn f() never { loop { } }",
+        "fn f() never { loop { for x in 0..3 { break } } }",
+        "fn f() never { stop() }",
+        "fn f() never { return stop() }",
+        "fn f() never { ({ stop() }) }",
+        "fn f() never { for x in 0..3 { }\nstop() }",
+        "fn f() never { stop()\nfor x in 0..3 { } }",
+        "fn f() never { let x = stop()\nfor y in 0..3 { } }",
+        "fn f(b: bool) never { if b { stop() } else if !b { todo() } else { loop { } } }",
+        "fn f(o: Option<i64>) never { if let Some(x) = o { stop() } else { panic(\"a\") } }",
+        "fn f(o: Option<i64>) never { return if let Some(x) = o { stop() } else { todo() } }",
+        "fn f(n: i64) never { match n { 1 | 2 => stop(), k if k > 4 => stop(), k => stop() } }",
+        "fn f(b: bool) never { match b { true => stop(), false => todo() } }",
+        "fn f(t: (i64, i64)) never { match t { (1, x) => stop(), (a, b) => stop() } }",
+        "fn f(o: Option<i64>) never { match o { Some(x) => stop(), None => stop() } }",
+        "fn f(o: &Option<i64>) never { match o { Some(x) => stop(), None => stop() } }",
+        "fn f() never { parse() catch stop() }",
+        "fn f() never { parse() catch e => match e { Oops => stop() } }",
+        "fn f() never { parse()! }",
+        "fn f(o: Option<i64>) Bad!never { if let Some(x) = o { error.Oops } else { stop() } }",
+        "fn f(n: i64) Bad!never { match n { 1 => error.Oops, _ => stop() } }",
+        "fn f() Bad!never { try parse() }",
+        "fn f() never { run(stop) }",
+        "fn f() never { run(() => stop()) }",
+        "fn f() never { run(() => { return stop() }) }",
+        "fn f() never { let g = () => stop()\nrun(g) }",
+        "fn f(n: i64) never { run(match n { 1 => stop, _ => stop }) }",
+        "fn f() never { id(stop()) }",
+        "fn f() never { call(stop) }",
+        "fn f() never { call(() => panic(\"a\")) }",
+        "fn f() never { let z: never = stop()\nz }",
+        "impl S {\nfn a(self: &Self, n: i64) never { stop() }\nfn b(self: &Self) never { self.a(1) }\n}\nfn f(s: &S) never { s.a(1) }\nfn g(s: S) never { s.b() }",
+    ] {
+        let (src, found) = never_diagnostics(items);
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
+}
+
+const NEVER_METHODS: &str = "error LE { NotFound, Bad(path: String), Code(n: i64) }
+enum En { A, B(n: i64) }
+struct R { k: i64 }
+trait T { fn halt(self: &Self) never { stop() } }
+impl T for S { }
+type Alias = S
+impl S {
+fn new() Self = S { k: 1 }
+fn fail(self: &Self) never { stop() }
+fn quit() never { stop() }
+fn g(a: never) never { a }
+fn calls(g: fn() never) never { g() }
+fn m(self: &Self, x: never) never { x }
+}
+impl R { fn stat() LE!i64 { 1 } }
+impl En {
+fn quit() never { stop() }
+fn fail(self: &Self) never { stop() }
+fn again(self: &Self) never { self.fail() }
+}
+impl LE { fn fail(self: &Self) never { stop() } }
+fn any() !i64 = 1
+fn boom(n: i64) never { stop() }
+";
+
+#[test]
+fn never_accepts_declared_results() {
+    for items in [
+        "fn f(p: String) LE!never { return LE.Bad(path: p) }",
+        "fn f(p: String) LE!never = LE.Bad(path: p)",
+        "fn f(p: String, c: bool) LE!never { if c { LE.Bad(path: p) } else { LE.NotFound } }",
+        "fn f(o: Option<i64>) LE!never { if let Some(x) = o { LE.Code(x) } else { LE.NotFound } }",
+        "fn f(e: En) never { e.fail() }",
+        "fn f(e: &En) never { e.fail() }",
+        "fn f(e: LE) never { e.fail() }",
+        "fn f() never { En.quit() }",
+        "fn f() never { S.new().fail() }",
+        "fn f() never { let s = S.new()\ns.fail() }",
+        "fn f(c: bool) never { let s = if c { S.new() } else { S.new() }\ns.fail() }",
+        "fn f() never { let s = loop { break S.new() }\ns.fail() }",
+        "fn f(o: &Option<En>) never { if let Some(e) = o { e.fail() } else { stop() } }",
+        "fn f(s: S) never { s.halt() }",
+        "fn f(s: &S) never { s.halt() }",
+        "fn f() never { Alias.quit() }",
+        "fn f() never { Alias.new().fail() }",
+        "fn f() never { 1 |> boom() }",
+        "fn f() never { S.new() |> S.fail() }",
+        "fn f(s: &str) never { match s.parse<i64>() { ok(v) => stop(), error e => stop() } }",
+        "fn f() never { match R.stat() { ok(v) => stop(), error e => stop() } }",
+        "fn f() !never { match any() { ok(_) => stop(), error e => e } }",
+        "fn f() !never { match R.stat() { ok(_) => stop(), error e => return e } }",
+        "fn f() !never { R.stat() catch e => return e\nstop() }",
+        "fn f() LE!never { let n = try R.stat()\nstop() }",
+        "fn f() never { R.stat() catch e => e.fail()\nstop() }",
+        "fn f() never { let g = () => { return stop() }\nrun(g) }",
+        "fn f(c: bool) never { let g = () => { if c { return stop() }\npanic(\"a\") }\nrun(g) }",
+        "fn f(p: String) LE!never { return LE.Bad(path: p).clone() }",
+        "fn f() never { S.new().clone().fail() }",
+    ] {
+        let (src, found) = never_diagnostics(&format!("{NEVER_METHODS}{items}"));
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
+}
+
+#[test]
+fn never_refuses_unproven_calls_and_exits() {
+    for items in [
+        // `break` in a loop header leaves the loop around it.
+        "fn f() never { loop { while { break\ntrue } { } } }",
+        "fn f() never { loop { for x in { break\n0..3 } { } } }",
+        "fn f(o: Option<i64>) never { loop { while let Some(x) = { break\no } { } } }",
+        "fn f() never { S.g(1) }",
+        "fn f() never { S.g(for x in 0..0 { }) }",
+        "fn f() never { S.calls(() => { for x in 0..0 { } }) }",
+        "fn f(s: S) never { s.m(1) }",
+        "fn f(s: &S) never { s.m(1) }",
+        "fn f(s: S) never { S.m(s, 1) }",
+        "fn f() never { S.g() }",
+        "fn f() never { 1 |> S.g() }",
+        "fn f() never { 1 |> take() }",
+        "fn f() never { assert(true, stop()) }",
+        "fn f() never { S.new() }",
+        "fn f() never { R.stat()! }",
+        "fn f() never { R.stat() catch stop() }",
+        // The handler gives a `never` or diverges (spec §8.4).
+        "fn g() LE!never { return LE.NotFound }\nfn f() { g() catch e => print(e) }",
+        "fn f() LE!never { R.stat() }",
+        "fn f() never { let g = () => { return 1 }\ng() }",
+        "fn f() never { let g = () => { return }\nrun(g) }",
+        "fn f() never { let g = () => { return LE.NotFound }\nrun(g) }",
+        "fn f() never { var s = S.new()\ns = R { k: 1 }\ns.fail() }",
+        "fn f(s: &str) never { match s.parse<i64>() { ok(1) => stop(), error e => stop() } }",
+        "fn f(s: &str) never { match s.parse<i64>() { ok(v) => stop() } }",
+    ] {
+        let (src, found) = never_diagnostics(&format!("{NEVER_METHODS}{items}"));
+        assert!(found.iter().any(|d| d.code == "E0401"), "{src}\n{found:?}");
+    }
+}
+
+#[test]
+fn a_lambda_that_returns_has_the_type_of_its_operands() {
+    for body in [
+        "let s: &str = if c { g() } else { 5 }",
+        "let n: i64 = if c { g() } else { S { k: 1 } }",
+        "let s: &str = loop { if c { break g() }\nbreak 5 }",
+        "let v = if c { g() } else { 5 }\nlet s: &str = v",
+        "text(g() + 5)",
+        "text(g())",
+    ] {
+        let (src, found) = never_diagnostics(&format!(
+            "fn text(s: &str) {{ }}\nfn f(c: bool) {{\nlet g = () => {{ return 1 }}\n{body}\n}}"
+        ));
+        assert_eq!(
+            found.iter().map(|d| d.code).collect::<Vec<_>>(),
+            ["E0401"],
+            "{src}"
+        );
+    }
+    for body in [
+        "let g = () => { return 1 }\nlet n: i64 = g()",
+        "let g = (x: u8) => { if c { return 1 }\nreturn x }\nlet n: u8 = g(2)",
+        "let g = () => { return \"a\" }\ntext(g())",
+    ] {
+        let (src, found) = never_diagnostics(&format!(
+            "fn text(s: &str) {{ }}\nfn f(c: bool) {{\n{body}\n}}"
+        ));
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
+}
+
+const NEVER_GENERICS: &str = "struct B<T> { v: T }
+impl<T> B<T> {
+fn die(self: &Self) never = panic(\"b\")
+fn me(self: &Self) Self = todo()
+fn mk(v: T) B<T> = B { v: v }
+fn with(self, v: T) Self = B { v: v }
+fn get(self) T { self.v }
+}
+enum G<T> { A(v: T), C }
+impl<T> G<T> {
+fn die(self: &Self) never = panic(\"g\")
+fn mk(v: T) Self = G.A(v)
+}
+struct W<T> { b: B<T> }
+type Al<X> = B<X>
+struct R { n: i64 }
+impl R { fn die(self: &Self) i64 = 1 }
+struct T { n: i64 }
+impl T { fn die(self: &Self) never = panic(\"t\") }
+trait Tr<T> {
+fn same(self: &Self, x: T) T { x }
+fn boxed(self: &Self) B<T> = todo()
+fn halt(self: &Self, x: T) never { panic(\"h\") }
+}
+impl Tr<R> for R { }
+fn fail<U>() U { panic(\"x\") }
+fn check<U>(a: &List<i64>) U { panic(\"x\") }
+trait Src<X> { fn get(self: &Self) X }
+fn pull<U, V: Src<U>>(s: V) U { panic(\"x\") }
+fn pull_or<U, V: Src<U>>(g: fn() U, s: V) U { panic(\"x\") }
+impl Src<i64> for R { fn get(self: &Self) i64 = 1 }
+fn same<U>(x: U) U = x
+fn call<U>(g: fn() U) U { g() }
+fn first<U>(t: (U, i64)) U { t.0 }
+fn pick<U>(f: fn() U, t: (U, i64)) U { t.0 }
+fn stop() never { panic(\"s\") }
+fn run(g: fn() never) never { g() }
+fn fallible() !i64 = 1
+fn text(s: &str) { }
+fn two<U>(a: U, b: U) { }
+";
+
+fn never_generics(items: &str) -> Vec<&'static str> {
+    codes(&format!("{NEVER_GENERICS}{items}\n"))
+}
+
+#[test]
+fn never_methods_are_found_without_the_type_arguments() {
+    for body in [
+        "B { v: 1 }.die()",
+        "let b = B { v: 1 }\nb.die()",
+        "let b = B { v: 1 }\nb.me().die()",
+        "let b = B { v: 1 }\nlet r = &b\nr.die()",
+        "B.mk(1).die()",
+        "B.mk(1).with(2).with(3).die()",
+        "Al { v: 1 }.die()",
+        "let w = W { b: B { v: 1 } }\nw.b.die()",
+        "G.mk(1).die()",
+        "R { n: 1 }.halt(R { n: 2 })",
+        "same(stop())",
+        "call(stop)",
+    ] {
+        let found = never_generics(&format!("fn f() never {{ {body} }}"));
+        assert!(found.is_empty(), "{body}\n{found:?}");
+    }
+}
+
+#[test]
+fn a_type_parameter_that_is_not_filled_in_proves_nothing() {
+    for item in [
+        "fn f(b: B<i64>) never { b.get() }",
+        "fn f(b: B<i64>) never { B.get(b) }",
+        "fn f(b: B<i64>) never { b |> B.get() }",
+        "fn f(b: B<fn() i64>) fn() never { b.get() }",
+        "fn f() never { B { v: 1 }.get() }",
+        "fn f() never { let v = first((1, 2))\nv }",
+        "fn f() never { (1, 2) |> first() }",
+        "fn f() never { let v = pick(stop, (1, 2))\nv }",
+        "fn f() never { fail() }",
+        "fn f() never { let v: never = fail()\npanic(\"a\") }",
+        "fn f(a: &List<i64>) never { check(a) }",
+        "fn f() never { pull(R { n: 1 }) }",
+        "fn f() never { pull_or(stop, R { n: 1 }) }",
+        // A struct named like the trait's parameter is not that parameter.
+        "fn f(r: R) never { r.same(R { n: 1 }).die() }",
+        "fn f(r: R) never { r.boxed().v.die() }",
+        "trait Go<T> { fn go(self: &Self, x: T) never { x.die() } }",
+    ] {
+        assert_eq!(never_generics(item), ["E0401"], "{item}");
+    }
+}
+
+#[test]
+fn a_lambda_that_returns_proves_never_only_by_its_operands() {
+    for body in [
+        "g()",
+        "let x = g()\nx",
+        "run(g)",
+        "loop { break g() }",
+        "let xs = [g]\nxs[0]()",
+        "match Some(g) { Some(h) => h(), None => stop() }",
+        "if let Some(h) = Some(g) { run(h) } else { stop() }",
+        "let b = B { v: g }\nb.v()",
+    ] {
+        for operand in ["1", "(1, 2)", "error.Bad", "0..1"] {
+            let item = format!("fn f() never {{ let g = () => {{ return {operand} }}\n{body} }}");
+            assert!(never_generics(&item).contains(&"E0401"), "{item}");
+        }
+    }
+}
+
+#[test]
+fn a_lambda_with_several_returns_joins_them() {
+    for body in [
+        "let g = () => { if c { return 1 }\nreturn fallible() }\nlet n: i64 = g() catch e => 0",
+        "let g = () => { if c { return fallible() }\nreturn 1 }\nlet n: i64 = g() catch e => 0",
+        "let g = () => { return 1 }\nlet k = () => { return 2 }\nlet xs = [g, k]\ntwo(g, k)",
+        "let g = () => { if c { return B.mk(1) }\nreturn B { v: 2 } }\nlet b: B<i64> = g()",
+        "let g = () => { if c { return B { v: 2 } }\nreturn B.mk(1) }\nlet b: B<i64> = g()",
+        "let g = () => { return Al { v: 2 } }\nlet b: B<i64> = g()",
+    ] {
+        let found = never_generics(&format!("fn f(c: bool) {{ {body} }}"));
+        assert!(found.is_empty(), "{body}\n{found:?}");
+    }
+    for body in [
+        "let g = () => { return 1 }\nlet n: u8 = g()",
+        "let g = () => { return comptime { 1 } }\nlet s: &str = if c { g() } else { 5 }",
+    ] {
+        let found = never_generics(&format!("fn f(c: bool) {{ {body} }}"));
+        assert_eq!(found, ["E0401"], "{body}");
+    }
+}
+
+#[test]
+fn the_returns_of_a_lambda_have_one_type() {
+    let check = |lambda: &str| {
+        let src = format!(
+            "fn call<X>(f: fn() X) X {{ f() }}
+fn fallible() !i64 = 1
+fn f(c: bool, u: u8, s: String) {{ {lambda} }}\n"
+        );
+        (check_source(&src).diagnostics, src)
+    };
+    for (one, other) in [
+        ("1", "fallible()"),
+        ("1", "u"),
+        ("Some(1)", "Some(u)"),
+        ("[1]", "[u]"),
+        ("1", "panic(\"a\")"),
+        ("1", "(1, 2)"),
+        ("\"a\"", "(1, 2)"),
+    ] {
+        for (a, b) in [(one, other), (other, one)] {
+            for lambda in [
+                format!("let g = () => {{ if c {{ return {a} }}\nreturn {b} }}"),
+                format!("let g = () => {{ if c {{ return {a} }}\n{b} }}"),
+            ] {
+                let (found, src) = check(&lambda);
+                assert!(found.is_empty(), "{src}\n{found:?}");
+            }
+        }
+    }
+    for lambda in [
+        "let g = () => { if c { return 1 }\nreturn \"a\" }",
+        "let g = () => { if c { return 1 }\n\"a\" }",
+        "let g = () => { if c { return (1, 2) }\nif u == 1 { return 1 }\nreturn \"a\" }",
+        "let n: i64 = 1 + call(() => { if c { return 1 }\nreturn \"a\" })",
+        "let g: fn() i64 = () => { if c { return 1 }\nreturn \"a\" }",
+    ] {
+        let (found, src) = check(lambda);
+        assert_eq!(found.len(), 1, "{src}\n{found:?}");
+        assert_eq!(found[0].code, "E0401");
+        assert_eq!(&src[found[0].span.clone()], "\"a\"");
+        assert!(
+            found[0].message.ends_with("expected i64, found &str"),
+            "{found:?}"
+        );
+    }
+    let (found, src) = check("[1].forEach(n => { if c { return }\nn })");
+    assert!(found.is_empty(), "{src}\n{found:?}");
+    // No conversion that the lambda would not have with an expected type.
+    for (one, other) in [("1", ""), ("1", "Some(1)"), ("\"a\"", "\"b\".toString()")] {
+        for (a, b) in [(one, other), (other, one)] {
+            let (found, src) = check(&format!(
+                "let g = () => {{ if c {{ return {a} }}\nreturn {b} }}"
+            ));
+            assert_eq!(found.len(), 1, "{src}\n{found:?}");
+            assert_eq!(found[0].code, "E0401");
+        }
+    }
+}
+
+#[test]
+fn a_call_with_a_list_argument_is_compared_by_its_type() {
+    let check = |item: &str| {
+        let src = format!(
+            "error LE {{ Bad }}
+enum K {{ A }}
+enum W<T> {{ V(h: T) }}
+fn stop() never = panic(\"a\")
+fn one() i64 = 1
+fn len(xs: &List<i64>) i64 = 1
+fn text(xs: List<i64>) String = \"a\".toString()
+fn real(xs: &List<i64>) Option<fn() i64> = Some(one)
+{item}\n"
+        );
+        (codes(&src), src)
+    };
+    for (one, other) in [
+        ("Some(1)", "len(&[1])"),
+        ("K.A", "text([1])"),
+        ("[Some(1)]", "[text([1])]"),
+    ] {
+        for (a, b) in [(one, other), (other, one)] {
+            for last in [format!("return {b}"), b.to_string()] {
+                let (found, src) = check(&format!(
+                    "fn f(c: bool) {{ let g = () => {{ if c {{ return {a} }}\n{last} }} }}"
+                ));
+                assert_eq!(found, ["E0401"], "{src}");
+            }
+        }
+    }
+    for body in [
+        "let o: LE!Option<u8> = q.look() catch len(&[1])",
+        "let o: Option<i64> = if c { q.look() } else { len(&[1]) }",
+        "let o: K = if c { q.look() } else { text([1]) }",
+        "let o: Option<u8> = q.look() catch Some(text([1]))",
+        "let o: Option<List<u8>> = q.look() catch Some([\"a\"])",
+        "let o: Option<List<u8>> = q.look() catch Some([300])",
+        "let o: W<List<u8>> = q.look() catch W.V([\"a\"])",
+    ] {
+        let (found, src) = check(&format!("fn f<T>(c: bool, q: T) {{ {body} }}"));
+        assert_eq!(found, ["E0401"], "{src}");
+    }
+    for body in [
+        "let o: W<List<u8>> = q.look() catch W.V([1])",
+        "let o: Option<Option<List<u8>>> = q.look() catch Some(Some([1]))",
+        "let o: LE!Option<List<Option<u8>>> = q.look() catch Some([Some(1), None])",
+        "let o: Option<u8> = q.look() catch q.make([1])",
+        "let g = () => { if c { return Some([u]) }\nSome([1]) }",
+    ] {
+        let (found, src) = check(&format!("fn f<T>(c: bool, u: u8, q: T) {{ {body} }}"));
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
+    // `h` may be `one`, and the type of `u.look()` is not known.
+    for (a, b) in [
+        ("Some(stop)", "real(&[1])"),
+        ("Some(stop)", "return real(&[1])"),
+        ("real(&[1])", "Some(stop)"),
+        ("u.look()", "Some(stop)"),
+    ] {
+        let (found, src) = check(&format!(
+            "fn f(c: bool, u: &K) never {{
+let g = () => {{ if c {{ return {a} }}\n{b} }}
+match g() {{ Some(h) => h(), None => panic(\"a\") }} }}"
+        ));
+        assert_eq!(found, ["E0401"], "{src}");
+    }
+}
+
+#[test]
+fn a_lambda_may_return_several_types_for_a_trait_object() {
+    let (a, b) = ("A { n: 1 }", "B { m: 1 }");
+    for body in [
+        format!("{{ if c {{ return {a} }}\nreturn {b} }}"),
+        format!("{{ if c {{ return {a} }}\n{b} }}"),
+        format!("{{ if c {{ {a} }} else {{ return {b} }} }}"),
+        format!("{{ match c {{ true => return {a}, false => return {b} }} }}"),
+    ] {
+        for place in [
+            "run(c => BODY)",
+            "let h = Holder { f: c => BODY }",
+            "let g: fn(bool) dyn Show = c => BODY",
+        ] {
+            let place = place.replace("BODY", &body);
+            let src = format!(
+                "trait Show {{ fn show(self: &Self) i64 }}
+struct A {{ n: i64 }}
+struct B {{ m: i64 }}
+impl Show for A {{ fn show(self: &Self) i64 = 1 }}
+impl Show for B {{ fn show(self: &Self) i64 = 2 }}
+struct Holder {{ f: fn(bool) dyn Show }}
+fn run(f: fn(bool) dyn Show) {{ }}
+fn runo(f: fn(bool) Option<dyn Show>) {{ }}
+fn f() {{ {place} }}
+fn g() {{ runo(c => {{ if c {{ return Some({a}) }}\nSome({b}) }}) }}\n"
+            );
+            let found = codes(&src);
+            assert!(found.is_empty(), "{src}\n{found:?}");
+        }
+    }
+}
+
+#[test]
+fn a_generic_call_without_a_source_fits_a_normal_type() {
+    for item in [
+        "fn f() i64 { fail() }",
+        "fn f(c: bool) i64 { let n: i64 = fail()\nif c { fail() } else { n } }",
+        "fn f(a: &List<i64>) i64 { check(a) }",
+    ] {
+        let found = never_generics(item);
+        assert!(found.is_empty(), "{item}\n{found:?}");
+    }
+}
+
+const UNTYPED_BRANCHES: &str = "struct S { n: i64 }
+fn take(n: i64) { }
+";
+
+/// Values with a branch without a type beside one that is `other`.
+fn untyped_branches(other: &str) -> Vec<String> {
+    [
+        "if c { (1, 2) } else { OTHER }",
+        "if c { OTHER } else { (1, 2) }",
+        "if c { (1, 2) } else { if d { (1, 2) } else { OTHER } }",
+        "{ let x = 1\nif c { (1, 2) } else { OTHER } }",
+        "(if c { (1, 2) } else { OTHER })",
+        "match c { true => (1, 2), false => OTHER }",
+        "match o { Some(_) => (1, 2), None => OTHER }",
+        "loop { if c { break (1, 2) }\nbreak OTHER }",
+        "q.look() catch OTHER",
+        "q.look() catch e => OTHER",
+        "p.unwrapOr(OTHER)",
+    ]
+    .iter()
+    .map(|value| value.replace("OTHER", other))
+    .collect()
+}
+
+#[test]
+fn a_branch_without_a_type_does_not_hide_a_wrong_one() {
+    let check = |value: &str, place: &str| {
+        let place = place.replace("VALUE", value);
+        let src = format!(
+            "{UNTYPED_BRANCHES}fn f<T>(c: bool, d: bool, o: Option<i64>, p: Option<T>, q: T) i64 {{ {place} }}\n"
+        );
+        (codes(&src), src)
+    };
+    for place in [
+        "let n: i64 = VALUE\nn",
+        "var n: i64 = 1\nn = VALUE\nn",
+        "return VALUE",
+        "VALUE",
+        "take(VALUE)\n1",
+        "let s = S { n: VALUE }\n1",
+        "let xs: List<i64> = [VALUE]\n1",
+        "let g: fn(T, Option<T>) i64 = (q, p) => VALUE\n1",
+    ] {
+        for value in untyped_branches("\"a\"") {
+            let (found, src) = check(&value, place);
+            assert_eq!(found, ["E0401"], "{src}");
+        }
+        for value in untyped_branches("5") {
+            let (found, src) = check(&value, place);
+            assert!(found.is_empty(), "{src}\n{found:?}");
+        }
+    }
+    for value in ["q.look() catch [\"a\"]", "p.unwrapOr([300])"] {
+        let (found, src) = check(value, "let xs: List<u8> = VALUE\n1");
+        assert_eq!(found, ["E0401"], "{src}");
+    }
+    let place = "let g = () => { return (1, 2) }\nlet v: bool = VALUE\n1";
+    let (found, src) = check("if c { g() } else { 5 }", place);
+    assert_eq!(found, ["E0401"], "{src}");
+}
+
+#[test]
+fn branches_beside_an_untyped_one_take_the_expected_type() {
+    for body in [
+        "let n: u8 = if c { q.look() } else { 200 }",
+        "let o: Option<u8> = if c { q.look() } else { Some(1) }",
+        "let o: Option<u8> = if c { q.look() } else { None }",
+        "let o: Option<u8> = loop { if c { break q.look() }\nbreak Some(1) }",
+        "let o: Option<u8> = q.look() catch Some(1)",
+        "let xs: List<u8> = q.look() catch [1]",
+        "let xs: List<List<u8>> = p.unwrapOr([[1], []])",
+        "let o: LE!Option<u8> = q.look() catch Some(1)",
+        "let o: LE!Option<u8> = if c { q.look() catch Some(1) } else { None }",
+        "let xs: LE!List<u8> = q.look() catch [1]",
+        "let xs: List<Option<u8>> = loop { if c { break q.look() }\nbreak [Some(1), None] }",
+        "let o: Option<List<u8>> = q.look() catch Some([1])",
+        "let n: i64 = if c { q.look() } else { return }",
+        "let n: i64 = q.look() catch panic(\"a\")",
+        "if c { q.look() } else { 1 }\nprint(\"a\")",
+        // A method named like the std one.
+        "let n: u8 = b.unwrapOr(\"a\")",
+    ] {
+        let src = format!(
+            "{UNTYPED_BRANCHES}error LE {{ Bad }}
+trait Src {{ fn unwrapOr(self: &Self, s: &str) u8 }}
+fn f<T, B: Src>(c: bool, p: Option<T>, q: T, b: B) {{ {body} }}\n"
+        );
+        let found = codes(&src);
+        assert!(found.is_empty(), "{src}\n{found:?}");
+    }
 }
