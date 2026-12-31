@@ -721,6 +721,12 @@ pub(super) fn child(n: &SyntaxNode, kind: K) -> Option<SyntaxNode> {
     n.children().find(|c| c.kind() == kind)
 }
 
+/// Whether a name pattern is capitalised, as a case name is.
+fn names_capital(pat: &SyntaxNode) -> bool {
+    first_token(pat, K::IDENT)
+        .is_some_and(|t| t.text().starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
 /// The pattern of a match arm: its first child that is neither the guard
 /// nor the body.
 fn arm_pattern(arm: &SyntaxNode) -> Option<SyntaxNode> {
@@ -1022,6 +1028,8 @@ struct MethodDecl {
     signature: Option<usize>,
     /// Receiver mode, unless impls of the same type name disagree.
     mode: Option<SelfMode>,
+    /// Every method with this owner and name is declared `never`.
+    never: bool,
 }
 
 struct MethodSignature {
@@ -1718,6 +1726,12 @@ struct Checker<'a> {
     /// type is not known. Read by the move checker.
     expr_copy: HashMap<Span, Option<bool>>,
     never_exprs: HashSet<Span>,
+    /// The type of each checked expression, where it is known.
+    value_types: HashMap<Span, Ty>,
+    /// Calls whose result has no known type but that cannot return.
+    never_calls: HashSet<Span>,
+    /// Non-enum matches with values that no arm covers.
+    open_matches: HashSet<Span>,
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     option_case_patterns: std::collections::HashSet<Span>,
@@ -2042,6 +2056,9 @@ pub(crate) fn check_module(
         lambda_returns_fit: true,
         expr_copy: HashMap::new(),
         never_exprs: HashSet::new(),
+        value_types: HashMap::new(),
+        never_calls: HashSet::new(),
+        open_matches: HashSet::new(),
         bind_copy: HashMap::new(),
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
@@ -5728,6 +5745,8 @@ impl Checker<'_> {
                                 .get(&key)
                                 .is_none_or(|other| other.mode == Some(*mode))
                         });
+                    let never = ret_type(&f).is_some_and(|t| self.lower(&t) == Ty::Never)
+                        && self.method_vis.get(&key).is_none_or(|other| other.never);
                     self.method_vis.insert(
                         key,
                         MethodDecl {
@@ -5736,6 +5755,7 @@ impl Checker<'_> {
                             inherent_result,
                             signature,
                             mode,
+                            never,
                         },
                     );
                 }
@@ -6613,6 +6633,10 @@ impl Checker<'_> {
             self.contextual_lambda_bodies.insert(span(e), found);
         }
         let ret = match ret_want {
+            // The body diverges by returning, so the lambda does not.
+            Ty::Unknown | Ty::Ref(_) if found == Ty::Never && lambda_has_explicit_return(e) => {
+                Ty::Unknown
+            }
             Ty::Unknown | Ty::Ref(_) => found.defaulted(),
             r => r,
         };
@@ -7847,6 +7871,7 @@ impl Checker<'_> {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
             }
+            self.expect_diverges(expected, found, at);
             return;
         }
         // Behind a borrow, a generic case's literals have not taken their
@@ -7922,6 +7947,9 @@ impl Checker<'_> {
         value: &SyntaxNode,
         check_pointee: bool,
     ) {
+        if self.fits(expected, found) {
+            self.expect_diverges(expected, found, value);
+        }
         // A tuple's slots are not compared below, but their modes are.
         if let Some(reference @ ReferenceExpectation::Tuple(_)) = reference {
             self.require_exclusive(reference, value);
@@ -8502,6 +8530,7 @@ impl Checker<'_> {
                 self.checked_expression_items.remove(&span(e));
             }
         }
+        self.record_value_type(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
@@ -8515,10 +8544,244 @@ impl Checker<'_> {
             self.never_exprs.insert(span(e));
         }
         self.record_reference_value(e, t);
+        self.record_value_type(e, t);
         self.record_type(span(e), t);
         self.note_union(e, t);
         self.default_cap(e, t);
         t
+    }
+
+    fn record_value_type(&mut self, e: &SyntaxNode, t: Ty) {
+        if t.is_opaque() {
+            self.value_types.remove(&span(e));
+        } else {
+            self.value_types.insert(span(e), t);
+        }
+    }
+
+    /// Whether the method named by `callee` is declared `never`.
+    fn calls_never_method(&self, callee: &SyntaxNode) -> bool {
+        if callee.kind() != K::FIELD_EXPR {
+            return false;
+        }
+        let (Some(recv), Some(name)) = (
+            callee.children().find(|c| is_expr(c.kind())),
+            first_token(callee, K::IDENT),
+        ) else {
+            return false;
+        };
+        let known = self.value_types.get(&span(&recv)).copied();
+        let id = match known.or_else(|| self.pointee_of(&recv)) {
+            Some(Ty::Struct(id)) => Some(id),
+            // `Type.method(...)`
+            None => single_ident(&recv)
+                .filter(|t| self.lookup(t.text()).is_none())
+                .and_then(|t| self.struct_ids.get(&self.canon(t.text())).copied()),
+            _ => None,
+        };
+        id.and_then(|id| self.user_method(id, name.text()))
+            .is_some_and(|m| m.never)
+    }
+
+    /// Whether a call returning its bare type parameter `p` cannot return,
+    /// because the arguments give it no value of that type: each parameter
+    /// that mentions `p` takes a diverging value or a function returning
+    /// `never`.
+    fn generic_never(&self, p: u32, params: &[Ty], filled: &[(usize, Ty)]) -> bool {
+        let mut sources = 0;
+        for (i, &param) in params.iter().enumerate() {
+            if !self.mentions_params(param, &[p]) {
+                continue;
+            }
+            let Some(&(_, found)) = filled.iter().find(|(slot, _)| *slot == i) else {
+                return false;
+            };
+            let never = match (param, found) {
+                (Ty::Param(_), Ty::Never) => true,
+                (Ty::Func(want), Ty::Func(have)) => {
+                    let want = &self.fn_tys[want as usize];
+                    want.ret == Ty::Param(p)
+                        && self.fn_tys[have as usize].ret == Ty::Never
+                        && !want.params.iter().any(|&t| self.mentions_params(t, &[p]))
+                }
+                _ => false,
+            };
+            if !never {
+                return false;
+            }
+            sources += 1;
+        }
+        sources > 0
+    }
+
+    /// Whether `expected` promises `never` where the type of `found` is not
+    /// known, so that `fits` accepts it without proof.
+    fn never_unproven(&self, expected: Ty, found: Ty) -> bool {
+        let found = self.deref_ty(found);
+        match (self.deref_ty(expected), found) {
+            (Ty::Never, _) => found.is_opaque(),
+            (Ty::Func(a), Ty::Func(b)) => {
+                self.never_unproven(self.fn_tys[a as usize].ret, self.fn_tys[b as usize].ret)
+            }
+            (Ty::Func(a), _) if found.is_opaque() => {
+                self.never_unproven(self.fn_tys[a as usize].ret, found)
+            }
+            (Ty::Union(a), Ty::Union(b)) => {
+                self.never_unproven(self.unions[a as usize].ok, self.unions[b as usize].ok)
+            }
+            (Ty::Union(a), _) => self.never_unproven(self.unions[a as usize].ok, found),
+            (Ty::List(a), Ty::List(b)) => {
+                self.never_unproven(self.lists[a as usize], self.lists[b as usize])
+            }
+            (Ty::List(a), _) if found.is_opaque() => {
+                self.never_unproven(self.lists[a as usize], found)
+            }
+            (Ty::Map(a), Ty::Map(b)) => {
+                self.never_unproven(self.maps[a as usize].1, self.maps[b as usize].1)
+            }
+            (Ty::Map(a), _) if found.is_opaque() => {
+                self.never_unproven(self.maps[a as usize].1, found)
+            }
+            (Ty::Enum(a), _) if found.is_opaque() => self.enums[a as usize]
+                .generic
+                .as_ref()
+                .is_some_and(|(_, args)| args.iter().any(|&t| self.never_unproven(t, found))),
+            (Ty::Struct(a), _) if found.is_opaque() => self
+                .struct_instances
+                .iter()
+                .find(|(_, id)| **id == a)
+                .is_some_and(|((_, args), _)| args.iter().any(|&t| self.never_unproven(t, found))),
+            _ => false,
+        }
+    }
+
+    /// Whether every way through `e` diverges or gives a value whose type is
+    /// known to fit `expected`.
+    fn proves_never(&self, expected: Ty, e: &SyntaxNode) -> bool {
+        if let Some(&t) = self.value_types.get(&span(e)) {
+            if t == Ty::Never || (self.fits(expected, t) && !self.never_unproven(expected, t)) {
+                return true;
+            }
+        }
+        let exprs: Vec<_> = e.children().filter(|c| is_expr(c.kind())).collect();
+        let first_diverges = || {
+            exprs
+                .first()
+                .is_some_and(|x| self.proves_never(Ty::Never, x))
+        };
+        match e.kind() {
+            K::PAREN_EXPR => exprs
+                .first()
+                .is_some_and(|x| self.proves_never(expected, x)),
+            K::BLOCK => {
+                let mut stmts: Vec<_> = e.children().collect();
+                let last = stmts.pop();
+                last.is_some_and(|s| match s.kind() {
+                    K::EXPR_STMT => s
+                        .children()
+                        .find(|c| is_expr(c.kind()))
+                        .is_some_and(|x| self.proves_never(expected, &x)),
+                    k if is_expr(k) => self.proves_never(expected, &s),
+                    _ => self.statement_diverges(&s),
+                }) || stmts.iter().any(|s| self.statement_diverges(s))
+            }
+            K::IF_EXPR => {
+                let (cond, branches) = match child(e, K::LET_COND) {
+                    Some(c) => (c.children().find(|c| is_expr(c.kind())), &exprs[..]),
+                    None => (exprs.first().cloned(), exprs.get(1..).unwrap_or_default()),
+                };
+                cond.is_some_and(|c| self.proves_never(Ty::Never, &c))
+                    || (branches.len() == 2
+                        && branches.iter().all(|b| self.proves_never(expected, b)))
+            }
+            K::MATCH_EXPR => {
+                first_diverges()
+                    || (!self.open_matches.contains(&span(e)) && self.arms_prove(expected, e))
+            }
+            K::CATCH_EXPR | K::UNWRAP_EXPR | K::FOR_EXPR => first_diverges(),
+            K::CALL_EXPR => {
+                self.never_calls.contains(&span(e))
+                    || child(e, K::ARG_LIST).is_some_and(|args| {
+                        args.children()
+                            .filter(|a| a.kind() == K::ARG)
+                            .filter_map(|a| a.children().find(|c| is_expr(c.kind())))
+                            .any(|x| self.proves_never(Ty::Never, &x))
+                    })
+            }
+            K::ERROR_EXPR => matches!(self.deref_ty(expected), Ty::Union(_)),
+            _ => false,
+        }
+    }
+
+    fn statement_diverges(&self, s: &SyntaxNode) -> bool {
+        match s.kind() {
+            K::EXPR_STMT | K::LET_STMT | K::VAR_STMT => s
+                .children()
+                .find(|c| is_expr(c.kind()))
+                .is_some_and(|x| self.proves_never(Ty::Never, &x)),
+            k => is_expr(k) && self.proves_never(Ty::Never, s),
+        }
+    }
+
+    /// Whether an earlier statement of an enclosing block always diverges,
+    /// so that `e` is never evaluated.
+    fn unreachable(&self, e: &SyntaxNode) -> bool {
+        e.ancestors()
+            .take_while(|n| !matches!(n.kind(), K::LAMBDA | K::FN_DECL))
+            .filter(|n| n.parent().is_some_and(|p| p.kind() == K::BLOCK))
+            .any(|n| {
+                std::iter::successors(n.prev_sibling(), SyntaxNode::prev_sibling)
+                    .any(|s| self.statement_diverges(&s))
+            })
+    }
+
+    fn arms_prove(&self, expected: Ty, e: &SyntaxNode) -> bool {
+        let mut arms = e.children().filter(|c| c.kind() == K::MATCH_ARM).peekable();
+        arms.peek().is_some()
+            && arms.all(|arm| {
+                arm.children()
+                    .filter(|c| is_expr(c.kind()))
+                    .last()
+                    .is_some_and(|x| self.proves_never(expected, &x))
+            })
+    }
+
+    /// Report E0401 where `never` is promised and `value`, of unknown type,
+    /// is not shown to diverge.
+    fn expect_diverges(&mut self, expected: Ty, found: Ty, value: &SyntaxNode) {
+        if !self.never_unproven(expected, found)
+            || self.proves_never(expected, value)
+            || self.unreachable(value)
+        {
+            return;
+        }
+        let open_match = value
+            .descendants()
+            .any(|n| self.open_matches.contains(&span(&n)) && self.arms_prove(expected, &n));
+        let (what, note) = match self.deref_ty(expected) {
+            Ty::Func(_) => (
+                "this function can return",
+                "give the function a `never` return type, or end it with `panic(...)`",
+            ),
+            _ if open_match => (
+                "this can end",
+                "the `match` does not cover every value; add a last arm `_ => panic(...)`",
+            ),
+            _ => (
+                "this can end",
+                "every path must diverge; end it with `panic(...)`",
+            ),
+        };
+        let d = Diagnostic::error(
+            "E0401",
+            format!(
+                "mismatched types: expected {}, but {what}",
+                self.tn(expected)
+            ),
+            span(value),
+        )
+        .with_note(note);
+        self.report_once(value, d);
     }
 
     fn record_reference_value(&mut self, e: &SyntaxNode, ty: Ty) {
@@ -13848,6 +14111,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         };
 
         let Some(id) = enum_id else {
+            if !self.covers_all(&arms, scrut_ty) {
+                self.open_matches.insert(span(e));
+            }
             // Patterns must still fit a known scrutinee type: a case
             // pattern cannot match an integer.
             let mut patterns_valid = true;
@@ -13859,7 +14125,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
             }
             if matches!(want, Ty::Union(_)) {
-                return as_union(self, &bodies);
+                let t = as_union(self, &bodies);
+                let open = self.open_matches.contains(&span(e));
+                return if open && self.never_unproven(want, Ty::Unknown) {
+                    Ty::Unknown
+                } else {
+                    t
+                };
             }
             if patterns_valid
                 && matches!(
@@ -13890,6 +14162,74 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return as_union(self, &bodies);
         }
         self.join_match_bodies(&bodies)
+    }
+
+    /// Whether the arms of a match on a value that is not typed as an enum
+    /// cover every value.
+    fn covers_all(&mut self, arms: &[SyntaxNode], scrutinee: Ty) -> bool {
+        let ty = self.deref_ty(scrutinee);
+        // The patterns are only read here, not reported on.
+        let diags = std::mem::take(&mut self.diags);
+        let mut rows = Vec::new();
+        let mut bools = [false; 2];
+        let mut cases = HashSet::new();
+        for arm in arms {
+            let Some(pat) = arm_pattern(arm).filter(|_| child(arm, K::MATCH_GUARD).is_none())
+            else {
+                continue;
+            };
+            for lit in pat.descendants().filter(|p| p.kind() == K::LITERAL_PAT) {
+                bools[0] |= first_token(&lit, K::FALSE_KW).is_some();
+                bools[1] |= first_token(&lit, K::TRUE_KW).is_some();
+            }
+            let alts = if pat.kind() == K::OR_PAT {
+                pat.children().collect()
+            } else {
+                vec![pat.clone()]
+            };
+            for alt in alts {
+                let whole = case_fields(&alt).iter().all(|f| {
+                    matches!(f.kind(), K::WILDCARD_PAT | K::REST_PAT)
+                        || (f.kind() == K::IDENT_PAT && !names_capital(f))
+                });
+                if whole && matches!(alt.kind(), K::CASE_PAT | K::IDENT_PAT) {
+                    cases.extend(case_name(&alt).map(|t| t.text().to_string()));
+                }
+            }
+            // Without the enum, a bare case name looks like a binding.
+            let names_case = !matches!(ty, Ty::Enum(_))
+                && pat
+                    .descendants()
+                    .any(|p| p.kind() == K::IDENT_PAT && names_capital(&p));
+            if let Some(p) = self.lower_pattern(&pat, ty).filter(|_| !names_case) {
+                rows.push(vec![p]);
+            }
+        }
+        for d in std::mem::replace(&mut self.diags, diags) {
+            self.reported.remove(&(d.code, d.span));
+        }
+        (ty == Ty::Bool && bools == [true; 2])
+            || (ty.is_opaque() && self.covers_named_enums(&cases))
+            || !self.useful(&rows, &[Pat::Wild], &[ty])
+    }
+
+    /// Whether `cases` holds all cases of every enum that has one of them,
+    /// so that a value of any of those enums is covered.
+    fn covers_named_enums(&self, cases: &HashSet<String>) -> bool {
+        let plain = self
+            .enums
+            .iter()
+            .filter(|d| d.generic.is_none())
+            .map(|d| d.cases.iter().map(|c| &c.name).collect::<Vec<_>>());
+        let generic = self
+            .generics
+            .iter()
+            .map(|d| d.cases.iter().map(|(n, _)| n).collect());
+        let mut named = plain
+            .chain(generic)
+            .filter(|names| names.iter().any(|&n| cases.contains(n)))
+            .peekable();
+        named.peek().is_some() && named.all(|names| names.iter().all(|&n| cases.contains(n)))
     }
 
     fn declare_option_pattern(
@@ -15773,10 +16113,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.checked_iterator_next.remove(&span(e));
         self.checked_method_results.remove(&span(e));
         self.checked_string_results.remove(&span(e));
+        self.never_calls.remove(&span(e));
         let t = self.call_inner(e, expected);
         let Some(c) = e.children().find(|c| is_expr(c.kind())) else {
             return t;
         };
+        if self.calls_never_method(&c) {
+            self.never_calls.insert(span(e));
+        }
         if c.kind() == K::FIELD_EXPR
             && !self.diags[start_diags..]
                 .iter()
@@ -17279,6 +17623,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .flatten();
         let mut arg_tys: Vec<Option<(Ty, SyntaxNode)>> = vec![None; args.len()];
         let mut slots = Vec::new();
+        let mut filled = Vec::new();
         let mut nth = 0;
         let fold_callee = callee.as_ref().filter(|c| {
             sig.is_none()
@@ -17432,7 +17777,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
                 slots.push((p, *ty));
             }
+            if let (Some(slot), Some((ty, _))) = (slot, &t) {
+                filled.push((slot, *ty));
+            }
             arg_tys[index] = t;
+        }
+        if let Some((params, .., Ty::Param(p))) = &sig {
+            if !spread && foreign.contains(p) && self.generic_never(*p, params, &filled) {
+                self.never_calls.insert(span(e));
+            }
         }
         self.call_args.insert(
             span(e),
