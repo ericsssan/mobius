@@ -647,6 +647,12 @@ impl Checker<'_> {
             }
             Ty::Func(i) => {
                 let mut def = self.fn_tys[i as usize].clone();
+                // The items repeat what the whole parameters say.
+                for (i, item) in std::mem::take(&mut def.items).into_iter().enumerate() {
+                    if let Some(item) = item {
+                        def.params[i] = self.item_type(item);
+                    }
+                }
                 for part in def.params.iter_mut().chain([&mut def.ret]) {
                     *part = self.whole_of(*part).0;
                 }
