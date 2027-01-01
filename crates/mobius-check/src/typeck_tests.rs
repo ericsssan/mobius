@@ -339,8 +339,8 @@ fn names_resolve_in_other_constructs() {
 struct User { name: String }
 fn f(xs: i32) {
     let g = (x: i32) => x
-    for i in xs { log(i) }
-    match xs { n => n }
+    for i in 0..3 { log(xs) }
+    match xs { n => log(n) }
     json.parse("a")
     let s = xs |> trim() |> pad(xs)
     todo()
@@ -667,11 +667,9 @@ fn generic_method_arguments_use_checked_receiver_evidence() {
             );
             // `alias = other` assigns a `&mut Other` to a `&mut Host`.
             let assigns_other = body.contains("\n alias = other");
-            let expected: &[&str] = if (reject && value == "x") || assigns_other {
-                &["E0401"]
-            } else {
-                &[]
-            };
+            let wrong_argument = value == "x" && (reject || assigns_other);
+            let errors = usize::from(wrong_argument) + usize::from(assigns_other);
+            let expected = vec!["E0401"; errors];
             assert_eq!(codes(&src), expected, "{generics} / {receiver} / {body}");
         }
     }
@@ -1391,8 +1389,10 @@ fn match_case_name_mismatch() {
 
 #[test]
 fn match_on_non_enum() {
-    // Match on a non-enum type is silently typed as unknown (no false errors).
+    // The arms give the function a value it has no result for.
     let src = "fn f(x: i32) {\n    match x { n => n }\n}\n";
+    assert_eq!(codes(src), ["E0401"]);
+    let src = "fn f(x: i32) i32 {\n    match x { n => n }\n}\n";
     assert_eq!(codes(src), Vec::<&str>::new());
 }
 
@@ -3173,13 +3173,13 @@ fn f64_literals_and_match_payloads_check_return_types() {
 }
 
 #[test]
-fn f64_match_preserves_unknown_and_integer_fallback() {
+fn f64_match_joins_its_arms_with_any_scrutinee() {
     let src = "fn f<T>(flag: bool, value: T) bool = match flag { true => 1.0, false => value.opaque() }\n";
     assert_eq!(codes(src), ["E0401"]);
     let src = "fn f(flag: bool) bool = match flag { true => 1, false => 2 }\n";
-    assert!(codes(src).is_empty());
+    assert_eq!(codes(src), ["E0401"]);
     let float_scrutinee = "fn f(value: f64) bool = match value { _ => 1.0 }\n";
-    assert!(codes(float_scrutinee).is_empty());
+    assert_eq!(codes(float_scrutinee), ["E0401"]);
     assert!(codes("fn f() i32 = 1 + 2\n").is_empty());
 }
 

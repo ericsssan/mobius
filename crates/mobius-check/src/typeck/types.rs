@@ -745,6 +745,11 @@ impl Checker<'_> {
         facts
     }
 
+    /// Whether every part of `t` is known.
+    pub(super) fn is_known(&self, t: Ty) -> bool {
+        self.part_facts(t).known
+    }
+
     /// Whether `t` holds a slice inside another type, as `Option<[]T>` does.
     pub(super) fn holds_slice(&self, t: Whole) -> bool {
         self.part_facts(t.0).holds_slice

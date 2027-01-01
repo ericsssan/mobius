@@ -2502,7 +2502,7 @@ fn borrowed_option_match_var_alias_access_follows_reassignment_and_joins() {
         ("item", "alias = other.me().me()", &NONE[..]),
         ("item", "alias = (other.me()).with(1)", &NONE[..]),
         ("item", "alias = other.tp()", &NONE[..]),
-        ("item", "alias = other.with(false)", &NONE[..]),
+        ("item", "alias = other.with(false)", &["E0401"][..]),
         ("item", "alias = other.with()", &NONE[..]),
         ("item", "alias = other.with(1, 2)", &NONE[..]),
         ("item", "alias = other.with(wrong: 1)", &NONE[..]),

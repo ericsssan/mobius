@@ -4190,10 +4190,13 @@ fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
     let main = format!(
         "import app.m\nfn f(xs: &m.P) {{\n for (i, item) in (xs.enumerate(0)) {{ {tail} }}\n}}\n"
     );
-    assert_eq!(all(&[("app", "main", &main), ("app", "m", visible)]), NONE);
+    assert_eq!(
+        all(&[("app", "main", &main), ("app", "m", visible)]),
+        ["E0401"]
+    );
     assert_eq!(
         all(&[("app", "main", &main), ("app", "m", &hidden)]),
-        ["E1505"]
+        ["E0401", "E1505"]
     );
 }
 
@@ -4393,7 +4396,7 @@ fn scalar_match_preserves_known_list_arm_shapes() {
             "let n: bool = items",
             NONE.as_slice(),
         ),
-        ("1", "false", "let n: String = items", NONE.as_slice()),
+        ("1", "false", "let n: String = items", &["E0401"][..]),
     ] {
         let main = format!(
             "fn f(b: bool, opaque: Set<i64>) {{\n let items = match b {{ true => {a}, false => {b} }}\n {tail}\n}}\n"
@@ -4437,7 +4440,7 @@ fn scalar_match_list_join_preserves_pattern_and_union_checks() {
     assert_eq!(all(&[("app", "main", partial)]), NONE);
     let opaque =
         "fn f(s: Set<i64>) {\n let items = match s.value() { _ => [1] }\n let n: bool = items\n}\n";
-    assert_eq!(all(&[("app", "main", opaque)]), NONE);
+    assert_eq!(all(&[("app", "main", opaque)]), ["E0401"]);
     let expected = "error E { Bad }\nfn f(b: bool, x: E!List<i64>) E!List<i64> = match b { true => x, false => [1] }\n";
     assert_eq!(all(&[("app", "main", expected)]), NONE);
 }
@@ -5773,7 +5776,7 @@ fn checked_for_elements_use_resolved_declarations() {
             "struct List<T> { value: i64 }",
             "Public",
             "xs",
-            &["E1505"][..],
+            &["E0401", "E1505"][..],
         ),
         ("", "Public", "xs.iter(0)", &["E1505"][..]),
     ] {

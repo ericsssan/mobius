@@ -18,6 +18,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 use rowan::NodeOrToken;
 
+pub(crate) mod places;
 mod types;
 
 use types::{Generic, Over, Types, Whole};
@@ -892,7 +893,7 @@ fn default_rows(rows: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
         .collect()
 }
 
-fn is_expr(k: K) -> bool {
+pub(crate) fn is_expr(k: K) -> bool {
     matches!(
         k,
         K::LITERAL
@@ -5876,6 +5877,10 @@ impl Checker<'_> {
     }
 
     fn item(&mut self, item: &SyntaxNode) {
+        // The type parameters of the function before it are not in scope.
+        if item.parent().is_some_and(|p| p.kind() == K::SOURCE_FILE) {
+            self.cur_fn = None;
+        }
         match item.kind() {
             K::FN_DECL => self.function(item),
             K::TYPE_ALIAS if item.parent().is_some_and(|p| p.kind() == K::SOURCE_FILE) => {
@@ -7976,9 +7981,7 @@ impl Checker<'_> {
             .cloned()
             .unwrap_or_default()
         {
-            if self.fits(expected, t) || !self.literal_branch_fits(expected, &branch) {
-                self.expect(expected, t, &branch);
-            }
+            self.expect_late(expected, t, &branch);
         }
     }
 
@@ -8694,6 +8697,7 @@ impl Checker<'_> {
         self.record_type(span(e), self.shown_type(e, t));
         self.note_union(e, t);
         self.default_cap(e, t);
+        self.compare_in_place(e, t);
         t
     }
 
@@ -9145,18 +9149,8 @@ impl Checker<'_> {
         }
         let recv = callee.children().find(|c| is_expr(c.kind()))?;
         let method = first_token(callee, K::IDENT)?.text().to_string();
-        let owner = match self.receiver_type(&recv) {
-            Ty::Struct(id) => Some(self.structs[id as usize].name.clone()),
-            Ty::Enum(id) => {
-                let def = &self.enums[id as usize];
-                Some(match &def.generic {
-                    Some((g, _)) => self.generics[*g as usize].name.clone(),
-                    None => def.name.clone(),
-                })
-            }
-            _ => None,
-        };
-        if let Some(owner) = owner {
+        let receiver = self.receiver_type(&recv);
+        if let Some(owner) = self.owner_name(receiver) {
             return Some((self.declared_signature(owner, method)?, 1));
         }
         // `Type.method(...)`
@@ -9172,6 +9166,21 @@ impl Checker<'_> {
             .alias_head(&recv, &path)
             .unwrap_or_else(|| self.canon(&path));
         Some((self.declared_signature(owner, method)?, 0))
+    }
+
+    /// The name that the methods of the struct or enum `t` are declared under.
+    fn owner_name(&self, t: Ty) -> Option<String> {
+        match t {
+            Ty::Struct(id) => Some(self.structs[id as usize].name.clone()),
+            Ty::Enum(id) => {
+                let def = &self.enums[id as usize];
+                Some(match &def.generic {
+                    Some((g, _)) => self.generics[*g as usize].name.clone(),
+                    None => def.name.clone(),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The generic type `name` with unknown type arguments, enough to find
@@ -9233,9 +9242,9 @@ impl Checker<'_> {
     }
 
     /// Record the result that `sig` declares for a call the checker does not
-    /// type. The first `skip` parameters are filled already. Arguments for
-    /// parameters that promise `never` are checked; when they cannot be
-    /// matched, the call has no result to rely on.
+    /// type. The first `skip` parameters are filled already. Arguments are
+    /// compared with their parameters; when those for parameters that promise
+    /// `never` cannot be matched, the call has no result to rely on.
     fn declared_call(
         &mut self,
         e: &SyntaxNode,
@@ -9256,10 +9265,17 @@ impl Checker<'_> {
         let mut filled = Vec::new();
         for (slot, (_, value)) in slots.iter().flatten().zip(args) {
             let Some(value) = value else { continue };
-            let (param, found) = (sig.params[*slot], self.value_type(value));
+            let (param, value) = (sig.params[*slot], &Self::ungroup_expr(value));
+            let found = self.value_type(value);
             filled.push((*slot, found));
             if clean && promises[*slot] {
                 self.expect(param, found, value);
+            } else if clean && self.is_known(param) && self.foreign_params(&[param]).is_empty() {
+                // One with a part not known here, such as the `T` of an impl, is not compared.
+                if let Some(found) = self.late_type(param, found, value) {
+                    let reference = sig.param_references[*slot].as_ref();
+                    self.expect_reference(param, reference, found, value, true);
+                }
             }
         }
         let foreign = self.foreign_params(&[sig.ret]);
@@ -14727,8 +14743,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(cond) = parts.first() else {
             return Ty::Unknown;
         };
-        let ct = self.expr(cond);
-        self.expect(Ty::Bool, ct, cond);
+        self.expr(cond);
         // With no expected type, a bare `None` branch takes the other's type.
         let (then, els) = match (parts.get(1), parts.get(2)) {
             (Some(t), Some(b)) if want.is_opaque() && self.defers(t) && !self.defers(b) => {
@@ -14896,25 +14911,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     t
                 };
             }
-            if patterns_valid
-                && matches!(
-                    scrut_ty,
-                    Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Char | Ty::Str | Ty::String
-                )
-                && bodies
-                    .iter()
-                    .any(|(t, _)| matches!(t, Ty::List(_) | Ty::F64))
-            {
-                return self.join_match_bodies(&bodies);
+            let mut types: Vec<Ty> = bodies.iter().map(|b| b.0).collect();
+            types.retain(|t| !matches!(t, Ty::Never | Ty::Unknown));
+            types.dedup();
+            // Values of two error sets are left to the place that takes them.
+            let error_sets = types.len() > 1 && types.iter().all(|&t| self.is_error(t));
+            if !patterns_valid || error_sets {
+                return Ty::Unknown;
             }
-            // Other non-enum matches keep the existing result fallback:
-            // only agreeing enum arms establish a result type.
-            return match bodies
-                .iter()
-                .try_fold(Ty::Never, |acc, (t, _)| join(acc, *t))
-            {
-                Some(t @ Ty::Enum(_)) => t,
-                _ => Ty::Unknown,
+            // When every arm diverges, the patterns may still leave a value out.
+            return match self.join_match_bodies(&bodies) {
+                Ty::Never => Ty::Unknown,
+                t => t,
             };
         };
         if !self.match_cases(e, &arms, id) {
@@ -18602,6 +18610,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .map(|t| t.as_ref().map_or(Ty::Unknown, |x| x.0))
                 .collect(),
         );
+        if !spread && stored.len() == arg_tys.len() {
+            let map = matches!(self.std_callee(callee.as_ref()), Some((Ty::Map(_), _)));
+            for (i, (want, arg)) in stored.into_iter().zip(&arg_tys).enumerate() {
+                match arg {
+                    Some((found, at)) if map && i == 0 => self.expect_key(want, *found, at),
+                    Some((found, at)) => self.expect_late(want, *found, at),
+                    None => {}
+                }
+            }
+        }
         // Parameters built from a type parameter, such as `&T` or `[]T`,
         // are not compared with a reference.
         let mut generic_slots = Vec::new();
