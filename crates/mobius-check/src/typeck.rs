@@ -24,7 +24,7 @@ use types::{Generic, Over, Types, Whole};
 #[cfg(test)]
 pub(crate) use types::{STEPS, same_parameters};
 
-use crate::aliases::{builtin_from_alias, from_alias, takes_generics};
+use crate::aliases::{GenericDecl, builtin_from_alias, from_alias, generic_decl};
 use crate::modules::{Pkg, Vis, vis_of};
 use crate::moves::{
     SelfMode, Storage, binders, check_signature, receiver_type, ret_type, self_mode, tails,
@@ -630,9 +630,7 @@ fn declared_locally(n: &SyntaxNode, name: &str) -> bool {
 /// The type parameter list of the declaration `n`. A node that takes none is
 /// not searched: a type may have very many children.
 pub(super) fn generic_params(n: &SyntaxNode) -> Option<SyntaxNode> {
-    takes_generics(n)
-        .then(|| child(n, K::GENERIC_PARAMS))
-        .flatten()
+    generic_decl(n).and_then(|_| child(n, K::GENERIC_PARAMS))
 }
 
 /// The type parameter names a declaration introduces itself.
@@ -2448,18 +2446,23 @@ impl Checker<'_> {
         Some(*t)
     }
 
-    /// `T` written in its declaring function or impl (§13).
+    /// The type parameter `text` of a declaration around `n` (§13).
     fn type_param(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
         if child(n, K::GENERIC_ARGS).is_some() || text.contains('.') {
             return None;
         }
-        let owner = self.pkg.origin(n).ancestors().find(|a| {
-            matches!(a.kind(), K::FN_DECL | K::IMPL_DECL | K::TRAIT_DECL)
-                && own_generics(a).iter().any(|g| g == text)
-        })?;
-        // Each impl gives a trait's parameter its own type.
-        if owner.kind() == K::TRAIT_DECL {
-            return Some(Ty::Unknown);
+        let (owner, decl) = (self.pkg.origin(n).ancestors())
+            .filter_map(|a| generic_decl(&a).map(|decl| (a, decl)))
+            .find(|(a, _)| own_generics(a).iter().any(|g| g == text))?;
+        match decl {
+            GenericDecl::Fn | GenericDecl::Impl => {}
+            // Each use or impl gives the parameter its own type.
+            GenericDecl::Struct
+            | GenericDecl::Enum
+            | GenericDecl::ErrorSet
+            | GenericDecl::Trait
+            | GenericDecl::Alias
+            | GenericDecl::Distinct => return Some(Ty::Unknown),
         }
         let i = match self
             .tparams
@@ -3555,7 +3558,11 @@ impl Checker<'_> {
         let mut ids: Vec<u32> = Vec::new();
         let mut known = true;
         for t in &sets {
-            if self.alias_target(t, self.scope_mod()).is_some() {
+            // In an expansion only `bound_name` finds a parameter around it.
+            let text = t.text().to_string();
+            if self.bound_name(t, text.trim()).is_none()
+                && self.alias_target(t, self.scope_mod()).is_some()
+            {
                 known = false;
                 self.alias_before_bang(t);
                 continue;
@@ -3652,10 +3659,6 @@ impl Checker<'_> {
             return;
         };
         let name = path.text().to_string().trim().to_string();
-        // A type parameter shadows an alias of the same name.
-        if self.env.iter().any(|(p, _)| *p == name) {
-            return;
-        }
         let Some(root) = t.ancestors().last() else {
             return;
         };

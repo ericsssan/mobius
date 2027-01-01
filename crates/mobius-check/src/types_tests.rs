@@ -513,6 +513,69 @@ fn what_is_wrong_in_a_part_of_a_written_type_is_reported_once_at_its_place() {
 }
 
 #[test]
+fn a_type_parameter_hides_an_item_of_its_name() {
+    // `@` is the name of the item: that of the parameter, or another one.
+    let items = [
+        "struct @ { x: i64 }",
+        "struct @<X> { x: X }",
+        "enum @ { A, B }",
+        "error @ { Gone }",
+        "type @ = (i64, i64)",
+        "type @ = Bad",
+        "type @<X> = (X, i64)",
+        "distinct @ = i64",
+        "trait @ { fn t(self) void }",
+    ];
+    let accepted = [
+        "struct H<T> { f: $ }",
+        "struct H<T> { f: $ }\nfn u(h: H<i64>) { let y = h.f }",
+        "enum H<T> { C(f: $), N }",
+        "error H<T> { C(f: $), N }",
+        "type H<T> = $",
+        "type H<T> = $\nstruct K<T> { f: (H<T>, i64) }",
+        "trait H<T> { fn m(self, k: $) void }",
+        "trait H<T> { fn m(self) $ }",
+    ];
+    // A function or an impl refuses its own parameter before `!`.
+    let refused = [
+        "fn g<T>(k: $) {}",
+        "fn g<T>() $ { todo() }",
+        "fn g<T>(x: T) { let y: $ = todo() }",
+        "fn g<T>(x: T) { let y = (k: $) => {} }",
+        "struct G<A> { a: A }\nimpl<T> G<T> { fn m(self, k: $) {} }",
+        "struct G<A> { a: A }\nimpl G<i64> { fn m<T>(self, k: $) {} }",
+    ];
+    for shape in [
+        "T!i64",
+        "(T!i64, i64)",
+        "List<T!i64>",
+        "Id<T!i64>",
+        "(Id<T!i64>, i64)",
+        "Set<(T | Bad!i64, i64)>",
+        "(Bad!T, i64)",
+    ] {
+        for place in accepted.iter().chain(&refused) {
+            let run = |item: &str, name: &str| {
+                let item = item.replace('@', name);
+                let place = place.replace('$', shape);
+                let src = format!("error Bad {{ Io }}\ntype Id<X> = X\n{item}\n{place}\n");
+                let found = check_source(&src).diagnostics.into_iter();
+                found
+                    .map(|d| (d.code, d.span, d.message))
+                    .collect::<Vec<_>>()
+            };
+            for item in items {
+                let found = run(item, "T");
+                assert_eq!(found, run(item, "Q"), "{item} {place} {shape}");
+                if accepted.contains(place) {
+                    assert_eq!(found, [], "{item} {place} {shape}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn what_is_wrong_in_a_written_type_that_no_value_has_is_reported() {
     for at in [
         "const C: @ = todo()",
