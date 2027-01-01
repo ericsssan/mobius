@@ -62,6 +62,7 @@ fn writes_through_a_shared_reference_are_e0301() {
         "impl P { fn set(self: &P) { self.n = 1 } }",
         "impl P { fn set(self: &Self) { self.n = 1 } }",
         "impl P { fn set(self) { self.n = 1 } }",
+        "impl W { fn set(self) { self.inner.n = 1 } }",
         "impl P { fn set(self: (&Self)) { self.n = 1 } }",
         "impl P { fn set(self: Self) { self.n = 1 } }",
         "impl P { fn set(self: &P) { self.tags[0] = 1 } }",
@@ -126,6 +127,7 @@ fn writes_through_a_mutable_reference_or_an_owned_var_are_accepted() {
         "impl Z for [2]&mut P { fn z(self) { self[0].n = 1 } }",
         "impl P { fn set(self: &mut Self) { let me = self\nme.n = 1 } }",
         "impl P { fn set(self: &mut Self) { let g = () => { self.n = 1 }\ng() } }",
+        "impl P { fn f(self) { var q = mk()\nq.n = 2 } }",
         // Results.
         "fn f() { var a = mk()\npickMut(&mut a).n = 1\nlet r = pickMut(&mut a)\nr.n = 2 }",
         "fn f() { var a = mk()\nid(&mut a).n = 1\nlet r = id(&mut a)\nr.n = 2 }",

@@ -1786,8 +1786,6 @@ struct Checker<'a> {
     owned_value_uses: HashSet<Span>,
     scalar_referents: HashMap<Span, Ty>,
     scalar_reference_reads: HashSet<Span>,
-    copied_uses: HashSet<Span>,
-    reference_uses: HashSet<Span>,
     owned_pattern_bindings: std::collections::HashSet<Span>,
     owned_while_conditions: std::collections::HashSet<Span>,
     /// Whether to record `types` (only `mobius query type-at` needs them).
@@ -1936,12 +1934,6 @@ pub struct Facts {
     pub(super) borrowed_owned_uses: HashMap<Span, bool>,
     /// By-value reads of checked scalar referents.
     pub(super) scalar_reference_reads: HashSet<Span>,
-    /// Values given to a place that owns a copy scalar.
-    pub(super) copied_uses: HashSet<Span>,
-    /// Arguments of declared calls for a parameter of a reference type.
-    pub(super) reference_uses: HashSet<Span>,
-    /// Expressions whose value, possibly read through a reference, is a copy scalar.
-    pub(super) scalar_values: HashSet<Span>,
     /// Expressions that refer to a checked copy scalar with exclusive access.
     pub(super) exclusive_scalar_referents: HashSet<Span>,
     /// Scalar bindings whose iterator slot type has no reference access.
@@ -2123,8 +2115,6 @@ pub(crate) fn check_module(
         owned_value_uses: HashSet::new(),
         scalar_referents: HashMap::new(),
         scalar_reference_reads: HashSet::new(),
-        copied_uses: HashSet::new(),
-        reference_uses: HashSet::new(),
         owned_pattern_bindings: std::collections::HashSet::new(),
         owned_while_conditions: std::collections::HashSet::new(),
         record_types,
@@ -2218,14 +2208,6 @@ pub(crate) fn check_module(
         noncopy_reference_pointees: c.noncopy_reference_pointees,
         borrowed_owned_uses: c.borrowed_owned_uses,
         scalar_reference_reads: c.scalar_reference_reads,
-        copied_uses: c.copied_uses,
-        reference_uses: c.reference_uses,
-        scalar_values: c
-            .value_types
-            .iter()
-            .filter(|&(_, &ty)| Checker::scalar_copies(ty))
-            .map(|(at, _)| at.clone())
-            .collect(),
         exclusive_scalar_referents: c.scalar_referents.into_keys().collect(),
         owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
@@ -9287,16 +9269,6 @@ impl Checker<'_> {
             let Some(value) = value else { continue };
             let (param, found) = (sig.params[*slot], self.value_type(value));
             filled.push((*slot, found));
-            let at = span(&Self::ungroup_expr(value));
-            match sig.param_references[*slot] {
-                None if Self::scalar_copies(param) => {
-                    self.copied_uses.insert(at);
-                }
-                Some(ReferenceExpectation::Direct { .. }) => {
-                    self.reference_uses.insert(at);
-                }
-                _ => {}
-            }
             if clean && promises[*slot] {
                 self.expect(param, found, value);
             }
@@ -10916,7 +10888,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         .unwrap_or(Ty::Unknown);
                     let found = match &value {
                         Some(v) => self.expr_as(v, field_ty),
-                        None => self.shorthand(&tok),
+                        None => {
+                            let found = self.shorthand(&tok);
+                            self.expr_copy.insert(span(&c), self.copy_of(found));
+                            found
+                        }
                     };
                     let Some(id) = id else { continue };
                     let name = tok.text().to_string();
@@ -18053,10 +18029,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             ty => ty,
         };
         if expected.is_opaque() {
-            return;
-        }
-        if Self::scalar_copies(expected) {
-            self.copied_uses.insert(span(&Self::ungroup_expr(value)));
             return;
         }
         let mut values = Vec::new();

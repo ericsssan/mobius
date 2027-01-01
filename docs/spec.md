@@ -698,7 +698,8 @@ Known gaps in the M1 checker:
 - While any `&` borrow is live, the place may not be mutated or moved (E0709).
 - A borrow is live from creation through its last use, including uses through a result or alias that carries it (non-lexical). A returned borrow (7.3) keeps its source parameter's argument borrowed for as long as the result is live.
 - Disjoint fields of the same struct may be borrowed independently (`&mut a.x` and `&a.y`). Index projections never count as disjoint: `&mut v[i]` conflicts with `&v[j]` for any `i`, `j`.
-- A method receiver is borrowed for the call: mutably when the method takes `&mut self` (for std types: `push`, `pop`, `insert`, `remove`, `iterMut`, `getMut`, `clear`, `sort`, ...), shared otherwise. A `for` loop keeps what its iterable borrows borrowed through the whole loop, and `if let` / `match` bindings hold what the scrutinee borrows.
+- What an operand of a call, or an element or field of a literal, borrows stays borrowed until the call or literal is complete, so `two(&mut u, &mut u)` is E0708 and `two(&u, u)` is E0709. A parameter, element or field whose type is not borrow-carrying (§7.2), such as `i64` or `(i64, i64)`, holds no borrow.
+- A method receiver is borrowed for the call: mutably when the method takes `&mut self` (for std types: `push`, `pop`, `insert`, `remove`, `iterMut`, `getMut`, `clear`, `sort`, ...), shared otherwise. The receiver is evaluated first, but its borrow counts only once the arguments are ready, so `v.push(v.len())` is valid; an argument that still holds a conflicting borrow of the receiver, or moves it, is refused. A `for` loop keeps what its iterable borrows borrowed through the whole loop, and `if let` / `match` bindings hold what the scrutinee borrows.
 
 ```
 var v = List<i64>.new()

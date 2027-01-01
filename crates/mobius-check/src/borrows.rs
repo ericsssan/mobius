@@ -204,8 +204,12 @@ pub(super) enum ViewRole {
     Derived,
 }
 
+/// A parameter's name and written type, as the slot its argument fills.
+pub(super) type ParamSlot = (Option<String>, Option<SyntaxNode>);
+
 #[derive(Clone, Debug)]
 pub(super) struct MethodInfo {
+    pub(super) params: Vec<ParamSlot>,
     pub(super) mode: SelfMode,
     pub(super) ret_carry: bool,
     pub(super) result_storage: Storage,
@@ -216,6 +220,7 @@ pub(super) struct FnSig {
     /// Per parameter: name, `Some(mutable)` for a `&T`/`&mut T` type,
     /// and whether it is an `escaping fn`.
     pub(super) params: Vec<(Option<String>, Option<bool>, bool)>,
+    pub(super) slots: Vec<ParamSlot>,
     pub(super) ret_carry: bool,
     pub(super) shared_result: bool,
     pub(super) generic_identity: bool,
@@ -253,6 +258,11 @@ pub(super) struct Borrows {
     /// Holder uses: binding, position, node and loans held at that use.
     pub(super) uses: Vec<(usize, Span, SyntaxNode, Vec<usize>)>,
     pub(super) accesses: Vec<Access>,
+    /// Operands of the calls and literals being read, and the loans each
+    /// keeps until its call or literal is complete.
+    pub(super) operands: Vec<(usize, Vec<usize>)>,
+    /// Receivers moved because their method is not known.
+    pub(super) guessed_moves: HashSet<Span>,
     /// Where the next access takes place, if not at its own node.
     pub(super) access_end: Option<usize>,
     /// A holder outliving the owner of a loan it holds: holder, loan,
@@ -303,6 +313,19 @@ pub(crate) fn carrying(t: &SyntaxNode) -> bool {
     }
 }
 
+/// The parameters of `f` but for `self`.
+pub(super) fn param_slots(f: &SyntaxNode, pkg: &Pkg) -> Vec<ParamSlot> {
+    child(f, K::PARAM_LIST)
+        .into_iter()
+        .flat_map(|l| l.children().filter(|p| p.kind() == K::PARAM))
+        .map(|p| {
+            let name = child(&p, K::IDENT_PAT).and_then(|i| first_token(&i, K::IDENT));
+            let ty = super::param_type(&p).map(|t| pkg.expand(&t));
+            (name.map(|t| t.text().to_string()), ty)
+        })
+        .collect()
+}
+
 pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>, pkg: &Pkg) -> FnSig {
     let ret_written = ret_type(f).map(|t| pkg.expand(&t));
     let params = child(f, K::PARAM_LIST)
@@ -351,6 +374,7 @@ pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>, pkg: &Pkg) -> F
         shared_result,
         generic_identity,
         params,
+        slots: param_slots(f, pkg),
         ret_carry: ret_written.as_ref().is_some_and(carrying),
         result_storage: ret_written
             .as_ref()
@@ -438,7 +462,11 @@ pub(super) fn receiver_conflict(
     at: Span,
 ) -> Diagnostic {
     let (code, how, rule) = if mutable {
-        ("E0708", "mutably borrowed", "an argument may not use it")
+        (
+            "E0708",
+            "mutably borrowed",
+            "an argument may not keep a borrow of it or move it",
+        )
     } else {
         ("E0709", "borrowed", "an argument may not mutate or move it")
     };
@@ -562,17 +590,23 @@ impl Mover<'_> {
         self.vars[v].borrow || self.vars[v].carry || !self.holds_of(v).is_empty()
     }
 
-    /// Every loan active now, with its holders.
-    fn active(&self) -> Vec<(usize, Vec<usize>)> {
+    /// The loans active now that an access of `kind` to `v` may conflict
+    /// with, with their holders.
+    fn active(&self, v: usize, kind: Acc) -> Vec<(usize, Vec<usize>)> {
         let mut map: HashMap<usize, Vec<usize>> = HashMap::new();
         let states = std::iter::once(&self.state).chain(self.lambdas.iter().map(|l| &l.outer));
-        for s in states {
-            for (h, ls) in &s.holds {
-                for l in ls {
-                    let e = map.entry(*l).or_default();
-                    if !e.contains(h) {
-                        e.push(*h);
-                    }
+        let operands = self.bw.operands.iter().map(|(h, ls)| (h, ls));
+        for (h, ls) in states.flat_map(|s| &s.holds).chain(operands) {
+            for l in ls {
+                let loan = &self.bw.loans[*l];
+                if loan.owner != Some(v)
+                    || loan.kind != LoanKind::Mut && matches!(kind, Acc::Read | Acc::Shared)
+                {
+                    continue;
+                }
+                let e = map.entry(*l).or_default();
+                if !e.contains(h) {
+                    e.push(*h);
                 }
             }
         }
@@ -586,7 +620,8 @@ impl Mover<'_> {
         if self.state.dead {
             return;
         }
-        let active = self.active();
+        let source = self.collection_alias_source(v);
+        let active = self.active(source, kind);
         if active.is_empty() {
             return;
         }
@@ -608,7 +643,7 @@ impl Mover<'_> {
             });
         }
         self.bw.accesses.push(Access {
-            v: self.collection_alias_source(v),
+            v: source,
             path,
             kind,
             node: node.clone(),
@@ -1381,6 +1416,7 @@ impl Mover<'_> {
             Some(Owner::Named(t)) => self.method_infos.get(&(t, m.to_string())).cloned(),
             Some(Owner::Std | Owner::StdIter) => None,
             Some(Owner::Cap) => Some(MethodInfo {
+                params: Vec::new(),
                 mode: SelfMode::Value,
                 ret_carry: false,
                 result_storage: Storage::Unknown,
@@ -1388,6 +1424,7 @@ impl Mover<'_> {
             None => {
                 let all = self.method_names.get(m)?;
                 Some(MethodInfo {
+                    params: Vec::new(),
                     mode: if all.iter().any(|i| i.mode == SelfMode::Mut) {
                         SelfMode::Mut
                     } else if all.iter().any(|i| i.mode == SelfMode::Shared) {
@@ -1912,10 +1949,32 @@ impl Mover<'_> {
         Some((start..after, proven_end))
     }
 
+    /// Whether `p`, in an operand of `e`, is always followed by a jump out of
+    /// `e`, which then does not use its operands.
+    fn leaves(&self, p: &SyntaxNode, e: &SyntaxNode) -> bool {
+        let mut leaves = false;
+        for a in p.ancestors().take_while(|a| a != e) {
+            if is_loop(a.kind()) || a.kind() == K::LAMBDA {
+                leaves = false;
+            } else if a.kind() == K::BLOCK {
+                leaves |= a.children().any(|s| {
+                    let jump = exprs(&s).next().unwrap_or(s);
+                    self.facts.never_exprs.contains(&span(&jump))
+                });
+            }
+        }
+        leaves
+    }
+
     /// Judge the function's records (called at its end).
     pub(super) fn finish_borrows(&mut self) {
         let bw = std::mem::take(&mut self.bw);
         let mut out = Vec::new();
+        let mut reported = HashSet::new();
+        let mut uses: HashMap<usize, Vec<_>> = HashMap::new();
+        for (h, at, node, loans) in &bw.uses {
+            uses.entry(*h).or_default().push((h, at, node, loans));
+        }
         for a in &bw.accesses {
             for (l, holders) in &a.active {
                 let loan = &bw.loans[*l];
@@ -1927,14 +1986,15 @@ impl Mover<'_> {
                     (LoanKind::Shared, Acc::Write | Acc::Rebind | Acc::Move | Acc::Mut) => "E0709",
                     _ => continue,
                 };
+                let receiver = span(&a.node);
+                if reported.contains(&(code, receiver.clone())) {
+                    continue;
+                }
                 let requires_same_loan = self.facts.checked_string_reborrows.contains_key(&loan.at);
                 let region = self.later_use_region(a, loan);
                 let mut conflict = false;
                 let mut later: Option<&Span> = None;
-                for (h, at, node, loans) in &bw.uses {
-                    if !holders.contains(h) {
-                        continue;
-                    }
+                for &(h, at, node, loans) in holders.iter().filter_map(|h| uses.get(h)).flatten() {
                     let same_loan = loans.contains(l);
                     if requires_same_loan && !same_loan {
                         continue;
@@ -1942,7 +2002,8 @@ impl Mover<'_> {
                     let decl = &self.vars[*h].decl;
                     // Keep the existing conflict decision even when the label is unproven.
                     if !conflict {
-                        conflict = reaches(a, at, node, decl);
+                        conflict = reaches(a, at, node, decl)
+                            && !(at.is_empty() && self.leaves(&a.node, node));
                         if conflict && region.is_none() {
                             break;
                         }
@@ -1963,7 +2024,6 @@ impl Mover<'_> {
                     continue;
                 }
                 let place = self.render(a.v, &a.path);
-                let receiver = span(&a.node);
                 // An argument borrows the receiver, which is borrowed already.
                 if loan.at.start >= receiver.end && loan.at.end <= a.end {
                     let verb = match loan.kind {
@@ -1980,6 +2040,7 @@ impl Mover<'_> {
                     ));
                     continue;
                 }
+                reported.insert((code, receiver));
                 let owner = self.render(a.v, &loan.path);
                 let verb = match a.kind {
                     Acc::Read => "use",

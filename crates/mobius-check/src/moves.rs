@@ -937,6 +937,7 @@ impl Mover<'_> {
                         if let Some(n) = first_token(&f, K::IDENT) {
                             let ret = self.expanded(ret_type(&f));
                             let info = MethodInfo {
+                                params: borrows::param_slots(&f, self.pkg),
                                 mode: self_mode(&f, self.pkg).unwrap_or(SelfMode::Value),
                                 ret_carry: ret.as_ref().is_some_and(borrows::carrying),
                                 result_storage: ret.as_ref().map_or(Storage::Unknown, |ty| {
@@ -947,12 +948,17 @@ impl Mover<'_> {
                                 .entry(n.text().to_string())
                                 .or_default()
                                 .push(info.clone());
-                            if let Some(target) = impl_target(&item).map(|t| self.key(&t)) {
-                                self.method_infos
-                                    .insert((target.clone(), n.text().to_string()), info);
-                                self.typed_methods
-                                    .insert((target, n.text().to_string()), by_value);
+                            let Some((target, of_trait)) = impl_target(&item) else {
+                                continue;
+                            };
+                            // A reference to the type may have its own impl
+                            // of a trait that takes its receiver by value.
+                            if of_trait && by_value {
+                                continue;
                             }
+                            let key = (self.key(&target), n.text().to_string());
+                            self.method_infos.insert(key.clone(), info);
+                            self.typed_methods.insert(key, by_value);
                         }
                     }
                 }
@@ -3209,6 +3215,7 @@ impl Mover<'_> {
                 self.lambda(e, false, None, false, None);
             }
             K::STRUCT_LIT => {
+                let held = self.bw.operands.len();
                 for c in e.children() {
                     match c.kind() {
                         K::FIELD_INIT => {
@@ -3218,7 +3225,10 @@ impl Mover<'_> {
                                 }
                             }
                             match exprs(&c).next() {
-                                Some(x) => self.expr(&x, Mode::Own),
+                                Some(x) => {
+                                    self.expr(&x, Mode::Own);
+                                    self.hold_operand(&x, false);
+                                }
                                 None => {
                                     // Shorthand `User { name }`.
                                     if let Some(t) = first_token(&c, K::IDENT) {
@@ -3237,6 +3247,7 @@ impl Mover<'_> {
                         _ => {}
                     }
                 }
+                self.release_operands(e, held);
             }
             K::INDEX_EXPR => {
                 let mut it = exprs(e);
@@ -3278,11 +3289,11 @@ impl Mover<'_> {
                 }
             }
             K::LIST_EXPR | K::TUPLE_EXPR => {
-                let mut held = Vec::new();
+                let held = self.bw.operands.len();
                 for item in e.children() {
                     if is_expr(item.kind()) {
                         self.expr(&item, Mode::Own);
-                        self.hold_operand(&item, false, &mut held);
+                        self.hold_operand(&item, false);
                     } else if item.kind() == K::SPREAD {
                         for value in exprs(&item) {
                             self.expr(&value, Mode::Own);
@@ -3377,7 +3388,7 @@ impl Mover<'_> {
             self.access(v, Vec::new(), Acc::Read, c);
             return;
         }
-        let copy = self.vars[v].copy;
+        let copy = self.place_copy(c, v, &[]);
         let kind = if copy == Some(true) {
             Acc::Read
         } else {
@@ -3545,24 +3556,76 @@ impl Mover<'_> {
         })
     }
 
-    /// Whether an operand gives a copy of a scalar, which borrows nothing.
-    fn copies_scalar(&self, x: &SyntaxNode) -> bool {
-        let at = span(x);
-        let reference = x.kind() == K::PREFIX_EXPR && ref_access(x).is_some()
-            || self.place(x).is_some_and(|(v, _)| self.vars[v].borrow)
-            || self.facts.reference_uses.contains(&at)
-            || self.facts.call_ref_access.contains_key(&at)
-            || self.facts.method_ref_results.contains_key(&at);
-        self.facts.copied_uses.contains(&at) || self.facts.scalar_values.contains(&at) && !reference
+    /// The written type of the slot that `x` fills, when it is known.
+    fn slot_type(&self, x: &SyntaxNode) -> Option<SyntaxNode> {
+        let parent = x.parent()?;
+        match parent.kind() {
+            K::PAREN_EXPR => self.slot_type(&parent),
+            K::TUPLE_EXPR => {
+                let i = parent.children().position(|c| c == *x)?;
+                let t = self.slot_type(&parent)?;
+                t.children().filter(|c| c.kind().is_type()).nth(i)
+            }
+            K::BIN_EXPR if first_token(&parent, K::PIPE_GT).is_some() => {
+                self.param_slot(&exprs(&parent).nth(1)?, None, 0)
+            }
+            K::ARG => {
+                let args = parent.parent()?;
+                let call = args.parent()?;
+                let piped = call.parent().is_some_and(|p| {
+                    first_token(&p, K::PIPE_GT).is_some() && p.first_child() != args.parent()
+                });
+                let name = first_token(&parent, K::COLON).and(first_token(&parent, K::IDENT));
+                let i = args.children().position(|a| a == parent)? + usize::from(piped);
+                self.param_slot(&call, name.as_ref().map(|n| n.text()), i)
+            }
+            _ => None,
+        }
     }
 
-    /// Keep what `x` borrows until the call or literal that `x` is part of
-    /// is complete: two uses of one place may not conflict (spec §7.4).
-    /// `by_ref` says that the operand fills a slot of a reference type.
-    fn hold_operand(&mut self, x: &SyntaxNode, by_ref: bool, held: &mut Vec<usize>) {
+    /// The written type of a parameter of the function that `call` calls.
+    fn param_slot(&self, call: &SyntaxNode, name: Option<&str>, i: usize) -> Option<SyntaxNode> {
+        let callee = strip_parens(&exprs(call).next()?);
+        let pick = |slots: &[borrows::ParamSlot]| match name {
+            Some(_) => slots.iter().find(|s| s.0.as_deref() == name)?.1.clone(),
+            None => slots.get(i)?.1.clone(),
+        };
+        if let Some((v, _)) = self.place(&callee).filter(|(_, path)| path.is_empty()) {
+            let t = self.vars[v].ty.as_ref()?;
+            return t.children().filter(|c| c.kind().is_type()).nth(i);
+        }
+        if callee.kind() == K::PATH_EXPR || self.module_fn(&callee).is_some() {
+            let name = self.module_fn(&callee);
+            let name = name.unwrap_or_else(|| callee.text().to_string().trim().to_string());
+            return pick(&self.sigs.get(&name)?.slots);
+        }
+        let (recv, method) = (exprs(&callee).next()?, last_ident(&callee)?);
+        let owner = match self.recv_owner(&recv) {
+            Some(Owner::Named(t)) => t,
+            _ => self.canon(recv.text().to_string().trim()),
+        };
+        pick(&self.method_infos.get(&(owner, method))?.params)
+    }
+
+    /// What `x` borrows until its call or literal is complete: all of it in a
+    /// slot whose type carries a borrow (spec §7.2). In any other slot, and
+    /// where the type is not known, `x` may give a copy, so only an operand
+    /// that is a borrow itself counts.
+    fn operand_srcs(&self, x: &SyntaxNode, by_ref: bool) -> Vec<borrows::Src> {
         let x = strip_parens(x);
-        if x.kind() == K::LAMBDA || self.state.dead || !by_ref && self.copies_scalar(&x) {
-            return;
+        let slot = self.slot_type(&x);
+        let carries = by_ref || slot.as_ref().is_some_and(borrows::carrying);
+        if matches!(x.kind(), K::TUPLE_EXPR | K::LIST_EXPR | K::STRUCT_LIT)
+            || self.facts.prelude_some_calls.contains(&span(&x))
+        {
+            return parts(&x)
+                .flat_map(|x| self.operand_srcs(&x, false))
+                .collect();
+        }
+        let mut ends = Vec::new();
+        borrows::tails(&x, &mut ends);
+        if !carries && !ends.iter().any(|x| self.is_borrow(x)) {
+            return Vec::new();
         }
         let mut srcs = self.srcs(&x);
         if let Some((v, path)) = self.place(&x) {
@@ -3576,27 +3639,47 @@ impl Mover<'_> {
                 srcs.push(borrows::Src::Reborrow(v, path, true));
             }
         }
-        srcs.retain(|s| !matches!(s, borrows::Src::Temp(_) | borrows::Src::Ext));
+        srcs
+    }
+
+    /// Whether `x` is a borrow in any slot: a borrow expression, an iterator,
+    /// or a reference to a value that does not copy.
+    fn is_borrow(&self, x: &SyntaxNode) -> bool {
+        x.kind() == K::PREFIX_EXPR && ref_access(x).is_some()
+            || self.facts.noncopy_reference_pointees.contains_key(&span(x))
+            || matches!(self.expression_storage(x), Storage::Iter(_))
+    }
+
+    /// Keep what `x` borrows until the call or literal that `x` is part of
+    /// is complete: two uses of one place may not conflict (spec §7.4).
+    /// `by_ref` says that the operand fills a slot of a reference type.
+    fn hold_operand(&mut self, x: &SyntaxNode, by_ref: bool) {
+        let srcs = self.operand_srcs(x, by_ref);
         if srcs.is_empty() {
             return;
         }
         let holder = self.declare("", true, Some(true), None);
-        self.vars[holder].decl = span(&x);
-        self.hold(holder, &srcs, span(&x), false);
-        held.push(holder);
-    }
-
-    /// The call or literal `e` uses its operands together, at its end.
-    fn release_operands(&mut self, e: &SyntaxNode, held: Vec<usize>) {
-        let end = span(e).end;
-        for holder in held {
-            let loans = self.holds_of(holder);
-            self.bw.uses.push((holder, end..end, e.clone(), loans));
-            self.state.holds.remove(&holder);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.pop();
+        }
+        self.vars[holder].decl = span(x);
+        self.hold(holder, &srcs, span(x), false);
+        if let Some(loans) = self.state.holds.remove(&holder) {
+            self.bw.operands.push((holder, loans));
         }
     }
 
-    /// Where in `within` the place `v.path`, or a part of it, was moved.
+    /// The call or literal `e` uses its operands, those after the first
+    /// `held`, together at its end.
+    fn release_operands(&mut self, e: &SyntaxNode, held: usize) {
+        let end = span(e).end;
+        for (holder, loans) in self.bw.operands.split_off(held) {
+            self.bw.uses.push((holder, end..end, e.clone(), loans));
+        }
+    }
+
+    /// Where in `within` the place `v.path`, or a part of it, was moved. A move
+    /// that the checker only assumes does not count.
     fn moved_at(&self, v: usize, path: &[String], within: Span) -> Option<Span> {
         let mv = match self.state.slots.get(&v)? {
             Slot::Moved(mv) => mv,
@@ -3607,16 +3690,17 @@ impl Mover<'_> {
                     .1
             }
         };
-        (mv.at.start >= within.start && mv.at.end <= within.end).then(|| mv.at.clone())
+        let assumed = mv.unsure || self.bw.guessed_moves.contains(&mv.at);
+        (!assumed && mv.at.start >= within.start && mv.at.end <= within.end).then(|| mv.at.clone())
     }
 
     fn call(&mut self, e: &SyntaxNode, piped: Option<&SyntaxNode>) {
-        let mut held = Vec::new();
+        let held = self.bw.operands.len();
         let mut receiver = None;
         if let Some(value) = piped {
-            self.hold_operand(value, false, &mut held);
+            self.hold_operand(value, false);
         }
-        self.call_parts(e, &mut held, &mut receiver);
+        self.call_parts(e, &mut receiver);
         if let Some((recv, acc)) = receiver {
             if let Some((v, path)) = self.borrow_place(&recv) {
                 if let Some(at) = self.moved_at(v, &path, span(&recv).end..span(e).end) {
@@ -3628,10 +3712,7 @@ impl Mover<'_> {
                         span(&recv),
                         at,
                     ));
-                    self.release_operands(e, held);
-                    return;
                 }
-                self.check_use(v, &path, &recv);
                 // The call borrows its receiver when its arguments are complete.
                 self.bw.access_end = Some(span(e).end);
                 self.access(v, path, acc, &recv);
@@ -3641,12 +3722,7 @@ impl Mover<'_> {
         self.release_operands(e, held);
     }
 
-    fn call_parts(
-        &mut self,
-        e: &SyntaxNode,
-        held: &mut Vec<usize>,
-        receiver: &mut Option<(SyntaxNode, Acc)>,
-    ) {
+    fn call_parts(&mut self, e: &SyntaxNode, receiver: &mut Option<(SyntaxNode, Acc)>) {
         let callee = exprs(e).next();
         let mut storage_writes = None;
         let mut fn_name = None;
@@ -3768,6 +3844,9 @@ impl Mover<'_> {
                                             |mode| *mode == SelfMode::Value,
                                         ))
                             });
+                        if consuming && !owns_receiver {
+                            self.bw.guessed_moves.insert(span(&recv));
+                        }
                         let moves_referent = owns_receiver
                             && matches!(
                                 self.expression_storage(&recv),
@@ -3953,7 +4032,7 @@ impl Mover<'_> {
                     }
                     self.check_exclusive(&x);
                 }
-                self.hold_operand(&x, r.is_some() || access.is_some(), held);
+                self.hold_operand(&x, r.is_some() || access.is_some());
             }
         }
         for write in storage_writes.into_iter().flatten() {
@@ -5011,7 +5090,19 @@ fn elem_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> Option<SyntaxNode> {
     }
 }
 
-fn impl_target(item: &SyntaxNode) -> Option<String> {
-    let t = item.children().find(|c| c.kind() == K::PATH_TYPE)?;
-    Some(path_head(&t))
+/// The values that a literal or `Some(x)` is made of.
+fn parts(e: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    let within = child(e, K::ARG_LIST).unwrap_or_else(|| e.clone());
+    within.children().filter_map(|c| match c.kind() {
+        K::FIELD_INIT | K::ARG => exprs(&c).next(),
+        kind => is_expr(kind).then_some(c),
+    })
+}
+
+/// The type an `impl T` or `impl Trait for T` is for, and whether the
+/// methods are those of a trait.
+fn impl_target(item: &SyntaxNode) -> Option<(String, bool)> {
+    let types: Vec<_> = item.children().filter(|c| c.kind().is_type()).collect();
+    let target = types.last().filter(|t| t.kind() == K::PATH_TYPE)?;
+    Some((path_head(target), types.len() > 1))
 }
