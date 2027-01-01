@@ -8,6 +8,7 @@
 //! diagnostic says so.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
@@ -447,14 +448,36 @@ pub(super) enum Storage {
     IteratorView(BorrowAccess),
     Owned,
     OwnedCopy,
-    Tuple(Box<[Self]>),
+    /// Shared, so that storage made of copies of a tuple does not grow.
+    Tuple(Rc<[Self]>),
     EmptyOption,
     Option(Box<Self>),
     List(Box<Self>),
     Iter(Box<Self>),
 }
 
+/// The most slots a tuple keeps storage for, nested ones included. Sharing
+/// makes a tuple cheap to keep, but each join of two branches still walks it
+/// slot by slot. A larger one has unknown storage.
+const MAX_TUPLE_SLOTS: usize = 1 << 10;
+
 impl Storage {
+    pub(super) fn tuple(slots: impl IntoIterator<Item = Self>) -> Self {
+        let slots: Rc<[Self]> = slots.into_iter().collect();
+        if slots.iter().map(Self::slots).sum::<usize>() > MAX_TUPLE_SLOTS {
+            return Self::Unknown;
+        }
+        Self::Tuple(slots)
+    }
+
+    fn slots(&self) -> usize {
+        match self {
+            Self::Tuple(slots) => slots.iter().map(Self::slots).sum::<usize>() + 1,
+            Self::Option(item) | Self::List(item) | Self::Iter(item) => item.slots(),
+            _ => 1,
+        }
+    }
+
     pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Self {
         Self::written_value(ty, shadowed, false)
     }
@@ -497,11 +520,10 @@ impl Storage {
                     Self::Owned
                 }
             }
-            K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::Tuple(
+            K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::tuple(
                 ty.children()
                     .filter(|c| c.kind().is_type())
-                    .map(|c| Self::written_value(&c, shadowed, iterator_item))
-                    .collect(),
+                    .map(|c| Self::written_value(&c, shadowed, iterator_item)),
             ),
             K::TUPLE_TYPE => ty
                 .children()
@@ -542,10 +564,11 @@ impl Storage {
         }
     }
 
-    fn common(&self, other: &Self) -> Self {
+    pub(super) fn common(&self, other: &Self) -> Self {
         match (self, other) {
+            (Self::Tuple(a), Self::Tuple(b)) if Rc::ptr_eq(a, b) => self.clone(),
             (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
-                Self::Tuple(a.iter().zip(b).map(|(a, b)| a.common(b)).collect())
+                Self::tuple(a.iter().zip(b.iter()).map(|(a, b)| a.common(b)))
             }
             (Self::Option(a), Self::Option(b)) => Self::Option(Box::new(a.common(b))),
             (Self::EmptyOption, option @ Self::Option(_))
@@ -565,7 +588,7 @@ impl Storage {
             let Self::Tuple(items) = current else {
                 return None;
             };
-            current = items.get_mut(field.parse::<usize>().ok()?)?;
+            current = Rc::make_mut(items).get_mut(field.parse::<usize>().ok()?)?;
         }
         Some(current)
     }
@@ -574,7 +597,7 @@ impl Storage {
         match (self, other) {
             (Self::Unknown, _) | (_, Self::Unknown) => false,
             (Self::Tuple(a), Self::Tuple(b)) => {
-                a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.conflicts(b))
+                a.len() != b.len() || a.iter().zip(b.iter()).any(|(a, b)| a.conflicts(b))
             }
             (Self::Option(a), Self::Option(b))
             | (Self::List(a), Self::List(b))
@@ -593,7 +616,7 @@ impl Storage {
                 }
             }
             (K::TUPLE_PAT, Self::Tuple(elements)) if elements.len() == pat.children().count() => {
-                for (p, element) in pat.children().zip(elements) {
+                for (p, element) in pat.children().zip(elements.iter()) {
                     element.project(&p, bindings);
                 }
             }
@@ -1532,9 +1555,7 @@ impl Mover<'_> {
                 };
                 Storage::List(Box::new(item))
             }
-            K::TUPLE_EXPR => {
-                Storage::Tuple(exprs(&e).map(|c| self.expression_storage(&c)).collect())
-            }
+            K::TUPLE_EXPR => Storage::tuple(exprs(&e).map(|c| self.expression_storage(&c))),
             K::CALL_EXPR => {
                 let Some(callee) = exprs(&e).next().map(|c| strip_parens(&c)) else {
                     return Storage::Unknown;
@@ -1674,10 +1695,10 @@ impl Mover<'_> {
                         Storage::List(item) => *item,
                         _ => Storage::Unknown,
                     };
-                    return Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
+                    return Some(Storage::Iter(Box::new(Storage::tuple([
                         Storage::OwnedCopy,
                         item,
-                    ])))));
+                    ]))));
                 }
                 _ => {}
             }
@@ -1701,16 +1722,14 @@ impl Mover<'_> {
                 let item = if method == "chain" {
                     item.common(&other)
                 } else {
-                    Storage::Tuple(Box::new([*item, *other]))
+                    Storage::tuple([*item, *other])
                 };
                 Some(Storage::Iter(Box::new(item)))
             }
-            (Storage::Iter(item), "enumerate") => {
-                Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
-                    Storage::OwnedCopy,
-                    *item,
-                ])))))
-            }
+            (Storage::Iter(item), "enumerate") => Some(Storage::Iter(Box::new(Storage::tuple([
+                Storage::OwnedCopy,
+                *item,
+            ])))),
             (Storage::Iter(_), "copied" | "cloned") => {
                 Some(Storage::Iter(Box::new(Storage::Owned)))
             }
@@ -2143,7 +2162,7 @@ impl Mover<'_> {
             }
         } else if let Storage::Tuple(items) = storage {
             if pat.kind() == K::TUPLE_PAT && pat.children().count() == items.len() {
-                for (sub, item) in pat.children().zip(items) {
+                for (sub, item) in pat.children().zip(items.iter()) {
                     self.check_reference_destructure(&sub, item, false);
                 }
             }
