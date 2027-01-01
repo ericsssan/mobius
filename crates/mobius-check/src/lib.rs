@@ -333,6 +333,8 @@ mod modules_tests;
 #[cfg(test)]
 mod moves_tests;
 #[cfg(test)]
+mod operands_tests;
+#[cfg(test)]
 mod reject_set_tests;
 #[cfg(test)]
 mod typeck_tests;

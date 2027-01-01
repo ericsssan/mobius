@@ -166,6 +166,8 @@ pub(super) struct Access {
     path: Vec<String>,
     kind: Acc,
     node: SyntaxNode,
+    /// Uses from here on come after this access.
+    end: usize,
     /// Loans active here and the bindings holding them.
     active: Vec<(usize, Vec<usize>)>,
     /// Conditions reachable from this access on a fallthrough or continue path.
@@ -251,6 +253,8 @@ pub(super) struct Borrows {
     /// Holder uses: binding, position, node and loans held at that use.
     pub(super) uses: Vec<(usize, Span, SyntaxNode, Vec<usize>)>,
     pub(super) accesses: Vec<Access>,
+    /// Where the next access takes place, if not at its own node.
+    pub(super) access_end: Option<usize>,
     /// A holder outliving the owner of a loan it holds: holder, loan,
     /// end of the owner's scope.
     pub(super) escapes: Vec<(usize, usize, usize)>,
@@ -424,12 +428,36 @@ fn exclusive(p: &SyntaxNode, u: &SyntaxNode) -> bool {
     }
 }
 
+/// An argument uses `place`, the receiver of its call, in a way that the
+/// receiver's borrow for the call excludes (spec §7.4).
+pub(super) fn receiver_conflict(
+    verb: &str,
+    place: &str,
+    mutable: bool,
+    receiver: Span,
+    at: Span,
+) -> Diagnostic {
+    let (code, how, rule) = if mutable {
+        ("E0708", "mutably borrowed", "an argument may not use it")
+    } else {
+        ("E0709", "borrowed", "an argument may not mutate or move it")
+    };
+    Diagnostic::error(
+        code,
+        format!("cannot {verb} `{place}` while it is {how} for this call"),
+        at,
+    )
+    .with_label(receiver, format!("`{place}` {how} here"))
+    .with_note(format!(
+        "a method receiver is borrowed for the call, so {rule} (spec §7.4)"
+    ))
+}
+
 /// A use at `u` can follow the point `p`: later on some path, or on the
 /// next iteration of a loop entered after `decl`.
 fn reaches(a: &Access, u: &Span, unode: &SyntaxNode, decl: &Span) -> bool {
     let p = &a.node;
-    let ps = span(p);
-    if u.start >= ps.end && !exclusive(p, unode) {
+    if u.start >= a.end && !exclusive(p, unode) {
         return true;
     }
     p.ancestors()
@@ -584,6 +612,7 @@ impl Mover<'_> {
             path,
             kind,
             node: node.clone(),
+            end: self.bw.access_end.unwrap_or_else(|| span(node).end),
             active,
             condition_backedges: Vec::new(),
         });
@@ -1934,6 +1963,23 @@ impl Mover<'_> {
                     continue;
                 }
                 let place = self.render(a.v, &a.path);
+                let receiver = span(&a.node);
+                // An argument borrows the receiver, which is borrowed already.
+                if loan.at.start >= receiver.end && loan.at.end <= a.end {
+                    let verb = match loan.kind {
+                        LoanKind::Mut => "mutably borrow",
+                        _ => "borrow",
+                    };
+                    let mutable = a.kind == Acc::Mut;
+                    out.push(receiver_conflict(
+                        verb,
+                        &place,
+                        mutable,
+                        receiver,
+                        loan.at.clone(),
+                    ));
+                    continue;
+                }
                 let owner = self.render(a.v, &loan.path);
                 let verb = match a.kind {
                     Acc::Read => "use",

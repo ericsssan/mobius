@@ -3116,7 +3116,7 @@ impl Mover<'_> {
                 }
             }
             K::BIN_EXPR => self.binary(e),
-            K::CALL_EXPR => self.call(e),
+            K::CALL_EXPR => self.call(e, None),
             K::IF_EXPR => self.if_expr(e, mode),
             K::MATCH_EXPR => self.match_expr(e, mode),
             K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR => self.loop_expr(e),
@@ -3278,15 +3278,18 @@ impl Mover<'_> {
                 }
             }
             K::LIST_EXPR | K::TUPLE_EXPR => {
+                let mut held = Vec::new();
                 for item in e.children() {
                     if is_expr(item.kind()) {
                         self.expr(&item, Mode::Own);
+                        self.hold_operand(&item, false, &mut held);
                     } else if item.kind() == K::SPREAD {
                         for value in exprs(&item) {
                             self.expr(&value, Mode::Own);
                         }
                     }
                 }
+                self.release_operands(e, held);
             }
             _ => {
                 for c in e.children() {
@@ -3375,6 +3378,12 @@ impl Mover<'_> {
             return;
         }
         let copy = self.vars[v].copy;
+        let kind = if copy == Some(true) {
+            Acc::Read
+        } else {
+            Acc::Move
+        };
+        self.access(v, Vec::new(), kind, c);
         if copy != Some(true) {
             if self.captured(v) {
                 self.move_capture_in_body(v, &[], c);
@@ -3431,6 +3440,8 @@ impl Mover<'_> {
                 self.expr(r, mode);
                 let after = std::mem::take(&mut self.state);
                 self.state = join(before, after);
+            } else if kind == Some(K::PIPE_GT) && r.kind() == K::CALL_EXPR {
+                self.call(r, ops.first());
             } else {
                 self.expr(r, mode);
             }
@@ -3534,7 +3545,108 @@ impl Mover<'_> {
         })
     }
 
-    fn call(&mut self, e: &SyntaxNode) {
+    /// Whether an operand gives a copy of a scalar, which borrows nothing.
+    fn copies_scalar(&self, x: &SyntaxNode) -> bool {
+        let at = span(x);
+        let reference = x.kind() == K::PREFIX_EXPR && ref_access(x).is_some()
+            || self.place(x).is_some_and(|(v, _)| self.vars[v].borrow)
+            || self.facts.reference_uses.contains(&at)
+            || self.facts.call_ref_access.contains_key(&at)
+            || self.facts.method_ref_results.contains_key(&at);
+        self.facts.copied_uses.contains(&at) || self.facts.scalar_values.contains(&at) && !reference
+    }
+
+    /// Keep what `x` borrows until the call or literal that `x` is part of
+    /// is complete: two uses of one place may not conflict (spec §7.4).
+    /// `by_ref` says that the operand fills a slot of a reference type.
+    fn hold_operand(&mut self, x: &SyntaxNode, by_ref: bool, held: &mut Vec<usize>) {
+        let x = strip_parens(x);
+        if x.kind() == K::LAMBDA || self.state.dead || !by_ref && self.copies_scalar(&x) {
+            return;
+        }
+        let mut srcs = self.srcs(&x);
+        if let Some((v, path)) = self.place(&x) {
+            // A `&mut` binding passed on is borrowed again.
+            if path.is_empty()
+                && self.vars[v].borrow
+                && self
+                    .binding_borrow_value(v)
+                    .is_some_and(|b| b.access == Some(BorrowAccess::Exclusive))
+            {
+                srcs.push(borrows::Src::Reborrow(v, path, true));
+            }
+        }
+        srcs.retain(|s| !matches!(s, borrows::Src::Temp(_) | borrows::Src::Ext));
+        if srcs.is_empty() {
+            return;
+        }
+        let holder = self.declare("", true, Some(true), None);
+        self.vars[holder].decl = span(&x);
+        self.hold(holder, &srcs, span(&x), false);
+        held.push(holder);
+    }
+
+    /// The call or literal `e` uses its operands together, at its end.
+    fn release_operands(&mut self, e: &SyntaxNode, held: Vec<usize>) {
+        let end = span(e).end;
+        for holder in held {
+            let loans = self.holds_of(holder);
+            self.bw.uses.push((holder, end..end, e.clone(), loans));
+            self.state.holds.remove(&holder);
+        }
+    }
+
+    /// Where in `within` the place `v.path`, or a part of it, was moved.
+    fn moved_at(&self, v: usize, path: &[String], within: Span) -> Option<Span> {
+        let mv = match self.state.slots.get(&v)? {
+            Slot::Moved(mv) => mv,
+            Slot::Partial(list) => {
+                &list
+                    .iter()
+                    .find(|(p, _)| p.starts_with(path) || path.starts_with(p))?
+                    .1
+            }
+        };
+        (mv.at.start >= within.start && mv.at.end <= within.end).then(|| mv.at.clone())
+    }
+
+    fn call(&mut self, e: &SyntaxNode, piped: Option<&SyntaxNode>) {
+        let mut held = Vec::new();
+        let mut receiver = None;
+        if let Some(value) = piped {
+            self.hold_operand(value, false, &mut held);
+        }
+        self.call_parts(e, &mut held, &mut receiver);
+        if let Some((recv, acc)) = receiver {
+            if let Some((v, path)) = self.borrow_place(&recv) {
+                if let Some(at) = self.moved_at(v, &path, span(&recv).end..span(e).end) {
+                    let place = self.render(v, &path);
+                    self.push(borrows::receiver_conflict(
+                        "move",
+                        &place,
+                        acc == Acc::Mut,
+                        span(&recv),
+                        at,
+                    ));
+                    self.release_operands(e, held);
+                    return;
+                }
+                self.check_use(v, &path, &recv);
+                // The call borrows its receiver when its arguments are complete.
+                self.bw.access_end = Some(span(e).end);
+                self.access(v, path, acc, &recv);
+                self.bw.access_end = None;
+            }
+        }
+        self.release_operands(e, held);
+    }
+
+    fn call_parts(
+        &mut self,
+        e: &SyntaxNode,
+        held: &mut Vec<usize>,
+        receiver: &mut Option<(SyntaxNode, Acc)>,
+    ) {
         let callee = exprs(e).next();
         let mut storage_writes = None;
         let mut fn_name = None;
@@ -3608,6 +3720,14 @@ impl Mover<'_> {
                             read_only_receiver = self
                                 .is_read_only(&recv)
                                 .then(|| (strip_parens(&recv), method.clone()));
+                        }
+                        if !consuming {
+                            let acc = if mutates || advances_iterator {
+                                Acc::Mut
+                            } else {
+                                Acc::Shared
+                            };
+                            *receiver = Some((strip_parens(&recv), acc));
                         }
                         if advances_iterator {
                             // Advancing changes the cursor, even in a let binding.
@@ -3833,6 +3953,7 @@ impl Mover<'_> {
                     }
                     self.check_exclusive(&x);
                 }
+                self.hold_operand(&x, r.is_some() || access.is_some(), held);
             }
         }
         for write in storage_writes.into_iter().flatten() {

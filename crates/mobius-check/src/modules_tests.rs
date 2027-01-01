@@ -2194,7 +2194,7 @@ fn fold_checks_the_callback_against_the_seed_and_element() {
         ("wrong_item", &["E0401"][..]),
         ("wrong_result", &["E0401"][..]),
         ("true", &["E0401"][..]),
-        ("xs.handle()", NONE.as_slice()),
+        ("xs.handle()", &["E0709"][..]),
         ("callback: true", &["E0401"][..]),
         ("true, ...[]", &["E0401"][..]),
     ] {
@@ -2204,7 +2204,7 @@ fn fold_checks_the_callback_against_the_seed_and_element() {
     }
     for main in [
         "fn f(xs: List<i64>) { let result: str = xs.fold(\"\", (a, x) => a) }",
-        "fn f(xs: List<i64>) String = xs.fold(xs.handle(), true)",
+        "fn f(xs: List<i64>, ys: List<i64>) String = xs.fold(ys.handle(), true)",
         "fn f(xs: Set<i64>) String = xs.fold(\"\".toString(), true)",
     ] {
         assert_eq!(all(&[("app", "main", main)]), NONE, "{main}");
@@ -4981,7 +4981,7 @@ fn split_checks_resolved_positional_separators_and_items() {
         ("String", "true", "&str", &["E0401"][..]),
         ("String", "&flag", "&str", &["E0401"][..]),
         ("String", "','", "&str", &["E0401"][..]),
-        ("String", "s.opaque()", "bool", NONE.as_slice()),
+        ("String", "s.opaque()", "bool", &["E0709"][..]),
         ("String", "separator: view", "bool", NONE.as_slice()),
     ] {
         let main = format!(
