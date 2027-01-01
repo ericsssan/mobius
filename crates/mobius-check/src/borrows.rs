@@ -1385,28 +1385,41 @@ impl Mover<'_> {
                 continue;
             }
             seen.push(v);
-            let mutable = e.descendants().any(|x| {
-                let target = match x.kind() {
-                    K::ASSIGN_STMT => exprs(&x).next(),
-                    K::PREFIX_EXPR if super::ref_access(&x) == Some(BorrowAccess::Exclusive) => {
-                        exprs(&x).next()
-                    }
-                    K::CALL_EXPR => exprs(&x)
-                        .next()
-                        .filter(|c| c.kind() == K::FIELD_EXPR)
-                        .filter(|c| {
-                            super::last_ident(c).is_some_and(|m| {
-                                exprs(c).next().is_some_and(|r| self.mutates(&r, &m))
-                            })
-                        })
-                        .and_then(|c| exprs(&c).next()),
-                    _ => None,
-                };
-                target.is_some_and(|t| self.borrow_place(&t).is_some_and(|(w, _)| w == v))
-            });
-            out.push((d, mutable));
+            out.push((d, self.mutated(e, v).next().is_some()));
         }
         out
+    }
+
+    /// Whether the lambda `e` changes the place `v.path` outside it.
+    pub(super) fn lambda_mutates(&self, e: &SyntaxNode, v: usize, path: &[String]) -> bool {
+        self.lambda_captures(e)
+            .iter()
+            .any(|(place, mutable)| *mutable && self.place(place).is_some_and(|(w, _)| w == v))
+            && self.mutated(e, v).any(|p| overlap(&p, path))
+    }
+
+    /// The parts of `v` that `e` assigns to, borrows mutably or calls a
+    /// mutating method on.
+    fn mutated<'a>(&'a self, e: &SyntaxNode, v: usize) -> impl Iterator<Item = Vec<String>> + 'a {
+        e.descendants().filter_map(move |x| {
+            let target = match x.kind() {
+                K::ASSIGN_STMT => exprs(&x).next(),
+                K::PREFIX_EXPR if super::ref_access(&x) == Some(BorrowAccess::Exclusive) => {
+                    exprs(&x).next()
+                }
+                K::CALL_EXPR => exprs(&x)
+                    .next()
+                    .filter(|c| c.kind() == K::FIELD_EXPR)
+                    .filter(|c| {
+                        super::last_ident(c)
+                            .is_some_and(|m| exprs(c).next().is_some_and(|r| self.mutates(&r, &m)))
+                    })
+                    .and_then(|c| exprs(&c).next()),
+                _ => None,
+            };
+            let (w, path) = self.borrow_place(&target?)?;
+            (w == v).then_some(path)
+        })
     }
 
     /// A user-declared method for this receiver: by its type, else by

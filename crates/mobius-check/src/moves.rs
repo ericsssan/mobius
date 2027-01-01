@@ -948,17 +948,12 @@ impl Mover<'_> {
                                 .entry(n.text().to_string())
                                 .or_default()
                                 .push(info.clone());
-                            let Some((target, of_trait)) = impl_target(&item) else {
-                                continue;
-                            };
-                            // A reference to the type may have its own impl
-                            // of a trait that takes its receiver by value.
-                            if of_trait && by_value {
-                                continue;
+                            if let Some(target) = impl_target(&item).map(|t| self.key(&t)) {
+                                self.method_infos
+                                    .insert((target.clone(), n.text().to_string()), info);
+                                self.typed_methods
+                                    .insert((target, n.text().to_string()), by_value);
                             }
-                            let key = (self.key(&target), n.text().to_string());
-                            self.method_infos.insert(key.clone(), info);
-                            self.typed_methods.insert(key, by_value);
                         }
                     }
                 }
@@ -3624,6 +3619,15 @@ impl Mover<'_> {
         }
         let mut ends = Vec::new();
         borrows::tails(&x, &mut ends);
+        // Each branch gives its own operand. Names that `x` binds are out of
+        // scope here, so then its branches are taken together.
+        let branches = ends.first() != Some(&x);
+        if branches && !carries && !x.descendants().any(|d| d.kind() == K::IDENT_PAT) {
+            return ends
+                .iter()
+                .flat_map(|x| self.operand_srcs(x, false))
+                .collect();
+        }
         if !carries && !ends.iter().any(|x| self.is_borrow(x)) {
             return Vec::new();
         }
@@ -3678,9 +3682,10 @@ impl Mover<'_> {
         }
     }
 
-    /// Where in `within` the place `v.path`, or a part of it, was moved. A move
-    /// that the checker only assumes does not count.
-    fn moved_at(&self, v: usize, path: &[String], within: Span) -> Option<Span> {
+    /// Where an argument of `e` moved the place `v.path`, its receiver, or a
+    /// part of it. A move that the checker only assumes does not count, and
+    /// neither does a capture, unless the lambda changes the place.
+    fn receiver_moved(&self, v: usize, path: &[String], e: &SyntaxNode) -> Option<Span> {
         let mv = match self.state.slots.get(&v)? {
             Slot::Moved(mv) => mv,
             Slot::Partial(list) => {
@@ -3690,8 +3695,18 @@ impl Mover<'_> {
                     .1
             }
         };
-        let assumed = mv.unsure || self.bw.guessed_moves.contains(&mv.at);
-        (!assumed && mv.at.start >= within.start && mv.at.end <= within.end).then(|| mv.at.clone())
+        let args = child(e, K::ARG_LIST)?;
+        let lambda = args
+            .children()
+            .filter_map(|a| exprs(&a).next().map(|x| strip_parens(&x)))
+            .find(|x| mv.capture && span(x) == mv.at);
+        let counts = if let Some(lambda) = lambda {
+            self.lambda_mutates(&lambda, v, path)
+        } else {
+            !mv.capture && !mv.unsure && !self.bw.guessed_moves.contains(&mv.at)
+        };
+        let args = span(&args);
+        (counts && mv.at.start >= args.start && mv.at.end <= args.end).then(|| mv.at.clone())
     }
 
     fn call(&mut self, e: &SyntaxNode, piped: Option<&SyntaxNode>) {
@@ -3703,7 +3718,7 @@ impl Mover<'_> {
         self.call_parts(e, &mut receiver);
         if let Some((recv, acc)) = receiver {
             if let Some((v, path)) = self.borrow_place(&recv) {
-                if let Some(at) = self.moved_at(v, &path, span(&recv).end..span(e).end) {
+                if let Some(at) = self.receiver_moved(v, &path, e) {
                     let place = self.render(v, &path);
                     self.push(borrows::receiver_conflict(
                         "move",
@@ -5099,10 +5114,7 @@ fn parts(e: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
     })
 }
 
-/// The type an `impl T` or `impl Trait for T` is for, and whether the
-/// methods are those of a trait.
-fn impl_target(item: &SyntaxNode) -> Option<(String, bool)> {
-    let types: Vec<_> = item.children().filter(|c| c.kind().is_type()).collect();
-    let target = types.last().filter(|t| t.kind() == K::PATH_TYPE)?;
-    Some((path_head(target), types.len() > 1))
+fn impl_target(item: &SyntaxNode) -> Option<String> {
+    let t = item.children().find(|c| c.kind() == K::PATH_TYPE)?;
+    Some(path_head(&t))
 }

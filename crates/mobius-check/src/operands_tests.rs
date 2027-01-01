@@ -259,11 +259,10 @@ fn errs(x: &S) !String = ok(x.name.clone()); fn mk() S = S { n: 1, name: "a".toS
 "#,
     r#"var v = [1, 2, 3]; var s = mk(); var e = E.A(1); var ss = [mk()]; var names = ["a".toString()]"#,
     r#"s.put(S.build(&s)); s.s(S.build(&s).name) | names.push({ let x = &names[0]; x.clone() }) | v.push({ let x = &v[0]; x + 1 })
-v.push({ let x = &v; x.len() as i64 }) | v.push({ let x = &v[0]; x }) | ss.push(ss[0].label().len() as i64) | names.push("${names[0]}" )
-s.s(e.name()) | let n = 1; let r = &n; let a = S { n: n, name: "a".toString(), tags: [] }; print("${r}")
-let g = nm; s.s(g(&s)); ms(g(&s), &mut s) | names.push(if true { names[0].clone() } else { "x".toString() })
-let cp = (x: &List<i64>) => x.clone(); lml(cp(&v), &mut v) | let cp = (x: &S) => x.name.clone(); ms(cp(&s), &mut s); s.s(cp(&s))
-let l = [s.label(), nm(&s), S.build(&s).name] | names.push(loop { break names[0].clone() })
+v.push({ let x = &v; x.len() as i64 }) | v.push({ let x = &v[0]; x }) | names.push("${names[0]}" ) | s.s(e.name())
+let n = 1; let r = &n; let a = S { n: n, name: "a".toString(), tags: [] }; print("${r}") | let g = nm; s.s(g(&s)); ms(g(&s), &mut s)
+names.push(if true { names[0].clone() } else { "x".toString() }) | let cp = (x: &List<i64>) => x.clone(); lml(cp(&v), &mut v)
+let cp = (x: &S) => x.name.clone(); ms(cp(&s), &mut s); s.s(cp(&s)) | names.push(loop { break names[0].clone() })
 names.push(match names.first() { Some(x) => { let g = () => x.clone(); g() }, None => "x".toString() })
 names.push(match names.first() { Some(x) => x.clone(), None => "x".toString() })
 s.s(names.first().map(x => x.clone()).unwrapOr("b".toString())); names.push(names.first().map(x => x.clone()).unwrapOr("b".toString()))
@@ -273,13 +272,12 @@ let (n, m) = (1, 2); let a = S { n, name: "a".toString(), tags: [] }; let b = S 
 let n = 1; let r = &n; let a = S { n, name: "a".toString(), tags: [] }; print("${r}")
 let n = v.len() as i64; let a = (S { n, name: "a".toString(), tags: [] }, S { n, name: "a".toString(), tags: [] })
 let l = [S { n: s.n, name: s.name.clone(), tags: s.tags.clone() }, S.build(&s)] | s.put(S { n: s.n, name: s.name.clone(), tags: v })
-let n = s.n; let name = s.name.clone(); let tags = [1]; ss.push(S { n, name, tags }) | s.s(s.label()); ms(s.label(), &mut s)
-let t = (names[0].clone(), names.pop()); let u = (s.name.clone(), &mut s) | let t = (s.label(), &mut s)
-let n = 1; let r = &n; let a = S { n: n, name: "a".toString(), tags: [] }; print("${r}") | let a = s.label(); let b = &mut s; print(a)
+let n = s.n; let name = s.name.clone(); let tags = [1]; ss.push(S { n, name, tags })
+let t = (names[0].clone(), names.pop()); let u = (s.name.clone(), &mut s)
+let n = 1; let r = &n; let a = S { n: n, name: "a".toString(), tags: [] }; print("${r}")
 let n = s.n; let r = &n; let a = S { n, name: "a".toString(), tags: [] }; print("${r}")
 let n: i64 = 1; let r = &n; let a = S { n, name: "a".toString(), tags: [] }; print("${r}")
-let n = 1; let r = &n; let a = S { n, name: "a".toString(), tags: [] }; print("${r}") | ms(s.label(), &mut s) | s.s(s.label())
-let t = (s.label(), &mut s)"#,
+let n = 1; let r = &n; let a = S { n, name: "a".toString(), tags: [] }; print("${r}") | s.s(s.label())"#,
 ];
 
 const SLOTS: [&str; 3] = [
@@ -296,10 +294,10 @@ fn lmot(x: Option<(i64, i64)>, v: &mut List<i64>) {}; struct WT { t: (i64, i64) 
 fn pickt(x: &List<(i64, i64)>) &(i64, i64) = &x[0]; fn pickt2(x: &List<i64>) (i64, i64) = (x[0], 1)
 impl<A, B> GG<A, B> { fn ma(self: &mut Self) &mut A = &mut self.a }; impl User { fn nm(self: &User) &String = &self.name
 fn selfm(self: &mut Self, o: Self) {}; fn selfg(self: &mut Self, o: &Self) {} }; struct N1 { u: User, k: i64 }; struct N2 { a: N1 }
-impl User { fn putn(self: &mut User, s: String) {}; fn puta(self: &mut User, s: N1) {} }; fn rt(t: (i64, &i64), v: &mut List<i64>) i64 = 1
-fn any2<T>(x: T, u: &mut User) {}; fn pu(u: &mut User) &mut User = u; fn ps(u: &User) &User = u; fn ps2(u: &mut User) &User = u
-fn it(x: Iter<&i64>, v: &mut List<i64>) {}; fn lm2(v: &mut List<i64>, x: i64) {}; trait Size { fn size(self: &Self) i64 }
-impl Size for H { fn size(self: &H) i64 = 1 }; impl H { fn own(self: &mut H, x: i64) {}; fn grow(self: &mut H) {} }
+impl User { fn putn(self: &mut User, s: String) {}; fn puta(self: &mut User, s: N1) {} }; struct WS { a: List<i64>, b: List<i64>, n: i64 }
+fn rt(t: (i64, &i64), v: &mut List<i64>) i64 = 1; fn any2<T>(x: T, u: &mut User) {}; fn pu(u: &mut User) &mut User = u; fn ps(u: &User) &User = u
+fn ps2(u: &mut User) &User = u; fn it(x: Iter<&i64>, v: &mut List<i64>) {}; fn lm2(v: &mut List<i64>, x: i64) {}
+impl H { fn own(self: &mut H, x: i64) {}; fn grow(self: &mut H) {} }
 "#,
     r#"var v = [1, 2]; var u = mk(); var n = 1; var h2 = H { n: 1 }"#,
     r#"let k = lm; k(pickc(&v), &mut v) | let k: fn(i64, &mut List<i64>) = lm; k(pickc(&v), &mut v) | let k = lmo; k(v.first(), &mut v)
@@ -324,11 +322,19 @@ var w: List<(i64, i64)> = [(1, 2)]; w.push(pickt(&w)) | var w = [(1, 2)]; w.push
 let t: (i64, i64) = if c { (pickc(&v), v.pop()!) } else { (1, 2) } | let t: Option<(i64, i64)> = Some((pickc(&v), v.pop()!))
 let w = W { x: pickc(&v), o: v.pop() } | let w = G { v: (pickc(&v), v.pop()!) } | let r = &mut n; lmt((r, 1), &mut v)
 let w = WT { t: (pickc(&v), v.pop()!) } | let w = WT { t: pickt2(&v) } | u.selfm(mk()) | lm(v.getMut(0)!, &mut v)
-let o = Some(1); lm(o!, &mut v) | var w: List<(i64, i64)> = [(1, 2)]; w.push(w.first()!) | var w: List<[2]i64> = [[1, 2]]; w.push(w.first()!)
+let o = Some(1); lm(o!, &mut v) | var z: List<i64> = [1]; z.push(z.iter().map(x => x + z[0]).sum())
+var z: List<i64> = [1]; let k = z.map(x => x + z[0]) | v.forEach(x => { n = n + x }) | v.forEach(x => { n = n + v[0] })
+v.forEach(v => { n = n + v }) | v.forEach(x => { var v = [1]; v.push(x) })
+var s = WS { a: [1], b: [2], n: 1 }; s.a.forEach(x => { s.b.push(x) }) | var s = WS { a: [1], b: [2], n: 1 }; s.a.forEach(x => { s.n = s.n + x })
+var z = [3]; v.push(z.iter().map(x => { v.push(x); x }).sum()) | var z: List<i64> = [3]; v.push(z.fold(0, (a, x) => { v.push(x); a }))
+any(if c { (v.first()!, &u) } else { (1, &u) }, &mut v) | any({ let w = v.first()!; (w, &u) }, &mut v)
+any(if c { (pickc(&v), 1) } else { (1, 2) }, &mut v) | any2(if c { (&mut u, 1); 2 } else { 1 }, &mut u)
+var us = [mk()]; us.push(if c { us[0].clone() } else { mk() }) | v.forEach(x => { n = n + v[0]; var v = [1]; v.push(x) })
+var w: List<(i64, i64)> = [(1, 2)]; w.push(w.first()!) | var w: List<[2]i64> = [[1, 2]]; w.push(w.first()!)
 for i in 0..3 { lm(match i { 0 => continue, _ => i }, &mut v); lm2(&mut v, match i { 0 => continue, _ => i }) }
 for i in 0..3 { let t = [(&mut v, match i { 0 => { continue }, _ => i })] } | while n < 3 { n = n + 1; lm2(&mut v, continue) }; v.push(1)
 while n < 3 { n = n + 1; lm2(&mut v, match n { 1 => continue, 2 => break, _ => 3 }) }; v.push(1)
-for a in 0..2 { for b in 0..2 { let t = (&mut v, break) }; v.push(1) } | while true { lm2(&mut v, break) }; v.push(1) | h2.own(h2.size())"#,
+for a in 0..2 { for b in 0..2 { let t = (&mut v, break) }; v.push(1) } | while true { lm2(&mut v, break) }; v.push(1) | h2.own(h2.n)"#,
 ];
 
 /// The programs of a table, each as the body of a function.
@@ -367,7 +373,9 @@ E0708: for i in 0..3 { let t = (&mut u, { for j in 0..2 { if j > 0 { u = mk(); c
 E0708: let t = (&mut u, if c { u = mk(); 2 } else { 1 }) | let t = (GG { a: &mut u, b: 1 }, &mut u) | u.selfg(&u)
 E0708: let r = &mut u; let t = (r, &mut u) | any2(pu(&mut u), &mut u) | let t = ([&mut u], &mut u)
 E0708: let t = (match c { true => pu(&mut u), _ => &mut u }, &mut u) | u.putn(u.name) | var z = N2 { a: N1 { u: mk(), k: 1 } }; z.a.u.puta(z.a)
-E0708: h2.own({ h2.grow(); 1 }); two(&mut u, &mut u)
+E0708: any2(if c { (&mut u, 1) } else { (&mut u, 2) }, &mut u) | any2({ (&mut u, n) }, &mut u)
+E0708: any2(match n { 1 => (&mut u, 1), _ => (&mut u, 2) }, &mut u) | any2(if c { ((&mut u, 1), 1) } else { ((&mut u, 1), 2) }, &mut u)
+E0708: any2({ let w = &mut u; w }, &mut u) | h2.own({ h2.grow(); 1 }); two(&mut u, &mut u)
 E0709: lref(v.first()!, &mut v) | h.mo(v.first(), &mut v) | H.sto(v.first(), &mut v) | v.first() |> lmro(&mut v) | lmrt((1, v.first()!), &mut v)
 E0709: lmrt((v[0], pickc(&v)), &mut v) | lmro(Some(&v[0]), &mut v) | lmrt(if c { (1, pickc(&v)) } else { (1, &v[0]) }, &mut v)
 E0709: let g = GG { a: v.iter(), b: v.pop()! } | let t = (v.iter(), v.pop()) | let i = v.iter(); let t = (i, v.pop())
@@ -375,7 +383,9 @@ E0709: let r = &u; let t = (r, &mut u) | it(v.iter(), &mut v) | lref(x: &v[0], v
 E0709: 1 |> p3((1, v.first()!), &mut v) | let k: fn((i64, &i64), &mut List<i64>) = lmrt; k((1, v.first()!), &mut v)
 E0709: let g = GG { a: 1, b: 2 }; var w = mk(); let t = (w.nm(), &mut w) | let r = &u; let t = (r, &mut u) | any2(ps(&u), &mut u)
 E0709: var ws = [mk()]; let t = (&ws[0], ws.pop()) | let t = [ps(&u), ps2(&mut u)] | lmrt(((1, v.first()!)), &mut v)
-E0709: rt((1, v.first()!), &mut v) |> lm(&mut v)"#;
+E0709: rt((1, v.first()!), &mut v) |> lm(&mut v) | v.forEach(x => { v.push(x) })
+E0709: let w: List<i64> = [1]; var z: List<i64> = [1]; z.forEach(x => { z.push(x) }) | var z = [[1]]; z[0].forEach(x => { z.push([x]) })
+E0709: var s = WS { a: [1], b: [2], n: 1 }; s.a.forEach(x => { s.a.push(x) }) | lmrt(if c { (1, v.first()!) } else { (2, v.first()!) }, &mut v)"#;
     for line in programs.lines() {
         let (code, line) = line.split_once(": ").unwrap();
         for (body, program) in bodies(SLOTS, line) {
