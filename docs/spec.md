@@ -550,6 +550,13 @@ fn describe(s: &Shape) &str = match s {
 ### 5.3 Patterns in let, params, lambdas
 Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and `for`. Refutable patterns need `if let`, `while let` or `match`.
 
+Every pattern is compared with the type of its value, which is read through a borrow:
+- A literal or range must have the type of the value (E0401) and be in its range (E0101). An integer literal also matches a distinct type (§4.7) when it is in the range of the base type.
+- A struct pattern needs a struct, a tuple pattern a tuple with as many parts, and a slice pattern a list, slice or array (E0401). A struct pattern may name only fields that exist (E0308).
+- A case pattern needs its enum, and `ok` and `error` patterns an error union (E0501).
+- In `match`, `if let` and `while let`, a name that is a case of an enum is that case: on a value of another type it is E0501, not a new name. A lowercase case of another module's enum is an exception.
+- In `let`, `var`, `for` and parameters a name is a new name, also when it is a case of an enum. Only when the value has that enum's type and the case has no payload is it E0501, except for a parameter that is a name alone.
+
 ---
 
 ## 6. Traits and methods [M1 for methods; traits M2 except built-ins]

@@ -170,6 +170,40 @@ pub fn main() {
     assert_ok(&r, "25 9 0 2\nPoint { x: 3, y: 4 }\nHello, Ada!\nHi, Bo?\n");
 }
 
+/// A name in `let`, `var`, `for` and a parameter is a new one, also when an
+/// enum has a case of that name.
+#[test]
+fn a_name_that_is_also_a_case_binds_the_value() {
+    let src = r#"
+enum T { A, B }
+struct Q { t: T, n: i64 }
+fn name(t: &T) i64 = match t { A => 1, B => 2 }
+fn sameEnum(A: T) i64 = name(&A)
+fn number(A: i64) i64 = A
+fn field(q: Q) i64 {
+    let { t, n: A } = q
+    name(&t) * 10 + A
+}
+pub fn main() {
+    let A = 7
+    var B = 8
+    B = B + 1
+    print("${A} ${B} ${number(5)} ${sameEnum(T.B)}")
+    print("${field(Q { t: T.B, n: 4 })}")
+    for A in 3..5 { print("${A}") }
+}
+"#;
+    assert_ok(&run("case_names", src), "7 9 5 2\n24\n3\n4\n");
+    // Where the value has the enum's type, the name is the case.
+    for body in ["let A = t", "var A = t", "let { t: A, .. } = Q { t, n: 1 }"] {
+        let src = format!(
+            "enum T {{ A, B }}\nstruct Q {{ t: T, n: i64 }}\npub fn main() {{\n    let t = T.B\n    {body}\n}}\n"
+        );
+        let r = run("case_of_value", &src);
+        assert!(r.stderr.contains("E0501"), "{body}: {}", r.stderr);
+    }
+}
+
 #[test]
 fn enums_match_and_option() {
     let r = run(

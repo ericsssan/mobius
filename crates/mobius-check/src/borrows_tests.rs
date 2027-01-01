@@ -7877,12 +7877,13 @@ fn unchecked_local_tuple_lookup_patterns_still_require_copy_evidence() {
         "fn f(xs: List<(i64, i64)>) { let (a, _) = xs.get(true)! }",
         "fn singleton<T>(x: T) List<T> = [x]
          fn f() { let (a, _) = singleton((1, 2)).first()! }",
-        "struct List<T> { value: i64 }
-         impl<T> List<T> { fn first(self: &List<T>) &i64 = &self.value }
-         fn f(xs: List<(i64, i64)>) { let (a, _) = xs.first() }",
     ] {
         assert_eq!(codes(source), ["E0702"], "{source}");
     }
+    let own_list = "struct List<T> { value: i64 }
+         impl<T> List<T> { fn first(self: &List<T>) &i64 = &self.value }
+         fn f(xs: List<(i64, i64)>) { let (a, _) = xs.first() }";
+    assert_eq!(codes(own_list), ["E0401"]);
 }
 
 #[test]
@@ -7930,7 +7931,10 @@ fn checked_tuple_match_owned_and_unresolved_controls() {
         codes("fn f(p: &(User, i64)) { let (u, n) = p\nshow(u)\nuse(n) }"),
         ["E0702"]
     );
-    assert_eq!(codes("fn f<T>(p: &T) { match p { (u, _) => {} } }"), NONE);
+    assert_eq!(
+        codes("fn f<T>(p: &T) { match p { (u, _) => {} } }"),
+        ["E0401"]
+    );
     for (value, ty, expected) in [("1", "i64", &NONE[..]), ("mk()", "User", &["E0702"][..])] {
         let source = format!(
             "fn pairs<T>(x: T) List<(T, i64)> = [(x, 0)]

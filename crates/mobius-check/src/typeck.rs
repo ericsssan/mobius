@@ -18,6 +18,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 use rowan::NodeOrToken;
 
+mod patterns;
 pub(crate) mod places;
 mod types;
 
@@ -1662,6 +1663,8 @@ struct Checker<'a> {
     /// (code, span) of diagnostics reported from code that runs more than
     /// once over the same node, such as type lowering.
     reported: std::collections::HashSet<(&'static str, Span)>,
+    /// The pattern being checked cannot name a case: its names are new ones.
+    new_names: bool,
     /// The errors and warnings found so far, also those said before or
     /// dropped.
     found: [usize; 2],
@@ -2038,6 +2041,7 @@ fn declared<'a>(
         instance_count: 0,
         loose: 0,
         reported: std::collections::HashSet::new(),
+        new_names: false,
         found: [0; 2],
         declared_names: None,
         cap_rets: HashMap::new(),
@@ -6141,7 +6145,7 @@ impl Checker<'_> {
                             option_payload_reference,
                             option_reference,
                             mutable,
-                            ty: *ty,
+                            ty: child(&p, K::IDENT_PAT).map_or(Ty::Unknown, |_| *ty),
                             written: *whole,
                             let_kw: None,
                             declared: Ty::Unknown,
@@ -6163,6 +6167,24 @@ impl Checker<'_> {
         }
         self.prove_shared_list_parameters(f, &mut scope);
         self.scopes.push(scope);
+        let params: Vec<_> = child(f, K::PARAM_LIST)
+            .iter()
+            .flat_map(SyntaxNode::children)
+            .collect();
+        for (p, (&ty, whole)) in params.iter().zip(sig.params.iter().zip(&sig.written)) {
+            if let Some(pat) = child(p, K::STRUCT_PAT) {
+                self.declare_pattern(&pat, ty);
+            }
+            // A name alone is always a new one, also in a lambda.
+            let pattern = |c: &SyntaxNode| !c.kind().is_type() && !is_expr(c.kind());
+            if let Some(pat) = p
+                .children()
+                .find(pattern)
+                .filter(|p| p.kind() != K::IDENT_PAT)
+            {
+                self.check_binding_pattern(&pat, whole.part());
+            }
+        }
         let ret = ret_type(f).map(|t| self.pkg.expand(&t));
         self.return_reference = ret.as_ref().and_then(|t| self.destination_expectation(t));
         let whole = ret_type(f).map_or(Whole::UNKNOWN, |t| self.whole(&t));
@@ -6549,7 +6571,10 @@ impl Checker<'_> {
                     }
                     self.declare_local_pattern(&pat, item, mutable, None);
                 }
-                if pat.kind() == K::IDENT_PAT {
+                if pat.kind() != K::IDENT_PAT {
+                    let value = self.item_type(item);
+                    self.check_binding_pattern(&pat, value);
+                } else {
                     let written_ref = self.written_reference(shape.as_ref());
                     let sequence = self.written_sequence(shape.as_ref(), ty, written_ref);
                     let whole = written.as_ref().map_or(Whole::UNKNOWN, |t| self.whole(t));
@@ -7257,6 +7282,10 @@ impl Checker<'_> {
                     .or_else(|| self.expression_item(init, ty))
             })
             .unwrap_or(IteratorItem::value(ty, None));
+        let value = match (self.item_type(pattern_item), &init) {
+            (Ty::Unknown, Some(init)) => self.receiver_type(init),
+            (t, _) => t,
+        };
         for p in &pats {
             if p.kind() == K::TUPLE_PAT && p.children().count() == tuple_references.len() {
                 for (element, &reference) in p.children().zip(&tuple_references) {
@@ -7275,8 +7304,10 @@ impl Checker<'_> {
                     self.hidden_exprs.insert(span(p));
                 }
                 self.declare_local_pattern(p, pattern_item, mutable, let_kw.as_ref());
+                self.check_binding_pattern(p, value);
                 continue;
             }
+            self.check_binding_pattern(p, value);
             for t in idents_of_pat(p) {
                 self.record_type(tspan(&t), whole.or(ty));
                 if option_payload_reference.is_some() {
@@ -10129,7 +10160,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             .children()
             .find(|c| !is_expr(c.kind()) && !c.kind().is_type());
         let scrutinee = cond.children().find(|c| is_expr(c.kind()));
-        let (ty, iterator) = self.pattern_scrutinee(cond);
+        let (ty, iterator, known) = self.pattern_scrutinee(cond);
         let owned = pat.as_ref().zip(scrutinee.as_ref()).is_some_and(|(p, s)| {
             self.simple_some_binding(p).is_some() && self.owned_option_condition(s, ty)
         });
@@ -10140,6 +10171,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         self.scopes.push(HashMap::new());
         if let Some(pat) = pat {
             self.declare_option_pattern(&pat, ty, payload, iterator);
+            self.lower_pattern(&pat, known);
+            self.declare_known(&pat, known);
             self.declare_payload(&pat, held);
             if owned {
                 self.owned_while_conditions.insert(span(cond));
@@ -10302,9 +10335,13 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             if let Some(item) = item {
                 self.declare_pattern(&pat, Ty::Unknown);
                 self.project_iterator_item(&pat, item, IteratorProjection::Loop, None);
+                let ty = self.item_type(item);
+                self.check_binding_pattern(&pat, ty);
             } else if let Some(&ty) = self.enumerated.get(&span(&Self::ungroup_expr(iterable))) {
                 self.declare_pattern(&pat, Ty::Unknown);
                 self.type_enumerated_bindings(&pat, ty);
+                let item = Ty::Tuple(self.tuple_type(vec![Ty::Int(Int::I64), ty]));
+                self.check_binding_pattern(&pat, item);
             } else {
                 let el = match ty {
                     Ty::List(id) => self.element(id),
@@ -10313,6 +10350,19 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 };
                 let hint = (el.is_opaque()).then(|| self.expr_elem(iterable));
                 self.declare_pattern(&pat, el);
+                let over = match ty {
+                    Ty::Ref(_) | Ty::Unknown => self.receiver_type(iterable),
+                    _ => ty,
+                };
+                let item = match over {
+                    Ty::Map(map) => {
+                        let (key, value) = self.entry(map);
+                        let pair = Ty::Tuple(self.tuple_type(vec![key, value]));
+                        self.reference(false, pair)
+                    }
+                    _ => el,
+                };
+                self.check_binding_pattern(&pat, item);
                 if let (Some(name), Some(hint)) = (single_ident(&pat), hint) {
                     if let Some(local) = self.scopes.last_mut().and_then(|s| s.get_mut(name.text()))
                     {
@@ -14814,7 +14864,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
 
     fn if_let(&mut self, e: &SyntaxNode, cond: &SyntaxNode) {
         self.loose += 1;
-        let (ty, iterator) = self.pattern_scrutinee(cond);
+        let (ty, iterator, known) = self.pattern_scrutinee(cond);
         let payload = self
             .value_option_match_payload(cond)
             .or_else(|| self.borrowed_match_payload(cond));
@@ -14827,10 +14877,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .find(|c| !is_expr(c.kind()) && !c.kind().is_type())
             {
                 self.declare_option_pattern(&pat, ty, payload, iterator);
-                let known = match cond.children().find(|c| is_expr(c.kind())) {
-                    Some(scrutinee) if ty.is_opaque() => self.receiver_type(&scrutinee),
-                    _ => ty,
-                };
+                self.lower_pattern(&pat, known);
                 self.declare_known(&pat, known);
                 self.declare_payload(&pat, held);
             }
@@ -14848,15 +14895,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// enum's cases (E0501), check exhaustiveness (E0501 with a fix inserting
     /// the missing arms) and flag arms that can never be reached (W0502).
     fn match_expr(&mut self, e: &SyntaxNode, want: Ty) -> Ty {
-        let (scrut_ty, iterator) = self.pattern_scrutinee(e);
+        let (scrut_ty, iterator, scrut_known) = self.pattern_scrutinee(e);
         let borrowed_payload = self
             .value_option_match_payload(e)
             .or_else(|| self.borrowed_match_payload(e));
         let held = self.scrutinee_payload(e);
-        let scrut_known = match e.children().find(|c| is_expr(c.kind())) {
-            Some(scrutinee) if scrut_ty.is_opaque() => self.receiver_type(&scrutinee),
-            _ => scrut_ty,
-        };
         let enum_id = match scrut_ty {
             Ty::Enum(id) => Some(id),
             Ty::Union(u) => Some(self.union_enum(u)),
@@ -14924,12 +14967,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             // Patterns must still fit a known scrutinee type: a case
             // pattern cannot match an integer.
             let mut patterns_valid = true;
-            if !scrut_ty.is_opaque() {
-                for arm in &arms {
-                    if let Some(p) = arm_pattern(arm) {
-                        patterns_valid &= self.lower_pattern(&p, scrut_ty).is_some();
-                    }
-                }
+            for p in arms.iter().filter_map(arm_pattern) {
+                patterns_valid &= self.lower_pattern(&p, scrut_known).is_some();
             }
             if patterns_valid {
                 self.note_branches(e, &bodies);
@@ -15363,9 +15402,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     /// Capture the scrutinee's type and checked projection before pattern bindings enter scope.
-    fn pattern_scrutinee(&mut self, holder: &SyntaxNode) -> (Ty, Option<IteratorValue>) {
+    /// The last type is that of what the patterns look into, also behind a borrow.
+    fn pattern_scrutinee(&mut self, holder: &SyntaxNode) -> (Ty, Option<IteratorValue>, Ty) {
         let Some(scrutinee) = holder.children().find(|c| is_expr(c.kind())) else {
-            return (Ty::Unknown, None);
+            return (Ty::Unknown, None, Ty::Unknown);
         };
         let ty = self.expr(&scrutinee);
         let iterator = self.iterator_value(&scrutinee).or_else(|| {
@@ -15375,7 +15415,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .filter(|item| matches!(item, IteratorItem::Tuple(_, Some(_))))
                 .map(IteratorValue::Item)
         });
-        (ty, iterator)
+        let known = match self.expression_item(&scrutinee, ty) {
+            _ if !ty.is_opaque() => ty,
+            Some(item @ IteratorItem::Tuple(..)) => self.item_type(item),
+            // A value that the checker leaves opaque is a borrow.
+            _ => match self.receiver_type(&scrutinee) {
+                Ty::Unknown => Ty::Unknown,
+                t => self.reference(false, t),
+            },
+        };
+        (ty, iterator, known)
     }
 
     fn declare_local_pattern(
@@ -15409,19 +15458,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.type_pattern_binding(&name, item, mutable, let_kw, false);
             }
             _ => {
-                if pat.kind() == K::STRUCT_PAT
-                    && !matches!(
-                        item,
-                        IteratorItem::Value(Ty::Unknown | Ty::Ref(_) | Ty::Never, _)
-                    )
-                {
-                    self.diags.push(Diagnostic::error(
-                        "E0401",
-                        "a struct pattern requires a struct value",
-                        span(pat),
-                    ));
-                    self.hidden_exprs.insert(span(pat));
-                }
                 for sub in pat.children() {
                     self.declare_local_pattern(
                         &sub,
@@ -15441,22 +15477,39 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         mutable: bool,
         let_kw: Option<&Span>,
     ) {
+        for field in pat.children().filter(|f| f.kind() == K::FIELD_PAT) {
+            let name = first_token(&field, K::IDENT);
+            let def = &self.structs[id as usize];
+            let item = (def.fields.iter())
+                .filter(|f| self.pkg.visible(self.me, def.module, f.vis))
+                .find(|f| name.as_ref().is_some_and(|t| t.text() == f.name))
+                .map(|f| f.tuple.unwrap_or(IteratorItem::value(f.ty, None)));
+            let item = item.unwrap_or(IteratorItem::Value(Ty::Unknown, None));
+            self.declare_local_pattern(&field, item, mutable, let_kw);
+        }
+    }
+
+    /// The types of the fields that a pattern for struct `id` names. None when it
+    /// names one that is not there, or leaves one out (E0503).
+    fn struct_pattern_fields(&mut self, pat: &SyntaxNode, id: u32) -> Option<Vec<Ty>> {
+        let before = self.diags.len();
+        let mut types = Vec::new();
         let mut named = HashSet::new();
         let mut has_rest = false;
         for field in pat.children() {
+            let mut ty = Ty::Unknown;
             if field.kind() == K::REST_PAT {
                 has_rest = true;
             } else if let Some(name) = first_token(&field, K::IDENT) {
                 named.insert(name.text().to_owned());
-                let item = match self.checked_field(id, &name) {
-                    Some((ty, tuple)) => tuple.unwrap_or(IteratorItem::value(ty, None)),
+                match self.checked_field(id, &name) {
+                    Some((t, tuple)) => ty = tuple.map_or(t, |item| self.item_type(item)),
                     None => {
                         self.hidden_exprs.insert(span(&field));
-                        IteratorItem::Value(Ty::Unknown, None)
                     }
-                };
-                self.declare_local_pattern(&field, item, mutable, let_kw);
+                }
             }
+            types.push(ty);
         }
         if !has_rest {
             let def = &self.structs[id as usize];
@@ -15478,6 +15531,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 );
             }
         }
+        (!self.errors_since(before)).then_some(types)
     }
 
     fn checked_field(&mut self, id: u32, name: &SyntaxToken) -> Option<(Ty, Option<IteratorItem>)> {
@@ -15639,56 +15693,55 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     /// Give the bindings of `pat`, already declared, the types that a value
-    /// of type `ty` has where the checker left them unknown.
+    /// of type `ty` has where the checker left them unknown. What is bound
+    /// behind a reference is one.
     fn declare_known(&mut self, pat: &SyntaxNode, ty: Ty) {
-        match pat.kind() {
-            K::IDENT_PAT => {
-                if let Some(local) = first_token(pat, K::IDENT).and_then(|name| {
-                    self.scopes
-                        .last_mut()
-                        .and_then(|scope| scope.get_mut(name.text()))
-                }) {
-                    local.declared = ty;
-                }
-            }
-            K::ERROR_BIND_PAT => {
-                let error = self.declared_error(ty);
-                if let Some(local) = first_token(pat, K::IDENT).and_then(|name| {
-                    self.scopes
-                        .last_mut()
-                        .and_then(|scope| scope.get_mut(name.text()))
-                }) {
-                    local.declared = error;
-                }
-            }
-            K::OK_PAT => {
-                let ok = match ty {
-                    Ty::Union(u) => self.unions[u as usize].ok,
-                    _ => Ty::Unknown,
+        let value = self.matched(ty.into());
+        let subs: Vec<SyntaxNode> = pat.children().collect();
+        let parts = match (pat.kind(), value) {
+            (K::IDENT_PAT | K::ERROR_BIND_PAT | K::FIELD_PAT, _) if subs.is_empty() => {
+                let value = match pat.kind() {
+                    K::ERROR_BIND_PAT => self.declared_error(value),
+                    _ => self.compared(value.into()).0,
                 };
-                for sub in pat.children() {
-                    self.declare_known(&sub, ok);
+                let bound = self.behind(ty, value);
+                let name = first_token(pat, K::IDENT);
+                let scope = self.scopes.last_mut().zip(name);
+                if let Some(local) = scope.and_then(|(s, name)| s.get_mut(name.text())) {
+                    local.declared = value;
+                    if local.ty == Ty::Unknown {
+                        local.ty = bound;
+                    }
                 }
+                return;
             }
-            K::CASE_PAT => {
-                let payload = match ty {
-                    Ty::Enum(id) => case_name(pat)
-                        .and_then(|name| self.case_index(id, name.text()))
-                        .map_or_else(Vec::new, |c| {
-                            self.enums[id as usize].cases[c].payload.clone()
-                        }),
-                    _ => Vec::new(),
+            (K::OK_PAT, Ty::Union(u)) => vec![self.unions[u as usize].ok; subs.len()],
+            (K::CASE_PAT | K::ERROR_CASE_PAT, Ty::Enum(_) | Ty::Union(_)) => {
+                let (id, set) = match value {
+                    Ty::Union(u) => (self.union_enum(u), "error."),
+                    Ty::Enum(id) => (id, ""),
+                    _ => return,
                 };
+                let case = case_name(pat)
+                    .and_then(|name| self.case_index(id, &format!("{set}{}", name.text())));
+                let payload = case.map(|c| self.enums[id as usize].cases[c].payload.clone());
+                let payload = payload.unwrap_or_default();
                 for (sub, k) in field_slots(&case_fields(pat), payload.len()) {
-                    self.declare_known(&sub, payload[k]);
+                    let t = self.behind(ty, payload[k]);
+                    self.declare_known(&sub, t);
                 }
+                return;
             }
-            K::OR_PAT => {
-                for alt in pat.children() {
-                    self.declare_known(&alt, ty);
-                }
+            (K::OR_PAT | K::FIELD_PAT, _) => vec![value; subs.len()],
+            (K::STRUCT_PAT | K::TUPLE_PAT | K::SLICE_PAT, _) => {
+                let parts = self.with_discarded_diagnostics(|c| c.pattern_parts(pat, value));
+                parts.0.unwrap_or_default()
             }
-            _ => {}
+            _ => return,
+        };
+        for (sub, part) in subs.iter().zip(parts) {
+            let t = self.behind(ty, part);
+            self.declare_known(sub, t);
         }
     }
 
@@ -16293,14 +16346,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.expr_as(e, want)
     }
 
-    /// Whether `name` is a case of any enum, generic or not.
+    /// Whether `name` is a case of any enum, generic or not. A lowercase case of
+    /// another module's enum is not in the way of a name.
     fn is_case_name(&self, name: &str) -> bool {
-        self.enums
-            .iter()
-            .any(|d| d.generic.is_none() && d.cases.iter().any(|c| c.name == name))
-            || self
-                .generics
-                .iter()
+        let near = |foreign: bool| !foreign || name.starts_with(char::is_uppercase);
+        (self.enums.iter())
+            .filter(|d| d.generic.is_none() && near(d.foreign))
+            .any(|d| d.cases.iter().any(|c| c.name == name))
+            || (self.generics.iter())
+                .filter(|d| near(d.module.is_some()))
                 .any(|d| d.cases.iter().any(|(n, _)| n == name))
     }
 
@@ -16338,14 +16392,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     /// exhaustiveness check, reporting (E0501) a pattern that cannot match
     /// a value of an enum. `None` after an error.
     fn lower_pattern(&mut self, pat: &SyntaxNode, ty: Ty) -> Option<Pat> {
-        // List patterns are not typed yet: a list is matched like a value
-        // of unknown type.
-        let ty = if matches!(ty, Ty::List(_)) {
-            Ty::Unknown
-        } else {
-            ty
-        };
-        let ty = match ty {
+        let ty = match self.matched(ty.into()) {
             Ty::Union(u) => Ty::Enum(self.union_enum(u)),
             t => t,
         };
@@ -16366,9 +16413,23 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     // Reported when the arm's bindings are declared.
                     return None;
                 }
+                if self.new_names {
+                    let case = on_enum.and_then(|id| Some((id, self.case_index(id, tok.text())?)));
+                    return match case {
+                        Some((id, c)) if self.enums[id as usize].cases[c].payload.is_empty() => {
+                            self.case_for_every_value(pat, tok.text(), id);
+                            None
+                        }
+                        _ => Some(Pat::Wild),
+                    };
+                }
                 let Some(id) = on_enum else {
                     if !ty.is_opaque() && self.is_case_name(tok.text()) {
                         self.case_on_non_enum(pat, tok.text(), ty);
+                        if let Some(d) = self.diags.last_mut() {
+                            let note = "a pattern that is the name of a case does not bind; use another name to bind the value";
+                            d.notes.push(note.to_string());
+                        }
                         return None;
                     }
                     return Some(Pat::Wild);
@@ -16476,7 +16537,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.bad_pattern(pat, what, id);
                     return None;
                 }
-                Some(Pat::Lit)
+                self.literal_pattern_fits(pat, ty).then_some(Pat::Lit)
             }
             K::STRUCT_PAT | K::TUPLE_PAT | K::SLICE_PAT => {
                 if let Some(id) = on_enum {
@@ -16488,19 +16549,17 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.bad_pattern(pat, what, id);
                     return None;
                 }
-                if pat.kind() == K::SLICE_PAT {
-                    return Some(Pat::Lit);
-                }
+                let parts = self.pattern_parts(pat, ty)?;
                 // A struct or tuple pattern is irrefutable when its parts are.
-                let mut all_wild = true;
-                for c in pat.children() {
+                let mut all_wild = pat.kind() != K::SLICE_PAT;
+                for (c, part) in pat.children().zip(parts) {
                     let sub = if c.kind() == K::FIELD_PAT {
                         c.children().next()
                     } else {
                         Some(c)
                     };
                     if let Some(s) = sub {
-                        all_wild &= matches!(self.lower_pattern(&s, Ty::Unknown)?, Pat::Wild);
+                        all_wild &= matches!(self.lower_pattern(&s, part)?, Pat::Wild);
                     }
                 }
                 Some(if all_wild { Pat::Wild } else { Pat::Lit })
