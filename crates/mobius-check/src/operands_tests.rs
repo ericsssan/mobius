@@ -297,10 +297,11 @@ fn selfm(self: &mut Self, o: Self) {}; fn selfg(self: &mut Self, o: &Self) {} };
 impl User { fn putn(self: &mut User, s: String) {}; fn puta(self: &mut User, s: N1) {} }; struct WS { a: List<i64>, b: List<i64>, n: i64 }
 fn rt(t: (i64, &i64), v: &mut List<i64>) i64 = 1; fn any2<T>(x: T, u: &mut User) {}; fn pu(u: &mut User) &mut User = u; fn ps(u: &User) &User = u
 fn ps2(u: &mut User) &User = u; fn it(x: Iter<&i64>, v: &mut List<i64>) {}; fn lm2(v: &mut List<i64>, x: i64) {}
-impl H { fn own(self: &mut H, x: i64) {}; fn grow(self: &mut H) {} }
+impl H { fn own(self: &mut H, x: i64) {}; fn grow(self: &mut H) {} }; struct R { v: List<i64>, k: i64 }; fn anyr<T>(x: T, r: &mut R) {}
 "#,
     r#"var v = [1, 2]; var u = mk(); var n = 1; var h2 = H { n: 1 }"#,
-    r#"let k = lm; k(pickc(&v), &mut v) | let k: fn(i64, &mut List<i64>) = lm; k(pickc(&v), &mut v) | let k = lmo; k(v.first(), &mut v)
+    r#"var r = R { v: [1], k: 1 }; any(match &r { { v, k } => (&v) }, &mut v)
+let k = lm; k(pickc(&v), &mut v) | let k: fn(i64, &mut List<i64>) = lm; k(pickc(&v), &mut v) | let k = lmo; k(v.first(), &mut v)
 lmt((pickc(&v), 1), &mut v) | lml([pickc(&v)], &mut v) | lmo(Some(pickc(&v)), &mut v) | lmw(W { x: pickc(&v), o: Some(pickc(&v)) }, &mut v)
 lmg(G { v: pickc(&v) }, &mut v) | h.m(pickc(&v), &mut v) | H.st(pickc(&v), &mut v) | let t: (i64, i64) = (pickc(&v), v.pop()!)
 let l: List<i64> = [pickc(&v), v.pop()!] | let t: ((i64, i64), i64) = ((pickc(&v), 1), v.pop()!) | lm(if c { pickc(&v) } else { 1 }, &mut v)
@@ -385,7 +386,8 @@ E0709: let g = GG { a: 1, b: 2 }; var w = mk(); let t = (w.nm(), &mut w) | let r
 E0709: var ws = [mk()]; let t = (&ws[0], ws.pop()) | let t = [ps(&u), ps2(&mut u)] | lmrt(((1, v.first()!)), &mut v)
 E0709: rt((1, v.first()!), &mut v) |> lm(&mut v) | v.forEach(x => { v.push(x) })
 E0709: let w: List<i64> = [1]; var z: List<i64> = [1]; z.forEach(x => { z.push(x) }) | var z = [[1]]; z[0].forEach(x => { z.push([x]) })
-E0709: var s = WS { a: [1], b: [2], n: 1 }; s.a.forEach(x => { s.a.push(x) }) | lmrt(if c { (1, v.first()!) } else { (2, v.first()!) }, &mut v)"#;
+E0709: var s = WS { a: [1], b: [2], n: 1 }; s.a.forEach(x => { s.a.push(x) }) | lmrt(if c { (1, v.first()!) } else { (2, v.first()!) }, &mut v)
+E0709: var r = R { v: [1], k: 1 }; anyr(match &r { { v, k } => (&v[0]) }, &mut r)"#;
     for line in programs.lines() {
         let (code, line) = line.split_once(": ").unwrap();
         for (body, program) in bodies(SLOTS, line) {

@@ -3622,7 +3622,7 @@ impl Mover<'_> {
         // Each branch gives its own operand. Names that `x` binds are out of
         // scope here, so then its branches are taken together.
         let branches = ends.first() != Some(&x);
-        if branches && !carries && !x.descendants().any(|d| d.kind() == K::IDENT_PAT) {
+        if branches && !carries && binders(&x).is_empty() {
             return ends
                 .iter()
                 .flat_map(|x| self.operand_srcs(x, false))
