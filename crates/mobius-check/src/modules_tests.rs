@@ -6406,6 +6406,47 @@ fn enum_case_borrowing_a_private_type_of_another_module_is_only_e0703() {
         ("app", "geo", "struct Priv { n: i64 }\n"),
     ]);
     assert_eq!(result, vec![vec!["E0703"], Vec::new()]);
+    let main = "import app.geo\nenum E { A(x: Iter<geo.Priv>) }\n";
+    let geo = "struct Priv { n: i64 }\n";
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "geo", geo)]),
+        ["E1505"]
+    );
+}
+
+#[test]
+fn a_private_type_in_a_part_of_a_written_type_is_e1505() {
+    let geo = "struct Priv { n: i64 }\n";
+    for part in [
+        "(geo.Priv, i64)",
+        "((i64, geo.Priv), i64)",
+        "Set<geo.Priv>",
+        "fn((geo.Priv, i64)) void",
+        "R<geo.Priv>",
+        "(R<geo.Priv>, i64)",
+    ] {
+        for at in [
+            "struct H { f: @ }",
+            "struct H<Z> { f: @, z: Z }",
+            "enum H { C(v: @), N }",
+            "fn g(k: @) {}",
+            "fn g() @ { todo() }",
+            "fn g() { let k: @ = todo() }",
+            "fn g() { let h = (k: @) => {} }",
+            "trait T { fn m(self, k: @) void }",
+            "struct P { n: i64 }\nimpl P { fn m(self, k: @) {} }",
+            "const C: @ = todo()",
+        ] {
+            let main = format!(
+                "import app.geo\ntype R<X> = Option<X>\n{}\n",
+                at.replace('@', part)
+            );
+            let mut found = all(&[("app", "main", &main), ("app", "geo", geo)]);
+            // A constant or a result may not be a function type either.
+            found.retain(|&code| !matches!(code, "E0703" | "E0706"));
+            assert_eq!(found, ["E1505"], "{main}");
+        }
+    }
 }
 
 #[test]
@@ -6441,7 +6482,7 @@ fn issue_187_struct_layouts_follow_module_imports() {
 }
 
 #[test]
-fn recursive_generic_struct_in_imported_module() {
+fn recursive_generic_type_in_imported_module() {
     let library = "pub struct A<T> { n: List<A<List<T>>> }";
     let unused = "import app.lib\nfn f() {}";
     assert_eq!(
@@ -6449,6 +6490,12 @@ fn recursive_generic_struct_in_imported_module() {
         NONE
     );
     let used = "import app.lib\nfn f(a: lib.A<i64>) {}";
+    assert_eq!(
+        all(&[("app", "lib", library), ("app", "main", used)]),
+        ["E0311"]
+    );
+    let library = "pub enum E<T> { A(n: List<E<Option<T>>>), B }";
+    let used = "import app.lib\nfn f(a: lib.E<i64>) {}";
     assert_eq!(
         all(&[("app", "lib", library), ("app", "main", used)]),
         ["E0311"]

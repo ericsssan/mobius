@@ -70,26 +70,38 @@ fn target_of(alias: &SyntaxNode) -> Option<SyntaxNode> {
     alias.children().find(|c| c.kind().is_type())
 }
 
-/// Whether `n` is a declaration that may have type parameters. Asked before
+/// The kinds of declaration that may have type parameters.
+#[derive(Clone, Copy)]
+pub(crate) enum GenericDecl {
+    Fn,
+    Struct,
+    Enum,
+    ErrorSet,
+    Trait,
+    Impl,
+    Alias,
+    Distinct,
+}
+
+/// What `n` declares, when that may have type parameters. Asked before
 /// looking for them, as a type may have very many children.
-pub(crate) fn takes_generics(n: &SyntaxNode) -> bool {
-    matches!(
-        n.kind(),
-        K::FN_DECL
-            | K::STRUCT_DECL
-            | K::ENUM_DECL
-            | K::ERROR_DECL
-            | K::TRAIT_DECL
-            | K::IMPL_DECL
-            | K::TYPE_ALIAS
-            | K::DISTINCT_DECL
-    )
+pub(crate) fn generic_decl(n: &SyntaxNode) -> Option<GenericDecl> {
+    Some(match n.kind() {
+        K::FN_DECL => GenericDecl::Fn,
+        K::STRUCT_DECL => GenericDecl::Struct,
+        K::ENUM_DECL => GenericDecl::Enum,
+        K::ERROR_DECL => GenericDecl::ErrorSet,
+        K::TRAIT_DECL => GenericDecl::Trait,
+        K::IMPL_DECL => GenericDecl::Impl,
+        K::TYPE_ALIAS => GenericDecl::Alias,
+        K::DISTINCT_DECL => GenericDecl::Distinct,
+        _ => return None,
+    })
 }
 
 fn generics(n: &SyntaxNode) -> Vec<String> {
-    takes_generics(n)
-        .then(|| child(n, K::GENERIC_PARAMS))
-        .flatten()
+    generic_decl(n)
+        .and_then(|_| child(n, K::GENERIC_PARAMS))
         .into_iter()
         .flat_map(|g| g.children())
         .filter_map(|p| {

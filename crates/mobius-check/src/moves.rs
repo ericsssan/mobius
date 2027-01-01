@@ -7,7 +7,9 @@
 //! treated as moved: the checker reports rather than accepts, and the
 //! diagnostic says so.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
@@ -447,19 +449,106 @@ pub(super) enum Storage {
     IteratorView(BorrowAccess),
     Owned,
     OwnedCopy,
-    Tuple(Box<[Self]>),
+    Tuple(Slots),
     EmptyOption,
     Option(Box<Self>),
     List(Box<Self>),
     Iter(Box<Self>),
 }
 
-impl Storage {
-    pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Self {
-        Self::written_value(ty, shadowed, false)
+/// A tuple has more than `MAX_TUPLE_SLOTS`. The checks accept what has unknown
+/// storage, so this is an error, E0311.
+#[derive(Debug)]
+pub(super) struct TooLarge;
+
+mod slots {
+    use super::{Rc, Storage, TooLarge};
+
+    /// The most slots a tuple may have, those of the tuples in it included:
+    /// each join of two branches walks them all.
+    pub(crate) const MAX_TUPLE_SLOTS: usize = 1 << 10;
+
+    /// The slots of a tuple. They are private, so that no tuple is built
+    /// without a look at the limit. Shared, so that storage made of copies of
+    /// a tuple does not grow.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Slots(Rc<[Storage]>);
+
+    impl Slots {
+        pub(super) fn new(slots: impl IntoIterator<Item = Storage>) -> Result<Self, TooLarge> {
+            let slots: Rc<[Storage]> = slots.into_iter().collect();
+            if slots.iter().map(Storage::slots).sum::<usize>() > MAX_TUPLE_SLOTS {
+                return Err(TooLarge);
+            }
+            Ok(Slots(slots))
+        }
+
+        /// What both tuples, of the same length, have in common.
+        pub(super) fn common(&self, other: &Self) -> Self {
+            if self.is(other) {
+                return self.clone();
+            }
+            Slots(
+                self.iter()
+                    .zip(other.iter())
+                    .map(|(a, b)| a.common(b))
+                    .collect(),
+            )
+        }
+
+        pub(crate) fn is(&self, other: &Self) -> bool {
+            Rc::ptr_eq(&self.0, &other.0)
+        }
+
+        pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut Storage> {
+            Rc::make_mut(&mut self.0).get_mut(index)
+        }
     }
 
-    fn written_value(ty: &SyntaxNode, shadowed: &HashSet<String>, iterator_item: bool) -> Self {
+    impl std::ops::Deref for Slots {
+        type Target = [Storage];
+
+        fn deref(&self) -> &[Storage] {
+            &self.0
+        }
+    }
+}
+pub(crate) use slots::MAX_TUPLE_SLOTS;
+use slots::Slots;
+
+/// E0311 for the type or the value at `at`.
+pub(crate) fn tuple_too_large(at: Span) -> Diagnostic {
+    Diagnostic::error(
+        "E0311",
+        format!("tuple is too large: it has more than {MAX_TUPLE_SLOTS} slots"),
+        at,
+    )
+    .with_note("the slots of the tuples in it count too; use a struct for a part of it")
+}
+
+impl Storage {
+    pub(super) fn tuple(slots: impl IntoIterator<Item = Self>) -> Result<Self, TooLarge> {
+        Slots::new(slots).map(Self::Tuple)
+    }
+
+    fn slots(&self) -> usize {
+        match self {
+            Self::Tuple(slots) => slots.iter().map(Self::slots).sum::<usize>() + 1,
+            Self::Option(item) | Self::List(item) | Self::Iter(item) => item.slots(),
+            _ => 1,
+        }
+    }
+
+    /// The type check reports a written type that is too large.
+    pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Self {
+        Self::written_value(ty, shadowed, false).unwrap_or_default()
+    }
+
+    fn written_value(
+        ty: &SyntaxNode,
+        shadowed: &HashSet<String>,
+        iterator_item: bool,
+    ) -> Result<Self, TooLarge> {
         let reference = |access| {
             if iterator_item {
                 Self::IteratorReference(access)
@@ -467,28 +556,28 @@ impl Storage {
                 Self::Reference
             }
         };
-        match ty.kind() {
+        Ok(match ty.kind() {
             K::REF_TYPE => reference(ref_access(ty).unwrap_or(BorrowAccess::Shared)),
             K::SLICE_TYPE => reference(BorrowAccess::Shared),
             K::PATH_TYPE => {
                 let head = path_head(ty);
                 if std_named(ty, &["str"], shadowed).is_some() {
-                    return reference(BorrowAccess::Shared);
+                    return Ok(reference(BorrowAccess::Shared));
                 }
                 if generic_in_scope(ty, &head) {
-                    return Self::Unknown;
+                    return Ok(Self::Unknown);
                 }
                 if std_named(ty, &["Option", "List", "Iter"], shadowed).is_some() {
                     if let Some(payload) = child(ty, K::GENERIC_ARGS)
                         .and_then(|args| args.children().find(|c| c.kind().is_type()))
                     {
                         let payload =
-                            Box::new(Self::written_value(&payload, shadowed, head == "Iter"));
-                        return match head.as_str() {
+                            Box::new(Self::written_value(&payload, shadowed, head == "Iter")?);
+                        return Ok(match head.as_str() {
                             "Option" => Self::Option(payload),
                             "Iter" => Self::Iter(payload),
                             _ => Self::List(payload),
-                        };
+                        });
                     }
                 }
                 if iterator_item && std_named(ty, PRIMS, shadowed).is_some() {
@@ -497,20 +586,17 @@ impl Storage {
                     Self::Owned
                 }
             }
-            K::TUPLE_TYPE if first_token(ty, K::COMMA).is_some() => Self::Tuple(
-                ty.children()
-                    .filter(|c| c.kind().is_type())
+            K::TUPLE_TYPE => {
+                let slots = (ty.children().filter(|c| c.kind().is_type()))
                     .map(|c| Self::written_value(&c, shadowed, iterator_item))
-                    .collect(),
-            ),
-            K::TUPLE_TYPE => ty
-                .children()
-                .find(|c| c.kind().is_type())
-                .map_or(Self::Owned, |c| {
-                    Self::written_value(&c, shadowed, iterator_item)
-                }),
+                    .collect::<Result<Vec<_>, _>>()?;
+                if first_token(ty, K::COMMA).is_some() {
+                    return Self::tuple(slots);
+                }
+                slots.into_iter().next().unwrap_or(Self::Owned)
+            }
             _ => Self::Owned,
-        }
+        })
     }
 
     pub(super) fn is_reference(&self) -> bool {
@@ -542,11 +628,9 @@ impl Storage {
         }
     }
 
-    fn common(&self, other: &Self) -> Self {
+    pub(super) fn common(&self, other: &Self) -> Self {
         match (self, other) {
-            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
-                Self::Tuple(a.iter().zip(b).map(|(a, b)| a.common(b)).collect())
-            }
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => Self::Tuple(a.common(b)),
             (Self::Option(a), Self::Option(b)) => Self::Option(Box::new(a.common(b))),
             (Self::EmptyOption, option @ Self::Option(_))
             | (option @ Self::Option(_), Self::EmptyOption) => option.clone(),
@@ -574,7 +658,7 @@ impl Storage {
         match (self, other) {
             (Self::Unknown, _) | (_, Self::Unknown) => false,
             (Self::Tuple(a), Self::Tuple(b)) => {
-                a.len() != b.len() || a.iter().zip(b).any(|(a, b)| a.conflicts(b))
+                a.len() != b.len() || a.iter().zip(b.iter()).any(|(a, b)| a.conflicts(b))
             }
             (Self::Option(a), Self::Option(b))
             | (Self::List(a), Self::List(b))
@@ -593,7 +677,7 @@ impl Storage {
                 }
             }
             (K::TUPLE_PAT, Self::Tuple(elements)) if elements.len() == pat.children().count() => {
-                for (p, element) in pat.children().zip(elements) {
+                for (p, element) in pat.children().zip(elements.iter()) {
                     element.project(&p, bindings);
                 }
             }
@@ -719,6 +803,8 @@ struct Mover<'a> {
     checked_option_bindings: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
+    /// Expressions with a tuple that is too large, by where they start.
+    too_large: RefCell<BTreeMap<usize, Span>>,
     seen: HashSet<(&'static str, Span)>,
     vars: Vec<Var>,
     scopes: Vec<Vec<(String, usize)>>,
@@ -773,6 +859,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         checked_option_bindings: HashMap::new(),
         src: root.text().to_string(),
         diags: Vec::new(),
+        too_large: RefCell::default(),
         seen: HashSet::new(),
         vars: Vec::new(),
         scopes: Vec::new(),
@@ -816,6 +903,8 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
             m.diags.push(d);
         }
     }
+    m.diags
+        .extend(m.too_large.take().into_values().map(tuple_too_large));
     let checked_reads = facts
         .borrowed_option_reads
         .iter()
@@ -1532,9 +1621,10 @@ impl Mover<'_> {
                 };
                 Storage::List(Box::new(item))
             }
-            K::TUPLE_EXPR => {
-                Storage::Tuple(exprs(&e).map(|c| self.expression_storage(&c)).collect())
-            }
+            K::TUPLE_EXPR => self.within_limit(
+                Storage::tuple(exprs(&e).map(|c| self.expression_storage(&c))),
+                &e,
+            ),
             K::CALL_EXPR => {
                 let Some(callee) = exprs(&e).next().map(|c| strip_parens(&c)) else {
                     return Storage::Unknown;
@@ -1674,10 +1764,7 @@ impl Mover<'_> {
                         Storage::List(item) => *item,
                         _ => Storage::Unknown,
                     };
-                    return Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
-                        Storage::OwnedCopy,
-                        item,
-                    ])))));
+                    return Some(self.enumerated(item, call));
                 }
                 _ => {}
             }
@@ -1701,16 +1788,11 @@ impl Mover<'_> {
                 let item = if method == "chain" {
                     item.common(&other)
                 } else {
-                    Storage::Tuple(Box::new([*item, *other]))
+                    self.within_limit(Storage::tuple([*item, *other]), call)
                 };
                 Some(Storage::Iter(Box::new(item)))
             }
-            (Storage::Iter(item), "enumerate") => {
-                Some(Storage::Iter(Box::new(Storage::Tuple(Box::new([
-                    Storage::OwnedCopy,
-                    *item,
-                ])))))
-            }
+            (Storage::Iter(item), "enumerate") => Some(self.enumerated(*item, call)),
             (Storage::Iter(_), "copied" | "cloned") => {
                 Some(Storage::Iter(Box::new(Storage::Owned)))
             }
@@ -1742,6 +1824,19 @@ impl Mover<'_> {
             }
             _ => None,
         }
+    }
+
+    fn enumerated(&self, item: Storage, call: &SyntaxNode) -> Storage {
+        let item = self.within_limit(Storage::tuple([Storage::OwnedCopy, item]), call);
+        Storage::Iter(Box::new(item))
+    }
+
+    /// `storage`, or E0311 at `at` when it has too many slots.
+    fn within_limit(&self, storage: Result<Storage, TooLarge>, at: &SyntaxNode) -> Storage {
+        storage.unwrap_or_else(|TooLarge| {
+            self.too_large.borrow_mut().insert(span(at).start, span(at));
+            Storage::Unknown
+        })
     }
 
     fn map_result_storage(
@@ -2143,7 +2238,7 @@ impl Mover<'_> {
             }
         } else if let Storage::Tuple(items) = storage {
             if pat.kind() == K::TUPLE_PAT && pat.children().count() == items.len() {
-                for (sub, item) in pat.children().zip(items) {
+                for (sub, item) in pat.children().zip(items.iter()) {
                     self.check_reference_destructure(&sub, item, false);
                 }
             }
