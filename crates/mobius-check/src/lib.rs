@@ -146,6 +146,7 @@ fn check_module(
         // Keep the type checker's more specific diagnostic when both passes
         // reject the same return expression.
         !facts.hidden_exprs.contains(&m.span)
+            && !(m.code == "E0301" && t.iter().any(|d| d.code == m.code && d.span == m.span))
             && !(m.code == "E0401"
                 && t.iter().any(|d| {
                     d.code == m.code && d.span.start >= m.span.start && d.span.end <= m.span.end

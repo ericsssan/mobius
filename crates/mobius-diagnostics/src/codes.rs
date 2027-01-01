@@ -136,7 +136,8 @@ literals have no suffix (spec §1.5).",
         title: "assignment to an immutable binding",
         explain: "`let` binds immutably; re-assigning it (with `=` or a compound `+=`) is rejected. \
 Declare the binding with `var` to make it mutable (spec §3). Parameters are immutable unless \
-declared `var x: T`.",
+declared `var x: T`. A field or an element cannot be assigned through a `&T`; take `&mut T` \
+instead (spec §7.2).",
     },
     CodeInfo {
         code: "E0302",

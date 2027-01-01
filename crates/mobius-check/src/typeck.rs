@@ -728,6 +728,11 @@ fn names_capital(pat: &SyntaxNode) -> bool {
         .is_some_and(|t| t.text().starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
+/// Whether a written type is not `&mut T`.
+fn is_read_only_type(t: &SyntaxNode) -> bool {
+    t.kind() != K::REF_TYPE || first_token(t, K::AMP_MUT).is_none()
+}
+
 /// The pattern of a match arm: its first child that is neither the guard
 /// nor the body.
 fn arm_pattern(arm: &SyntaxNode) -> Option<SyntaxNode> {
@@ -7540,7 +7545,7 @@ impl Checker<'_> {
             .as_ref()
             .map_or(Ty::Unknown, |v| self.expr_as(v, target_ty));
         // A field or element write through an owned binding requires `var`.
-        // Writes through references are checked by the borrow pass.
+        // Writes through references are checked below.
         let mut root = target.clone();
         let mut through_field = false;
         let mut through_index = false;
@@ -7637,6 +7642,9 @@ impl Checker<'_> {
                     }
                 }
             }
+        }
+        if projected && !self.diags[start_diags..].iter().any(|d| d.code == "E0301") {
+            self.check_write_through(&target);
         }
         if let Some(v) = value {
             let owned = self.owned_place(&target, target_ty);
@@ -8723,6 +8731,76 @@ impl Checker<'_> {
             .get(&span(e))
             .copied()
             .unwrap_or(Ty::Unknown)
+    }
+
+    /// E0301 for a write to a field or element of `target` that goes through
+    /// a shared borrow (spec §7.2), or through an owned `self`.
+    fn check_write_through(&mut self, target: &SyntaxNode) {
+        let mut at = Self::ungroup_expr(target);
+        while matches!(at.kind(), K::FIELD_EXPR | K::INDEX_EXPR) {
+            let Some(base) = at.children().find(|c| is_expr(c.kind())) else {
+                return;
+            };
+            at = Self::ungroup_expr(&base);
+            if self.reads_only(&at) {
+                let text = at.text().to_string();
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0301",
+                        format!("cannot assign through `{text}`: it is not a mutable borrow"),
+                        span(target),
+                    )
+                    .with_note("a write needs a `var` binding or a `&mut` borrow (spec §7.2)"),
+                );
+                return;
+            }
+        }
+    }
+
+    /// Whether `e` is known to be a shared borrow or an owned `self`.
+    fn reads_only(&self, e: &SyntaxNode) -> bool {
+        if let Ty::Ref(r) = self.value_type(e) {
+            return !self.refs[r as usize].0;
+        }
+        if is_self(e) {
+            let this = e
+                .ancestors()
+                .find(|n| n.kind() == K::FN_DECL)
+                .and_then(|f| child(&f, K::PARAM_LIST))
+                .and_then(|l| l.children().find(|p| first_token(p, K::SELF_KW).is_some()));
+            return this.is_some_and(|p| {
+                let written = p.children().find(|c| c.kind().is_type());
+                first_token(&p, K::VAR_KW).is_none()
+                    && written.is_none_or(|t| is_read_only_type(&self.pkg.expand(&t)))
+            });
+        }
+        let at = span(e);
+        let access = self
+            .call_ref_access
+            .get(&at)
+            .map(|r| r.access)
+            .or_else(|| self.method_ref_results.get(&at).map(|r| r.access))
+            .or_else(|| self.option_unwrap_access.get(&at).copied());
+        if access.is_some() {
+            return access == Some(BorrowAccess::Shared);
+        }
+        single_ident(e)
+            .filter(|_| e.kind() == K::PATH_EXPR)
+            .and_then(|name| self.lookup(name.text()))
+            .is_some_and(|local| {
+                matches!(local.assignment_ref, Some(AssignmentRef::Shared(_)))
+                    || matches!(
+                        local.assignment_sequence,
+                        AssignmentSequence::Sequence(SequenceKind::Slice, _)
+                    )
+                    || matches!(
+                        local.reference_expectation,
+                        Some(ReferenceExpectation::Direct {
+                            target: Some((BorrowAccess::Shared, _)),
+                            ..
+                        })
+                    )
+            })
     }
 
     /// The type that declarations give `e`, which the checker does not type.

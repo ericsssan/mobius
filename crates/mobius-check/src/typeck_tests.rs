@@ -17,6 +17,127 @@ fn fixed(src: &str) -> String {
     apply_fix(src, &d.fixes[0])
 }
 
+const WRITES: &str = "struct P { n: i64, name: String, tags: List<i64> }
+struct W { inner: P, ps: List<P> }
+struct H { p: P }
+struct G<T> { p: P, t: T }
+enum E { A(p: P), B }
+type M = &mut P
+type Ints = []i64
+impl H { fn get(self: &Self) &P = &self.p
+fn mut(self: &mut Self) &mut P = &mut self.p }
+impl<T> G<T> { fn mut(self: &mut Self) &mut P = &mut self.p }
+fn mk() P = P { n: 1, name: \"a\".toString(), tags: [1] }
+fn pick(a: &P) &P = a
+fn pickMut(a: &mut P) &mut P = a
+fn slice(a: &mut List<i64>) &mut []i64 = &mut a[0..1]
+fn dup(a: &P) P = a.clone()
+fn id<T>(x: T) T = x
+";
+
+#[test]
+#[rustfmt::skip]
+fn writes_through_a_shared_reference_are_e0301() {
+    for src in [
+        // Parameters.
+        "fn f(p: &P) { p.n = 1 }",
+        "fn f(p: &P) { p.n += 1 }",
+        "fn f(p: &P) { p.name = \"b\".toString() }",
+        "fn f(w: &W) { w.inner.n = 1 }",
+        "fn f(xs: &List<i64>) { xs[0] = 1 }",
+        "fn f(xs: &List<P>, q: P) { xs[0] = q }",
+        "fn f(m: &Map<i64, i64>) { m[0] = 1 }",
+        "fn f(xs: []i64) { xs[0] = 1 }",
+        "fn f(x: &(i64, i64)) { x.0 = 1 }",
+        "fn f(p: &P) { let g = () => { p.n = 1 }\ng() }",
+        // Locals.
+        "fn f() { let p = mk()\nlet r = &p\nr.n = 1 }",
+        "fn f(a: P) { let r: &P = &a\nr.n = 1 }",
+        "fn f(p: &P) { let q = p\nq.n = 1 }",
+        "fn f(w: &W) { let q = &w.inner\nq.n = 1 }",
+        "fn f(w: &W) { let p = &w.ps[0]\np.n = 1 }",
+        // `self`, which is owned or borrowed.
+        "impl P { fn set(self: &P) { self.n = 1 } }",
+        "impl P { fn set(self: &Self) { self.n = 1 } }",
+        "impl P { fn set(self) { self.n = 1 } }",
+        "impl P { fn set(self: &P) { self.tags[0] = 1 } }",
+        "impl<T> G<T> { fn set(self: &Self) { self.p.n = 1 } }",
+        // Results.
+        "fn f(a: &P) { pick(a).n = 1 }",
+        "fn f(a: &P) { let r = pick(a)\nr.n = 1 }",
+        "fn f(h: &H) { h.get().n = 1 }",
+        "fn f(xs: &List<P>) { xs.first()!.n = 1 }",
+        "fn f(xs: &List<P>) { xs.get(0)!.n = 1 }",
+        "fn f(o: Option<&P>) { o!.n = 1 }",
+        "fn f(o: Option<&P>) { o.unwrap().n = 1 }",
+    ] {
+        assert_eq!(codes(&format!("{WRITES}{src}")), ["E0301"], "{src}");
+    }
+}
+
+#[test]
+#[rustfmt::skip]
+fn writes_through_a_mutable_reference_or_an_owned_var_are_accepted() {
+    for src in [
+        // Parameters, their fields and elements.
+        "fn f(p: &mut P) { p.n = 1\np.tags[0] = 2 }",
+        "fn f(w: &mut W) { w.ps[0].n = 1\nw.inner.tags[0] = 2 }",
+        "fn f(var w: W) { w.ps[0].n = 1 }",
+        "fn f(r: M) { r.n = 1\nlet s = r\ns.n = 2 }",
+        "fn f(m: &mut Map<i64, i64>) { m[1] = 2 }",
+        "fn f(var m: Map<i64, i64>) { m[1] = 2 }",
+        "fn f(m: &mut Map<i64, P>) { m.getMut(1)!.n = 1 }",
+        "fn f(s: &mut []P) { s[0].n = 1 }",
+        "fn f(s: &mut Ints) { s[0] = 1\nlet t = s\nt[0] = 2 }",
+        "fn f(t: (&mut P, i64)) { let (p, n) = t\np.n = n\nt.0.n = 2 }",
+        "fn f() { var a = mk()\nlet g = (p: &mut P) => { p.n = 1 }\ng(&mut a) }",
+        // Locals. A `var` that holds a `&T` may be bound again.
+        "fn f(w: &mut W) { let p = &mut w.inner\np.n = 1 }",
+        "fn f(w: &mut W) { let v = w\nv.inner.n = 1 }",
+        "fn f(a: &P, b: &P) i64 { var r = a\nr = b\nr.n }",
+        "fn f() { var a = mk()\nvar b = mk()\nvar r = &mut a\nr.n = 1\nr = &mut b\nr.n = 2 }",
+        "fn f(b: &P) { var b = b.clone()\nb.n = 1 }",
+        "fn f(b: &P) { var t = b.tags.clone()\nt[0] = 1 }",
+        "fn f(b: &P) { var a = mk()\nlet b = &mut a\nb.n = 1 }",
+        "fn f(a: &P) { var t = (a.n, 1)\nt.0 = 2 }",
+        "fn f() { var a = mk()\nvar b = mk()\nlet x = &a\n{ let x = &mut b\nx.n = 1 } }",
+        "fn f() { var xs = [1, 2, 3]\nlet s = &mut xs[0..2]\ns[0] = 1 }",
+        "fn f() { var a = mk()\n(&mut a).n = 1\n(a).n = 2 }",
+        // A `&mut` next to a `&`, or in a value with one.
+        "fn f(b: &P) { var a = mk()\nlet t = (&mut a, b)\nt.0.n = 1 }",
+        "fn f() { var a = mk()\nlet b = mk()\nlet (x, y) = (&mut a, &b)\nx.n = y.n }",
+        "fn f(xs: &mut List<P>, ys: &List<P>) { for (x, y) in xs.iterMut().zip(ys.iter()) { x.n = y.n } }",
+        // `self`.
+        "impl<T> G<T> { fn set(self: &mut Self) { self.p.n = 1\nself.p.tags[0] = 2 } }",
+        "impl<T> G<T> { fn set(self: &mut G<T>) { self.p.n = 1 } }",
+        "impl P { fn set(self: M) { self.n = 1 } }",
+        "impl P { fn set(var self) { self.n = 1 } }",
+        "impl P { fn set(self: &mut Self) { let me = self\nme.n = 1 } }",
+        "impl P { fn set(self: &mut Self) { let g = () => { self.n = 1 }\ng() } }",
+        // Results.
+        "fn f() { var a = mk()\npickMut(&mut a).n = 1\nlet r = pickMut(&mut a)\nr.n = 2 }",
+        "fn f() { var a = mk()\nid(&mut a).n = 1\nlet r = id(&mut a)\nr.n = 2 }",
+        "fn f() { var h = H { p: mk() }\nh.mut().n = 1\nlet r = h.mut()\nr.n = 2 }",
+        "fn f() { var g = G { p: mk(), t: 1 }\ng.mut().n = 1\nlet r = g.mut()\nr.n = 2 }",
+        "fn f(a: &P) { var c = dup(a)\nc.n = 1\ndup(a).n = 2 }",
+        "fn f() { var xs = [1, 2, 3]\nvar s = slice(&mut xs)\ns[0] = 1\nslice(&mut xs)[0] = 2 }",
+        "fn f(c: bool, a: &mut P, b: &mut P) { let r = if c { a } else { b }\nr.n = 1 }",
+        "fn f(xs: &mut List<P>) { xs.getMut(0).unwrap().n = 1\nlet p = xs.getMut(0)!\np.n = 2 }",
+        "fn f(xs: &mut List<P>) { var it = xs.iterMut()\nit.next()!.n = 1\nwhile let Some(p) = it.next() { p.n = 2 } }",
+        // Payloads and items.
+        "fn f(var o: Option<P>) { o!.n = 1 }",
+        "fn f(o: Option<&mut P>) { o!.n = 1 }",
+        "fn f(o: Option<&mut P>) { if let Some(p) = o { p.n = 1 } }",
+        "fn f(o: &mut Option<P>) { match o { Some(p) => { p.n = 1 }, None => {} } }",
+        "fn f(e: &mut E) { match e { A(p) => { p.n = 1 }, B => {} } }",
+        "fn f(xs: &mut List<P>) { for p in xs { p.n = 1 } }",
+        "fn f(xs: &mut List<P>) { for p in xs.iterMut().filter(q => q.n == 1) { p.n = 2 } }",
+        "fn f() { var xs = [mk()]\nfor p in &mut xs { p.n = 1 } }",
+    ] {
+        assert_eq!(codes(&format!("{WRITES}{src}")), Vec::<&str>::new(), "{src}");
+    }
+}
+
 #[test]
 fn if_let_typed_binding_stays_in_success_branch() {
     for failure in [
