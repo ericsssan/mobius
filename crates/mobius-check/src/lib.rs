@@ -142,10 +142,15 @@ fn check_module(
         (t, facts) = typeck::check_module(pkg, i, record_types, &checked_reads);
         ownership = moves::check(pkg, i, &facts).0;
     }
+    let writes: std::collections::HashSet<Span> = (t.iter())
+        .filter(|d| d.code == "E0301")
+        .map(|d| d.span.clone())
+        .collect();
     ownership.retain(|m| {
         // Keep the type checker's more specific diagnostic when both passes
         // reject the same return expression.
         !facts.hidden_exprs.contains(&m.span)
+            && !(m.code == "E0301" && writes.contains(&m.span))
             && !(m.code == "E0401"
                 && t.iter().any(|d| {
                     d.code == m.code && d.span.start >= m.span.start && d.span.end <= m.span.end
@@ -336,6 +341,8 @@ mod moves_tests;
 mod operands_tests;
 #[cfg(test)]
 mod reject_set_tests;
+#[cfg(test)]
+mod spec_rule_tests;
 #[cfg(test)]
 mod typeck_tests;
 
