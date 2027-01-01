@@ -1,7 +1,7 @@
 //! Types as they are written: read, printed, compared and nested.
 
 use crate::moves::Storage;
-use crate::typeck::{STEPS, same_parameter_types};
+use crate::typeck::{STEPS, same_parameters};
 use crate::{ModuleSource, check_source, type_at};
 
 const DECLS: &str = "struct P { n: i64 }
@@ -335,8 +335,10 @@ fn tuples_of_tuples_do_not_grow() {
 
 #[test]
 fn whole_types_with_an_unknown_part_are_not_known_to_be_the_same() {
-    let same = |a: &str, b: &str| {
-        let src = format!("{DECLS}fn f<T>(a: {a}, b: {b}) {{}}\n");
+    let same_or_field = |field: bool, a: &str, b: &str| {
+        let src = format!(
+            "{DECLS}struct W<T> {{ f: List<T> }}\nstruct V<T> {{ f: T }}\nfn f<T>(a: {a}, b: {b}) {{}}\n"
+        );
         let module = ModuleSource {
             path: String::new(),
             package: String::new(),
@@ -345,8 +347,42 @@ fn whole_types_with_an_unknown_part_are_not_known_to_be_the_same() {
         };
         let root = mobius_syntax::parse(&src).syntax();
         let (pkg, _) = crate::modules::resolve(&[module], &[root]);
-        same_parameter_types(&pkg)[0]
+        same_parameters(&pkg, field)
     };
+    let same = |a: &str, b: &str| same_or_field(false, a, b);
+    // The field of an instance and the same type written out.
+    for (a, b, want) in [
+        ("W<i64>", "List<i64>", Some(true)),
+        ("W<i64>", "List<bool>", Some(false)),
+        ("W<Option<i64>>", "List<Option<i64>>", Some(true)),
+        ("W<Option<i64>>", "List<Option<bool>>", Some(false)),
+        ("W<Pair<P, E<P>>>", "List<Pair<P, E<P>>>", Some(true)),
+        ("V<Map<i64, E<P>>>", "Map<i64, E<P>>", Some(true)),
+        ("V<Bad!E<P>>", "Bad!E<P>", Some(true)),
+        (
+            "V<escaping fn(E<P>) E<P>>",
+            "escaping fn(E<P>) E<P>",
+            Some(true),
+        ),
+        (
+            "V<escaping fn(i64) &str>",
+            "escaping fn(i64) str",
+            Some(true),
+        ),
+        (
+            "V<Map<i64, (i64, E<P>)>>",
+            "Map<i64, (i64, E<P>)>",
+            Some(true),
+        ),
+        // A slice and an array are compared as a list.
+        ("V<Map<i64, (i64, []i64)>>", "Map<i64, (i64, []i64)>", None),
+        ("V<[3]i64>", "[3]i64", None),
+        ("V<[3]i64>", "List<i64>", None),
+        ("V<E<List<i64>>>", "E<List<i64>>", None),
+        ("V<(i64, P)>", "(i64, P)", None),
+    ] {
+        assert_eq!(same_or_field(true, a, b), want, "{a} and {b}");
+    }
     for (a, b, want) in [
         ("(i64, P)", "(i64, P)", Some(true)),
         ("(i64, P)", "(P, i64)", Some(false)),
@@ -357,6 +393,9 @@ fn whole_types_with_an_unknown_part_are_not_known_to_be_the_same() {
         ("&str", "& &str", Some(true)),
         ("&str", "&mut &str", Some(false)),
         ("&str", "str", Some(true)),
+        ("&mut str", "&mut &str", Some(true)),
+        ("fn(&P) str", "fn(&P) &str", Some(true)),
+        ("fn() str", "fn() &mut str", Some(false)),
         ("Two<P>", "(P, P)", Some(true)),
         ("Pair<P, T>", "Pair<P, T>", Some(true)),
         ("(i64, dyn Show)", "(i64, dyn Show)", None),
@@ -454,6 +493,13 @@ fn a_large_alias_is_read_once() {
             assert!(one < 2100, "{alias}, {use_}: {one}");
             assert!(more - one < 100, "{alias}, {use_}: {one}, then {more}");
         }
+    }
+    for grows in [
+        "struct S<T> { n: List<S<fn(T, T) T>> }",
+        "enum S<T> { A(a: S<Map<T, T>>), B }",
+    ] {
+        let grows = steps(&format!("{grows}\nfn f(a: S<i64>) {{}}\n"));
+        assert!(grows < 2000, "{grows}");
     }
     let nested = "Option<".repeat(14) + "A" + &">".repeat(14);
     let nested = steps(&format!("type A = i64\nfn f(a: {nested}) {{}}\n"));
@@ -706,6 +752,108 @@ fn text() String = \"a\".toString()
 }
 
 #[test]
+fn a_field_keeps_what_is_known_of_a_type_argument() {
+    let decls = "struct P { n: i64 }
+struct W<T> { f: List<T>, o: Option<T> }
+";
+    for (body, want) in [
+        (
+            "fn f(x: W<List<(i64, P)>>) i64 = x.f[0]",
+            "expected i64, found List<(i64, P)>",
+        ),
+        (
+            "fn f(x: W<Option<&P>>) i64 = x.o",
+            "expected i64, found Option<Option<_>>",
+        ),
+    ] {
+        let found = check_source(&format!("{decls}{body}\n")).diagnostics;
+        let found = found.iter().find(|d| d.code == "E0401");
+        let message = found.map_or("", |d| d.message.as_str());
+        assert_eq!(message, format!("mismatched types: {want}"), "{body}");
+    }
+}
+
+#[test]
+fn a_result_refers_as_its_type_says() {
+    let codes = |src: &str| -> Vec<&str> {
+        let found = check_source(src).diagnostics.into_iter();
+        found.map(|d| d.code).collect()
+    };
+    let decls = "struct W<T> { v: T }
+type V = &str
+type F<X> = fn(&String) X
+type G<X> = fn(&String) &X
+type M<X> = fn(&String) &mut X
+";
+    let view = ["str", "&str", "V"];
+    let texts = ["fn(&String) str", "fn(&String) &str", "fn(&String) V"];
+    let aliases = ["F<str>", "F<&str>", "F<V>", "G<str>", "G<&str>"];
+    let exclusive = ["fn(&String) &mut str", "M<str>", "M<&str>", "M<V>"];
+    let all = || texts.iter().chain(&aliases);
+    for given in all() {
+        for taken in all() {
+            for seen in view {
+                // An unrelated use of the alias, before and after.
+                let seen = format!("fn seen(a: F<{seen}>, b: G<{seen}>, c: M<{seen}>) {{}}\n");
+                let pass =
+                    format!("fn take(k: W<{taken}>) {{}}\nfn pass(k: W<{given}>) {{ take(k) }}\n");
+                for src in [
+                    format!("{decls}{seen}{pass}"),
+                    format!("{decls}{pass}{seen}"),
+                ] {
+                    assert_eq!(codes(&src), [""; 0], "{src}");
+                }
+            }
+        }
+        for taken in exclusive {
+            let src =
+                format!("{decls}fn take(k: {taken}) {{}}\nfn pass(k: {given}) {{ take(k) }}\n");
+            assert_eq!(codes(&src), ["E0401"], "{src}");
+            let src =
+                format!("{decls}fn take(k: {given}) {{}}\nfn pass(k: {taken}) {{ take(k) }}\n");
+            assert_eq!(codes(&src), [""; 0], "{src}");
+        }
+    }
+    for t in ["&mut str", "&mut &str", "&mut V"] {
+        let src = format!("{decls}fn f(x: {t}) i64 = x\n");
+        assert_eq!(codes(&src), ["E0401"], "{t}");
+    }
+    // A view assigned from a call borrows what the call was given.
+    for t in view {
+        let decls =
+            format!("type V = &str\nfn first(s: &String) {t} = s\nfn eat(s: String) {{}}\n");
+        let body = |eaten: &str| {
+            format!(
+                "fn f(a: String, b: String) {{\n var r: &str = &a\n r = first(&b)\n eat({eaten})\n let n = r.len()\n}}\n"
+            )
+        };
+        assert_eq!(codes(&format!("{decls}{}", body("a"))), [""; 0], "{t}");
+        assert_eq!(codes(&format!("{decls}{}", body("b"))), ["E0709"], "{t}");
+    }
+    // A call gives a shared view either way.
+    for t in view {
+        let decls = format!(
+            "type V = &str\nfn first(s: &String) {t} = s\nfn take(x: &mut str) {{}}\nfn run(f: fn(&String) &mut str) {{}}\n"
+        );
+        for body in [
+            "fn f(s: String) { take(first(&s)) }",
+            "fn f(s: String) { let x: &mut str = first(&s) }",
+            "fn f(s: &String) &mut str = first(s)",
+            "fn f() { run(first) }",
+            "fn f() { run(s => first(s)) }",
+        ] {
+            assert_eq!(codes(&format!("{decls}{body}\n")), ["E0401"], "{t}: {body}");
+        }
+    }
+    for t in view {
+        let src = format!(
+            "fn first(s: &String) {t} = s\nfn eat(s: String) {{}}\nfn f(s: String) {{\n let a = first(&s)\n eat(s)\n let n = a.len()\n}}\n"
+        );
+        assert_eq!(codes(&format!("type V = &str\n{src}")), ["E0709"], "{t}");
+    }
+}
+
+#[test]
 fn a_type_over_a_limit_beside_an_alias_is_reported_where_it_is_written() {
     let decls = "pub struct S<T> { next: List<S<List<T>>> }\npub type A = (i64, i64)\n";
     let lib = format!("{decls}pub fn f(x: &(A, S<i64>)) {{ let y: (A, S<i64>) = x }}\n");
@@ -753,6 +901,12 @@ fn an_alias_says_the_same_at_each_use() {
     };
     let twice = "error X { A }\ntype R<T> = X | X!T\nfn f() R<i64> { 1 }\nfn g() R<i64> { 2 }\n";
     assert_eq!(found(twice), ["W0801", "W0801"]);
+    // What is wrong in an argument is said there only.
+    let argument = "error X { A }\ntype R<T> = Option<T>\nfn f(a: R<X | X!i64>) {}\nfn g(a: R<X | X!i64>) {}\n";
+    assert_eq!(found(argument), ["W0801", "W0801"]);
+    // What it makes wrong in the alias is said too.
+    let both = "error X { A }\ntype R<T> = X!T\nfn f(a: R<X | X!i64>) {}\n";
+    assert_eq!(found(both), ["E0401", "W0801"]);
     // `Self` in an alias is an error, and stands for no type at a use.
     let own = "struct A { x: i64 }
 struct B { y: i64 }

@@ -21,6 +21,11 @@ impl Whole {
         self.0 != Ty::Unknown
     }
 
+    /// How a result of this type refers to its value.
+    pub(super) fn access(self, c: &Checker) -> Option<BorrowAccess> {
+        c.result_access(self.0)
+    }
+
     /// For a message: `t` where no type is written.
     pub(super) fn or(self, t: Ty) -> Self {
         if self.named() { self } else { Whole(t) }
@@ -40,6 +45,8 @@ pub(super) enum Generic {
     Struct(Box<str>),
     /// By the index in `generics`.
     Enum(u32),
+    /// A list of the argument, or the slice or array that is compared as one.
+    Sequence,
 }
 
 /// The parts of a type that went over a limit when they were built: the
@@ -145,6 +152,8 @@ pub(super) struct Types {
     part_facts: RefCell<HashMap<Ty, PartFacts>>,
     /// What `compared` gives for a type, and for a tuple its slots compared.
     compared: HashMap<Ty, Ty>,
+    /// What `whole_of` gives for a type.
+    whole_of: HashMap<Ty, Whole>,
     /// The whole type of each alias target. It depends on the type arguments
     /// of the use, and on the module in which the use is read: a name that
     /// module may not see is an error only in the checked one. An alias with
@@ -363,6 +372,10 @@ impl Checker<'_> {
             }
             Ty::Generic(i) => {
                 let (generic, args) = self.composites.generics[i].clone();
+                if generic == Generic::Sequence {
+                    let element = self.compared_item(args[0], over);
+                    return Ty::List(self.composites.elems.id(element));
+                }
                 let compared: Vec<Ty> = args.iter().map(|&a| self.compared_part(a, over)).collect();
                 let mut inner = Over::default();
                 let built = match generic {
@@ -380,6 +393,7 @@ impl Checker<'_> {
                         }
                         self.build_enum(g, compared, &mut inner).map(Ty::Enum)
                     }
+                    Generic::Sequence => None,
                 };
                 // What is too large in its declaration is not written here.
                 if let Some((_, limit, note)) = inner.0.into_iter().next() {
@@ -574,20 +588,111 @@ impl Checker<'_> {
         Whole(Ty::Union(self.union_id(set, ok.0)))
     }
 
-    pub(super) fn whole_fn(
-        &mut self,
-        params: Vec<Whole>,
-        ret: Whole,
-        ret_access: Option<BorrowAccess>,
-        escaping: bool,
-    ) -> Whole {
+    pub(super) fn whole_fn(&mut self, params: Vec<Whole>, ret: Whole, escaping: bool) -> Whole {
         Whole(self.fn_id(FnTy {
             params: params.into_iter().map(|p| p.0).collect(),
             items: Vec::new(),
             ret: ret.0,
-            ret_access,
+            ret_access: None,
             escaping,
         }))
+    }
+
+    /// How a value of type `t` refers to another, as the type says: `str` and
+    /// `&str` are one type.
+    pub(super) fn result_access(&self, t: Ty) -> Option<BorrowAccess> {
+        match self.type_item(t) {
+            IteratorItem::Value(_, access) | IteratorItem::Tuple(_, access) => access,
+        }
+    }
+
+    /// Whether `t` is `&mut str`, however it is written.
+    pub(super) fn refers_to_view(&self, t: Whole) -> bool {
+        matches!(t.0, Ty::Ref(r) if self.composites.refs[r].1 == Ty::Str)
+    }
+
+    /// The whole type of a compared type, as the argument of an instance is
+    /// one: a generic type is its name and arguments again. Whether a list in
+    /// it was written as one is not known.
+    pub(super) fn whole_of(&mut self, t: Ty) -> Whole {
+        if let Some(&done) = self.composites.whole_of.get(&t) {
+            return done;
+        }
+        #[cfg(test)]
+        STEPS.set(STEPS.get() + 1);
+        let whole = self.whole_of_new(t);
+        self.composites.whole_of.insert(t, whole);
+        whole
+    }
+
+    fn whole_of_new(&mut self, t: Ty) -> Whole {
+        let all = |c: &mut Self, parts: &[Ty]| -> Vec<Whole> {
+            parts.iter().map(|&part| c.whole_of(part)).collect()
+        };
+        match t {
+            Ty::List(i) => {
+                let element = self.whole_of(self.composites.elems[i]);
+                self.whole_generic(Generic::Sequence, vec![element])
+            }
+            Ty::Map(i) => {
+                let (key, value) = self.composites.maps[i];
+                let (key, value) = (self.whole_of(key), self.whole_of(value));
+                self.whole_map(key, value)
+            }
+            Ty::Ref(i) => {
+                let (mutable, pointee) = self.composites.refs[i];
+                let pointee = self.whole_of(pointee).0;
+                Whole(self.reference(mutable, pointee))
+            }
+            Ty::Tuple(i) => {
+                let slots = self.composites.tuples[i].clone();
+                let slots = all(self, &slots).into_iter().map(|slot| slot.0).collect();
+                Whole(Ty::Tuple(self.tuple_type(slots)))
+            }
+            Ty::Union(i) => {
+                let UnionDef { set, ok } = self.unions[i as usize].clone();
+                let ok = self.whole_of(ok);
+                self.whole_union(set, ok)
+            }
+            Ty::Func(i) => {
+                let mut def = self.fn_tys[i as usize].clone();
+                for part in def.params.iter_mut().chain([&mut def.ret]) {
+                    *part = self.whole_of(*part).0;
+                }
+                Whole(self.fn_id(def))
+            }
+            Ty::Struct(i) if !self.structs[i as usize].args.is_empty() => {
+                let def = &self.structs[i as usize];
+                let (name, args) = (def.name.as_str().into(), def.args.clone());
+                let args = all(self, &args);
+                self.whole_generic(Generic::Struct(name), args)
+            }
+            Ty::Enum(i) => match self.enums[i as usize].generic.clone() {
+                // `Option<&T>` is known without its payload.
+                Some((g, args)) if !args.contains(&Ty::Unknown) => {
+                    let args = all(self, &args);
+                    self.whole_generic(Generic::Enum(g), args)
+                }
+                _ => t.into(),
+            },
+            _ => t.into(),
+        }
+    }
+
+    /// What is wrong in the type arguments of `n`.
+    pub(super) fn said_in_args(&mut self, n: &SyntaxNode) -> Vec<(&'static str, String)> {
+        let args = child(n, K::GENERIC_ARGS);
+        let args =
+            (args.into_iter().flat_map(|args| args.children())).filter(|c| c.kind().is_type());
+        self.with_discarded_diagnostics(|c| {
+            let before = c.diags.len();
+            args.for_each(|a| {
+                c.lower_node(&a);
+            });
+            let found = c.diags[before..].iter();
+            found.map(|d| (d.code, d.message.clone())).collect()
+        })
+        .0
     }
 
     /// What `ok` is, when it cannot be the success type of an error union.
@@ -627,6 +732,7 @@ impl Checker<'_> {
             known: match t {
                 Ty::Array(i) => self.composites.arrays[i].1.is_some(),
                 Ty::Union(u) => self.unions[u as usize].set.is_some(),
+                Ty::Generic(i) => self.composites.generics[i].0 != Generic::Sequence,
                 _ => t != Ty::Unknown,
             },
             holds_slice: false,
@@ -726,23 +832,25 @@ thread_local! {
     pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `same_type` for the written types of parameters 0 and 1, 2 and 3 and so
-/// on of the last function.
+/// `same_type` for the written types of the last two parameters, or for the
+/// first field of the struct that the first one is.
 #[cfg(test)]
-pub(crate) fn same_parameter_types(pkg: &Pkg) -> Vec<Option<bool>> {
+pub(crate) fn same_parameters(pkg: &Pkg, field: bool) -> Option<bool> {
     let reads = HashSet::new();
     let mut c = declared(pkg, 0, false, &reads);
-    let functions = pkg.mods[0]
-        .root
-        .children()
-        .filter_map(|f| child(&f, K::PARAM_LIST));
-    let params = functions.last().unwrap();
-    let types: Vec<Whole> = (params.children())
+    let params = pkg.mods[0].root.descendants();
+    let types: Vec<SyntaxNode> = (params.filter(|n| n.kind() == K::PARAM))
         .filter_map(|p| p.children().find(|c| c.kind().is_type()))
-        .map(|t| c.whole(&t))
         .collect();
-    types
-        .chunks(2)
-        .map(|two| c.same_type(two[0], two[1]))
-        .collect()
+    let [.., a, b] = types.as_slice() else {
+        panic!("no parameters");
+    };
+    let (mut a, b) = (c.whole(a), c.whole(b));
+    if field {
+        let Ty::Struct(id) = c.compared(a).0 else {
+            panic!("no struct");
+        };
+        a = c.structs[id as usize].fields[0].written;
+    }
+    c.same_type(a, b)
 }

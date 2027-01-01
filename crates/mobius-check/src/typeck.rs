@@ -22,7 +22,7 @@ mod types;
 
 use types::{Generic, Over, Types, Whole};
 #[cfg(test)]
-pub(crate) use types::{STEPS, same_parameter_types};
+pub(crate) use types::{STEPS, same_parameters};
 
 use crate::aliases::{builtin_from_alias, from_alias, takes_generics};
 use crate::modules::{Pkg, Vis, vis_of};
@@ -1104,7 +1104,8 @@ struct FnTy {
     params: Vec<Ty>,
     items: Vec<Option<IteratorItem>>,
     ret: Ty,
-    /// The mode of a result that is a reference, which `ret` does not keep.
+    /// The mode of a result that is a reference, which `ret` does not keep
+    /// once it is compared. `fn_id` takes it from `ret` where that has it.
     ret_access: Option<BorrowAccess>,
     escaping: bool,
 }
@@ -3315,7 +3316,7 @@ impl Checker<'_> {
                     }
                 }
                 if let Some(t) = self.bound_name(n, text) {
-                    return t.into();
+                    return self.whole_of(t);
                 }
                 if let Some(ty) = self.aliased_type(n) {
                     return ty.into();
@@ -3350,8 +3351,16 @@ impl Checker<'_> {
                         let read = |c: &mut Self| c.in_expansion(n, |c| c.whole(&expanded));
                         let (ty, silent) = self.silently(read);
                         if !silent {
-                            // It is said at each use.
-                            return read(self);
+                            // It is said at each use, and what is wrong in
+                            // an argument is said there.
+                            let said = self.said_in_args(n);
+                            let before = self.diags.len();
+                            let ty = read(self);
+                            let found = self.diags.split_off(before).into_iter();
+                            (self.diags).extend(
+                                found.filter(|d| !said.contains(&(d.code, d.message.clone()))),
+                            );
+                            return ty;
                         }
                         if let Some(alias) = alias {
                             self.composites.aliases.insert(alias, ty);
@@ -3437,9 +3446,7 @@ impl Checker<'_> {
                     None => Ty::Void.into(),
                 };
                 let escaping = first_token(n, K::ESCAPING_KW).is_some();
-                let ret_access =
-                    (written_ret.as_ref()).and_then(|t| ref_access(&self.pkg.expand(t)));
-                self.whole_fn(params, ret, ret_access, escaping)
+                self.whole_fn(params, ret, escaping)
             }
             _ => Whole::UNKNOWN,
         }
@@ -3450,14 +3457,13 @@ impl Checker<'_> {
     /// a reference type yet.
     fn lower_written(&mut self, n: &SyntaxNode) -> Ty {
         let ty = self.lower(n);
+        let whole = self.whole(n);
         let n = &self.pkg.expand(n);
         if ty != Ty::Unknown || n.kind() != K::REF_TYPE {
             return ty;
         }
-        if first_token(n, K::AMP_MUT).is_none()
-            && n.children().any(|i| i.text().to_string().trim() == "str")
-        {
-            return Ty::Str;
+        if self.refers_to_view(whole) {
+            return self.ref_of(true, Ty::Str);
         }
         let Some(inner) = n.children().find(|c| c.kind().is_type()) else {
             return ty;
@@ -4166,6 +4172,7 @@ impl Checker<'_> {
             Ty::Generic(i) => {
                 let (generic, args) = &self.composites.generics[i];
                 out.push_str(match generic {
+                    Generic::Sequence => "List",
                     Generic::Struct(name) => name,
                     Generic::Enum(g) => &self.generics[*g as usize].name,
                 });
@@ -4196,6 +4203,7 @@ impl Checker<'_> {
     }
 
     fn fn_id(&mut self, mut def: FnTy) -> Ty {
+        def.ret_access = def.ret_access.or(self.result_access(def.ret));
         if def.items.iter().all(Option::is_none) {
             def.items.clear();
         }
@@ -5452,6 +5460,7 @@ impl Checker<'_> {
             None if child(f, K::BLOCK).is_some() => Ty::Void,
             None => Ty::Unknown,
         };
+        let whole_ret = (written_ret.as_ref()).map_or(Whole::UNKNOWN, |t| self.whole(t));
         let written_ret = written_ret.map(|t| self.pkg.expand(&t));
         let option_ref_result =
             borrow_source
@@ -5477,14 +5486,12 @@ impl Checker<'_> {
             defaults,
             required,
             ret,
-            ret_access: written_ret
-                .as_ref()
-                .filter(|t| t.kind() == K::REF_TYPE)
-                .and_then(ref_access),
-            ret_pointee: written_ret
-                .as_ref()
-                .filter(|t| t.kind() == K::REF_TYPE)
-                .map_or(Ty::Unknown, |t| self.concrete_ref_pointee(t, None)),
+            ret_access: whole_ret.access(self),
+            ret_pointee: match &written_ret {
+                _ if ret == Ty::Str => ret,
+                Some(t) => self.concrete_ref_pointee(t, None),
+                None => Ty::Unknown,
+            },
             exclusive_source,
             option_ref_result,
             iterator_result: written_ret
