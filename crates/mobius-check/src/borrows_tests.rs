@@ -2723,7 +2723,7 @@ fn borrowed_option_match_generic_concrete_reference_results_use_exclusive_source
         ("u.gen(() => k + 1)", "", "", &NONE[..]),
         ("u.gen(() => k)", "", "", &NONE[..]),
         ("u.gen(get)", "", "", &NONE[..]),
-        ("u.gen(&u)", "", "", &NONE[..]),
+        ("u.gen(&u)", "", "", &["E0708"][..]),
         ("u.gen(&k).me()", "", "", &NONE[..]),
         ("gpick(&mut other, &k)", "", "", &NONE[..]),
         ("gpick(x: &k, u: &mut other)", "", "", &NONE[..]),

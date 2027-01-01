@@ -937,6 +937,7 @@ impl Mover<'_> {
                         if let Some(n) = first_token(&f, K::IDENT) {
                             let ret = self.expanded(ret_type(&f));
                             let info = MethodInfo {
+                                params: borrows::param_slots(&f, self.pkg),
                                 mode: self_mode(&f, self.pkg).unwrap_or(SelfMode::Value),
                                 ret_carry: ret.as_ref().is_some_and(borrows::carrying),
                                 result_storage: ret.as_ref().map_or(Storage::Unknown, |ty| {
@@ -3116,7 +3117,7 @@ impl Mover<'_> {
                 }
             }
             K::BIN_EXPR => self.binary(e),
-            K::CALL_EXPR => self.call(e),
+            K::CALL_EXPR => self.call(e, None),
             K::IF_EXPR => self.if_expr(e, mode),
             K::MATCH_EXPR => self.match_expr(e, mode),
             K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR => self.loop_expr(e),
@@ -3209,6 +3210,7 @@ impl Mover<'_> {
                 self.lambda(e, false, None, false, None);
             }
             K::STRUCT_LIT => {
+                let held = self.bw.operands.len();
                 for c in e.children() {
                     match c.kind() {
                         K::FIELD_INIT => {
@@ -3218,7 +3220,10 @@ impl Mover<'_> {
                                 }
                             }
                             match exprs(&c).next() {
-                                Some(x) => self.expr(&x, Mode::Own),
+                                Some(x) => {
+                                    self.expr(&x, Mode::Own);
+                                    self.hold_operand(&x, false);
+                                }
                                 None => {
                                     // Shorthand `User { name }`.
                                     if let Some(t) = first_token(&c, K::IDENT) {
@@ -3237,6 +3242,7 @@ impl Mover<'_> {
                         _ => {}
                     }
                 }
+                self.release_operands(e, held);
             }
             K::INDEX_EXPR => {
                 let mut it = exprs(e);
@@ -3278,15 +3284,18 @@ impl Mover<'_> {
                 }
             }
             K::LIST_EXPR | K::TUPLE_EXPR => {
+                let held = self.bw.operands.len();
                 for item in e.children() {
                     if is_expr(item.kind()) {
                         self.expr(&item, Mode::Own);
+                        self.hold_operand(&item, false);
                     } else if item.kind() == K::SPREAD {
                         for value in exprs(&item) {
                             self.expr(&value, Mode::Own);
                         }
                     }
                 }
+                self.release_operands(e, held);
             }
             _ => {
                 for c in e.children() {
@@ -3374,7 +3383,13 @@ impl Mover<'_> {
             self.access(v, Vec::new(), Acc::Read, c);
             return;
         }
-        let copy = self.vars[v].copy;
+        let copy = self.place_copy(c, v, &[]);
+        let kind = if copy == Some(true) {
+            Acc::Read
+        } else {
+            Acc::Move
+        };
+        self.access(v, Vec::new(), kind, c);
         if copy != Some(true) {
             if self.captured(v) {
                 self.move_capture_in_body(v, &[], c);
@@ -3431,6 +3446,8 @@ impl Mover<'_> {
                 self.expr(r, mode);
                 let after = std::mem::take(&mut self.state);
                 self.state = join(before, after);
+            } else if kind == Some(K::PIPE_GT) && r.kind() == K::CALL_EXPR {
+                self.call(r, ops.first());
             } else {
                 self.expr(r, mode);
             }
@@ -3534,7 +3551,193 @@ impl Mover<'_> {
         })
     }
 
-    fn call(&mut self, e: &SyntaxNode) {
+    /// The written type of the slot that `x` fills, when it is known.
+    fn slot_type(&self, x: &SyntaxNode) -> Option<SyntaxNode> {
+        let parent = x.parent()?;
+        match parent.kind() {
+            K::PAREN_EXPR => self.slot_type(&parent),
+            K::TUPLE_EXPR => {
+                let i = parent.children().position(|c| c == *x)?;
+                let t = self.slot_type(&parent)?;
+                t.children().filter(|c| c.kind().is_type()).nth(i)
+            }
+            K::BIN_EXPR if first_token(&parent, K::PIPE_GT).is_some() => {
+                self.param_slot(&exprs(&parent).nth(1)?, None, 0)
+            }
+            K::ARG => {
+                let args = parent.parent()?;
+                let call = args.parent()?;
+                let piped = call.parent().is_some_and(|p| {
+                    first_token(&p, K::PIPE_GT).is_some() && p.first_child() != args.parent()
+                });
+                let name = first_token(&parent, K::COLON).and(first_token(&parent, K::IDENT));
+                let i = args.children().position(|a| a == parent)? + usize::from(piped);
+                self.param_slot(&call, name.as_ref().map(|n| n.text()), i)
+            }
+            _ => None,
+        }
+    }
+
+    /// The written type of a parameter of the function that `call` calls.
+    fn param_slot(&self, call: &SyntaxNode, name: Option<&str>, i: usize) -> Option<SyntaxNode> {
+        let callee = strip_parens(&exprs(call).next()?);
+        let pick = |slots: &[borrows::ParamSlot]| match name {
+            Some(_) => slots.iter().find(|s| s.0.as_deref() == name)?.1.clone(),
+            None => slots.get(i)?.1.clone(),
+        };
+        if let Some((v, _)) = self.place(&callee).filter(|(_, path)| path.is_empty()) {
+            let t = self.vars[v].ty.as_ref()?;
+            return t.children().filter(|c| c.kind().is_type()).nth(i);
+        }
+        if callee.kind() == K::PATH_EXPR || self.module_fn(&callee).is_some() {
+            let name = self.module_fn(&callee);
+            let name = name.unwrap_or_else(|| callee.text().to_string().trim().to_string());
+            return pick(&self.sigs.get(&name)?.slots);
+        }
+        let (recv, method) = (exprs(&callee).next()?, last_ident(&callee)?);
+        let owner = match self.recv_owner(&recv) {
+            Some(Owner::Named(t)) => t,
+            _ => self.canon(recv.text().to_string().trim()),
+        };
+        pick(&self.method_infos.get(&(owner, method))?.params)
+    }
+
+    /// What `x` borrows until its call or literal is complete: all of it in a
+    /// slot whose type carries a borrow (spec §7.2). In any other slot, and
+    /// where the type is not known, `x` may give a copy, so only an operand
+    /// that is a borrow itself counts.
+    fn operand_srcs(&self, x: &SyntaxNode, by_ref: bool) -> Vec<borrows::Src> {
+        let x = strip_parens(x);
+        let slot = self.slot_type(&x);
+        let carries = by_ref || slot.as_ref().is_some_and(borrows::carrying);
+        if matches!(x.kind(), K::TUPLE_EXPR | K::LIST_EXPR | K::STRUCT_LIT)
+            || self.facts.prelude_some_calls.contains(&span(&x))
+        {
+            return parts(&x)
+                .flat_map(|x| self.operand_srcs(&x, false))
+                .collect();
+        }
+        let mut ends = Vec::new();
+        borrows::tails(&x, &mut ends);
+        // Each branch gives its own operand. Names that `x` binds are out of
+        // scope here, so then its branches are taken together.
+        let branches = ends.first() != Some(&x);
+        if branches && !carries && binders(&x).is_empty() {
+            return ends
+                .iter()
+                .flat_map(|x| self.operand_srcs(x, false))
+                .collect();
+        }
+        if !carries && !ends.iter().any(|x| self.is_borrow(x)) {
+            return Vec::new();
+        }
+        let mut srcs = self.srcs(&x);
+        if let Some((v, path)) = self.place(&x) {
+            // A `&mut` binding passed on is borrowed again.
+            if path.is_empty()
+                && self.vars[v].borrow
+                && self
+                    .binding_borrow_value(v)
+                    .is_some_and(|b| b.access == Some(BorrowAccess::Exclusive))
+            {
+                srcs.push(borrows::Src::Reborrow(v, path, true));
+            }
+        }
+        srcs
+    }
+
+    /// Whether `x` is a borrow in any slot: a borrow expression, an iterator,
+    /// or a reference to a value that does not copy.
+    fn is_borrow(&self, x: &SyntaxNode) -> bool {
+        x.kind() == K::PREFIX_EXPR && ref_access(x).is_some()
+            || self.facts.noncopy_reference_pointees.contains_key(&span(x))
+            || matches!(self.expression_storage(x), Storage::Iter(_))
+    }
+
+    /// Keep what `x` borrows until the call or literal that `x` is part of
+    /// is complete: two uses of one place may not conflict (spec §7.4).
+    /// `by_ref` says that the operand fills a slot of a reference type.
+    fn hold_operand(&mut self, x: &SyntaxNode, by_ref: bool) {
+        let srcs = self.operand_srcs(x, by_ref);
+        if srcs.is_empty() {
+            return;
+        }
+        let holder = self.declare("", true, Some(true), None);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.pop();
+        }
+        self.vars[holder].decl = span(x);
+        self.hold(holder, &srcs, span(x), false);
+        if let Some(loans) = self.state.holds.remove(&holder) {
+            self.bw.operands.push((holder, loans));
+        }
+    }
+
+    /// The call or literal `e` uses its operands, those after the first
+    /// `held`, together at its end.
+    fn release_operands(&mut self, e: &SyntaxNode, held: usize) {
+        let end = span(e).end;
+        for (holder, loans) in self.bw.operands.split_off(held) {
+            self.bw.uses.push((holder, end..end, e.clone(), loans));
+        }
+    }
+
+    /// Where an argument of `e` moved the place `v.path`, its receiver, or a
+    /// part of it. A move that the checker only assumes does not count, and
+    /// neither does a capture, unless the lambda changes the place.
+    fn receiver_moved(&self, v: usize, path: &[String], e: &SyntaxNode) -> Option<Span> {
+        let mv = match self.state.slots.get(&v)? {
+            Slot::Moved(mv) => mv,
+            Slot::Partial(list) => {
+                &list
+                    .iter()
+                    .find(|(p, _)| p.starts_with(path) || path.starts_with(p))?
+                    .1
+            }
+        };
+        let args = child(e, K::ARG_LIST)?;
+        let lambda = args
+            .children()
+            .filter_map(|a| exprs(&a).next().map(|x| strip_parens(&x)))
+            .find(|x| mv.capture && span(x) == mv.at);
+        let counts = if let Some(lambda) = lambda {
+            self.lambda_mutates(&lambda, v, path)
+        } else {
+            !mv.capture && !mv.unsure && !self.bw.guessed_moves.contains(&mv.at)
+        };
+        let args = span(&args);
+        (counts && mv.at.start >= args.start && mv.at.end <= args.end).then(|| mv.at.clone())
+    }
+
+    fn call(&mut self, e: &SyntaxNode, piped: Option<&SyntaxNode>) {
+        let held = self.bw.operands.len();
+        let mut receiver = None;
+        if let Some(value) = piped {
+            self.hold_operand(value, false);
+        }
+        self.call_parts(e, &mut receiver);
+        if let Some((recv, acc)) = receiver {
+            if let Some((v, path)) = self.borrow_place(&recv) {
+                if let Some(at) = self.receiver_moved(v, &path, e) {
+                    let place = self.render(v, &path);
+                    self.push(borrows::receiver_conflict(
+                        "move",
+                        &place,
+                        acc == Acc::Mut,
+                        span(&recv),
+                        at,
+                    ));
+                }
+                // The call borrows its receiver when its arguments are complete.
+                self.bw.access_end = Some(span(e).end);
+                self.access(v, path, acc, &recv);
+                self.bw.access_end = None;
+            }
+        }
+        self.release_operands(e, held);
+    }
+
+    fn call_parts(&mut self, e: &SyntaxNode, receiver: &mut Option<(SyntaxNode, Acc)>) {
         let callee = exprs(e).next();
         let mut storage_writes = None;
         let mut fn_name = None;
@@ -3609,6 +3812,14 @@ impl Mover<'_> {
                                 .is_read_only(&recv)
                                 .then(|| (strip_parens(&recv), method.clone()));
                         }
+                        if !consuming {
+                            let acc = if mutates || advances_iterator {
+                                Acc::Mut
+                            } else {
+                                Acc::Shared
+                            };
+                            *receiver = Some((strip_parens(&recv), acc));
+                        }
                         if advances_iterator {
                             // Advancing changes the cursor, even in a let binding.
                             if self.place(&recv).is_some() {
@@ -3648,6 +3859,9 @@ impl Mover<'_> {
                                             |mode| *mode == SelfMode::Value,
                                         ))
                             });
+                        if consuming && !owns_receiver {
+                            self.bw.guessed_moves.insert(span(&recv));
+                        }
                         let moves_referent = owns_receiver
                             && matches!(
                                 self.expression_storage(&recv),
@@ -3833,6 +4047,7 @@ impl Mover<'_> {
                     }
                     self.check_exclusive(&x);
                 }
+                self.hold_operand(&x, r.is_some() || access.is_some());
             }
         }
         for write in storage_writes.into_iter().flatten() {
@@ -4888,6 +5103,15 @@ fn elem_type(t: &SyntaxNode, shadowed: &HashSet<String>) -> Option<SyntaxNode> {
         }
         _ => None,
     }
+}
+
+/// The values that a literal or `Some(x)` is made of.
+fn parts(e: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    let within = child(e, K::ARG_LIST).unwrap_or_else(|| e.clone());
+    within.children().filter_map(|c| match c.kind() {
+        K::FIELD_INIT | K::ARG => exprs(&c).next(),
+        kind => is_expr(kind).then_some(c),
+    })
 }
 
 fn impl_target(item: &SyntaxNode) -> Option<String> {

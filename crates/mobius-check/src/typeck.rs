@@ -10888,7 +10888,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         .unwrap_or(Ty::Unknown);
                     let found = match &value {
                         Some(v) => self.expr_as(v, field_ty),
-                        None => self.shorthand(&tok),
+                        None => {
+                            let found = self.shorthand(&tok);
+                            self.expr_copy.insert(span(&c), self.copy_of(found));
+                            found
+                        }
                     };
                     let Some(id) = id else { continue };
                     let name = tok.text().to_string();
