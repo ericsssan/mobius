@@ -249,13 +249,13 @@ impl Checker<'_> {
         let n = written.unwrap_or_else(|| n.clone());
         // The parameters of an instance differ each time, and what is wrong
         // in `n` is reported each time.
-        let keep = self.env.is_empty() && self.reported.is_empty();
+        let keep = self.env.is_empty();
         if let Some(&whole) = self.composites.read.get(&n).filter(|_| keep) {
             return whole;
         }
-        let reported = self.diags.len();
+        let (reported, found) = (self.diags.len(), self.found);
         let whole = self.lower_node(&n);
-        if keep && self.diags.len() == reported {
+        if keep && self.found == found {
             self.composites.read.insert(n, whole);
         }
         if discard {
@@ -516,12 +516,7 @@ impl Checker<'_> {
             };
             inner.iter().map(|t| part(c, t).0).collect()
         };
-        let parts = match n.kind() {
-            // No value is compared with these parts. `check_types` reports
-            // what is wrong in them.
-            K::REF_TYPE | K::TUPLE_TYPE if !item => self.with_discarded_diagnostics(lower).0,
-            _ => lower(self),
-        };
+        let parts = lower(self);
         Whole(match (n.kind(), parts.as_slice()) {
             (K::REF_TYPE, &[pointee]) => {
                 let mutable = first_token(n, K::AMP_MUT).is_some();
@@ -547,7 +542,7 @@ impl Checker<'_> {
         let (Some(arg), None) = (args.next(), args.next()) else {
             return None;
         };
-        let (item, _) = self.with_discarded_diagnostics(|c| c.lower_node(&arg));
+        let item = self.lower_node(&arg);
         let id = self.composites.elems.id(item.0);
         match name {
             "Set" => Some(Whole(Ty::Set(id))),
@@ -558,10 +553,6 @@ impl Checker<'_> {
 
     /// The alias that `n` names, with its type arguments.
     pub(super) fn alias_use(&mut self, n: &SyntaxNode) -> Option<AliasUse> {
-        // While declarations are read, their types are not known yet.
-        if self.declaring {
-            return None;
-        }
         let (target, _) = self.alias_target(n, self.scope_mod())?;
         let args = child(n, K::GENERIC_ARGS);
         let args = (args.into_iter().flat_map(|args| args.children()))
@@ -679,22 +670,6 @@ impl Checker<'_> {
         }
     }
 
-    /// What is wrong in the type arguments of `n`.
-    pub(super) fn said_in_args(&mut self, n: &SyntaxNode) -> Vec<(&'static str, String)> {
-        let args = child(n, K::GENERIC_ARGS);
-        let args =
-            (args.into_iter().flat_map(|args| args.children())).filter(|c| c.kind().is_type());
-        self.with_discarded_diagnostics(|c| {
-            let before = c.diags.len();
-            args.for_each(|a| {
-                c.lower_node(&a);
-            });
-            let found = c.diags[before..].iter();
-            found.map(|d| (d.code, d.message.clone())).collect()
-        })
-        .0
-    }
-
     /// What `ok` is, when it cannot be the success type of an error union.
     pub(super) fn no_success_type(&self, ok: Whole) -> Option<&'static str> {
         match ok.0 {
@@ -711,14 +686,16 @@ impl Checker<'_> {
         cut_type_name(out)
     }
 
-    /// E0311 for a tuple with too many slots in the written type `n`, whether
-    /// or not a value has it. An alias is reported where it is used.
-    pub(super) fn check_tuple_slots(&mut self, n: &SyntaxNode) {
+    /// What is wrong in the written type `n`, whether or not a value has it,
+    /// and E0311 for a tuple in it with too many slots. Every other reading
+    /// of a type may drop what it finds: it is said here. An alias is
+    /// reported where it is used.
+    pub(super) fn check_written(&mut self, n: &SyntaxNode) {
         let inside = |a: SyntaxNode| a.kind().is_type() || a.kind() == K::TYPE_ALIAS;
         if !n.kind().is_type() || n.ancestors().skip(1).any(inside) {
             return;
         }
-        let (whole, _) = self.with_discarded_diagnostics(|c| c.whole(n));
+        let whole = self.whole(n);
         if self.part_facts(whole.0).too_wide {
             self.diags.push(crate::moves::tuple_too_large(span(n)));
         }

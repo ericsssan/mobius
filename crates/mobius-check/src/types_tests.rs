@@ -458,6 +458,70 @@ fn g(p: Box<fn((i64, i64)) i64>) { f(p) }
 }
 
 #[test]
+fn what_is_wrong_in_a_part_of_a_written_type_is_reported_once_at_its_place() {
+    let decls = "error Bad { Io }\nerror Two { Io }\ntype R<X> = Option<X>\ntype Drop<X> = i64\n";
+    for part in [
+        "$",
+        "($, i64)",
+        "((i64, $), i64)",
+        "&(i64, $)",
+        "Option<$>",
+        "Set<$>",
+        "Iter<($, i64)>",
+        "fn($) void",
+        "R<$>",
+        "R<($, i64)>",
+        "(R<$>, i64)",
+        "R<R<$>>",
+        "Drop<$>",
+    ] {
+        for (wrong, code, place) in [
+            ("Bad!Bad", "E0401", "Bad"),
+            ("Bad | Two!i64", "E0801", "Bad | Two!i64"),
+        ] {
+            for at in [
+                "struct H { f: @ }",
+                "struct H<Z> { f: @, z: Z }",
+                "enum H<Z> { C(v: @), N(z: Z) }",
+                "fn g(k: @) {}",
+                "fn g() @ { todo() }",
+                "fn g() { let k: @ = todo() }",
+                "fn g<Q>(q: Q) { let k: @ = todo() }",
+                "fn g() { let h = (k: @) => {} }",
+                "trait T { fn m(self, k: @) void }",
+                "struct P { n: i64 }\nimpl P { fn m(self, k: @) {} }",
+            ] {
+                let src = format!("{decls}{}\n", at.replace('@', &part.replace('$', wrong)));
+                let found = check_source(&src)
+                    .diagnostics
+                    .into_iter()
+                    .filter(|d| !matches!(d.code, "E0703" | "E0706"));
+                let found: Vec<_> = found.map(|d| (d.code, &src[d.span])).collect();
+                assert_eq!(found, [(code, place)], "{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_wrong_in_a_written_type_that_no_value_has_is_reported() {
+    for at in [
+        "const C: @ = todo()",
+        "fn g<T>(x: i64) {}\nfn f() { g<@>(1) }",
+        "fn f() { let x = List<@>.new() }",
+        "struct S<T> { f: T }\nimpl S<@> { fn m(self) {} }",
+    ] {
+        let src = format!(
+            "error Bad {{ Io }}\n{}\n",
+            at.replace('@', "(Bad!Bad, i64)")
+        );
+        let found = check_source(&src).diagnostics.into_iter();
+        let found: Vec<_> = found.map(|d| (d.code, &src[d.span])).collect();
+        assert!(found.contains(&("E0401", "Bad")), "{src}: {found:?}");
+    }
+}
+
+#[test]
 fn a_large_alias_is_read_once() {
     let steps = |source: &str| {
         STEPS.set(0);

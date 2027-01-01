@@ -1663,6 +1663,9 @@ struct Checker<'a> {
     /// (code, span) of diagnostics reported from code that runs more than
     /// once over the same node, such as type lowering.
     reported: std::collections::HashSet<(&'static str, Span)>,
+    /// The errors and warnings found so far, also those said before or
+    /// dropped.
+    found: [usize; 2],
     /// The names declared in the checked module, from their first use.
     declared_names: Option<DeclaredNames>,
     /// Callees `fs.subdir`, `fs.readOnly`: the capability their call
@@ -2036,6 +2039,7 @@ fn declared<'a>(
         instance_count: 0,
         loose: 0,
         reported: std::collections::HashSet::new(),
+        found: [0; 2],
         declared_names: None,
         cap_rets: HashMap::new(),
         in_default: false,
@@ -2259,18 +2263,6 @@ impl Checker<'_> {
         self.diags.truncate(start);
         self.reported = reported;
         (value, had_errors)
-    }
-
-    /// Run `f` with its diagnostics dropped. Whether there were none at all.
-    fn silently<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, bool) {
-        let before = self.diags.len();
-        let (value, silent) = self
-            .with_discarded_diagnostics(|c| {
-                let value = f(c);
-                (value, c.diags.len() == before)
-            })
-            .0;
-        (value, silent)
     }
 
     /// Run `f` over module `m`'s tree with names resolving in its scope and
@@ -2693,18 +2685,14 @@ impl Checker<'_> {
                 tspan(tok),
             );
             let d = with_suggestion(d, tok, best);
-            if self.reported.insert(("E0308", tspan(tok))) {
-                self.diags.push(d);
-            }
+            self.say(d);
             return None;
         };
         let vis = vis_of(&item);
         if !self.pkg.visible(self.me, t, vis) {
             let d = Diagnostic::error("E1505", format!("`{name}` is not visible here"), tspan(tok))
                 .with_note(self.pkg.hidden_note(t, vis));
-            if self.reported.insert(("E1505", tspan(tok))) {
-                self.diags.push(d);
-            }
+            self.say(d);
         }
         Some(self.qualify(t, name))
     }
@@ -3331,8 +3319,13 @@ impl Checker<'_> {
                         }
                     }
                 }
+                let before = self.found;
                 let alias = self.alias_use(n);
-                if let Some(&ty) = alias.as_ref().and_then(|a| self.composites.aliases.get(a)) {
+                // While declarations are read, their types are not known yet.
+                let keep = !self.declaring;
+                if let Some(&ty) = (alias.as_ref().filter(|_| keep))
+                    .and_then(|alias| self.composites.aliases.get(alias))
+                {
                     return ty;
                 }
                 let expanded = self.pkg.expand(n);
@@ -3347,22 +3340,20 @@ impl Checker<'_> {
                         }
                     }
                     // What an argument names is found faster without it.
-                    if alias.is_some() || self.declaring {
-                        let read = |c: &mut Self| c.in_expansion(n, |c| c.whole(&expanded));
-                        let (ty, silent) = self.silently(read);
-                        if !silent {
-                            // It is said at each use, and what is wrong in
-                            // an argument is said there.
-                            let said = self.said_in_args(n);
-                            let before = self.diags.len();
-                            let ty = read(self);
-                            let found = self.diags.split_off(before).into_iter();
-                            (self.diags).extend(
-                                found.filter(|d| !said.contains(&(d.code, d.message.clone()))),
-                            );
-                            return ty;
+                    if let Some(alias) = alias {
+                        let [errors, warnings] = [0, 1].map(|i| self.found[i] > before[i]);
+                        let start = self.diags.len();
+                        let ty = self.in_expansion(n, |c| c.whole(&expanded));
+                        // What is wrong in an argument is said there alone.
+                        for d in self.diags.split_off(start) {
+                            let error = d.severity == Severity::Error;
+                            if errors || warnings && !error {
+                                self.reported.remove(&(d.code, d.span));
+                            } else {
+                                self.diags.push(d);
+                            }
                         }
-                        if let Some(alias) = alias {
+                        if keep && self.found == before {
                             self.composites.aliases.insert(alias, ty);
                         }
                         return ty;
@@ -3939,6 +3930,12 @@ impl Checker<'_> {
             d.labels.clear();
             d.fixes.clear();
         }
+        self.say(d);
+    }
+
+    /// Push `d` unless the same code was already reported at its span.
+    fn say(&mut self, d: Diagnostic) {
+        self.found[usize::from(d.severity != Severity::Error)] += 1;
         if self.reported.insert((d.code, d.span.clone())) {
             self.diags.push(d);
         }
@@ -4267,7 +4264,7 @@ impl Checker<'_> {
             self.skip_discarded_args(&n);
         }
         for n in root.descendants() {
-            self.check_tuple_slots(&n);
+            self.check_written(&n);
             self.check_type_args(&n);
             self.check_stored_args(&n);
             match n.kind() {
@@ -4885,6 +4882,12 @@ impl Checker<'_> {
                 .then(|| t.clone())
         });
         let Some(at) = at else { return };
+        if !in_struct {
+            // The payload is wrong already, whoever may name its type.
+            let t = span(&t);
+            let inside = |d: &Diagnostic| t.start <= d.span.start && d.span.end <= t.end;
+            self.diags.retain(|d| d.code != "E1505" || !inside(d));
+        }
         self.borrow_reports.insert(t);
         let what = if in_struct { "field" } else { "payload field" };
         let message = match first_token(f, K::IDENT) {
