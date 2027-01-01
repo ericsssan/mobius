@@ -27,6 +27,7 @@ type Ints = []i64
 impl H { fn get(self: &Self) &P = &self.p
 fn mut(self: &mut Self) &mut P = &mut self.p }
 impl<T> G<T> { fn mut(self: &mut Self) &mut P = &mut self.p }
+trait Z { fn z(self) }
 fn mk() P = P { n: 1, name: \"a\".toString(), tags: [1] }
 fn pick(a: &P) &P = a
 fn pickMut(a: &mut P) &mut P = a
@@ -42,6 +43,7 @@ fn writes_through_a_shared_reference_are_e0301() {
         // Parameters.
         "fn f(p: &P) { p.n = 1 }",
         "fn f(p: &P) { p.n += 1 }",
+        "fn f(p: &P) { (p).n = 1 }",
         "fn f(p: &P) { p.name = \"b\".toString() }",
         "fn f(w: &W) { w.inner.n = 1 }",
         "fn f(xs: &List<i64>) { xs[0] = 1 }",
@@ -60,8 +62,13 @@ fn writes_through_a_shared_reference_are_e0301() {
         "impl P { fn set(self: &P) { self.n = 1 } }",
         "impl P { fn set(self: &Self) { self.n = 1 } }",
         "impl P { fn set(self) { self.n = 1 } }",
+        "impl P { fn set(self: (&Self)) { self.n = 1 } }",
+        "impl P { fn set(self: Self) { self.n = 1 } }",
         "impl P { fn set(self: &P) { self.tags[0] = 1 } }",
         "impl<T> G<T> { fn set(self: &Self) { self.p.n = 1 } }",
+        "impl Z for &P { fn z(self) { self.n = 1 } }",
+        "impl Z for (M, i64) { fn z(self) { self.1 = 1 } }",
+        "impl Z for (M, P) { fn z(self) { self.1.n = 1 } }",
         // Results.
         "fn f(a: &P) { pick(a).n = 1 }",
         "fn f(a: &P) { let r = pick(a)\nr.n = 1 }",
@@ -111,7 +118,12 @@ fn writes_through_a_mutable_reference_or_an_owned_var_are_accepted() {
         "impl<T> G<T> { fn set(self: &mut Self) { self.p.n = 1\nself.p.tags[0] = 2 } }",
         "impl<T> G<T> { fn set(self: &mut G<T>) { self.p.n = 1 } }",
         "impl P { fn set(self: M) { self.n = 1 } }",
-        "impl P { fn set(var self) { self.n = 1 } }",
+        "impl P { fn set(self: (&mut Self)) { self.n = 1 } }",
+        "impl Z for &mut P { fn z(self) { self.n = 1\nself.tags[0] = 2 } }",
+        "impl Z for M { fn z(self: Self) { self.n = 1 } }",
+        "impl Z for &mut []i64 { fn z(self) { self[0] = 1 } }",
+        "impl Z for (M, i64) { fn z(self) { self.0.n = 1 } }",
+        "impl Z for [2]&mut P { fn z(self) { self[0].n = 1 } }",
         "impl P { fn set(self: &mut Self) { let me = self\nme.n = 1 } }",
         "impl P { fn set(self: &mut Self) { let g = () => { self.n = 1 }\ng() } }",
         // Results.

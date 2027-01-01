@@ -728,11 +728,6 @@ fn names_capital(pat: &SyntaxNode) -> bool {
         .is_some_and(|t| t.text().starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
-/// Whether a written type is not `&mut T`.
-fn is_read_only_type(t: &SyntaxNode) -> bool {
-    t.kind() != K::REF_TYPE || first_token(t, K::AMP_MUT).is_none()
-}
-
 /// The pattern of a match arm: its first child that is neither the guard
 /// nor the body.
 fn arm_pattern(arm: &SyntaxNode) -> Option<SyntaxNode> {
@@ -8736,43 +8731,80 @@ impl Checker<'_> {
     /// E0301 for a write to a field or element of `target` that goes through
     /// a shared borrow (spec §7.2), or through an owned `self`.
     fn check_write_through(&mut self, target: &SyntaxNode) {
+        // From the target inwards, without the target itself.
+        let mut bases = Vec::new();
         let mut at = Self::ungroup_expr(target);
         while matches!(at.kind(), K::FIELD_EXPR | K::INDEX_EXPR) {
             let Some(base) = at.children().find(|c| is_expr(c.kind())) else {
                 return;
             };
             at = Self::ungroup_expr(&base);
-            if self.reads_only(&at) {
-                let text = at.text().to_string();
-                self.diags.push(
-                    Diagnostic::error(
-                        "E0301",
-                        format!("cannot assign through `{text}`: it is not a mutable borrow"),
-                        span(target),
-                    )
-                    .with_note("a write needs a `var` binding or a `&mut` borrow (spec §7.2)"),
-                );
-                return;
-            }
+            bases.push(at.clone());
+        }
+        let shared = bases.iter().find(|e| self.reads_only(e));
+        let Some(e) = shared.or_else(|| bases.last().filter(|_| self.owned_self_keeps(&bases)))
+        else {
+            return;
+        };
+        let text = e.text().to_string();
+        self.diags.push(
+            Diagnostic::error(
+                "E0301",
+                format!("cannot assign through `{text}`: it is not a mutable borrow"),
+                span(target),
+            )
+            .with_note("a write needs an owned `var` value or a `&mut` borrow (spec §7.2)"),
+        );
+    }
+
+    /// The type of an immutable `self`, with `Self` resolved. A trait gives none.
+    fn self_type(&self, e: &SyntaxNode) -> Option<SyntaxNode> {
+        let method = e.ancestors().find(|n| n.kind() == K::FN_DECL)?;
+        let params = child(&method, K::PARAM_LIST)?;
+        let param = params.children().find(|p| p.kind() == K::SELF_PARAM)?;
+        if first_token(&param, K::VAR_KW).is_some() {
+            return None;
+        }
+        let expand = |t: SyntaxNode| {
+            let t = self.pkg.expand(&Self::ungroup_aggregate_type(t));
+            Self::ungroup_aggregate_type(t)
+        };
+        let written = param.children().find(|c| c.kind().is_type()).map(expand);
+        match written {
+            Some(t) if t.text() != "Self" => Some(t),
+            _ => implementing_type(&method.parent()?.parent()?).map(expand),
         }
     }
 
-    /// Whether `e` is known to be a shared borrow or an owned `self`.
-    fn reads_only(&self, e: &SyntaxNode) -> bool {
-        if let Ty::Ref(r) = self.value_type(e) {
-            return !self.refs[r as usize].0;
+    /// Whether a write through `bases`, which end in an owned `self`, stays
+    /// in that value: no tuple slot or element on the way is a `&mut`.
+    fn owned_self_keeps(&self, bases: &[SyntaxNode]) -> bool {
+        let root = bases.last().filter(|e| is_self(e));
+        let Some(mut ty) = root.and_then(|e| self.self_type(e)) else {
+            return false;
+        };
+        for projection in bases.iter().rev().skip(1) {
+            let args = child(&ty, K::GENERIC_ARGS);
+            let parts = args.as_ref().unwrap_or(&ty).children();
+            let mut parts = parts.filter(|c| c.kind().is_type());
+            let slot = first_token(projection, K::INT).and_then(|t| t.text().parse().ok());
+            let part = match (ty.kind(), projection.kind()) {
+                (K::REF_TYPE, _) => break,
+                (K::TUPLE_TYPE, K::FIELD_EXPR) => slot.and_then(|n| parts.nth(n)),
+                (_, K::INDEX_EXPR) => parts.last(),
+                _ => None,
+            };
+            let Some(part) = part else { return true };
+            ty = Self::ungroup_aggregate_type(self.pkg.expand(&part));
         }
+        ref_access(&ty) != Some(BorrowAccess::Exclusive)
+    }
+
+    /// Whether `e` is known to be a shared borrow.
+    fn reads_only(&self, e: &SyntaxNode) -> bool {
         if is_self(e) {
-            let this = e
-                .ancestors()
-                .find(|n| n.kind() == K::FN_DECL)
-                .and_then(|f| child(&f, K::PARAM_LIST))
-                .and_then(|l| l.children().find(|p| first_token(p, K::SELF_KW).is_some()));
-            return this.is_some_and(|p| {
-                let written = p.children().find(|c| c.kind().is_type());
-                first_token(&p, K::VAR_KW).is_none()
-                    && written.is_none_or(|t| is_read_only_type(&self.pkg.expand(&t)))
-            });
+            let ty = self.self_type(e);
+            return ty.is_some_and(|t| ref_access(&t) == Some(BorrowAccess::Shared));
         }
         let at = span(e);
         let access = self
