@@ -10802,6 +10802,8 @@ fn a_slice_inside_another_type_borrows_its_list() {
         "fn f(xs: &List<User>) Option<[]User> = Some(xs)",
         "fn f(xs: &List<User>) Option<[]User> { return Some(xs) }",
         "fn f(xs: &List<User>, var o: Option<[]User>) { o = Some(xs) }",
+        "fn g(o: Option<Option<[]User>>) {}\nfn f(xs: &List<User>) { g(Some(Some(xs))) }",
+        "fn f(xs: &List<User>) Option<Option<[]User>> = Some(Some(xs))",
         "fn f(xs: &List<User>) { let g: fn() []User = () => xs }",
         "fn f(xs: &List<User>, g: fn(Option<[]User>)) { g(Some(xs)) }",
         "impl Row { fn w(self: &Row, o: Option<[]User>) {} }

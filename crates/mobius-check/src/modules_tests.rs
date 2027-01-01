@@ -6406,6 +6406,10 @@ fn enum_case_borrowing_a_private_type_of_another_module_is_only_e0703() {
         ("app", "geo", "struct Priv { n: i64 }\n"),
     ]);
     assert_eq!(result, vec![vec!["E0703"], Vec::new()]);
+    // Not reported yet.
+    let main = "import app.geo\nenum E { A(x: Iter<geo.Priv>) }\n";
+    let geo = "struct Priv { n: i64 }\n";
+    assert_eq!(all(&[("app", "main", main), ("app", "geo", geo)]), NONE);
 }
 
 #[test]

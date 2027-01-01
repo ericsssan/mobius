@@ -1,6 +1,7 @@
 //! Types as they are written: read, printed, compared and nested.
 
 use crate::moves::Storage;
+use crate::typeck::same_parameter_types;
 use crate::{ModuleSource, check_source, type_at};
 
 const DECLS: &str = "struct P { n: i64 }
@@ -310,6 +311,124 @@ fn tuples_of_tuples_do_not_grow() {
 }
 
 #[test]
+fn whole_types_with_an_unknown_part_are_not_known_to_be_the_same() {
+    let same = |a: &str, b: &str| {
+        let src = format!("{DECLS}fn f<T>(a: {a}, b: {b}) {{}}\n");
+        let module = ModuleSource {
+            path: String::new(),
+            package: String::new(),
+            name: String::new(),
+            src: String::new(),
+        };
+        let root = mobius_syntax::parse(&src).syntax();
+        let (pkg, _) = crate::modules::resolve(&[module], &[root]);
+        same_parameter_types(&pkg)[0]
+    };
+    for (a, b, want) in [
+        ("(i64, P)", "(i64, P)", Some(true)),
+        ("(i64, P)", "(P, i64)", Some(false)),
+        ("[3]i64", "[3]i64", Some(true)),
+        ("[3]i64", "[4]i64", Some(false)),
+        ("[]i64", "List<i64>", Some(false)),
+        ("&P", "&mut P", Some(false)),
+        ("&str", "& &str", Some(false)),
+        ("&str", "str", Some(true)),
+        ("Two<P>", "(P, P)", Some(true)),
+        ("Pair<P, T>", "Pair<P, T>", Some(true)),
+        ("(i64, dyn Show)", "(i64, dyn Show)", None),
+        ("[N]i64", "[N]i64", None),
+        ("List<Option<[N]i64>>", "List<Option<[M]i64>>", None),
+        ("fn(dyn Show) P", "fn(dyn Show) P", None),
+        ("Pair<P, dyn Show>", "Pair<P, dyn Show>", None),
+    ] {
+        assert_eq!(same(a, b), want, "{a} and {b}");
+    }
+}
+
+#[test]
+fn a_str_is_a_borrow_however_it_is_read() {
+    let run = |items: &str, body: &str| {
+        messages(&format!(
+            "struct S {{ n: i64 }}\nfn take(s: &str) {{}}\nfn f() {{\n let xs = [\"a\", \"b\"]\n for p in {items} {{ {body} }}\n}}\n"
+        ))
+    };
+    for items in ["xs.iter()", "xs.iter().copied()", "xs.intoIter()"] {
+        let slots = format!("{items}.enumerate()");
+        for (items, p) in [(items, "p"), (&slots, "p.1")] {
+            for wrong in [
+                "if @ {}",
+                "let n = @ + 1",
+                "let b = @ == 1",
+                "let l = [@, 1]",
+                "let s = S { n: @ }",
+            ] {
+                let found = run(items, &wrong.replace('@', p));
+                assert_eq!(found.len(), 1, "{items} {wrong} {found:?}");
+                assert!(found[0].contains("&str"), "{items} {wrong} {found:?}");
+            }
+            for right in [
+                "let n: i64 = @.len()",
+                "let b = @ == \"a\"",
+                "let l = [@, \"c\"]",
+            ] {
+                assert_eq!(
+                    run(items, &right.replace('@', p)),
+                    [""; 0],
+                    "{items} {right}"
+                );
+            }
+        }
+        assert_eq!(run(items, "take(p)\ntake(p)"), [""; 0], "{items}");
+    }
+}
+
+#[test]
+fn a_function_type_with_a_tuple_parameter_is_the_same_type_each_time() {
+    let src = "struct Box<V> { v: V }
+fn f(p: Box<fn((i64, i64)) i64>) {}
+fn g(p: Box<fn((i64, i64)) i64>) { f(p) }
+";
+    assert_eq!(messages(src), [""; 0]);
+}
+
+#[test]
+fn a_type_over_a_limit_is_reported_where_it_is_written() {
+    let found = |src: &str| -> Vec<(&str, String)> {
+        let found = check_source(src).diagnostics.into_iter();
+        found.map(|d| (d.code, src[d.span].to_string())).collect()
+    };
+    let growing = "struct S<T> { next: List<S<List<T>>> }\n";
+    let one = ("E0311", "S<i64>".to_string());
+    assert_eq!(
+        found(&format!(
+            "{growing}fn f(x: fn(S<i64>, bool, S<i64>) void) {{}}\n"
+        )),
+        [one.clone(), one.clone()]
+    );
+    assert_eq!(
+        found(&format!("{growing}fn f(x: (i64, S<i64>)) i64 = 1\n")),
+        [one]
+    );
+    let wide = vec!["i64"; 1024].join(", ");
+    assert_eq!(
+        found(&format!("type W<T> = (T, {wide})\nfn f(x: W<i64>) {{}}\n")),
+        [("E0311", "W<i64>".to_string())]
+    );
+    // Those inside it are no less known for that.
+    let chain: String = (0..40)
+        .map(|i| format!("struct S{i}<T> {{ a: S{}<T> }}\n", i + 1))
+        .collect();
+    let inside: String = (32..40)
+        .map(|i| format!("fn g{i}(x: S{i}<i64>) bool = x.a\n"))
+        .collect();
+    let all = found(&format!(
+        "{chain}struct S40<T> {{ a: T }}\nfn f(x: S0<i64>) {{}}\n{inside}"
+    ));
+    assert_eq!(all[0], ("E0311", "S0<i64>".to_string()));
+    assert_eq!(all[1..], vec![("E0401", "x.a".to_string()); 8]);
+}
+
+#[test]
 fn a_tuple_that_is_too_large_is_reported_in_its_module() {
     let wide = vec!["i64"; 1025].join(", ");
     let sources = [
@@ -330,4 +449,23 @@ fn a_tuple_that_is_too_large_is_reported_in_its_module() {
         .iter()
         .map(|m| m.diagnostics.iter().map(|d| d.code).collect());
     assert_eq!(codes.collect::<Vec<Vec<_>>>(), [vec!["E0311"], vec![]]);
+}
+
+#[test]
+fn a_slice_in_a_tuple_parameter_is_a_borrow() {
+    let twice = |ty: &str| {
+        messages(&format!(
+            "fn take(v: {ty}) {{}}
+fn call(k: fn({ty}) void) {{}}
+fn f() {{
+    call((x) => {{
+        take(x)
+        take(x)
+    }})
+}}
+"
+        ))
+    };
+    assert_eq!(twice("(i64, []P)"), [""; 0]);
+    assert_eq!(twice("(i64, List<P>)").len(), 1);
 }
