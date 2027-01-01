@@ -848,10 +848,13 @@ fn insert_arms(last: &SyntaxNode, arms: &[String]) -> (usize, String) {
 enum Pat {
     /// Matches every value.
     Wild,
-    /// Matches some values of a type with no finite set of cases.
+    /// Matches some values of a type with no finite set of constructors.
     Lit,
-    /// Case `.1` of enum `.0`, with one pattern per payload field.
-    Ctor(u32, usize, Vec<Pat>),
+    /// Matches some or all values of a type that is not known.
+    Unseen,
+    /// Constructor `.1` of type `.0`, with one pattern per field: a case of an
+    /// enum, the only one of a struct or a tuple, or `false` or `true`.
+    Ctor(Ty, usize, Vec<Pat>),
     Or(Vec<Pat>),
 }
 
@@ -871,8 +874,18 @@ fn expand_or(row: &[Pat], out: &mut Vec<Vec<Pat>>) {
     }
 }
 
-/// The rows that match case `c` (with `n` fields) in the first column, with
-/// that column replaced by the case's payload patterns.
+impl Pat {
+    fn has_unseen(&self) -> bool {
+        match self {
+            Self::Unseen => true,
+            Self::Wild | Self::Lit => false,
+            Self::Ctor(_, _, parts) | Self::Or(parts) => parts.iter().any(Self::has_unseen),
+        }
+    }
+}
+
+/// The rows that match constructor `c` (with `n` fields) in the first column,
+/// with that column replaced by the patterns of its fields.
 fn specialize(rows: &[Vec<Pat>], c: usize, n: usize) -> Vec<Vec<Pat>> {
     rows.iter()
         .filter_map(|r| {
@@ -1625,7 +1638,7 @@ struct Checker<'a> {
     checked_expression_items: HashMap<Span, IteratorItem>,
     /// Storage for parameters checked against a callback signature.
     lambda_bindings: HashMap<Span, (Option<BorrowAccess>, bool)>,
-    borrowed_lambda_patterns: HashSet<Span>,
+    borrowed_parameter_patterns: HashSet<Span>,
     /// Top-level names of every kind.
     items: HashMap<String, Span>,
     fns: HashMap<String, FnSig>,
@@ -1894,7 +1907,7 @@ pub struct Facts {
     /// Binding tokens for locals inferred to hold a reference.
     pub(crate) inferred_reference_bindings: HashSet<Span>,
     pub(crate) lambda_bindings: HashMap<Span, (Option<BorrowAccess>, bool)>,
-    pub(crate) borrowed_lambda_patterns: HashSet<Span>,
+    pub(crate) borrowed_parameter_patterns: HashSet<Span>,
     pub bind_copy: HashMap<Span, Option<bool>>,
     /// Bare names resolved to prelude Option cases, which introduce no binding.
     pub option_case_patterns: std::collections::HashSet<Span>,
@@ -2018,7 +2031,7 @@ fn declared<'a>(
         checked_inner_items: HashMap::new(),
         checked_expression_items: HashMap::new(),
         lambda_bindings: HashMap::new(),
-        borrowed_lambda_patterns: HashSet::new(),
+        borrowed_parameter_patterns: HashSet::new(),
         items: HashMap::new(),
         fns: HashMap::new(),
         structs: Vec::new(),
@@ -2198,7 +2211,7 @@ pub(crate) fn check_module(
         never_exprs: c.never_exprs,
         inferred_reference_bindings: c.inferred_reference_bindings,
         lambda_bindings: c.lambda_bindings,
-        borrowed_lambda_patterns: c.borrowed_lambda_patterns,
+        borrowed_parameter_patterns: c.borrowed_parameter_patterns,
         bind_copy: c.bind_copy,
         option_case_patterns: c.option_case_patterns,
         expr_owner: c.expr_owner,
@@ -6171,10 +6184,7 @@ impl Checker<'_> {
             .iter()
             .flat_map(SyntaxNode::children)
             .collect();
-        for (p, (&ty, whole)) in params.iter().zip(sig.params.iter().zip(&sig.written)) {
-            if let Some(pat) = child(p, K::STRUCT_PAT) {
-                self.declare_pattern(&pat, ty);
-            }
+        for (p, whole) in params.iter().zip(&sig.written) {
             // A name alone is always a new one, also in a lambda.
             let pattern = |c: &SyntaxNode| !c.kind().is_type() && !is_expr(c.kind());
             if let Some(pat) = p
@@ -6182,6 +6192,11 @@ impl Checker<'_> {
                 .find(pattern)
                 .filter(|p| p.kind() != K::IDENT_PAT)
             {
+                if let Some(t) = p.children().find(|c| c.kind().is_type()) {
+                    let t = self.pkg.expand(&t);
+                    let item = self.written_item(&t);
+                    self.declare_parameter_pattern(&pat, item, false);
+                }
                 self.check_binding_pattern(&pat, whole.part());
             }
         }
@@ -6553,24 +6568,7 @@ impl Checker<'_> {
             if let Some(pat) = lp.children().find(|c| !c.kind().is_type()) {
                 let mutable = first_token(&pat, K::VAR_KW).is_some();
                 let item = item.unwrap_or(IteratorItem::Value(Ty::Unknown, None));
-                if let (K::TUPLE_PAT, IteratorItem::Tuple(id, Some(access))) = (pat.kind(), item) {
-                    if pat.children().count() == self.composites.tuples[id].len() {
-                        self.borrowed_pattern_slots
-                            .insert(span(&pat), Storage::IteratorReference(access));
-                        self.declare_pattern(&pat, Ty::Unknown);
-                        self.project_iterator_item(&pat, item, IteratorProjection::Borrowed, None);
-                    } else {
-                        self.borrowed_lambda_patterns.insert(span(&pat));
-                        self.declare_local_pattern(&pat, item, mutable, None);
-                    }
-                } else {
-                    if pat.kind() == K::STRUCT_PAT
-                        && matches!(item, IteratorItem::Value(_, Some(_)))
-                    {
-                        self.borrowed_lambda_patterns.insert(span(&pat));
-                    }
-                    self.declare_local_pattern(&pat, item, mutable, None);
-                }
+                self.declare_parameter_pattern(&pat, item, mutable);
                 if pat.kind() != K::IDENT_PAT {
                     let value = self.item_type(item);
                     self.check_binding_pattern(&pat, value);
@@ -13812,6 +13810,10 @@ another type (spec §10)",
                 }
             }
         }
+        // A reference to an integer is read as the integer.
+        if let integer @ (Ty::Int(_) | Ty::Distinct(..)) = self.deref_ty(from) {
+            from = integer;
+        }
         if matches!(from, Ty::Distinct(..)) || matches!(kind, Ty::Distinct(..)) {
             let literal = value.as_ref().and_then(|v| {
                 mobius_syntax::integer_literal(v).map(|(negative, token)| (v, negative, token))
@@ -14967,11 +14969,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             // Patterns must still fit a known scrutinee type: a case
             // pattern cannot match an integer.
             let mut patterns_valid = true;
-            for p in arms.iter().filter_map(arm_pattern) {
-                patterns_valid &= self.lower_pattern(&p, scrut_known).is_some();
+            let mut rows = Vec::new();
+            for arm in &arms {
+                let Some(p) = arm_pattern(arm) else { continue };
+                let p = self.lower_pattern(&p, scrut_known);
+                patterns_valid &= p.is_some();
+                // A guarded arm may fail.
+                rows.extend(
+                    p.filter(|_| child(arm, K::MATCH_GUARD).is_none())
+                        .map(|p| vec![p]),
+                );
             }
             if patterns_valid {
                 self.note_branches(e, &bodies);
+                self.whole_covered(e, &arms, &rows, scrut_known);
             }
             if matches!(want, Ty::Union(_)) {
                 let t = as_union(self, &bodies);
@@ -15017,7 +15028,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         // The patterns are only read here, not reported on.
         let diags = std::mem::take(&mut self.diags);
         let mut rows = Vec::new();
-        let mut bools = [false; 2];
         let mut cases = HashSet::new();
         // `ok(_)` and `error _`
         let mut union = [false; 2];
@@ -15026,10 +15036,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             else {
                 continue;
             };
-            for lit in pat.descendants().filter(|p| p.kind() == K::LITERAL_PAT) {
-                bools[0] |= first_token(&lit, K::FALSE_KW).is_some();
-                bools[1] |= first_token(&lit, K::TRUE_KW).is_some();
-            }
             let alts = if pat.kind() == K::OR_PAT {
                 pat.children().collect()
             } else {
@@ -15066,9 +15072,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         for d in std::mem::replace(&mut self.diags, diags) {
             self.reported.remove(&(d.code, d.span));
         }
-        (ty == Ty::Bool && bools == [true; 2])
-            || (ty.is_opaque() && (union == [true; 2] || self.covers_named_enums(&cases)))
-            || !self.useful(&rows, &[Pat::Wild], &[ty])
+        (ty.is_opaque() && (union == [true; 2] || self.covers_named_enums(&cases)))
+            || !self.useful(&rows, &[Pat::Wild])
     }
 
     /// Whether `cases` holds all cases of every enum that has one of them,
@@ -15425,6 +15430,27 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             },
         };
         (ty, iterator, known)
+    }
+
+    /// Declare the names of a parameter's pattern, whose argument is `item`.
+    fn declare_parameter_pattern(&mut self, pat: &SyntaxNode, item: IteratorItem, mutable: bool) {
+        match (pat.kind(), item) {
+            (K::TUPLE_PAT, IteratorItem::Tuple(id, Some(access))) => {
+                if pat.children().count() == self.composites.tuples[id].len() {
+                    self.borrowed_pattern_slots
+                        .insert(span(pat), Storage::IteratorReference(access));
+                    self.declare_pattern(pat, Ty::Unknown);
+                    self.project_iterator_item(pat, item, IteratorProjection::Borrowed, None);
+                    return;
+                }
+                self.borrowed_parameter_patterns.insert(span(pat));
+            }
+            (K::STRUCT_PAT, IteratorItem::Value(_, Some(_))) => {
+                self.borrowed_parameter_patterns.insert(span(pat));
+            }
+            _ => {}
+        }
+        self.declare_local_pattern(pat, item, mutable, None);
     }
 
     fn declare_local_pattern(
@@ -16427,8 +16453,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     if !ty.is_opaque() && self.is_case_name(tok.text()) {
                         self.case_on_non_enum(pat, tok.text(), ty);
                         if let Some(d) = self.diags.last_mut() {
-                            let note = "a pattern that is the name of a case does not bind; use another name to bind the value";
-                            d.notes.push(note.to_string());
+                            d.notes.push(format!(
+                                "`{}` is the name of an enum case, so here it is not a new name; use another name to bind the value",
+                                tok.text()
+                            ));
                         }
                         return None;
                     }
@@ -16437,7 +16465,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 match self.case_index(id, tok.text()) {
                     Some(c) => {
                         self.check_arity(&tok, id, c, 0, false, false)?;
-                        Some(Pat::Ctor(id, c, Vec::new()))
+                        Some(Pat::Ctor(ty, c, Vec::new()))
                     }
                     // Case names are capitalised; a capitalised name that is
                     // not a case of this enum is a typo, not a binding.
@@ -16466,7 +16494,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     for f in &fields {
                         self.lower_pattern(f, Ty::Unknown)?;
                     }
-                    return Some(Pat::Lit);
+                    return Some(Pat::Unseen);
                 };
                 let tok = case_name(pat)?;
                 if let Some(q) = case_qualifier(pat) {
@@ -16515,7 +16543,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         None => ok = false,
                     }
                 }
-                ok.then_some(Pat::Ctor(id, c, sub))
+                ok.then_some(Pat::Ctor(ty, c, sub))
             }
             K::OR_PAT => {
                 let mut alts = Vec::new();
@@ -16537,7 +16565,16 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.bad_pattern(pat, what, id);
                     return None;
                 }
-                self.literal_pattern_fits(pat, ty).then_some(Pat::Lit)
+                if !self.literal_pattern_fits(pat, ty) {
+                    return None;
+                }
+                Some(match ty {
+                    Ty::Bool => {
+                        Pat::Ctor(ty, first_token(pat, K::TRUE_KW).is_some().into(), vec![])
+                    }
+                    Ty::Unknown => Pat::Unseen,
+                    _ => Pat::Lit,
+                })
             }
             K::STRUCT_PAT | K::TUPLE_PAT | K::SLICE_PAT => {
                 if let Some(id) = on_enum {
@@ -16550,19 +16587,41 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     return None;
                 }
                 let parts = self.pattern_parts(pat, ty)?;
-                // A struct or tuple pattern is irrefutable when its parts are.
-                let mut all_wild = pat.kind() != K::SLICE_PAT;
-                for (c, part) in pat.children().zip(parts) {
-                    let sub = if c.kind() == K::FIELD_PAT {
-                        c.children().next()
-                    } else {
-                        Some(c)
+                let mut slots = match ty {
+                    Ty::Struct(id) => vec![Pat::Wild; self.structs[id as usize].fields.len()],
+                    _ => vec![Pat::Wild; parts.len()],
+                };
+                for (i, (c, part)) in pat.children().zip(parts).enumerate() {
+                    let (sub, slot) = match (c.kind(), ty) {
+                        (K::FIELD_PAT, Ty::Struct(id)) => {
+                            let name = first_token(&c, K::IDENT)?;
+                            let fields = &self.structs[id as usize].fields;
+                            let slot = fields.iter().position(|f| f.name == name.text())?;
+                            (c.children().next(), slot)
+                        }
+                        (K::FIELD_PAT, _) => (c.children().next(), i),
+                        (K::REST_PAT, _) => continue,
+                        _ => (Some(c), i),
                     };
                     if let Some(s) = sub {
-                        all_wild &= matches!(self.lower_pattern(&s, part)?, Pat::Wild);
+                        let p = self.lower_pattern(&s, part)?;
+                        slots[slot] = match slots[slot] {
+                            Pat::Wild => p,
+                            // A field named twice has to match both.
+                            _ => Pat::Lit,
+                        };
                     }
                 }
-                Some(if all_wild { Pat::Wild } else { Pat::Lit })
+                Some(match (pat.kind(), ty) {
+                    (K::SLICE_PAT, _) if ty != Ty::Unknown => Pat::Lit,
+                    (K::STRUCT_PAT | K::TUPLE_PAT, _)
+                        if slots.iter().all(|p| matches!(p, Pat::Wild)) =>
+                    {
+                        Pat::Wild
+                    }
+                    (_, Ty::Unknown) => Pat::Unseen,
+                    _ => Pat::Ctor(ty, 0, slots),
+                })
             }
             K::OK_PAT | K::ERROR_CASE_PAT | K::ERROR_BIND_PAT => {
                 if let Some(id) = on_enum {
@@ -16580,7 +16639,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     ));
                     return None;
                 }
-                Some(Pat::Lit)
+                Some(Pat::Unseen)
             }
             _ => {
                 self.diags.push(Diagnostic::error(
@@ -16619,7 +16678,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 };
                 let ok = self.unions[u as usize].ok;
                 self.lower_pattern(sub, ok)
-                    .map(|p| Pat::Ctor(id, 0, vec![p]))
+                    .map(|p| Pat::Ctor(Ty::Enum(id), 0, vec![p]))
             }
             K::ERROR_CASE_PAT => {
                 let tok = case_name(pat)?;
@@ -16662,12 +16721,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         None => ok = false,
                     }
                 }
-                ok.then_some(Pat::Ctor(id, c, sub))
+                ok.then_some(Pat::Ctor(Ty::Enum(id), c, sub))
             }
             K::ERROR_BIND_PAT => {
                 let cases = &self.enums[id as usize].cases;
                 let alts: Vec<Pat> = (1..cases.len())
-                    .map(|c| Pat::Ctor(id, c, vec![Pat::Wild; cases[c].payload.len()]))
+                    .map(|c| Pat::Ctor(Ty::Enum(id), c, vec![Pat::Wild; cases[c].payload.len()]))
                     .collect();
                 Some(Pat::Or(alts))
             }
@@ -16721,10 +16780,32 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.diags.push(d);
     }
 
-    /// Whether pattern row `q` (columns typed `tys`) matches a value that no
-    /// row of `rows` matches: the usefulness check behind exhaustiveness and
-    /// reachability. Only enum columns have a known, finite set of values.
-    fn useful(&self, rows: &[Vec<Pat>], q: &[Pat], tys: &[Ty]) -> bool {
+    /// The number of fields of each constructor in the first column of `rows`,
+    /// and whether a row has it. Empty when no row has one.
+    fn constructors(&self, rows: &[Vec<Pat>]) -> Vec<(usize, bool)> {
+        let mut all = Vec::new();
+        for r in rows {
+            let Pat::Ctor(ty, c, fs) = &r[0] else {
+                continue;
+            };
+            if all.is_empty() {
+                all = match ty {
+                    Ty::Enum(e) => {
+                        let cases = &self.enums[*e as usize].cases;
+                        cases.iter().map(|c| (c.payload.len(), false)).collect()
+                    }
+                    Ty::Bool => vec![(0, false); 2],
+                    _ => vec![(fs.len(), false)],
+                };
+            }
+            all[*c].1 = true;
+        }
+        all
+    }
+
+    /// Whether pattern row `q` matches a value that no row of `rows` matches:
+    /// the usefulness check behind exhaustiveness and reachability.
+    fn useful(&self, rows: &[Vec<Pat>], q: &[Pat]) -> bool {
         let Some((head, rest)) = q.split_first() else {
             return rows.is_empty();
         };
@@ -16733,43 +16814,59 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             expand_or(r, &mut flat);
         }
         let concat = |a: &[Pat], b: &[Pat]| -> Vec<Pat> { a.iter().chain(b).cloned().collect() };
-        let concat_ty = |a: &[Ty], b: &[Ty]| -> Vec<Ty> { a.iter().chain(b).copied().collect() };
         match head {
             Pat::Or(alts) => alts
                 .iter()
-                .any(|a| self.useful(&flat, &concat(std::slice::from_ref(a), rest), tys)),
-            Pat::Ctor(e, c, fs) => {
-                let payload = &self.enums[*e as usize].cases[*c].payload;
-                self.useful(
-                    &specialize(&flat, *c, fs.len()),
-                    &concat(fs, rest),
-                    &concat_ty(payload, &tys[1..]),
-                )
-            }
-            Pat::Lit => self.useful(&default_rows(&flat), rest, &tys[1..]),
+                .any(|a| self.useful(&flat, &concat(std::slice::from_ref(a), rest))),
+            Pat::Ctor(_, c, fs) => self.useful(&specialize(&flat, *c, fs.len()), &concat(fs, rest)),
+            Pat::Lit | Pat::Unseen => self.useful(&default_rows(&flat), rest),
             Pat::Wild => {
-                if let Ty::Enum(e) = tys[0] {
-                    let cases = &self.enums[e as usize].cases;
-                    let mut seen = vec![false; cases.len()];
-                    for r in &flat {
-                        if let Pat::Ctor(_, c, _) = &r[0] {
-                            seen[*c] = true;
-                        }
-                    }
-                    if !cases.is_empty() && seen.iter().all(|&s| s) {
-                        return cases.iter().enumerate().any(|(c, case)| {
-                            let n = case.payload.len();
-                            self.useful(
-                                &specialize(&flat, c, n),
-                                &concat(&vec![Pat::Wild; n], rest),
-                                &concat_ty(&case.payload, &tys[1..]),
-                            )
-                        });
-                    }
+                let all = self.constructors(&flat);
+                if all.is_empty() || all.iter().any(|(_, seen)| !seen) {
+                    return self.useful(&default_rows(&flat), rest);
                 }
-                self.useful(&default_rows(&flat), rest, &tys[1..])
+                all.iter().enumerate().any(|(c, &(n, _))| {
+                    let q = concat(&vec![Pat::Wild; n], rest);
+                    self.useful(&specialize(&flat, c, n), &q)
+                })
             }
         }
+    }
+
+    /// Exhaustiveness (E0501) of a match on a struct or a tuple of type `ty`,
+    /// whose arms without a guard have the patterns `rows`.
+    fn whole_covered(&mut self, e: &SyntaxNode, arms: &[SyntaxNode], rows: &[Vec<Pat>], ty: Ty) {
+        let ty = self.deref_ty(ty);
+        let what = match ty {
+            Ty::Struct(_) => "struct",
+            Ty::Tuple(_) => "tuple",
+            _ => return,
+        };
+        if rows.iter().any(|r| r[0].has_unseen()) {
+            return;
+        }
+        let Some(missing) = self.witness(rows, 1) else {
+            return;
+        };
+        // Reported here, so not again as a `never` that is not proven.
+        self.open_matches.remove(&span(e));
+        let missing = &missing[0];
+        let at = first_token(e, K::MATCH_KW).map_or_else(|| span(e), |t| tspan(&t));
+        let shown = self.tn(ty);
+        let message = format!("match on {what} `{shown}` is not exhaustive: missing `{missing}`");
+        let mut d = Diagnostic::error("E0501", message, at);
+        if let Some(last) = arms.last() {
+            let (at, text) = insert_arms(last, &[format!("{missing} => todo()")]);
+            d = d.with_fix(
+                "add an arm for the missing values",
+                Applicability::MachineApplicable,
+                vec![Edit {
+                    span: at..at,
+                    replacement: text,
+                }],
+            );
+        }
+        self.diags.push(d);
     }
 
     /// Exhaustiveness (E0501) and reachability (W0502) of a match on enum
@@ -16791,7 +16888,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         let mut rows: Vec<Vec<Pat>> = Vec::new();
         for (arm, p) in arms.iter().zip(pats.into_iter().flatten()) {
-            if !self.useful(&rows, std::slice::from_ref(&p), &[ty]) {
+            if !self.useful(&rows, std::slice::from_ref(&p)) {
                 self.unreachable_arm(arm);
                 continue;
             }
@@ -16806,11 +16903,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .iter()
             .enumerate()
             .filter(|(c, case)| {
-                self.useful(
-                    &rows,
-                    &[Pat::Ctor(id, *c, vec![Pat::Wild; case.payload.len()])],
-                    &[ty],
-                )
+                let whole = Pat::Ctor(ty, *c, vec![Pat::Wild; case.payload.len()]);
+                self.useful(&rows, &[whole])
             })
             .map(|(c, case)| (case, self.case_witness(&rows, id, c)))
             .collect();
@@ -16874,69 +16968,69 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         for r in rows {
             expand_or(r, &mut flat);
         }
-        let payload = &self.enums[id as usize].cases[c].payload;
-        let fields = self.witness(&specialize(&flat, c, payload.len()), payload)?;
+        let n = self.enums[id as usize].cases[c].payload.len();
+        let fields = self.witness(&specialize(&flat, c, n), n)?;
         if fields.iter().all(|f| f == "_") {
             return None;
         }
-        Some(self.render(id, c, &fields))
+        Some(self.render(Ty::Enum(id), c, &fields))
     }
 
-    /// A value no row of `rows` matches, as one pattern per column of
-    /// types `tys` (`_` where any value will do), or None if every value is
+    /// A value no row of `rows` matches, as one pattern for each of the
+    /// `columns` (`_` where any value will do), or None if every value is
     /// matched.
-    fn witness(&self, rows: &[Vec<Pat>], tys: &[Ty]) -> Option<Vec<String>> {
-        let Some((&t, rest)) = tys.split_first() else {
+    fn witness(&self, rows: &[Vec<Pat>], columns: usize) -> Option<Vec<String>> {
+        let Some(rest) = columns.checked_sub(1) else {
             return rows.is_empty().then(Vec::new);
         };
         let mut flat = Vec::new();
         for r in rows {
             expand_or(r, &mut flat);
         }
-        let default = |this: &Self| -> Option<Vec<String>> {
-            let w = this.witness(&default_rows(&flat), rest)?;
-            Some(std::iter::once("_".to_string()).chain(w).collect())
-        };
-        let Ty::Enum(e) = t else {
-            return default(self);
-        };
-        let cases = &self.enums[e as usize].cases;
-        let mut seen = vec![false; cases.len()];
-        for r in &flat {
-            if let Pat::Ctor(_, c, _) = &r[0] {
-                seen[*c] = true;
-            }
-        }
-        if cases.is_empty() || !seen.iter().all(|&s| s) {
-            let mut w = default(self)?;
-            if let Some(c) = seen
-                .iter()
-                .position(|&s| !s)
-                .filter(|_| seen.contains(&true))
-            {
-                w[0] = self.render(e, c, &vec!["_".to_string(); cases[c].payload.len()]);
+        let ty = flat.iter().find_map(|r| match &r[0] {
+            Pat::Ctor(ty, ..) => Some(*ty),
+            _ => None,
+        });
+        let all = self.constructors(&flat);
+        let missing = all.iter().position(|(_, seen)| !seen);
+        let (Some(ty), None) = (ty, missing) else {
+            let mut w = vec!["_".to_string()];
+            w.extend(self.witness(&default_rows(&flat), rest)?);
+            if let (Some(ty), Some(c)) = (ty, missing) {
+                w[0] = self.render(ty, c, &vec!["_".to_string(); all[c].0]);
             }
             return Some(w);
-        }
-        cases.iter().enumerate().find_map(|(c, case)| {
-            let n = case.payload.len();
-            let tys: Vec<Ty> = case.payload.iter().chain(rest).copied().collect();
-            let w = self.witness(&specialize(&flat, c, n), &tys)?;
-            let head = self.render(e, c, &w[..n]);
-            Some(
-                std::iter::once(head)
-                    .chain(w[n..].iter().cloned())
-                    .collect(),
-            )
+        };
+        all.iter().enumerate().find_map(|(c, &(n, _))| {
+            let mut w = self.witness(&specialize(&flat, c, n), n + rest)?;
+            let head = self.render(ty, c, &w[..n]);
+            w.splice(..n, [head]);
+            Some(w)
         })
     }
 
-    /// Case `c` of enum `e` as a pattern with payload patterns `fields`.
-    fn render(&self, e: u32, c: usize, fields: &[String]) -> String {
-        let name = &self.enums[e as usize].cases[c].name;
+    /// Constructor `c` of type `ty` as a pattern with the patterns `fields`.
+    fn render(&self, ty: Ty, c: usize, fields: &[String]) -> String {
+        let any = fields.iter().all(|f| f == "_");
+        let name = match ty {
+            Ty::Enum(e) => &self.enums[e as usize].cases[c].name,
+            Ty::Bool => return (c == 1).to_string(),
+            _ if any => return "_".to_string(),
+            Ty::Struct(id) => {
+                let names = self.structs[id as usize].fields.iter().map(|f| &f.name);
+                let written = names.zip(fields).filter(|(_, f)| *f != "_");
+                let mut parts: Vec<String> = written.map(|(n, f)| format!("{n}: {f}")).collect();
+                if parts.len() < fields.len() {
+                    parts.push("..".to_string());
+                }
+                return format!("{{ {} }}", parts.join(", "));
+            }
+            _ if fields.len() == 1 => return format!("({},)", fields[0]),
+            _ => return format!("({})", fields.join(", ")),
+        };
         if fields.is_empty() {
             name.clone()
-        } else if fields.iter().all(|f| f == "_") {
+        } else if any {
             format!("{name}(..)")
         } else {
             format!("{name}({})", fields.join(", "))

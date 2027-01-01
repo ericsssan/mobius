@@ -204,6 +204,42 @@ pub fn main() {
     }
 }
 
+/// The arms cover each value only together, in a part of it.
+#[test]
+fn a_match_on_the_parts_of_a_value_runs() {
+    let src = r#"
+enum T { A, B }
+error E { Bad }
+struct P { t: T, b: bool }
+struct Q { p: P, n: i64 }
+enum W { One(q: Q), Two(a: i64, p: P) }
+fn part(p: &P) i64 = match p { { t: A, .. } => 1, { b: true, t: B } => 2, { t: B, b: false } => 3 }
+fn option(o: Option<P>) i64 = match o { Some({ t: A, .. }) => 1, Some({ t: B, .. }) => 2, None => 3 }
+fn get(fail: bool) E!P {
+    if fail { return error.Bad }
+    P { t: T.B, b: true }
+}
+fn case(w: W) i64 = match w {
+    One({ p: { t: A, b: _ }, .. }) => 1
+    One({ n: _, p: { t: B, .. } }) => 2
+    Two(_, ({ b: true, .. })) => 3
+    (Two(n, { b: (false), .. })) => n
+}
+fn small(n: u8) i64 = match n { 0..128 => 1, 128..256 => 2, _ => 3 }
+fn big(n: u64) i64 = match n { (1 | 2) => 1, 3..18446744073709551616 => 2, _ => 3 }
+pub fn main() {
+    print("${part(&P { t: T.A, b: true })}${part(&P { t: T.B, b: true })}${part(&P { t: T.B, b: false })}")
+    print("${option(Some(P { t: T.A, b: true }))}${option(Some(P { t: T.B, b: true }))}${option(None)}")
+    let (one) = match get(false) { ok({ t: A, .. }) => 1, ok({ t: B, .. }) => 2, error.Bad => 3 }
+    print("${one}")
+    print("${case(W.One(Q { p: P { t: T.A, b: true }, n: 0 }))}${case(W.One(Q { p: P { t: T.B, b: true }, n: 0 }))}")
+    print("${case(W.Two(7, P { t: T.A, b: true }))}${case(W.Two(7, P { t: T.A, b: false }))}")
+    print("${small(127)}${small(128)}${small(255)} ${big(2)}${big(18446744073709551615)}${big(0)}")
+}
+"#;
+    assert_ok(&run("match_parts", src), "123\n123\n2\n12\n37\n122 123\n");
+}
+
 #[test]
 fn enums_match_and_option() {
     let r = run(

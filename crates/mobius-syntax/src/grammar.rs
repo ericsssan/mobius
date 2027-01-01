@@ -2037,29 +2037,59 @@ fn is_literal(k: SyntaxKind) -> bool {
     )
 }
 
+/// A tuple pattern. Parentheses around one pattern are that pattern.
+fn paren_pattern(p: &mut Parser) -> SyntaxKind {
+    let open = p.cur_span();
+    p.bump(L_PAREN);
+    let kind = delimited(p, false, |p| {
+        let first = p.event();
+        if p.at(R_PAREN) {
+            return TUPLE_PAT;
+        }
+        let Some(one) = pattern_or_rest(p, false) else {
+            return TUPLE_PAT;
+        };
+        if p.at(R_PAREN) && one.kind != REST_PAT {
+            one.dissolve(p, first);
+            return one.kind;
+        }
+        if p.eat(COMMA) {
+            patterns(p, R_PAREN, false);
+        }
+        TUPLE_PAT
+    });
+    p.expect_closing(R_PAREN, open);
+    kind
+}
+
 fn pattern_list(p: &mut Parser, close: SyntaxKind, allow_rest_ident: bool) {
     let open = p.cur_span();
     p.bump_any();
-    delimited(p, false, |p| {
-        while !p.at(close) && !p.at_eof() {
-            if p.at(DOT2) {
-                let r = p.start();
-                p.bump(DOT2);
-                r.complete(p, REST_PAT);
-            } else if p.at(DOT3) && allow_rest_ident {
-                let r = p.start();
-                p.bump(DOT3);
-                p.expect(IDENT);
-                r.complete(p, REST_PAT);
-            } else if pattern(p).is_none() {
-                break;
-            }
-            if !p.eat(COMMA) {
-                break;
-            }
-        }
-    });
+    delimited(p, false, |p| patterns(p, close, allow_rest_ident));
     p.expect_closing(close, open);
+}
+
+fn patterns(p: &mut Parser, close: SyntaxKind, allow_rest_ident: bool) {
+    while !p.at(close) && !p.at_eof() {
+        if pattern_or_rest(p, allow_rest_ident).is_none() || !p.eat(COMMA) {
+            break;
+        }
+    }
+}
+
+fn pattern_or_rest(p: &mut Parser, allow_rest_ident: bool) -> Option<CompletedMarker> {
+    if p.at(DOT2) {
+        let r = p.start();
+        p.bump(DOT2);
+        Some(r.complete(p, REST_PAT))
+    } else if p.at(DOT3) && allow_rest_ident {
+        let r = p.start();
+        p.bump(DOT3);
+        p.expect(IDENT);
+        Some(r.complete(p, REST_PAT))
+    } else {
+        pattern(p)
+    }
 }
 
 fn pattern_single(p: &mut Parser) -> Option<CompletedMarker> {
@@ -2145,10 +2175,7 @@ fn pattern_single_unguarded(p: &mut Parser) -> Option<CompletedMarker> {
             p.expect_closing(R_BRACE, open);
             STRUCT_PAT
         }
-        L_PAREN => {
-            pattern_list(p, R_PAREN, false);
-            TUPLE_PAT
-        }
+        L_PAREN => paren_pattern(p),
         L_BRACK => {
             pattern_list(p, R_BRACK, true);
             SLICE_PAT

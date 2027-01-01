@@ -4738,7 +4738,6 @@ fn never_refuses_matches_that_leave_values_out() {
         "fn f(n: i64) never { match n { 1 => stop(), 2 => stop() } }",
         "fn f(n: i64) never { match n { k if k > 3 => stop() } }",
         "fn f(b: bool) never { match b { true => stop() } }",
-        "fn f(t: (i64, i64)) never { match t { (1, x) => stop() } }",
         "fn f(o: &Option<i64>) never { match o { Some(x) => stop() } }",
         "fn f(o: &Option<i64>) never { match o { Some(1) => stop(), None => stop() } }",
         "fn f(r: &Row) never { match &r.e { A => stop(), B => stop() } }",

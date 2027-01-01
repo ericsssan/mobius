@@ -19,6 +19,7 @@ impl Checker<'_> {
     /// E0401 or E0101 when not. A distinct type takes the integers of its base.
     pub(super) fn literal_pattern_fits(&mut self, pat: &SyntaxNode, ty: Ty) -> bool {
         let mut negative = false;
+        let mut below = false;
         for t in pat.children_with_tokens().filter_map(|t| t.into_token()) {
             let found = match t.kind() {
                 K::INT => Ty::IntLit,
@@ -30,10 +31,16 @@ impl Checker<'_> {
                     negative = true;
                     continue;
                 }
+                K::DOT2 => {
+                    below = true;
+                    continue;
+                }
                 _ => continue,
             };
             let fits = match (ty, found) {
                 (Ty::Int(int) | Ty::Distinct(_, int), Ty::IntLit) => match int_value(t.text()) {
+                    // The range ends one below it.
+                    Some(v) if below && !negative && v.checked_sub(1) == Some(int.max()) => true,
                     Some(v) if !self.check_literal_range(int, pat, negative, v) => return false,
                     _ => true,
                 },
@@ -53,7 +60,8 @@ impl Checker<'_> {
     /// every value of it: the name is not a new one.
     pub(super) fn case_for_every_value(&mut self, pat: &SyntaxNode, name: &str, id: u32) {
         let owner = &self.enums[id as usize].display;
-        let message = format!("case pattern `{name}` does not match every value of enum `{owner}`");
+        let message =
+            format!("`{name}` is a case of enum `{owner}`, so it does not match every value of it");
         let note = "use another name to bind the value, or `if let` or `match` to match the case";
         let d = Diagnostic::error("E0501", message, span(pat));
         self.diags.push(d.with_note(note));
@@ -74,6 +82,7 @@ impl Checker<'_> {
         let count = pat.children().count();
         let what = match (pat.kind(), ty) {
             (_, Ty::Unknown) => return Some(vec![Ty::Unknown; count]),
+            (K::TUPLE_PAT, Ty::Void) if count == 0 => return Some(Vec::new()),
             (K::STRUCT_PAT, Ty::Struct(id)) => return self.struct_pattern_fields(pat, id),
             (K::TUPLE_PAT, Ty::Tuple(id)) if self.composites.tuples[id].len() == count => {
                 return Some(self.composites.tuples[id].to_vec());

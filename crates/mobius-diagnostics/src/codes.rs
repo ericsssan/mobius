@@ -257,10 +257,11 @@ the parser accepts field attributes.",
     CodeInfo {
         code: "E0501",
         title: "non-exhaustive match or invalid enum pattern",
-        explain: "A `match` on an enum must handle every case (spec §5.2). The message lists the \
-missing cases and the fix inserts an arm for each. The same code covers a pattern that cannot \
-match the enum: an unknown case name, a payload with the wrong number of fields, or a struct, \
-tuple or slice pattern.",
+        explain: "A `match` on an enum, a struct or a tuple must handle every value (spec §5.2). \
+The message lists the missing patterns and the fix inserts an arm for each. The same code covers a \
+pattern that cannot match the enum: an unknown case name, a payload with the wrong number of \
+fields, or a struct, tuple or slice pattern. So is a case name where every value has to match, as in `let A = t` \
+(spec §5.3).",
     },
     CodeInfo {
         code: "E0503",

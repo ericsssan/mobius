@@ -309,3 +309,331 @@ fn a_case_of_another_module_does_not_take_a_name() {
         assert_eq!(found, expected, "{name}");
     }
 }
+
+/// A type with patterns that cover it, none of which covers what another does.
+#[derive(Clone)]
+struct Covered {
+    ty: String,
+    items: String,
+    patterns: Vec<String>,
+}
+
+impl Covered {
+    fn new(ty: &str, patterns: &[&str]) -> Self {
+        Self {
+            ty: ty.to_string(),
+            items: String::new(),
+            patterns: patterns.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    /// A type of kind `kind` around this one. None where its parts have no type
+    /// of their own: a tuple right inside a case.
+    fn inside(&self, kind: &str) -> Option<Self> {
+        let name = format!("N{}", self.items.matches('\n').count());
+        let Self { ty, patterns, .. } = self;
+        let each = |f: &dyn Fn(&String) -> String| patterns.iter().map(f).collect::<Vec<_>>();
+        let (new, item, patterns) = match kind {
+            "struct" => {
+                let mut all = each(&|p| format!("{{ t: {p}, .. }}"));
+                all[0] = format!("{{ n: _, t: {} }}", patterns[0]);
+                let item = format!("struct {name} {{ t: {ty}, n: i64 }}\n");
+                (name, item, all)
+            }
+            "tuple" => {
+                let mut all = each(&|p| format!("({p}, true)"));
+                all.extend(each(&|p| format!("({p}, false)")));
+                (format!("({ty}, bool)"), String::new(), all)
+            }
+            _ if ty.starts_with('(') => return None,
+            "Option" => {
+                let mut all = each(&|p| format!("Some({p})"));
+                all.push("None".to_string());
+                (format!("Option<{ty}>"), String::new(), all)
+            }
+            "union" if ty.contains('!') => return None,
+            "union" => {
+                let mut all = each(&|p| format!("ok({p})"));
+                all.extend(["error.E1".to_string(), "error.E2(_)".to_string()]);
+                (format!("Bad!{ty}"), String::new(), all)
+            }
+            _ => {
+                let mut all = each(&|p| format!("One({p})"));
+                all.extend(each(&|p| format!("Two(_, {p})")));
+                let item = format!("enum {name} {{ One(a: {ty}), Two(a: i64, b: {ty}) }}\n");
+                (name, item, all)
+            }
+        };
+        Some(Self {
+            ty: new,
+            items: format!("{}{item}", self.items),
+            patterns,
+        })
+    }
+}
+
+#[test]
+fn a_match_covers_its_value_when_the_parts_do_together() {
+    let bases = [
+        Covered::new("C", &["A", "B(_)"]),
+        Covered::new("bool", &["true", "false"]),
+    ];
+    let mut level = bases.to_vec();
+    let mut checked = 0;
+    for _ in 0..3 {
+        let kinds = ["struct", "tuple", "Option", "union", "case"];
+        level = level
+            .iter()
+            .flat_map(|t| kinds.iter().filter_map(|k| t.inside(k)))
+            .collect();
+        for Covered {
+            ty,
+            items,
+            patterns,
+        } in &level
+        {
+            let mut src = format!("{ITEMS}{items}");
+            let first = src.lines().count();
+            // All of them, then all but one.
+            for left_out in std::iter::once(None).chain((0..patterns.len()).map(Some)) {
+                let arms = (patterns.iter().enumerate())
+                    .filter(|(i, _)| Some(*i) != left_out)
+                    .map(|(_, p)| format!("{p} => 1"));
+                let arms = arms.collect::<Vec<_>>().join(", ");
+                // `&E!T` is `(&E)!T`. A case in a struct in a borrowed tuple
+                // is taken for a name that moves.
+                let owned = ty.contains('!') || (ty.starts_with('(') && items.contains("struct"));
+                let borrowed = if owned { ty } else { &format!("&{ty}") };
+                for of in [ty, borrowed] {
+                    src += &format!("fn f{checked}(v: {of}) i64 = match v {{ {arms} }}\n");
+                    checked += 1;
+                }
+            }
+            let found = check_source(&src);
+            let mut refused = Vec::new();
+            for d in &found.diagnostics {
+                assert_eq!(d.code, "E0501", "{}: {src}", d.message);
+                refused.push(src[..d.span.start].matches('\n').count() - first);
+            }
+            // A borrowed enum is not checked for missing cases.
+            let whole = ty.starts_with('(') || items.contains(&format!("struct {ty} "));
+            let wanted: Vec<usize> = (2..2 + 2 * patterns.len())
+                .filter(|i| whole || ty.contains('!') || i % 2 == 0)
+                .collect();
+            assert_eq!(refused, wanted, "{ty}: {src}");
+        }
+    }
+    assert!(checked > 3_000, "{checked}");
+}
+
+#[test]
+fn a_literal_in_a_part_covers_nothing() {
+    for (ty, arms) in [
+        ("P", "{ n: 1, .. } => 1, { n: 2..=9, c: _ } => 2"),
+        ("(i64, C)", "(7, A) => 1, (_, B(_)) => 2"),
+        ("Option<P>", "Some({ c: 'c', .. }) => 1, None => 2"),
+        ("(i64, i64)", "(1, x) => return 1"),
+    ] {
+        let src = |rest: &str| format!("{ITEMS}fn f(v: {ty}) i64 = match v {{ {arms}{rest} }}\n");
+        assert_eq!(codes(&src("")), ["E0501"], "{ty}");
+        assert_eq!(codes(&src(", _ => 3")), [""; 0], "{ty}");
+    }
+    // A guard may fail, and a field named twice has to match both.
+    for arms in [
+        "{ c: A, .. } if true => 1, { c: B(_), .. } => 2",
+        "{ c: A, c: B(_), .. } => 1, { c: A, .. } => 2",
+    ] {
+        let src =
+            format!("{ITEMS}struct S {{ c: C, n: i64 }}\nfn f(v: S) i64 = match v {{ {arms} }}\n");
+        assert_eq!(codes(&src), ["E0501"], "{arms}");
+    }
+}
+
+#[test]
+fn a_missing_part_is_named_and_the_fix_adds_it() {
+    let src = format!(
+        "{ITEMS}struct S {{ c: C, t: (bool, i64) }}\nfn f(v: &S) i64 = match v {{\n    {{ c: A, .. }} => 1\n    {{ t: (true, _), .. }} => 2\n}}\n"
+    );
+    let found = check_source(&src);
+    let d = &found.diagnostics[0];
+    let missing = "{ c: B(..), t: (false, _) }";
+    assert_eq!(
+        d.message,
+        format!("match on struct `S` is not exhaustive: missing `{missing}`")
+    );
+    let edit = &d.fixes[0].edits[0];
+    assert!(edit.replacement.contains(missing), "{}", edit.replacement);
+    let mut fixed = src.clone();
+    fixed.replace_range(edit.span.clone(), &edit.replacement.replace("todo()", "3"));
+    assert_eq!(codes(&fixed), [""; 0], "{fixed}");
+}
+
+#[test]
+fn only_the_last_value_of_a_range_has_to_fit() {
+    for (ty, bits, signed) in [
+        ("i8", 7, true),
+        ("i16", 15, true),
+        ("i32", 31, true),
+        ("i64", 63, true),
+        ("isize", 63, true),
+        ("i128", 127, true),
+        ("u8", 8, false),
+        ("u16", 16, false),
+        ("u32", 32, false),
+        ("u64", 64, false),
+        ("usize", 64, false),
+    ] {
+        let above = 1u128 << bits;
+        let (max, over) = (above - 1, above + 1);
+        let (min, under) = match signed {
+            true => (format!("-{above}"), format!("-{over}")),
+            false => ("0".to_string(), "-1".to_string()),
+        };
+        for (range, fits) in [
+            (format!("{min}..{above}"), true),
+            (format!("{max}..{above}"), true),
+            (format!("{min}..={max}"), true),
+            (format!("{min}..{min}"), true),
+            (format!("{min}..{over}"), false),
+            (format!("{min}..={above}"), false),
+            (format!("{above}..{above}"), false),
+            (format!("{under}..{max}"), false),
+            (format!("0..{under}"), false),
+        ] {
+            let want: &[&str] = if fits { &[] } else { &["E0101"] };
+            let src = format!("fn f(n: {ty}) i64 = match n {{ {range} => 1, _ => 2 }}\n");
+            assert_eq!(codes(&src), want, "{range} on {ty}");
+            // A distinct type has at most 64 bits.
+            if bits > 64 {
+                continue;
+            }
+            let src =
+                format!("distinct D = {ty}\nfn f(n: D) i64 = match n {{ {range} => 1, _ => 2 }}\n");
+            assert_eq!(codes(&src), want, "{range} on a distinct {ty}");
+        }
+    }
+    // One above the largest `u128` is no literal at all.
+    let max = u128::MAX;
+    let src = |range| format!("fn f(n: u128) i64 = match n {{ {range} => 1, _ => 2 }}\n");
+    assert_eq!(codes(&src(format!("0..={max}"))), [""; 0]);
+    let above = "340282366920938463463374607431768211456";
+    assert_eq!(codes(&src(format!("0..{above}"))), ["E0101"]);
+}
+
+#[test]
+fn parentheses_around_a_pattern_are_that_pattern() {
+    let same = |place: &str, pattern: &str, ty: &str| {
+        let plain = codes_in(place, pattern, ty, "");
+        let inside = codes_in(place, &format!("(({pattern}))"), ty, "");
+        assert_eq!(plain, inside, "{pattern} on {ty} in {place}");
+    };
+    for &(_, pattern, _, _) in PATTERNS {
+        for (ty, _) in VALUES {
+            same(PLACES[0].2, pattern, ty);
+        }
+        for (_, _, place) in PLACES {
+            same(place, pattern, "P");
+        }
+    }
+    for (ty, body) in [
+        (
+            "Option<i64>",
+            "match v { ((Some((u)))) => { let n: i64 = u }, (None) => {} }",
+        ),
+        (
+            "i64",
+            "match v { ((1 | 2) | (3)) => {}, (4..5) => {}, (_) => {} }",
+        ),
+        ("(i64, (i64, i64))", "let ((a), ((b, c))) = v"),
+        ("(i64,)", "match v { (n,) => { let m: i64 = n } }"),
+        ("()", "match v { () => {} }"),
+    ] {
+        let src = format!("fn f(v: {ty}) {{\n    {body}\n}}\n");
+        assert_eq!(codes(&src), [""; 0], "{body}");
+    }
+    assert_eq!(codes("fn f(v: i64) {\n    let (n,) = v\n}\n"), ["E0401"]);
+}
+
+/// What a parameter's pattern binds can be used as a field of the parameter can,
+/// except that no part of a borrow that moves can be bound (as in a lambda).
+#[test]
+fn a_parameter_pattern_takes_nothing_out_of_a_borrow() {
+    let items = "struct S { s: String, l: List<i64>, n: i64 }
+type R = &S
+type M = &mut S
+type O = S
+fn eat(s: String) {}
+fn eats(l: List<i64>) {}
+fn take(n: i64) {}
+";
+    for ty in ["S", "O", "&S", "R", "&mut S", "M"] {
+        for (field, ret, body) in [
+            ("s", "String", "@"),
+            ("s", "", "eat(@)"),
+            ("s", "", "@ = \"x\".to_string()"),
+            ("s", "i64", "@.len()"),
+            ("l", "List<i64>", "@"),
+            ("l", "", "eats(@)"),
+            ("l", "", "@.push(1)"),
+            ("n", "i64", "@"),
+            ("n", "", "take(@)"),
+            ("n", "", "@ = 2"),
+        ] {
+            let program = |param: &str, value: &str, place: usize| {
+                let body = body.replace('@', value);
+                let f = match place {
+                    0 => format!("fn f({param}: {ty}) {ret} {{\n    {body}\n}}\n"),
+                    1 => format!(
+                        "impl S {{\n    fn f({param}: {ty}) {ret} {{\n        {body}\n    }}\n}}\n"
+                    ),
+                    _ => format!(
+                        "fn g(h: fn({ty}) {ret}) {{}}\nfn f() {{\n    g(({param}: {ty}) => {{\n        {body}\n    }})\n}}\n"
+                    ),
+                };
+                codes(&format!("{items}{f}"))
+            };
+            for place in [0, 1] {
+                let pattern = program(&format!("{{ {field}, .. }}"), field, place);
+                let whole = program("p", &format!("p.{field}"), place);
+                let lambda = program(&format!("{{ {field}, .. }}"), field, 2);
+                let at = format!("{body} of {field} in {ty}, {place}");
+                assert_eq!(
+                    pattern.is_empty(),
+                    lambda.is_empty(),
+                    "{at}: {pattern:?} {lambda:?}"
+                );
+                let moves = !matches!(ty, "S" | "O") && field != "n";
+                if moves {
+                    assert!(pattern.contains(&"E0702"), "{at}: {pattern:?}");
+                } else if !body.starts_with("@ =") {
+                    assert_eq!(
+                        pattern.is_empty(),
+                        whole.is_empty(),
+                        "{at}: {pattern:?} {whole:?}"
+                    );
+                }
+                assert!(whole.is_empty() || !pattern.is_empty(), "{at}: {whole:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cast_reads_an_integer_through_a_borrow() {
+    let items = "distinct D = u8\nstruct S { d: D, n: u8, c: char }\n";
+    for (cast, want) in [
+        ("d as u8", 0),
+        ("n as D", 0),
+        ("n as i64", 0),
+        ("d as i64", 1),
+        ("c as u32", 1),
+    ] {
+        let (field, _) = cast.split_once(' ').unwrap_or_default();
+        for ty in ["S", "&S", "&mut S"] {
+            let src = format!(
+                "{items}fn f(p: {ty}) {{\n    match p {{ {{ {field}, .. }} => {{ let x = {cast} }} }}\n}}\n"
+            );
+            assert_eq!(codes(&src), vec!["E0401"; want], "{cast} on {ty}");
+        }
+    }
+}
