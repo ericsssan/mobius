@@ -231,9 +231,9 @@ other declaration, or move the `let` into the block (spec §14).",
         title: "mismatched types",
         explain: "A value's type differs from the type required here. There are no implicit \
 conversions, not even widening: convert integers with `x as T` (spec §4.2). Operands of arithmetic \
-and comparisons must have identical types; `!`, `&&`, `||` and `if` conditions need `bool`; `+` is \
-not defined on strings (use a template, spec §4.3). String literals are `&str`; templates are \
-`String`. A generic enum case must have its type arguments fixed, by an expected type (a `let` \
+and comparisons must have identical types; `!`, `&&`, `||`, `if` and `while` conditions and \
+`match` guards need `bool`; `+` is not defined on strings (use a template, spec §4.3). String \
+literals are `&str`; templates are `String`. A generic enum case must have its type arguments fixed, by an expected type (a `let` \
 type, a parameter, a return type, a struct field) or by its payload values: `let x = None`, \
 `1 + None`, `None == None` and `One(1)` for `enum P<A, B> { Both(a: A, b: B), One(a: A) }` are \
 errors; `let x: Option<i64> = None`, `Some(1)`, `if b { Some(1) } else { None }` and `o == None` are not (spec §4.6, §9). \

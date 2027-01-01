@@ -298,7 +298,7 @@ pure fn half(x: i32) i32 = x / 2       // ✗ E0306 `/` may panic: declare effec
 - `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); no build mode, flag or attribute disables overflow or bounds checks; this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
 - Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
 - Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
-- The checker recognizes default `f64` literals and written `f64` types, including enum payload bindings. For an inferred `match` result, agreeing `f64` arms yield `f64` on a checked enum scrutinee or on a resolved integer, Boolean, character, or string scrutinee with valid patterns. An unknown arm leaves the result unknown. A match on an `f64` scrutinee retains the existing scalar result fallback. Native floating-point lowering remains outside M1 (§19).
+- The checker recognizes default `f64` literals and written `f64` types, including enum payload bindings. For an inferred `match` result, agreeing `f64` arms yield `f64`, whatever the scrutinee. An unknown arm leaves the result unknown. Native floating-point lowering remains outside M1 (§19).
 - Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) Option<T>`.
 - Shifts: the shift amount has the left operand's type; an amount that is negative or ≥ bit width traps. `>>` on signed integers is arithmetic (sign-extending), on unsigned it is logical.
 - Comparisons require identical types.
@@ -338,7 +338,7 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T`.
 - `List<T>`, `Map<K, V>`, `Set<T>`: owned std collections. Literal `[1, 2, 3]` has type `List<T>` unless the expected type is `[N]T`.
 - Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `Option<&T>` (§9). The index of a list, slice or array must be an integer or a range, and that of a map a key (E0401).
-- What `push` and `insert` store in a list or map must have its element, key or value type (E0401).
+- What `push` and `insert` store in a list, map or set must have its element, key or value type (E0401), as must what `xs[i] = v` and `m[k] = v` store.
 - Assigning to a list element (`xs[i] = value`) requires mutable access. A list owned by a binding declared with `let` cannot be updated through that binding (E0301).
 
 In M1 the std collection types, `Option<T>` and error unions are compiler-provided generics; user-defined generics arrive in M2.
@@ -515,7 +515,7 @@ for { name, .. } in users { }      // destructuring pattern
 ```
 `for` consumes the iterable (`for x in list` moves each element out and consumes `list`); iterate by borrow with `for x in list.iter()` (yields `&T`) or `list.iterMut()` (yields `&mut T`).
 
-The condition of `if` and `while` must be a `bool`, and `for` needs a list, slice, array, map, set or iterator; a value of another type is E0401.
+The condition of `if` and `while` must be a `bool`, and `for` needs a range, list, slice, array, map, set or iterator; a value of another type is E0401. The ends of a range are integers (E0401).
 
 When a `for`, `match`, `if let` or `while let` pattern destructures a resolved borrowed tuple, each slot with copy evidence is copied. A branch or condition can match a borrowed tuple parameter, an indexed element of a checked borrowed list, an explicit borrow such as `&xs[i]` or `&mut xs[i]` from a list with checked tuple elements, or a borrowed iterator item from `next()!` or `next().unwrap()`. A checked standard list lookup with `first()`, `last()`, `get(i)` or `getMut(i)` preserves the element's tuple slots. For a checked standard map lookup with `get(k)` or `getMut(k)`, the key argument must match and the map value must have a known tuple type. The `getMut` payload is exclusive and the other lookup payloads are shared. A `Some` pattern or an unwrap can destructure that payload or the payload of an iterator result. An immutable alias preserves checked tuple evidence. A non-copy value slot binds a view using the tuple’s shared or exclusive access. For example, `for (user, n) in users.iter()` can call a shared method on `user` and pass `n` by value. Moving the referent or one of its non-copy fields is E0702. Mutating a shared view is E0301. A copied reference keeps its own access and loans, and a reborrow through a shared tuple stays shared. The view retains the source loans through last use, and an owned copy needs no item loan. Wildcards skip their slots. Nested tuple patterns apply the same rules to their slots. When the scrutinee leaves the tuple shape or any slot unresolved, the unchecked bindings use the ordinary pattern fallback and keep their possible source loans. A missing copy fact alone does not make a match or let condition a move out of the borrow.
 
@@ -534,7 +534,7 @@ For other patterns and scrutinees, the checker evaluates the condition and carri
 ### 5.2 match
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms). E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
 - Arms are tried top to bottom; guards `if cond`, where `cond` must be a `bool` (E0401). Unreachable arm is warning W0502.
-- The values of all arms must have one type (E0401), whatever the type of the matched value. Only in a `match` on a value that is not an enum may the arms give values of different error sets, for a place that takes an error union of them. When a `match` ends a function without a return type, that type is `void`.
+- The values of all arms must agree on one type (E0401), whatever the type of the matched value. Where an error union is expected, each arm is checked against it instead (§8.2). In a `match` on a value that is not an enum, arms that give values of different error sets are left to the place that takes them. When a `match` ends a function without a return type, that type is `void`.
 - Matching on a value moves out the bound parts unless matching a borrow (`match &x`, or a `&T` scrutinee), in which case bindings are borrows.
 - Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. Arithmetic and compound-assignment operators likewise auto-deref a `&T` or `&mut T` operand when `T` is a copy type (`x % 2 == 0` with `x: &i64`; `x += 1` with `x: &mut i64` updates the referent). These are the only auto-derefs besides method receivers and field access.
 - A lambda passed to a `fn(&T)` parameter receives the borrow as its parameter; no `&` is written (`xs.iter().filter(x => x > 0)`).

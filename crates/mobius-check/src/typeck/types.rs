@@ -745,6 +745,24 @@ impl Checker<'_> {
         facts
     }
 
+    /// `T` where `e` is a `Set<T>`.
+    pub(super) fn set_item(&mut self, e: &SyntaxNode) -> Option<Ty> {
+        if let Some(IteratorValue::Set(item, _)) = self.iterator_value(e) {
+            return Some(item);
+        }
+        let e = Self::ungroup_expr(e);
+        let name = first_token(&e, K::IDENT).filter(|_| e.kind() == K::FIELD_EXPR)?;
+        let base = e.children().find(|c| is_expr(c.kind()))?;
+        let Ty::Struct(id) = self.receiver_type(&base) else {
+            return None;
+        };
+        let mut fields = self.structs[id as usize].fields.iter();
+        match fields.find(|f| f.name == name.text())?.written.0 {
+            Ty::Set(item) => Some(self.compared(Whole(self.composites.elems[item])).0),
+            _ => None,
+        }
+    }
+
     /// Whether every part of `t` is known.
     pub(super) fn is_known(&self, t: Ty) -> bool {
         self.part_facts(t).known

@@ -9,14 +9,28 @@ use crate::typeck::places::{Place, place};
 
 const ITEMS: &str = r#"error Bad { A }
 struct P { n: i64 }
+struct Box<T> { v: T }
+struct W { p: P, xs: List<char>, map: Map<char, char>, set: Set<char>, t: (List<char>, P) }
+enum E { A }
+distinct Id = u8
 impl P {
     fn take(self: &Self, x: char) {}
     fn give(x: char, n: i64 = 1) {}
+}
+impl<T> Box<T> {
+    fn take(self: &Self, x: char) {}
+}
+impl E {
+    fn take(self: &Self, x: char) {}
+}
+impl Id {
+    fn take(self: &Self, x: char) {}
 }
 fn mk() P = P { n: 1 }
 fn int() i64 = 1
 fn yes() bool = true
 fn maybe() Option<i64> = Some(1)
+fn maybe2() Option<P> = None
 fn fails() Bad!i64 = 1
 fn plain(x: char) {}
 "#;
@@ -70,7 +84,8 @@ const NO_TYPE: &[K] = &[
     K::RANGE_EXPR,
 ];
 
-/// Programs with `@` where the value goes, and the type wanted there.
+/// Programs with `@` where the value goes, and the type wanted there. The name
+/// of an item has a `#`; the rest are statements.
 fn programs(place: Place) -> &'static [(&'static str, &'static str)] {
     match place {
         Place::Condition => &[
@@ -87,18 +102,45 @@ fn programs(place: Place) -> &'static [(&'static str, &'static str)] {
             ("let w = [1][@]", "int"),
         ],
         Place::Iterable => &[("for w in @ { }", "list")],
-        Place::Const => &[("const C: char = @", "char"), ("const C: P = @", "P")],
+        Place::Bound => &[
+            ("for i in 0..@ { }", "int"),
+            ("for i in @..3 { }", "int"),
+            ("let w = &list[0..@]", "int"),
+        ],
         Place::Argument => &[
             ("plain(@)", "char"),
+            ("@ |> plain()", "char"),
+            ("let g = plain\n    g(@)", "char"),
             ("mk().take(@)", "char"),
             ("mk().take(x: @)", "char"),
+            ("(&mk()).take(@)", "char"),
+            ("@ |> mk().take()", "char"),
+            ("w.p.take(@)", "char"),
+            ("w.t.1.take(@)", "char"),
+            ("people[0].take(@)", "char"),
+            ("maybe2()!.take(@)", "char"),
+            ("b.take(@)", "char"),
+            ("E.A.take(@)", "char"),
+            ("id.take(@)", "char"),
             ("P.give(@)", "char"),
             ("P.give(n: 2, x: @)", "char"),
             ("@ |> P.give()", "char"),
             ("xs.push(@)", "char"),
+            ("(xs).push(@)", "char"),
+            ("(&mut xs).push(@)", "char"),
+            ("@ |> xs.push()", "char"),
+            ("let r = &mut xs\n    r.push(@)", "char"),
+            ("w.xs.push(@)", "char"),
+            ("@ |> w.xs.push()", "char"),
+            ("w.t.0.push(@)", "char"),
+            ("lists[0].push(@)", "char"),
+            ("@ |> lists[0].push()", "char"),
             ("xs.insert(0, @)", "char"),
             ("map.insert(@, 1)", "char"),
             ("names.insert('c', @)", "String"),
+            ("w.map.insert('c', @)", "char"),
+            ("set.insert(@)", "char"),
+            ("w.set.insert(@)", "char"),
         ],
         Place::Arm => &[
             ("let w = match 1 { 1 => 'c', _ => @ }", "char"),
@@ -108,17 +150,79 @@ fn programs(place: Place) -> &'static [(&'static str, &'static str)] {
         ],
         Place::Typed => &[
             ("let w: char = @", "char"),
+            ("var w: char = @", "char"),
+            ("xs = [@]", "char"),
             ("var w = 'c'\n    w = @", "char"),
+            ("xs[0] = @", "char"),
+            ("lists[0][0] = @", "char"),
+            ("names['c'] = @", "String"),
+            ("w.map['c'] = @", "char"),
+            ("map['c'] += @", "int"),
+            ("let g = () => { if yes() { return @ }\n 'c' }", "char"),
+            ("let w = loop { if yes() { break 'c' }\n break @ }", "char"),
+            ("let g: fn() char = () => @", "char"),
             ("let w = ['c', @]", "char"),
             ("let w = P { n: @ }", "int"),
+            ("let w = @ && true", "bool"),
+            ("let w = !@", "bool"),
+            ("let w = @ as bool", "bool"),
+            ("let w = @!", "Option"),
+            ("let w = fails() catch @", "int"),
+            ("let w = fails() catch e => { @ }", "int"),
+            ("const C#: char = @", "char"),
+            ("const C#: P = @", "P"),
+            ("fn g#() char = @", "char"),
+            ("fn g#() char { @ }", "char"),
+            ("fn g#(x: char = @) {}", "char"),
+            ("struct D# { x: char = @ }", "char"),
         ],
-        Place::Any => &[],
+        Place::Spread | Place::Any => &[],
     }
 }
 
 fn node_kinds() -> impl Iterator<Item = K> {
     (K::SOURCE_FILE as u16..K::__LAST as u16)
         .map(|raw| MobiusLanguage::kind_from_raw(rowan::SyntaxKind(raw)))
+}
+
+/// `program` with the `n`th value in its place, as an item of its own.
+fn item(program: &str, value: &str, n: usize) -> String {
+    let text = program.replace('@', &format!("({value})"));
+    if program.contains('#') {
+        return text.replace('#', &n.to_string()) + "\n";
+    }
+    format!(
+        "fn f{n}(v: char, list: &List<char>, array: [2]char, chars: List<char>, counts: Map<char, i64>, texts: Map<char, String>, w: &mut W, lists: &mut List<List<char>>, people: List<P>, b: Box<i64>, id: Id, set: &mut Set<char>) {{
+    var xs = chars
+    var map = counts
+    var names = texts
+    {text}
+}}
+"
+    )
+}
+
+/// The codes in each of `items`, which are checked together after `shared`.
+fn codes_by_item(shared: &str, items: &[String]) -> Vec<Vec<&'static str>> {
+    let found = check_source(&(shared.to_string() + &items.concat())).diagnostics;
+    let mut start = shared.len();
+    let mut total = 0;
+    let codes: Vec<Vec<_>> = (items.iter())
+        .map(|item| {
+            let here = start..start + item.len();
+            start = here.end;
+            let found = found.iter().filter(|d| here.contains(&d.span.start));
+            found.map(|d| d.code).collect()
+        })
+        .inspect(|codes: &Vec<_>| total += codes.len())
+        .collect();
+    assert_eq!(total, found.len(), "an error outside the items");
+    codes
+}
+
+fn codes(src: &str) -> Vec<&'static str> {
+    let found = check_source(src).diagnostics;
+    found.iter().map(|d| d.code).collect()
 }
 
 #[test]
@@ -136,27 +240,140 @@ fn every_value_is_compared_in_every_place() {
     }
     let mut wrong = Vec::new();
     for (program, want) in places.into_iter().flat_map(programs) {
-        for (kind, value, ty) in VALUES {
-            let text = program.replace('@', &format!("({value})"));
-            let item = program.starts_with("const");
-            if item && *kind == K::PATH_EXPR {
-                continue;
-            }
-            let body = if item { "" } else { text.as_str() };
-            let src = format!(
-                "{ITEMS}{}\nfn f(v: char, list: &List<char>, array: [2]char, chars: List<char>, counts: Map<char, i64>, texts: Map<char, String>) {{\n    var xs = chars\n    var map = counts\n    var names = texts\n    {body}\n}}\n",
-                if item { text.as_str() } else { "" }
-            );
-            let codes: Vec<_> = (check_source(&src).diagnostics.iter())
-                .map(|d| d.code)
-                .collect();
+        // A parameter is not in scope in an item.
+        let in_scope = |kind| !program.contains('#') || kind != K::PATH_EXPR;
+        let values: Vec<_> = VALUES.iter().filter(|v| in_scope(v.0)).collect();
+        let items: Vec<_> = (values.iter().enumerate())
+            .map(|(n, v)| item(program, v.1, n))
+            .collect();
+        for ((_, value, ty), codes) in values.into_iter().zip(codes_by_item(ITEMS, &items)) {
             let expected: &[&str] = if ty == want { &[] } else { &["E0401"] };
             if codes != expected {
-                wrong.push(format!("{text}: {codes:?}"));
+                wrong.push(format!("{program} {value}: {codes:?}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Each kind of node whose place compares has a program above.
+#[test]
+fn every_place_that_compares_has_a_program() {
+    let mut holders = Vec::new();
+    for (program, _) in node_kinds().filter_map(place).flat_map(programs) {
+        let src = item(program, "marker", 0);
+        let root = mobius_syntax::parse(&src).syntax();
+        let value = (root.descendants())
+            .find(|n| n.kind() == K::PAREN_EXPR && n.text() == "(marker)")
+            .unwrap();
+        // The value of a block is that of what holds the block.
+        let holder = (value.ancestors().skip(1))
+            .find(|n| !matches!(n.kind(), K::BLOCK | K::EXPR_STMT))
+            .unwrap();
+        holders.push(holder.kind());
+    }
+    for kind in node_kinds() {
+        let compares = !matches!(place(kind), None | Some(Place::Any | Place::Spread));
+        assert_eq!(holders.contains(&kind), compares, "{kind:?}");
+    }
+}
+
+/// The wanted type reaches the literals of an argument in every call.
+#[test]
+fn arguments_take_the_wanted_type_in_every_call() {
+    let calls = [
+        "free(@)",
+        "@ |> free()",
+        "s.m(@)",
+        "s.m(x: @)",
+        "@ |> s.m()",
+        "S.a(@)",
+        "@ |> S.a()",
+        "d.m(@)",
+        "xs.push(@)",
+        "@ |> xs.push()",
+        "r.push(@)",
+        "xs.insert(0, @)",
+        "map.insert(1, @)",
+        "set.insert(@)",
+        "let w: WANT = @",
+        "xs[0] = @",
+        "map[1] = @",
+    ];
+    let wanted = [
+        ("u8", ["known", "1"], "'c'"),
+        ("Option<u8>", ["known", "Some(1)"], "Some('c')"),
+        ("Option<u8>", ["None", "Some(1)"], "Some('c')"),
+        ("List<u8>", ["known", "[1]"], "['c']"),
+        ("Bad!u8", ["Bad.A", "1"], "'c'"),
+    ];
+    let forms = [
+        "#1",
+        "match n { 0 => #0, _ => #1 }",
+        "match n { 0 => #1, _ => #0 }",
+        "match yes { true => #0, false => #1 }",
+        "if yes { #0 } else { #1 }",
+        "{ #1 }",
+    ];
+    for (want, known, other) in wanted {
+        let shared = "error Bad { A }
+struct S {}
+distinct D = u32
+impl S { fn m(self: &Self, x: WANT) {}
+ fn a(x: WANT) {} }
+impl D { fn m(self: &Self, x: WANT) {} }
+fn free(x: WANT) {}
+";
+        let mut bodies = Vec::new();
+        for (form, call) in forms.iter().flat_map(|f| calls.map(|c| (f, c))) {
+            for last in [known[1], other] {
+                let value = form.replace("#0", known[0]).replace("#1", last);
+                bodies.push(call.replace('@', &value));
+            }
+        }
+        let items: Vec<_> = (bodies.iter().enumerate())
+            .map(|(n, body)| {
+                format!("fn f{n}(s: S, d: D, n: i64, yes: bool, known: WANT, l: List<WANT>, r: &mut List<WANT>, k: Map<i64, WANT>, set: &mut Set<WANT>) {{
+    var xs = l
+    var map = k
+    {body}
+}}
+")
+                .replace("WANT", want)
+            })
+            .collect();
+        let found = codes_by_item(&shared.replace("WANT", want), &items);
+        for (i, (body, codes)) in bodies.iter().zip(found).enumerate() {
+            assert_eq!(codes.is_empty(), i % 2 == 0, "{want}: {body}: {codes:?}");
+        }
+    }
+}
+
+#[test]
+fn a_distinct_type_can_be_an_iterator() {
+    let next = "fn next(self: &mut Self) Option<i64> = None";
+    let iterator = format!("impl Iterator for Id {{ {next} }}\n");
+    let src = "distinct Id = u32\nfn f(r: Id) { for x in r { } }\n";
+    assert_eq!(codes(src), ["E0401"]);
+    assert_eq!(codes(&format!("{iterator}{src}")), [""; 0]);
+}
+
+#[test]
+fn a_const_is_outside_the_function_before_it() {
+    for (value, expected) in [("1", &[][..]), ("'c'", &["E0401"])] {
+        let src = format!("fn id<T>(x: T) T = x\nfn g<T>() {{}}\nconst K: i64 = id({value})\n");
+        assert_eq!(codes(&src), expected, "{src}");
+    }
+    let id = "impl P {\nfn id<T>(x: T) T = x\nconst K: i64 = P.id(1)\n}\n";
+    assert_eq!(codes(&format!("struct P {{ n: i64 }}\n{id}")), [""; 0]);
+}
+
+#[test]
+fn a_const_list_reports_each_item() {
+    assert_eq!(
+        codes("const K: List<u8> = [1, 300, 2, 300]\n"),
+        ["E0101"; 2]
+    );
 }
 
 /// A new kind of node must be in `place`, or here.

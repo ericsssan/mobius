@@ -109,13 +109,13 @@ fn generic_method_arguments_respect_receiver_visibility() {
             "H",
             "p: &mut lib.HiddenField",
             "(&mut p.h).take(x)",
-            &["E1505"][..],
+            &["E1505", "E0401"][..],
         ),
         (
             "H",
             "h: &lib.Other",
             "var alias = h\n alias.take(x)",
-            &["E1505"][..],
+            &["E1505", "E0401"][..],
         ),
     ] {
         let src = format!(
@@ -2277,7 +2277,7 @@ fn fold_uses_expected_prelude_option_for_a_deferred_seed() {
     let custom = "import app.m\nfn f(xs: m.Items) Option<i64> = xs.fold(None, (a: Option<i64>, x: i64) => a)\n";
     assert_eq!(
         all(&[("app", "main", custom), ("app", "m", defs)]),
-        ["E1505", "E0401"]
+        ["E1505"]
     );
 }
 
@@ -6622,5 +6622,30 @@ impl En { pub fn fail(self: &Self) never { panic(\"a\") } }
         "fn f() h.LE!never { h.S.new() }",
     ] {
         assert!(check(item).contains(&"E0401"), "{item}");
+    }
+}
+
+#[test]
+fn arguments_of_imported_methods_take_the_type_of_the_parameter() {
+    let library = "
+        pub struct P { pub n: i64 }
+        pub distinct Id = u32
+        impl P { pub fn take(self: &Self, x: Option<u8>) {} }
+        impl Id { pub fn take(self: &Self, x: Option<u8>) {} }
+        impl Iterator for Id { fn next(self: &mut Self) Option<i64> = None }
+    ";
+    for (value, expected) in [("1", &NONE[..]), ("'c'", &["E0401"; 4])] {
+        let user = format!(
+            "import app.m
+            fn f(p: &m.P, id: m.Id) {{
+                p.take(Some({value}))
+                id.take(Some({value}))
+                Some({value}) |> p.take()
+                Some({value}) |> id.take()
+                for x in id {{ }}
+            }}"
+        );
+        let found = all(&[("app", "m", library), ("app", "main", &user)]);
+        assert_eq!(found, expected);
     }
 }
