@@ -98,7 +98,8 @@ impl Checker<'_> {
                 }
             },
             Place::Bound => self.expect(Ty::IntLit, found, e),
-            _ => {}
+            Place::Condition | Place::Index | Place::Iterable => {}
+            Place::Argument | Place::Arm | Place::Typed | Place::Spread | Place::Any => {}
         }
     }
 
