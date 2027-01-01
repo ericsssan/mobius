@@ -124,6 +124,10 @@ pub(super) struct Types {
     part_facts: RefCell<HashMap<Ty, PartFacts>>,
     /// What `compared` gives for a type, and for a tuple its slots compared.
     compared: HashMap<Ty, Ty>,
+    /// The whole type of each alias with the type arguments it is used with.
+    pub(super) aliases: HashMap<(SyntaxNode, Vec<Ty>), Ty>,
+    /// What `whole` gave for a node.
+    read: HashMap<SyntaxNode, Ty>,
 }
 
 impl Checker<'_> {
@@ -203,14 +207,42 @@ impl Checker<'_> {
         // An alias expansion is not in the source: what is wrong in its
         // alias is reported where the alias is declared.
         let discard = self.expanding.is_none() && detached(n);
+        // What is written there names the alias, whose type is known.
+        let written = discard.then(|| self.written_at(n)).flatten();
+        let n = written.unwrap_or_else(|| n.clone());
+        // The parameters of an instance differ each time, and what is wrong
+        // in `n` is reported each time.
+        let keep = self.env.is_empty() && self.reported.is_empty();
+        if let Some(&ty) = self.composites.read.get(&n).filter(|_| keep) {
+            return Whole(ty);
+        }
         let reported = self.diags.len();
-        let ty = self.lower_node(n);
+        let ty = self.lower_node(&n);
+        if keep && self.diags.len() == reported {
+            self.composites.read.insert(n, ty);
+        }
         if discard {
             for d in self.diags.drain(reported..) {
                 self.reported.remove(&(d.code, d.span));
             }
         }
         Whole(ty)
+    }
+
+    /// Where `n`, a part of an expansion, is written, unless an alias around
+    /// it stands for it there.
+    fn written_at(&self, n: &SyntaxNode) -> Option<SyntaxNode> {
+        let Some(parent) = n.parent() else {
+            return Some(self.pkg.origin(n));
+        };
+        let around = self.written_at(&parent)?;
+        let head = |n: &SyntaxNode| child(n, K::PATH).map(|p| p.text().to_string());
+        let same = around.kind() == parent.kind() && head(&around) == head(&parent);
+        let at = around
+            .children_with_tokens()
+            .nth(n.index())
+            .filter(|_| same);
+        at?.into_node()
     }
 
     /// The written type `n` seen as an item, its slots as they are compared.
@@ -245,6 +277,8 @@ impl Checker<'_> {
     }
 
     fn compared_new(&mut self, t: Ty) -> Ty {
+        #[cfg(test)]
+        STEPS.set(STEPS.get() + 1);
         match t {
             Ty::List(i) => {
                 let element = self.compared_item(self.composites.elems[i]);
@@ -354,6 +388,8 @@ impl Checker<'_> {
                 if let Some(&done) = self.composites.compared.get(&t) {
                     return done;
                 }
+                #[cfg(test)]
+                STEPS.set(STEPS.get() + 1);
                 let slots = self.composites.tuples[id].clone();
                 let slots = slots.iter().map(|&slot| self.compared_slot(slot)).collect();
                 let tuple = Ty::Tuple(self.tuple_type(slots));
@@ -474,6 +510,21 @@ impl Checker<'_> {
             "Iter" => Some(Ty::Iter(id)),
             _ => None,
         }
+    }
+
+    /// The alias that `n` names, with its type arguments.
+    pub(super) fn alias_use(&mut self, n: &SyntaxNode) -> Option<(SyntaxNode, Vec<Ty>)> {
+        // While declarations are read, their types are not known yet.
+        if self.declaring {
+            return None;
+        }
+        let (target, _) = self.alias_target(n, self.scope_mod())?;
+        let args = child(n, K::GENERIC_ARGS);
+        let args = (args.into_iter().flat_map(|args| args.children()))
+            .filter(|c| c.kind().is_type())
+            .map(|a| self.lower_node(&a))
+            .collect();
+        Some((target, args))
     }
 
     /// The instance of the generic struct `name`, which may be only named.
@@ -604,6 +655,12 @@ impl Checker<'_> {
         });
         written.map_or(t, |w| w.or(t))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many types were read or compared, each part counted.
+    pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `same_type` for the written types of parameters 0 and 1, 2 and 3 and so

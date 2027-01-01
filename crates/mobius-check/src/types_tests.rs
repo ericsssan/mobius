@@ -1,7 +1,7 @@
 //! Types as they are written: read, printed, compared and nested.
 
 use crate::moves::Storage;
-use crate::typeck::same_parameter_types;
+use crate::typeck::{STEPS, same_parameter_types};
 use crate::{ModuleSource, check_source, type_at};
 
 const DECLS: &str = "struct P { n: i64 }
@@ -392,6 +392,48 @@ fn g(p: Box<fn((i64, i64)) i64>) { f(p) }
 }
 
 #[test]
+fn a_large_alias_is_read_once() {
+    let steps = |source: &str| {
+        STEPS.set(0);
+        check_source(source);
+        STEPS.get()
+    };
+    for alias in ["([]$, []$)", "($, $)", "Two<$, $>"] {
+        let levels: String = (1..=9)
+            .map(|i| {
+                format!(
+                    "type A{i} = {}\n",
+                    alias.replace('$', &format!("A{}", i - 1))
+                )
+            })
+            .collect();
+        let decls = format!("struct Two<A, B> {{ a: A, b: B }}\ntype A0 = i64\n{levels}");
+        for use_ in [
+            "(a: A9) {}",
+            "(a: &A9) {}",
+            "(a: (A9, i64)) { let b = a.0 }",
+            "(a: List<&A9>) {}",
+            "(a: Option<&A9>) {}",
+            "(a: Iter<A9>) { for b in a { let c = b } }",
+            "(a: fn(A9) void) {}",
+            "() A9 { let a: A9 = todo() }",
+        ] {
+            let program = |uses: usize| -> String {
+                let uses = (0..uses).map(|i| format!("fn f{i}{use_}\n"));
+                decls.clone() + &uses.collect::<String>()
+            };
+            let (one, more) = (steps(&program(1)), steps(&program(11)));
+            // Written out, the type has over 1000 parts.
+            assert!(one < 2100, "{alias}, {use_}: {one}");
+            assert!(more - one < 100, "{alias}, {use_}: {one}, then {more}");
+        }
+    }
+    let nested = "Option<".repeat(14) + "A" + &">".repeat(14);
+    let nested = steps(&format!("type A = i64\nfn f(a: {nested}) {{}}\n"));
+    assert!(nested < 1000, "{nested}");
+}
+
+#[test]
 fn a_type_over_a_limit_is_reported_where_it_is_written() {
     let found = |src: &str| -> Vec<(&str, String)> {
         let found = check_source(src).diagnostics.into_iter();
@@ -449,6 +491,17 @@ fn a_tuple_that_is_too_large_is_reported_in_its_module() {
         .iter()
         .map(|m| m.diagnostics.iter().map(|d| d.code).collect());
     assert_eq!(codes.collect::<Vec<Vec<_>>>(), [vec!["E0311"], vec![]]);
+}
+
+#[test]
+fn an_alias_is_not_read_before_the_types_it_names() {
+    let src =
+        "struct G<T> { x: T }\ntype A = G<i64>\nstruct S<T> { a: A, t: T }\nfn f(a: A) bool = a\n";
+    let want = "mismatched types: expected bool, found G<i64>";
+    assert_eq!(messages(src), [want]);
+    let src = "type R<E> = E!i64\nstruct S<T> { a: R<i64>, t: T }\n";
+    let want = "mismatched types: expected an error set before `!`, found i64";
+    assert_eq!(messages(src), [want]);
 }
 
 #[test]

@@ -20,9 +20,9 @@ use rowan::NodeOrToken;
 
 mod types;
 
-#[cfg(test)]
-pub(crate) use types::same_parameter_types;
 use types::{Built, Types, Whole};
+#[cfg(test)]
+pub(crate) use types::{STEPS, same_parameter_types};
 
 use crate::aliases::{builtin_from_alias, from_alias, takes_generics};
 use crate::modules::{Pkg, Vis, vis_of};
@@ -3238,6 +3238,8 @@ impl Checker<'_> {
     /// The whole type that `n` stands for, as a part of another or as
     /// `whole` gives it.
     fn lower_node(&mut self, n: &SyntaxNode) -> Ty {
+        #[cfg(test)]
+        types::STEPS.set(types::STEPS.get() + 1);
         match n.kind() {
             K::REF_TYPE | K::SLICE_TYPE | K::ARRAY_TYPE | K::TUPLE_TYPE => {
                 self.lower_composite(n, false)
@@ -3282,6 +3284,10 @@ impl Checker<'_> {
                         }
                     }
                 }
+                let alias = self.alias_use(n);
+                if let Some(&ty) = alias.as_ref().and_then(|a| self.composites.aliases.get(a)) {
+                    return ty;
+                }
                 let expanded = self.pkg.expand(n);
                 if expanded != *n {
                     // The expansion is not in the source, so check the
@@ -3293,7 +3299,19 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    return self.lower_expansion(n, &expanded);
+                    // What an argument names is found faster without it.
+                    if alias.is_some() || self.declaring {
+                        let (ty, wrong) =
+                            self.with_discarded_diagnostics(|c| c.lower_expansion(n, &expanded));
+                        if wrong {
+                            // It is reported at each use.
+                            return self.lower_expansion(n, &expanded);
+                        }
+                        if let Some(alias) = alias {
+                            self.composites.aliases.insert(alias, ty);
+                        }
+                        return ty;
+                    }
                 }
                 let text = &*self.canon(text);
                 // A built-in named by another module's alias, whatever this
