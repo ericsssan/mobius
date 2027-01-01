@@ -354,7 +354,8 @@ fn whole_types_with_an_unknown_part_are_not_known_to_be_the_same() {
         ("[3]i64", "[4]i64", Some(false)),
         ("[]i64", "List<i64>", Some(false)),
         ("&P", "&mut P", Some(false)),
-        ("&str", "& &str", Some(false)),
+        ("&str", "& &str", Some(true)),
+        ("&str", "&mut &str", Some(false)),
         ("&str", "str", Some(true)),
         ("Two<P>", "(P, P)", Some(true)),
         ("Pair<P, T>", "Pair<P, T>", Some(true)),
@@ -630,6 +631,77 @@ type P = Option<Wrap<i64>>
         let found = check_source(&format!("{decls}fn f() {{\n {body}\n}}\n")).diagnostics;
         let codes: Vec<&str> = found.iter().map(|d| d.code).collect();
         assert_eq!(codes, want, "{body}");
+    }
+}
+
+#[test]
+fn a_shared_reference_to_a_view_is_the_view() {
+    let codes = |src: &str| -> Vec<&str> {
+        let found = check_source(src).diagnostics.into_iter();
+        found.map(|d| d.code).collect()
+    };
+    let decls = "type S = str
+type V = &str
+type R<X> = &X
+type F<X> = fn(&X) void
+type M<X> = &mut X
+fn eat(s: String) {}
+fn view(s: &str) {}
+fn int(n: i64) {}
+fn text() String = \"a\".toString()
+";
+    // Each use of `F` in one file, in both orders.
+    for (first, second) in [("str", "&str"), ("&str", "str")] {
+        for (given, want) in [("view", vec![]), ("int", vec!["E0401"])] {
+            let src = format!(
+                "{decls}fn a(k: F<{first}>) {{}}\nfn b(k: F<{second}>) {{}}\nfn g() {{\n b({given})\n}}\n"
+            );
+            assert_eq!(codes(&src), want, "{first} then {second}, {given}");
+        }
+    }
+    for t in ["&str", "&S", "&V", "R<str>", "R<&str>"] {
+        for (body, want) in [
+            (format!("fn f(x: {t}) i64 = x"), vec!["E0401"]),
+            (format!("fn f(x: {t}) &str = x"), vec![]),
+            (
+                format!(
+                    "fn f(x: Option<{t}>) i64 {{\n match x {{\n  Some(s) => s\n  None => 0\n }}\n}}"
+                ),
+                vec!["E0401"],
+            ),
+            // The loan is that of what `s` views.
+            (
+                format!(
+                    "fn f() {{\n let n = text()\n let s: &str = &n\n let r: {t} = &s\n eat(n)\n let z = r.len()\n}}"
+                ),
+                vec!["E0709"],
+            ),
+            (
+                format!(
+                    "fn f() {{\n let n = text()\n let s: &str = &n\n let r: Option<{t}> = Some(&s)\n eat(n)\n let z = r.isSome()\n}}"
+                ),
+                vec!["E0709"],
+            ),
+            (
+                format!("fn f(s: &str) &str {{\n let r: {t} = &s\n r\n}}"),
+                vec![],
+            ),
+        ] {
+            assert_eq!(codes(&format!("{decls}{body}\n")), want, "{body}");
+        }
+    }
+    for a in ["str", "&str"] {
+        let call = format!("fn f<T>(x: &T) {{}}\nfn g(s: &str) {{ f<{a}>(&s) }}\n");
+        assert_eq!(codes(&call), Vec::<&str>::new(), "{a}");
+    }
+    for t in ["&mut str", "&mut S", "&mut V", "M<str>", "M<&str>"] {
+        let give =
+            |v: &str| format!("{decls}fn f(x: {t}) {{}}\nfn g() {{\n var s = \"a\"\n f({v})\n}}\n");
+        assert_eq!(codes(&give("&mut s")), Vec::<&str>::new(), "{t}");
+        assert_eq!(codes(&give("s")), ["E0712"], "{t}");
+        let callback =
+            format!("{decls}fn f(k: fn(&str) void) {{}}\nfn g(k: fn({t}) void) {{ f(k) }}\n");
+        assert_eq!(codes(&callback), ["E0401"], "{t}");
     }
 }
 

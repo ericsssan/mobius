@@ -174,6 +174,10 @@ impl Checker<'_> {
     }
 
     pub(super) fn reference(&mut self, mutable: bool, pointee: Ty) -> Ty {
+        // `str` is another name for `&str`, so `&` adds nothing to it.
+        if pointee == Ty::Str && !mutable {
+            return pointee;
+        }
         Ty::Ref(self.composites.refs.id((mutable, pointee)))
     }
 
@@ -221,7 +225,6 @@ impl Checker<'_> {
             IteratorItem::Tuple(id, access) => (Ty::Tuple(id), access),
         };
         match access {
-            Some(BorrowAccess::Shared) if ty == Ty::Str => ty,
             Some(access) => self.reference(access == BorrowAccess::Exclusive, ty),
             None => ty,
         }
@@ -508,12 +511,6 @@ impl Checker<'_> {
         Whole(match (n.kind(), parts.as_slice()) {
             (K::REF_TYPE, &[pointee]) => {
                 let mutable = first_token(n, K::AMP_MUT).is_some();
-                // `str` is another name for `&str`.
-                let named = self.pkg.expand(&inner[0]);
-                let str = child(&named, K::PATH).is_some_and(|p| p.text() == "str");
-                if str && !mutable {
-                    return Whole(pointee);
-                }
                 self.reference(mutable, pointee)
             }
             (K::SLICE_TYPE, &[element]) => Ty::Slice(self.composites.elems.id(element)),
