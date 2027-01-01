@@ -298,7 +298,7 @@ pure fn half(x: i32) i32 = x / 2       // ✗ E0306 `/` may panic: declare effec
 - `+ - * /` and unary `-` trap on overflow **in all build modes** (debug and release); no build mode, flag or attribute disables overflow or bounds checks; this includes `MIN / -1`, `MIN % -1`, and `MIN.abs()`. Integer division or `%` by zero traps. A trap is a panic (§11).
 - Integer `/` truncates toward zero; `a % b` has the sign of `a` (`-7 / 2 == -3`, `-7 % 2 == -1`).
 - Floats follow IEEE-754: `1.0 / 0.0` is `inf`, `0.0 / 0.0` is NaN; float ops never trap.
-- The checker recognizes default `f64` literals and written `f64` types, including enum payload bindings. For an inferred `match` result, agreeing `f64` arms yield `f64` on a checked enum scrutinee or on a resolved integer, Boolean, character, or string scrutinee with valid patterns. An unknown arm leaves the result unknown. A match on an `f64` scrutinee retains the existing scalar result fallback. Native floating-point lowering remains outside M1 (§19).
+- The checker recognizes default `f64` literals and written `f64` types, including enum payload bindings. For an inferred `match` result, agreeing `f64` arms yield `f64`, whatever the scrutinee. An unknown arm leaves the result unknown. Native floating-point lowering remains outside M1 (§19).
 - Wrapping operators: `+% -% *%`. Saturating and checked variants are std functions: `a.saturatingAdd(b)`, `a.checkedAdd(b) Option<T>`.
 - Shifts: the shift amount has the left operand's type; an amount that is negative or ≥ bit width traps. `>>` on signed integers is arithmetic (sign-extending), on unsigned it is logical.
 - Comparisons require identical types.
@@ -337,7 +337,8 @@ let d: u8 = 255 +% 1     // ✓ 0
 - Fixed arrays `[N]T`, `N` comptime-known. Value type; copies if `T` copies.
 - Slices `[]T`: a borrowed view (pointer + length) into an array, list, or string bytes. `[]T` is a borrow type and follows §7 rules; `[]mut T` does not exist—use `&mut List<T>` or `&mut [N]T`.
 - `List<T>`, `Map<K, V>`, `Set<T>`: owned std collections. Literal `[1, 2, 3]` has type `List<T>` unless the expected type is `[N]T`.
-- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `Option<&T>` (§9).
+- Indexing `xs[i]` traps when out of bounds; `xs.get(i)` returns `Option<&T>` (§9). The index of a list, slice or array must be an integer or a range, and that of a map a key (E0401).
+- What `push` and `insert` store in a list, map or set must have its element, key or value type (E0401), as must what `xs[i] = v` and `m[k] = v` store.
 - Assigning to a list element (`xs[i] = value`) requires mutable access. A list owned by a binding declared with `let` cannot be updated through that binding (E0301).
 
 In M1 the std collection types, `Option<T>` and error unions are compiler-provided generics; user-defined generics arrive in M2.
@@ -486,7 +487,7 @@ On a list or typed iterator with a resolved element type `T`, `reduce((a, b) => 
 
 Local, bidirectional, within a function body (unification; no inference across function signatures). A nonempty list literal checks ordinary and deferred elements against its first known element type (E0401 on incompatible elements), then retains that type in an inferred local binding; loops, method lambdas and element results use that type. Read methods such as `any` preserve the list for reuse. List compatibility is recursive: a known list element cannot fit a scalar element, including at deeper nesting levels. An empty literal without an expected type remains unknown (it does not establish a list shape); with an expected list type it uses that type. Thus `[[], [1]]` and `[[1], []]` remain compatible. This tightens previously untyped heterogeneous lists and makes inferred copy elements copy on indexing; non-copy payloads still move. Function parameter and `pub` return types must be written. Private functions may omit the error set (§8) but not the success type, except with `= expr` bodies where the return type may be omitted for private functions.
 
-When joining branch types in an `if` expression with an `else`, a checked enum `match`, a `match` on a resolved scalar with a known list arm, or the exits from `break` in a `loop`, known list types join recursively by element type. Agreement preserves the list type. A known list paired with a known non-list, or lists with incompatible nested types, gives E0401. Unknown values keep the existing result fallback while known list conflicts still give E0401. A `never` value allows another known list type to flow through. A bare `break` contributes `void` to its own loop, and a `loop` without a returning exit has type `never`. Where a type is expected and one branch or exit has no known type, a number, string, `bool`, struct, list or `Option` of another type in the others is still E0401; so is such a fallback of `catch`, or of `unwrapOr` on an `Option` or error union. When an error union is explicitly expected, each branch or returning loop exit is checked against it (§8.2). Lists remain outside the M1 native subset (§19).
+When joining branch types in an `if` expression with an `else`, a `match`, or the exits from `break` in a `loop`, known list types join recursively by element type. Agreement preserves the list type. A known list paired with a known non-list, or lists with incompatible nested types, gives E0401. Unknown values keep the existing result fallback while known list conflicts still give E0401. A `never` value allows another known list type to flow through. A bare `break` contributes `void` to its own loop, and a `loop` without a returning exit has type `never`. Where a type is expected and one branch or exit has no known type, a number, string, `bool`, struct, list or `Option` of another type in the others is still E0401; so is such a fallback of `catch`, or of `unwrapOr` on an `Option` or error union. When an error union is explicitly expected, each branch or returning loop exit is checked against it (§8.2). Lists remain outside the M1 native subset (§19).
 
 ### 4.9 Copy vs move
 Copy types: all primitives, integer-backed distinct types (§4.7), refined number types (§4.10), `&T` (shared borrows), capabilities (§10), the std handle types `Id<T>`, `Pid<M>`, `Duration`, and `Instant`, fixed arrays and tuples of copy types. Every other type—including all user structs and enums—moves. Duplicate explicitly with `x.clone()` (trait `Clone`). There is no copy opt-in.
@@ -514,6 +515,8 @@ for { name, .. } in users { }      // destructuring pattern
 ```
 `for` consumes the iterable (`for x in list` moves each element out and consumes `list`); iterate by borrow with `for x in list.iter()` (yields `&T`) or `list.iterMut()` (yields `&mut T`).
 
+The condition of `if` and `while` must be a `bool`, and `for` needs a range, list, slice, array, map, set or iterator; a value of another type is E0401. The ends of a range are integers (E0401).
+
 When a `for`, `match`, `if let` or `while let` pattern destructures a resolved borrowed tuple, each slot with copy evidence is copied. A branch or condition can match a borrowed tuple parameter, an indexed element of a checked borrowed list, an explicit borrow such as `&xs[i]` or `&mut xs[i]` from a list with checked tuple elements, or a borrowed iterator item from `next()!` or `next().unwrap()`. A checked standard list lookup with `first()`, `last()`, `get(i)` or `getMut(i)` preserves the element's tuple slots. For a checked standard map lookup with `get(k)` or `getMut(k)`, the key argument must match and the map value must have a known tuple type. The `getMut` payload is exclusive and the other lookup payloads are shared. A `Some` pattern or an unwrap can destructure that payload or the payload of an iterator result. An immutable alias preserves checked tuple evidence. A non-copy value slot binds a view using the tuple’s shared or exclusive access. For example, `for (user, n) in users.iter()` can call a shared method on `user` and pass `n` by value. Moving the referent or one of its non-copy fields is E0702. Mutating a shared view is E0301. A copied reference keeps its own access and loans, and a reborrow through a shared tuple stays shared. The view retains the source loans through last use, and an owned copy needs no item loan. Wildcards skip their slots. Nested tuple patterns apply the same rules to their slots. When the scrutinee leaves the tuple shape or any slot unresolved, the unchecked bindings use the ordinary pattern fallback and keep their possible source loans. A missing copy fact alone does not make a match or let condition a move out of the borrow.
 
 For a direct generic call such as `pairOf(value)` returning `List<(T, i64)>`, the checked argument type determines the `T` slot when inference resolves it. Both `iter()` and `iterMut()` retain the resulting slot types, including when their `next()` result is unwrapped. Unresolved substitutions keep the existing list inference fallback.
@@ -530,7 +533,8 @@ For other patterns and scrutinees, the checker evaluates the condition and carri
 
 ### 5.2 match
 - Exhaustive (E0501 lists missing patterns and offers a fix inserting arms). E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
-- Arms are tried top to bottom; guards `if cond`. Unreachable arm is warning W0502.
+- Arms are tried top to bottom; guards `if cond`, where `cond` must be a `bool` (E0401). Unreachable arm is warning W0502.
+- The values of all arms must agree on one type (E0401), whatever the type of the matched value. Where an error union is expected, each arm is checked against it instead (§8.2). In a `match` on a value that is not an enum, arms that give values of different error sets are left to the place that takes them. When a `match` ends a function without a return type, that type is `void`.
 - Matching on a value moves out the bound parts unless matching a borrow (`match &x`, or a `&T` scrutinee), in which case bindings are borrows.
 - Comparison operators auto-dereference: if one operand is `&T` and the other `T` (or both are borrows of `T`), they compare as `T` values. Arithmetic and compound-assignment operators likewise auto-deref a `&T` or `&mut T` operand when `T` is a copy type (`x % 2 == 0` with `x: &i64`; `x += 1` with `x: &mut i64` updates the referent). These are the only auto-derefs besides method receivers and field access.
 - A lambda passed to a `fn(&T)` parameter receives the borrow as its parameter; no `&` is written (`xs.iter().filter(x => x > 0)`).
@@ -562,7 +566,7 @@ impl User {
 u.greet()
 u.rename("Bo".toString())
 ```
-Methods with a reference receiver auto-borrow it (`u.greet()` borrows `u`). No extension functions: you cannot add methods to a type outside its module (E0601).
+Methods with a reference receiver auto-borrow it (`u.greet()` borrows `u`). Each other argument must have its parameter's type (E0401), as for a function. No extension functions: you cannot add methods to a type outside its module (E0601).
 
 `Self` names the implementing type inside functions declared in an `impl` or a trait (§6.2). A use outside those contexts is E0308, including in a struct field, enum payload or error-set payload.
 
@@ -1038,7 +1042,7 @@ let p: Pair<&str, i64> = ...                // ✗ E0703
 
 ## 14. comptime [M3; `const` evaluation of literals and arithmetic: M1]
 
-- `const NAME = expr` and `comptime { ... }` blocks evaluate at compile time.
+- `const NAME = expr` and `comptime { ... }` blocks evaluate at compile time. In `const NAME: T = expr`, the value must have type `T` (E0401).
 - `comptime` parameters must be known at compile time and may be types (`comptime T: type`) or values.
 - In a `comptime` block, a local variable may be a generic argument only when an earlier `let name = literal` in the same block gives it an integer, `bool`, `char` or `f64` literal of the parameter's type and in its range; it fills a `comptime` value parameter of a declared generic type written in the type annotation of a `let` or `var` in that block; and no other declaration in scope uses its name or the name of that type. Without an annotation an integer literal is an `i64`. Other local variables, and any local variable as a generic argument of a call, are refused (E0315). A `const`, an imported name or a `comptime` parameter is refused too where a `let` or `var` in the block has the same name.
 - Comptime code may call only `pure fn`s (§3.1), of any effect set, so it does no I/O and uses no capabilities, native-package calls or process operations (E1403). Evaluation has a step limit (default 10,000,000 steps) and a memory cap (default 256 MiB); E1402 when either is exceeded. "No I/O" also means comptime code cannot embed or import files or read environment variables.

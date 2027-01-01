@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 63;
+const REJECTED_COUNT: usize = 65;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 51;
+const STILL_ACCEPTED_COUNT: usize = 49;
 
 struct Case {
     name: &'static str,
@@ -279,6 +279,12 @@ const REJECTED: &[Case] = &[
     case("owned_return_in_alias_typed_list", 153, "E0702", OWN,
         "type Users = List<User>\nfn f(u: &User) Users { return [u] }",
         "type Users = List<User>\nfn f(u: &User) Users { return [u.clone()] }"),
+    case("ref_method_argument", 152, "E0401", REFS,
+        "impl W { fn m(self: &W, o: &Other) {} }\nfn f(w: &W, u: &User) { w.m(u) }",
+        "impl W { fn m(self: &W, o: &User) {} }\nfn f(w: &W, u: &User) { w.m(u) }"),
+    case("ref_associated_function_argument", 152, "E0401", REFS,
+        "impl W { fn m(o: &Other) {} }\nfn f(u: &User) { W.m(u) }",
+        "impl W { fn m(o: &User) {} }\nfn f(u: &User) { W.m(u) }"),
 ];
 
 #[rustfmt::skip]
@@ -309,12 +315,6 @@ const STILL_ACCEPTED: &[Case] = &[
         "fn f(o: &User) {\nvar p = (o, mk())\nvar owner = mk()\nrun(() => { p.0 = &owner })\nlet (a, b) = p\nprint(a.age)\nowner.age = 2\n}"),
 
     // #152
-    case("ref_method_argument", 152, "E0401", REFS,
-        "impl W { fn m(self: &W, o: &Other) {} }\nfn f(w: &W, u: &User) { w.m(u) }",
-        "impl W { fn m(self: &W, o: &User) {} }\nfn f(w: &W, u: &User) { w.m(u) }"),
-    case("ref_associated_function_argument", 152, "E0401", REFS,
-        "impl W { fn m(o: &Other) {} }\nfn f(u: &User) { W.m(u) }",
-        "impl W { fn m(o: &User) {} }\nfn f(u: &User) { W.m(u) }"),
     case("ref_function_value_argument", 152, "E0401", REFS,
         "fn f(u: &User) { let k = h\nk(u) }",
         "fn f(u: &User) { let k = g\nk(u) }"),

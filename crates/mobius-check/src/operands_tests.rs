@@ -25,7 +25,7 @@ fn lr(x: &i64, v: &mut List<i64>) {}; fn ln(x: &i64, n: &mut i64) {}; fn any<T>(
 fn operands_that_conflict_are_refused() {
     let programs = r#"E0708: two(&mut u, &mut u) | two(b: &mut u, a: &mut u) | h.both(&mut u, &mut u) | H.pair(&mut u, &mut u)
 E0708: let g = two; g(&mut u, &mut u) | (&mut u) |> two(&mut u) | let r = &mut u; two(r, r) | mutRef(&mut u, &u)
-E0708: field(&mut u.name, &mut u) | ints(&mut xs[0], &mut xs[1]) | u.eat(&u) | u.swallow(u) | xss.push(xss)
+E0708: field(&mut u.name, &mut u) | ints(&mut xs[0], &mut xs[1]) | u.eat(&u) | u.swallow(u)
 E0708: let r = &mut u; let w = W { u }; bump(r) | let r = &mut n; let c = C { n }; inc(r) | let r = &mut u; wrap(r, W { u })
 E0709: refMut(&u, &mut u) | refOwn(&u, u) | tupleOwn((&u, 1), u) | u.give(u)
 E0709: let r = &u; let w = W { u }; show(r) | let r = &u; own(W { u }); show(r)
@@ -42,6 +42,8 @@ E0709: let t = (&xs[0], xs.pop())"#;
     }
     let param = "fn f(u: &mut User) { two(u, u) }";
     assert_eq!(codes(&format!("{USERS}{param}")), ["E0708"]);
+    let own = "struct N { kids: List<N> }\nfn f() { var n = N { kids: [] }\n n.kids.push(n) }";
+    assert_eq!(codes(own), ["E0708"]);
 }
 
 const POINT: &str = r#"struct P { n: i64, name: String, tags: List<i64> }

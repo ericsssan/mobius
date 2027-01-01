@@ -109,13 +109,13 @@ fn generic_method_arguments_respect_receiver_visibility() {
             "H",
             "p: &mut lib.HiddenField",
             "(&mut p.h).take(x)",
-            &["E1505"][..],
+            &["E1505", "E0401"][..],
         ),
         (
             "H",
             "h: &lib.Other",
             "var alias = h\n alias.take(x)",
-            &["E1505"][..],
+            &["E1505", "E0401"][..],
         ),
     ] {
         let src = format!(
@@ -2277,7 +2277,7 @@ fn fold_uses_expected_prelude_option_for_a_deferred_seed() {
     let custom = "import app.m\nfn f(xs: m.Items) Option<i64> = xs.fold(None, (a: Option<i64>, x: i64) => a)\n";
     assert_eq!(
         all(&[("app", "main", custom), ("app", "m", defs)]),
-        ["E1505", "E0401"]
+        ["E1505"]
     );
 }
 
@@ -4190,10 +4190,13 @@ fn enumerate_argument_forms_only_type_the_zero_argument_pair() {
     let main = format!(
         "import app.m\nfn f(xs: &m.P) {{\n for (i, item) in (xs.enumerate(0)) {{ {tail} }}\n}}\n"
     );
-    assert_eq!(all(&[("app", "main", &main), ("app", "m", visible)]), NONE);
+    assert_eq!(
+        all(&[("app", "main", &main), ("app", "m", visible)]),
+        ["E0401"]
+    );
     assert_eq!(
         all(&[("app", "main", &main), ("app", "m", &hidden)]),
-        ["E1505"]
+        ["E0401", "E1505"]
     );
 }
 
@@ -4393,7 +4396,7 @@ fn scalar_match_preserves_known_list_arm_shapes() {
             "let n: bool = items",
             NONE.as_slice(),
         ),
-        ("1", "false", "let n: String = items", NONE.as_slice()),
+        ("1", "false", "let n: String = items", &["E0401"][..]),
     ] {
         let main = format!(
             "fn f(b: bool, opaque: Set<i64>) {{\n let items = match b {{ true => {a}, false => {b} }}\n {tail}\n}}\n"
@@ -4437,7 +4440,7 @@ fn scalar_match_list_join_preserves_pattern_and_union_checks() {
     assert_eq!(all(&[("app", "main", partial)]), NONE);
     let opaque =
         "fn f(s: Set<i64>) {\n let items = match s.value() { _ => [1] }\n let n: bool = items\n}\n";
-    assert_eq!(all(&[("app", "main", opaque)]), NONE);
+    assert_eq!(all(&[("app", "main", opaque)]), ["E0401"]);
     let expected = "error E { Bad }\nfn f(b: bool, x: E!List<i64>) E!List<i64> = match b { true => x, false => [1] }\n";
     assert_eq!(all(&[("app", "main", expected)]), NONE);
 }
@@ -5773,7 +5776,7 @@ fn checked_for_elements_use_resolved_declarations() {
             "struct List<T> { value: i64 }",
             "Public",
             "xs",
-            &["E1505"][..],
+            &["E0401", "E1505"][..],
         ),
         ("", "Public", "xs.iter(0)", &["E1505"][..]),
     ] {
@@ -6619,5 +6622,30 @@ impl En { pub fn fail(self: &Self) never { panic(\"a\") } }
         "fn f() h.LE!never { h.S.new() }",
     ] {
         assert!(check(item).contains(&"E0401"), "{item}");
+    }
+}
+
+#[test]
+fn arguments_of_imported_methods_take_the_type_of_the_parameter() {
+    let library = "
+        pub struct P { pub n: i64 }
+        pub distinct Id = u32
+        impl P { pub fn take(self: &Self, x: Option<u8>) {} }
+        impl Id { pub fn take(self: &Self, x: Option<u8>) {} }
+        impl Iterator for Id { fn next(self: &mut Self) Option<i64> = None }
+    ";
+    for (value, expected) in [("1", &NONE[..]), ("'c'", &["E0401"; 4])] {
+        let user = format!(
+            "import app.m
+            fn f(p: &m.P, id: m.Id) {{
+                p.take(Some({value}))
+                id.take(Some({value}))
+                Some({value}) |> p.take()
+                Some({value}) |> id.take()
+                for x in id {{ }}
+            }}"
+        );
+        let found = all(&[("app", "m", library), ("app", "main", &user)]);
+        assert_eq!(found, expected);
     }
 }

@@ -18,6 +18,7 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 use rowan::NodeOrToken;
 
+pub(crate) mod places;
 mod types;
 
 use types::{Generic, Over, Types, Whole};
@@ -892,7 +893,7 @@ fn default_rows(rows: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
         .collect()
 }
 
-fn is_expr(k: K) -> bool {
+pub(crate) fn is_expr(k: K) -> bool {
     matches!(
         k,
         K::LITERAL
@@ -5876,6 +5877,8 @@ impl Checker<'_> {
     }
 
     fn item(&mut self, item: &SyntaxNode) {
+        // The type parameters of the function before it are not in scope.
+        self.cur_fn = None;
         match item.kind() {
             K::FN_DECL => self.function(item),
             K::TYPE_ALIAS if item.parent().is_some_and(|p| p.kind() == K::SOURCE_FILE) => {
@@ -5928,13 +5931,14 @@ impl Checker<'_> {
                 let mut values = Vec::new();
                 for c in item.children().filter(|c| is_expr(c.kind())) {
                     let written = item.children().find(|t| t.kind().is_type());
-                    let t = match written.filter(|_| self.calls_case_name(&c)) {
-                        Some(ty) => {
-                            let (want, _) = self.with_discarded_diagnostics(|s| s.lower(&ty));
-                            self.expr_for_case(&c, want)
-                        }
-                        None => self.expr(&c),
-                    };
+                    let want = written.map_or(Ty::Unknown, |ty| {
+                        self.with_discarded_diagnostics(|s| s.lower(&ty)).0
+                    });
+                    let t = self.expr_as(&c, want);
+                    // `const_type` refuses a capability.
+                    if !self.holds_authority(want) {
+                        self.expect_argument(&(want, None, false), t, &c);
+                    }
                     values.push((c, t));
                 }
                 if item.kind() == K::CONST_DECL && !self.const_type(item) {
@@ -7525,9 +7529,14 @@ impl Checker<'_> {
                 )
             });
         let target_ty = self.expr(&target);
+        // An element of a map, or of a list behind a reference, has no type yet.
+        let want = match target_ty {
+            Ty::Unknown => self.element_type(&target),
+            _ => target_ty,
+        };
         let value_ty = value
             .as_ref()
-            .map_or(Ty::Unknown, |v| self.expr_as(v, target_ty));
+            .map_or(Ty::Unknown, |v| self.expr_as(v, want));
         // A field or element write through an owned binding requires `var`.
         // Writes through references are checked below.
         let mut root = target.clone();
@@ -7647,12 +7656,12 @@ impl Checker<'_> {
                 }
             }
             let compound = op.is_some_and(|t| t.kind() != K::EQ);
-            if compound && !target_ty.is_int() && !target_ty.is_opaque() {
+            if compound && !want.is_int() && !want.is_opaque() {
                 self.diags.push(Diagnostic::error(
                     "E0401",
                     format!(
                         "mismatched types: expected an integer, found {}",
-                        self.tn(target_ty)
+                        self.tn(want)
                     ),
                     span(&target),
                 ));
@@ -7660,7 +7669,7 @@ impl Checker<'_> {
                 if let Some((expected, shape)) = shared_list {
                     self.expect_shared_list_assignment(expected, &shape, value_ty, &v);
                 } else {
-                    self.expect(target_ty, value_ty, &v);
+                    self.expect(want, value_ty, &v);
                 }
             }
             if let Some((ty, access)) = string_target {
@@ -7976,9 +7985,7 @@ impl Checker<'_> {
             .cloned()
             .unwrap_or_default()
         {
-            if self.fits(expected, t) || !self.literal_branch_fits(expected, &branch) {
-                self.expect(expected, t, &branch);
-            }
+            self.expect_argument(&(expected, None, false), t, &branch);
         }
     }
 
@@ -8694,6 +8701,7 @@ impl Checker<'_> {
         self.record_type(span(e), self.shown_type(e, t));
         self.note_union(e, t);
         self.default_cap(e, t);
+        self.compare_in_place(e, t);
         t
     }
 
@@ -9134,7 +9142,30 @@ impl Checker<'_> {
                 Some(ReferenceExpectation::Direct { target, .. }) => target,
                 _ => None,
             })
-            .map_or_else(|| self.deref_ty(known), |(_, t)| t)
+            .map(|(_, t)| t)
+            .or_else(|| match self.expression_item(&recv, known)? {
+                IteratorItem::Value(t, _) => Some(t),
+                IteratorItem::Tuple(..) => None,
+            })
+            .filter(|t| !t.is_opaque())
+            .or_else(|| Some(self.element_type(&recv)).filter(|&t| t != Ty::Unknown))
+            .map_or_else(|| self.deref_ty(known), |t| self.deref_ty(t))
+    }
+
+    /// The type of `e`, an element of a list or map, also behind references.
+    fn element_type(&mut self, e: &SyntaxNode) -> Ty {
+        let e = Self::ungroup_expr(e);
+        let parts: Vec<_> = e.children().filter(|c| is_expr(c.kind())).collect();
+        let (K::INDEX_EXPR, [base, index]) = (e.kind(), parts.as_slice()) else {
+            return Ty::Unknown;
+        };
+        let t = self.receiver_type(base);
+        match self.deref_ty(t) {
+            t @ Ty::List(_) if Self::ungroup_expr(index).kind() == K::RANGE_EXPR => t,
+            Ty::List(list) => self.element(list),
+            Ty::Map(map) => self.entry(map).1,
+            _ => Ty::Unknown,
+        }
     }
 
     /// The signature of the function `callee` names, a method or a function
@@ -9145,18 +9176,8 @@ impl Checker<'_> {
         }
         let recv = callee.children().find(|c| is_expr(c.kind()))?;
         let method = first_token(callee, K::IDENT)?.text().to_string();
-        let owner = match self.receiver_type(&recv) {
-            Ty::Struct(id) => Some(self.structs[id as usize].name.clone()),
-            Ty::Enum(id) => {
-                let def = &self.enums[id as usize];
-                Some(match &def.generic {
-                    Some((g, _)) => self.generics[*g as usize].name.clone(),
-                    None => def.name.clone(),
-                })
-            }
-            _ => None,
-        };
-        if let Some(owner) = owner {
+        let receiver = self.receiver_type(&recv);
+        if let Some(owner) = self.owner_name(receiver) {
             return Some((self.declared_signature(owner, method)?, 1));
         }
         // `Type.method(...)`
@@ -9172,6 +9193,22 @@ impl Checker<'_> {
             .alias_head(&recv, &path)
             .unwrap_or_else(|| self.canon(&path));
         Some((self.declared_signature(owner, method)?, 0))
+    }
+
+    /// The name that the methods of `t`, a declared type, are declared under.
+    fn owner_name(&self, t: Ty) -> Option<String> {
+        match t {
+            Ty::Struct(id) => Some(self.structs[id as usize].name.clone()),
+            Ty::Enum(id) => {
+                let def = &self.enums[id as usize];
+                Some(match &def.generic {
+                    Some((g, _)) => self.generics[*g as usize].name.clone(),
+                    None => def.name.clone(),
+                })
+            }
+            Ty::Distinct(id, _) => Some(self.distinct_names[id as usize].clone()),
+            _ => None,
+        }
     }
 
     /// The generic type `name` with unknown type arguments, enough to find
@@ -9204,6 +9241,7 @@ impl Checker<'_> {
                     .get(&key.0)
                     .map(|&id| Ty::Struct(id))
                     .or_else(|| self.enum_ids.get(&key.0).map(|&id| Ty::Enum(id)))
+                    .or_else(|| self.distinct_types.get(&key.0).copied())
                     .unwrap_or_else(|| self.open_instance(&key.0));
                 // The parameters of the impl or trait are not filled in here.
                 let own = own_generics(&f);
@@ -9256,7 +9294,8 @@ impl Checker<'_> {
         let mut filled = Vec::new();
         for (slot, (_, value)) in slots.iter().flatten().zip(args) {
             let Some(value) = value else { continue };
-            let (param, found) = (sig.params[*slot], self.value_type(value));
+            let (param, value) = (sig.params[*slot], &Self::ungroup_expr(value));
+            let found = self.value_type(value);
             filled.push((*slot, found));
             if clean && promises[*slot] {
                 self.expect(param, found, value);
@@ -9271,31 +9310,45 @@ impl Checker<'_> {
     }
 
     /// `x |> f(a)` is `f(x, a)` (§2.1).
-    fn declared_pipe(&mut self, e: &SyntaxNode, value: &SyntaxNode, call: &SyntaxNode) {
+    fn pipe(&mut self, e: &SyntaxNode, value: &SyntaxNode, call: &SyntaxNode) {
         self.declared_results.remove(&span(e));
+        let list = child(call, K::ARG_LIST).filter(|_| call.kind() == K::CALL_EXPR);
+        let spread = |l: &SyntaxNode| l.children().any(|c| c.kind() == K::SPREAD);
         let (Some(callee), Some(list)) = (
             call.children().find(|c| is_expr(c.kind())),
-            child(call, K::ARG_LIST),
+            list.clone().filter(|l| !spread(l)),
         ) else {
+            self.expr(value);
+            self.walk(list.as_ref().unwrap_or(call));
             return;
         };
-        if call.kind() != K::CALL_EXPR || list.children().any(|c| c.kind() == K::SPREAD) {
-            return;
-        }
         let name = self.module_callee(&callee).or_else(|| {
             single_ident(&callee)
                 .map(|t| t.text().to_string())
                 .filter(|n| self.lookup(n).is_none())
         });
-        let target = match name.and_then(|n| self.fns.get(&n)) {
-            Some(sig) => Some((Rc::new(sig.clone()), 0)),
-            None => self.declared_callee(&callee),
-        };
-        let Some((sig, skip)) = target else { return };
+        let receiver = callee.children().find(|c| is_expr(c.kind()));
+        if let Some(receiver) = receiver.filter(|_| name.is_none()) {
+            self.expr(&receiver);
+        }
         let args: Vec<_> = std::iter::once((None, Some(value.clone())))
             .chain(call_arguments(&list))
             .collect();
-        self.declared_call(e, &sig, skip, &args, true);
+        let labels: Vec<_> = args.iter().map(|(label, _)| label.clone()).collect();
+        let function = name.and_then(|n| self.fns.get(&n)).cloned().map(Rc::new);
+        let wanted = self.wanted_arguments(function.clone(), &callee, &labels);
+        let before = self.diags.len();
+        let nothing = std::iter::repeat((Ty::Unknown, None, false));
+        for ((_, value), wanted) in args.iter().zip(wanted.into_iter().chain(nothing)) {
+            let Some(value) = value else { continue };
+            let found = self.expr_as(value, wanted.0);
+            self.expect_argument(&wanted, found, value);
+        }
+        let clean = !self.errors_since(before);
+        let target = function.map(|sig| (sig, 0));
+        if let Some((sig, skip)) = target.or_else(|| self.declared_callee(&callee)) {
+            self.declared_call(e, &sig, skip, &args, clean);
+        }
     }
 
     /// Whether the arguments solve the bare type parameter `p`, which a call
@@ -14576,12 +14629,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if self.piped_case(l, r) {
                 return Ty::Unknown;
             }
-            self.expr(l);
-            match child(r, K::ARG_LIST) {
-                Some(args) if r.kind() == K::CALL_EXPR => self.walk(&args),
-                _ => self.walk(r),
-            }
-            self.declared_pipe(e, l, r);
+            self.pipe(e, l, r);
             return Ty::Unknown;
         }
         // `o == None`: a bare generic case takes the other operand's type.
@@ -14727,8 +14775,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(cond) = parts.first() else {
             return Ty::Unknown;
         };
-        let ct = self.expr(cond);
-        self.expect(Ty::Bool, ct, cond);
+        self.expr(cond);
         // With no expected type, a bare `None` branch takes the other's type.
         let (then, els) = match (parts.get(1), parts.get(2)) {
             (Some(t), Some(b)) if want.is_opaque() && self.defers(t) && !self.defers(b) => {
@@ -14896,25 +14943,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     t
                 };
             }
-            if patterns_valid
-                && matches!(
-                    scrut_ty,
-                    Ty::Int(_) | Ty::IntLit | Ty::Bool | Ty::Char | Ty::Str | Ty::String
-                )
-                && bodies
-                    .iter()
-                    .any(|(t, _)| matches!(t, Ty::List(_) | Ty::F64))
-            {
-                return self.join_match_bodies(&bodies);
+            let mut types: Vec<Ty> = bodies.iter().map(|b| b.0).collect();
+            types.retain(|t| !matches!(t, Ty::Never | Ty::Unknown));
+            types.dedup();
+            // Values of two error sets are left to the place that takes them.
+            let error_sets = types.len() > 1 && types.iter().all(|&t| self.is_error(t));
+            if !patterns_valid || error_sets {
+                return Ty::Unknown;
             }
-            // Other non-enum matches keep the existing result fallback:
-            // only agreeing enum arms establish a result type.
-            return match bodies
-                .iter()
-                .try_fold(Ty::Never, |acc, (t, _)| join(acc, *t))
-            {
-                Some(t @ Ty::Enum(_)) => t,
-                _ => Ty::Unknown,
+            // When every arm diverges, the patterns may still leave a value out.
+            return match self.join_match_bodies(&bodies) {
+                Ty::Never => Ty::Unknown,
+                t => t,
             };
         };
         if !self.match_cases(e, &arms, id) {
@@ -18434,17 +18474,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if fold_callee.is_some() {
             self.pass_through_calls.remove(&span(e));
         }
-        // What `push` and `insert` of a list or map take.
-        let stored = match self.std_callee(callee.as_ref().filter(|_| sig.is_none())) {
-            Some((Ty::List(list), m)) if m == "push" => vec![self.element(list)],
-            Some((Ty::List(list), m)) if m == "insert" => {
-                vec![Ty::Unknown, self.element(list)]
-            }
-            Some((Ty::Map(map), m)) if m == "insert" => {
-                let (key, value) = self.entry(map);
-                vec![key, value]
-            }
-            _ => Vec::new(),
+        let labels: Vec<_> = args.iter().map(arg_label).collect();
+        let wanted = match callee.as_ref().filter(|_| sig.is_none() && !spread) {
+            Some(callee) => self.wanted_arguments(None, callee, &labels),
+            None => Vec::new(),
         };
         let fold_element = fold_callee.and_then(|c| self.collection_callback_item(c));
         let list_fold_element = match self.std_callee(fold_callee) {
@@ -18516,12 +18549,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         want = sig.params[slot];
                     }
                 }
-                if let Some(&taken) = stored.get(index) {
-                    if v.as_ref()
-                        .is_some_and(|v| self.bare_case(v, taken).is_some())
-                    {
-                        want = taken;
-                    }
+                if let Some((ty, ..)) = wanted.get(index).filter(|w| w.0 != Ty::Unknown) {
+                    want = *ty;
                 }
                 if let Some([seed, callback]) = fold_slots {
                     if index == seed {
@@ -18736,6 +18765,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
         }
         let Some((params, names, defaults, required, ret)) = sig else {
+            for (wanted, arg) in wanted.iter().zip(&arg_tys) {
+                if let Some((found, at)) = arg {
+                    self.expect_argument(wanted, *found, at);
+                }
+            }
             return Ty::Unknown;
         };
         if spread {
