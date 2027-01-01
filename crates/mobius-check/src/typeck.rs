@@ -2249,15 +2249,19 @@ pub(crate) fn check_module(
 }
 
 impl Checker<'_> {
+    /// Whether an error was reported since `self.diags` had `start` entries.
+    /// A warning says nothing about whether a check may stay quiet.
+    fn errors_since(&self, start: usize) -> bool {
+        (self.diags[start..].iter()).any(|d| d.severity == Severity::Error)
+    }
+
     /// Lower with a fresh diagnostic deduplication set, then discard the
     /// diagnostics and restore the set for the enclosing check.
     fn with_discarded_diagnostics<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, bool) {
         let reported = std::mem::take(&mut self.reported);
         let start = self.diags.len();
         let value = f(self);
-        let had_errors = self.diags[start..]
-            .iter()
-            .any(|d| d.severity == Severity::Error);
+        let had_errors = self.errors_since(start);
         self.diags.truncate(start);
         self.reported = reported;
         (value, had_errors)
@@ -6676,7 +6680,7 @@ impl Checker<'_> {
         self.infer_ret = saved_infer;
         self.opaque_callback = saved_opaque;
         let returns_fit = std::mem::replace(&mut self.lambda_returns_fit, saved_returns_fit);
-        if self.diags.len() == start_diags && returns_fit && !lambda_has_explicit_return(e) {
+        if !self.errors_since(start_diags) && returns_fit && !lambda_has_explicit_return(e) {
             if let Some(item) = operand
                 .as_ref()
                 .and_then(|operand| self.checked_expression_items.get(&span(operand)).copied())
@@ -6725,7 +6729,7 @@ impl Checker<'_> {
         }
         // Check the implicit result and each explicit return before
         // publishing evidence for the callback's result type.
-        if self.diags.len() == start_diags
+        if !self.errors_since(start_diags)
             && returns_fit
             && self.result_operand_fits(ret, found, operand)
         {
@@ -6954,12 +6958,7 @@ impl Checker<'_> {
         } else {
             None
         };
-        let rebound_map = if single
-            && mutable
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
-        {
+        let rebound_map = if single && mutable && !self.errors_since(start_diags) {
             first_token(&pats[0], K::IDENT).and_then(|name| {
                 self.rebound_map_receiver(
                     s,
@@ -6971,9 +6970,7 @@ impl Checker<'_> {
         } else {
             None
         };
-        let valid = !self.diags[start_diags..]
-            .iter()
-            .any(|d| d.severity == Severity::Error);
+        let valid = !self.errors_since(start_diags);
         let let_aggregate = if single && !mutable && valid {
             init.as_ref()
                 .filter(|e| {
@@ -7143,12 +7140,7 @@ impl Checker<'_> {
         } else {
             None
         };
-        let option_payload_reference = if single
-            && !mutable
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
-        {
+        let option_payload_reference = if single && !mutable && !self.errors_since(start_diags) {
             init.as_ref().and_then(|init| {
                 let payload = self.checked_option_value(init);
                 if written.is_some() {
@@ -7209,9 +7201,7 @@ impl Checker<'_> {
                                 == self.argument_call_sequence(e)
                     })
             })
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
+            && !self.errors_since(start_diags)
             && (!mutable
                 || first_token(&pats[0], K::IDENT)
                     .is_some_and(|name| Self::binding_is_unrebound(s, name.text())));
@@ -7227,9 +7217,7 @@ impl Checker<'_> {
         let checked_callback_return = single
             && !mutable
             && matches!(ty, Ty::Func(_))
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
+            && !self.errors_since(start_diags)
             && init
                 .as_ref()
                 .is_some_and(|e| self.has_checked_callback_return(e));
@@ -7678,10 +7666,7 @@ impl Checker<'_> {
             if let Some((ty, access)) = string_target {
                 let mut values = Vec::new();
                 tails(&v, &mut values);
-                if !self.diags[start_diags..]
-                    .iter()
-                    .any(|d| d.severity == Severity::Error)
-                {
+                if !self.errors_since(start_diags) {
                     let mut complete = !values.is_empty();
                     let mut compatible = complete;
                     for value in values {
@@ -7955,7 +7940,7 @@ impl Checker<'_> {
             }
             let reported = self.diags.len();
             self.expect_diverges(expected, found, at);
-            if found == Ty::Unknown && self.diags.len() == reported {
+            if found == Ty::Unknown && !self.errors_since(reported) {
                 self.expect_branches(expected, at);
             }
             return;
@@ -8157,7 +8142,7 @@ impl Checker<'_> {
         }
         // A mismatch of the value read through a reference is reported once.
         if !self.check_reference(reference, found, value, check_pointee)
-            && self.diags.len() == before
+            && !self.errors_since(before)
         {
             self.expect(expected, found, value);
         }
@@ -11210,9 +11195,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 {
                     self.checked_method_results.insert(span(&call), Ty::Unknown);
                     if (access != BorrowAccess::Shared || mode == SelfMode::Shared)
-                        && !self.diags[start_diags..]
-                            .iter()
-                            .any(|d| d.severity == Severity::Error)
+                        && !self.errors_since(start_diags)
                     {
                         let saved =
                             std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
@@ -11294,9 +11277,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         if let Some(index) = method.signature {
                             if (!through_shared
                                 || self.method_signatures[index].mode == SelfMode::Shared)
-                                && !self.diags[start_diags..]
-                                    .iter()
-                                    .any(|d| d.severity == Severity::Error)
+                                && !self.errors_since(start_diags)
                             {
                                 self.method_callees
                                     .insert(span(&call), (index, !argument_only));
@@ -13667,7 +13648,7 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
         let value = e.children().find(|c| is_expr(c.kind()));
         let before = self.diags.len();
         let mut from = value.as_ref().map_or(Ty::Unknown, |v| self.expr(v));
-        let operand_reported = self.diags.len() != before;
+        let operand_reported = self.errors_since(before);
         let target = e.children().find(|c| c.kind().is_type());
         let lowering = self.diags.len();
         let to = match &target {
@@ -13677,7 +13658,7 @@ or annotate the binding it comes from (`let x: {0} = ...`) (spec §10)",
             }
             None => Ty::Unknown,
         };
-        let target_reported = self.diags.len() != lowering;
+        let target_reported = self.errors_since(lowering);
         // What the written target stands for, which `lower` does not
         // always say.
         let named = target.as_ref().map(|t| self.named(t, false));
@@ -16978,19 +16959,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 (self.declared_callee(&c), child(e, K::ARG_LIST))
             {
                 if !list.children().any(|c| c.kind() == K::SPREAD) {
-                    let clean = !self.diags[start_diags..]
-                        .iter()
-                        .any(|d| d.severity == Severity::Error);
+                    let clean = !self.errors_since(start_diags);
                     let args: Vec<_> = call_arguments(&list).collect();
                     self.declared_call(e, &sig, skip, &args, clean);
                 }
             }
         }
-        if c.kind() == K::FIELD_EXPR
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
-        {
+        if c.kind() == K::FIELD_EXPR && !self.errors_since(start_diags) {
             if first_token(&c, K::IDENT).is_some_and(|m| m.text() == "unwrap")
                 && has_positional_args(e, 0)
                 && self.module_callee(&c).is_none()
@@ -17063,9 +17038,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
         }
         let fixed = self.cap_rets.get(&span(&c)).copied();
-        let checked_args = !self.diags[start_diags..]
-            .iter()
-            .any(|d| d.severity == Severity::Error);
+        let checked_args = !self.errors_since(start_diags);
         if c.kind() == K::FIELD_EXPR
             && first_token(&c, K::IDENT).is_some_and(|m| matches!(m.text(), "first" | "last"))
         {
@@ -18755,11 +18728,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.check_reference(reference, *found, value, false);
                 }
             }
-            if infer_result
-                && !self.diags[start_diags..]
-                    .iter()
-                    .any(|d| d.severity == Severity::Error)
-            {
+            if infer_result && !self.errors_since(start_diags) {
                 let signature = &self.method_signatures[index];
                 if let Some(result) = self.checked_method_reference(signature, &slots, &arg_tys) {
                     self.method_ref_results.insert(span(e), result);
@@ -18937,9 +18906,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if direct_call
             && complete_args
             && (ret_access.is_some() || option_ref_result.is_some() || first_named.is_some())
-            && !self.diags[start_diags..]
-                .iter()
-                .any(|d| d.severity == Severity::Error)
+            && !self.errors_since(start_diags)
         {
             if let Some(access) = ret_access {
                 let exclusive_source = exclusive_source.and_then(|slot| filled[slot].clone());

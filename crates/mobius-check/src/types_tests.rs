@@ -576,6 +576,34 @@ fn a_type_parameter_hides_an_item_of_its_name() {
 }
 
 #[test]
+fn a_warning_does_not_stand_for_an_error() {
+    for repeated in [
+        "(Bad | Bad!i64, i64)",
+        "&(Bad | Bad!i64, i64)",
+        "Set<(Bad | Bad!i64, i64)>",
+        "Option<Bad | Bad!i64>",
+        "Gone<Bad | Bad!i64>",
+    ] {
+        for wrong in [
+            "fn g(x: i64) { take(x as $) }",
+            "fn g(x: i64) { let s: String = Some(1).filter((y) => { let k: $ = todo()\n true }).unwrap() }",
+            "fn g() { let h = (y: i64) => { let k: $ = todo()\n y }\n let s: String = h(1) }",
+            "fn g(xs: List<i64>) { let s: String = xs.iter().map((y) => { let k: $ = todo()\n y }).next().unwrap() }",
+            "fn g(x: i64) { let y = { let k: $ = todo()\n (x, x) } as i64 }",
+        ] {
+            let src = format!(
+                "error Bad {{ Io }}\ntype Gone<X> = i64\nfn take(s: String) {{}}\n{}\n",
+                wrong.replace('$', repeated)
+            );
+            let found = check_source(&src).diagnostics.into_iter();
+            let mut found: Vec<_> = found.map(|d| d.code).collect();
+            found.sort_unstable();
+            assert_eq!(found, ["E0401", "W0801"], "{src}");
+        }
+    }
+}
+
+#[test]
 fn what_is_wrong_in_a_written_type_that_no_value_has_is_reported() {
     for at in [
         "const C: @ = todo()",
