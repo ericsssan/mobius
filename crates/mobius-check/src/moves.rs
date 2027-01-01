@@ -466,7 +466,7 @@ mod slots {
 
     /// The most slots a tuple may have, those of the tuples in it included:
     /// each join of two branches walks them all.
-    pub(super) const MAX_TUPLE_SLOTS: usize = 1 << 10;
+    pub(crate) const MAX_TUPLE_SLOTS: usize = 1 << 10;
 
     /// The slots of a tuple. They are private, so that no tuple is built
     /// without a look at the limit. Shared, so that storage made of copies of
@@ -513,7 +513,18 @@ mod slots {
         }
     }
 }
-use slots::{MAX_TUPLE_SLOTS, Slots};
+pub(crate) use slots::MAX_TUPLE_SLOTS;
+use slots::Slots;
+
+/// E0311 for the type or the value at `at`.
+pub(crate) fn tuple_too_large(at: Span) -> Diagnostic {
+    Diagnostic::error(
+        "E0311",
+        format!("tuple is too large: it has more than {MAX_TUPLE_SLOTS} slots"),
+        at,
+    )
+    .with_note("the slots of the tuples in it count too; use a struct for a part of it")
+}
 
 impl Storage {
     pub(super) fn tuple(slots: impl IntoIterator<Item = Self>) -> Result<Self, TooLarge> {
@@ -528,8 +539,9 @@ impl Storage {
         }
     }
 
-    pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Result<Self, TooLarge> {
-        Self::written_value(ty, shadowed, false)
+    /// The type check reports a written type that is too large.
+    pub(super) fn written(ty: &SyntaxNode, shadowed: &HashSet<String>) -> Self {
+        Self::written_value(ty, shadowed, false).unwrap_or_default()
     }
 
     fn written_value(
@@ -791,7 +803,7 @@ struct Mover<'a> {
     checked_option_bindings: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
-    /// Types and expressions with a tuple that is too large, by where they start.
+    /// Expressions with a tuple that is too large, by where they start.
     too_large: RefCell<BTreeMap<usize, Span>>,
     seen: HashSet<(&'static str, Span)>,
     vars: Vec<Var>,
@@ -891,14 +903,8 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
             m.diags.push(d);
         }
     }
-    m.diags.extend(m.too_large.take().into_values().map(|at| {
-        Diagnostic::error(
-            "E0311",
-            format!("tuple is too large: it has more than {MAX_TUPLE_SLOTS} slots"),
-            at,
-        )
-        .with_note("the slots of the tuples in it count too; use a struct for a part of it")
-    }));
+    m.diags
+        .extend(m.too_large.take().into_values().map(tuple_too_large));
     let checked_reads = facts
         .borrowed_option_reads
         .iter()
@@ -1009,9 +1015,10 @@ impl Mover<'_> {
                         })
                         .unwrap_or_default();
                     self.fns.insert(self.key(name.text()), params);
-                    let result = self.result_storage(self.expanded(ret_type(&item)).as_ref());
-                    let sig = borrows::fn_sig(&item, result, self.pkg);
-                    self.sigs.insert(self.key(name.text()), sig);
+                    self.sigs.insert(
+                        self.key(name.text()),
+                        borrows::fn_sig(&item, self.shadow(self.prefix.as_deref()), self.pkg),
+                    );
                 }
                 K::IMPL_DECL | K::TRAIT_DECL => {
                     for f in item.descendants().filter(|d| d.kind() == K::FN_DECL) {
@@ -1022,7 +1029,9 @@ impl Mover<'_> {
                                 params: borrows::param_slots(&f, self.pkg),
                                 mode: self_mode(&f, self.pkg).unwrap_or(SelfMode::Value),
                                 ret_carry: ret.as_ref().is_some_and(borrows::carrying),
-                                result_storage: self.result_storage(ret.as_ref()),
+                                result_storage: ret.as_ref().map_or(Storage::Unknown, |ty| {
+                                    Storage::written(ty, self.shadow(self.prefix.as_deref()))
+                                }),
                             };
                             self.method_names
                                 .entry(n.text().to_string())
@@ -1311,7 +1320,7 @@ impl Mover<'_> {
         let mut storage = HashMap::new();
         for p in &pats {
             if let Some(ty) = ty {
-                self.written_storage(ty).project(p, &mut storage);
+                Storage::written(ty, self.shadow(None)).project(p, &mut storage);
             }
             for t in binders(p) {
                 let id = if single {
@@ -1582,7 +1591,7 @@ impl Mover<'_> {
                 }
                 self.written_ty(&e)
                     .map_or(Storage::Unknown, |(ty, module)| {
-                        self.within_limit(Storage::written(&ty, self.shadow(module.as_deref())), &e)
+                        Storage::written(&ty, self.shadow(module.as_deref()))
                     })
             }
             K::BLOCK | K::IF_EXPR | K::MATCH_EXPR => self
@@ -1822,24 +1831,6 @@ impl Mover<'_> {
         Storage::Iter(Box::new(item))
     }
 
-    /// The storage of a value with the written type `ty` of this module.
-    fn written_storage(&self, ty: &SyntaxNode) -> Storage {
-        let storage = Storage::written(ty, self.shadow(None));
-        self.within_limit(storage, &self.pkg.origin(ty))
-    }
-
-    /// The storage of what a function of the module being collected returns.
-    fn result_storage(&self, ty: Option<&SyntaxNode>) -> Storage {
-        match (ty, &self.prefix) {
-            (None, _) => Storage::Unknown,
-            (Some(ty), None) => self.written_storage(ty),
-            // The check of that module reports a type that is too large.
-            (Some(ty), prefix) => {
-                Storage::written(ty, self.shadow(prefix.as_deref())).unwrap_or_default()
-            }
-        }
-    }
-
     /// `storage`, or E0311 at `at` when it has too many slots.
     fn within_limit(&self, storage: Result<Storage, TooLarge>, at: &SyntaxNode) -> Storage {
         storage.unwrap_or_else(|TooLarge| {
@@ -2008,10 +1999,9 @@ impl Mover<'_> {
                         &e,
                         if string_reborrow.is_some() {
                             Mode::Read
-                        } else if ty
-                            .as_ref()
-                            .is_some_and(|ty| !self.written_storage(ty).is_reference())
-                        {
+                        } else if ty.as_ref().is_some_and(|ty| {
+                            !Storage::written(ty, self.shadow(None)).is_reference()
+                        }) {
                             Mode::Own
                         } else {
                             Mode::Move
@@ -2073,7 +2063,7 @@ impl Mover<'_> {
                 ty.as_ref().map_or_else(
                     || init_storage.clone(),
                     |ty| {
-                        let written = self.written_storage(ty);
+                        let written = Storage::written(ty, self.shadow(None));
                         if matches!(
                             (&written, &init_storage),
                             (Storage::Tuple(_), Storage::Tuple(_))

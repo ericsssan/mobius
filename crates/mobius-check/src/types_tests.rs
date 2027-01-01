@@ -255,16 +255,39 @@ fn a_tuple_with_too_many_slots_is_an_error() {
                 ones(512)
             )),
         ),
-        // A field, which is reported where it is read.
+        // Types that no value has, or that are behind a reference.
         (
-            format!(
-                "struct S {{ x: ({}) }}\nfn f(s: S) {{ let y = s.x }}\n",
-                types(1024)
-            ),
-            format!(
-                "struct S {{ x: ({}) }}\nfn f(s: S) {{ let y = s.x }}\n",
-                types(1025)
-            ),
+            format!("struct S {{ x: ({}) }}\n", types(1024)),
+            format!("struct S {{ x: ({}) }}\n", types(1025)),
+        ),
+        (
+            format!("enum E {{ A(x: Map<i64, ({})>) }}\n", types(1024)),
+            format!("enum E {{ A(x: Map<i64, ({})>) }}\n", types(1025)),
+        ),
+        (
+            format!("fn f(x: fn(&({})) void) {{}}\n", types(1024)),
+            format!("fn f(x: fn(&({})) void) {{}}\n", types(1025)),
+        ),
+        (
+            format!("fn f(x: (i64, Option<({})>)) {{}}\n", types(1022)),
+            format!("fn f(x: (i64, Option<({})>)) {{}}\n", types(1023)),
+        ),
+        (
+            format!("fn f(x: (i64, List<({})>)) {{}}\n", types(1022)),
+            format!("fn f(x: (i64, List<({})>)) {{}}\n", types(1023)),
+        ),
+        (
+            format!("fn f(x: (i64, Iter<({})>)) {{}}\n", types(1022)),
+            format!("fn f(x: (i64, Iter<({})>)) {{}}\n", types(1023)),
+        ),
+        // References take one slot, and an alias is no type of its own.
+        (
+            format!("type A = ({})\nfn f(x: i64) {{}}\n", types(1025)),
+            format!("type A = ({})\nfn f(x: A) {{}}\n", types(1025)),
+        ),
+        (
+            format!("fn f(x: (i64, &({0}), &({0}))) {{}}\n", types(1000)),
+            format!("fn f(x: (i64, ({0}), ({0}))) {{}}\n", types(1000)),
         ),
     ] {
         assert_eq!(codes(&at_limit), [""; 0], "{}", &at_limit[..60]);
@@ -338,6 +361,9 @@ fn whole_types_with_an_unknown_part_are_not_known_to_be_the_same() {
         ("(i64, dyn Show)", "(i64, dyn Show)", None),
         ("[N]i64", "[N]i64", None),
         ("List<Option<[N]i64>>", "List<Option<[M]i64>>", None),
+        ("Bad!i64", "Bad!i64", Some(true)),
+        ("!i64", "!i64", None),
+        ("List<Nope!i64>", "List<Gone!i64>", None),
         ("fn(dyn Show) P", "fn(dyn Show) P", None),
         ("Pair<P, dyn Show>", "Pair<P, dyn Show>", None),
     ] {
@@ -468,6 +494,15 @@ fn a_type_over_a_limit_is_reported_where_it_is_written() {
     ));
     assert_eq!(all[0], ("E0311", "S0<i64>".to_string()));
     assert_eq!(all[1..], vec![("E0401", "x.a".to_string()); 8]);
+    // Nor is a tuple with one of them.
+    let chain = chain.replace("<T> }", "<T>, t: (i64, S0<T>) }");
+    let chain = (0..40).fold(chain, |all, i| {
+        all.replacen("(i64, S0<T>)", &format!("(i64, S{}<T>)", i + 1), 1)
+    });
+    let found = found(&format!(
+        "{chain}struct S40<T> {{ a: T }}\nfn f(x: S0<i64>) {{}}\nfn g(x: (i64, S32<i64>)) bool = x.1\n"
+    ));
+    assert_eq!(found[1..], [("E0401", "x.1".to_string())]);
 }
 
 #[test]
@@ -521,4 +556,137 @@ fn f() {{
     };
     assert_eq!(twice("(i64, []P)"), [""; 0]);
     assert_eq!(twice("(i64, List<P>)").len(), 1);
+}
+
+#[test]
+fn a_type_over_a_limit_is_reported_beside_types_that_are_not() {
+    let decls = "struct R<T> { next: List<R<List<T>>> }
+enum G<T> { A(next: List<G<Option<T>>>), B }
+struct S<T> { x: Option<T> }
+struct H<T> { g: G<T> }
+struct K<T> { t: (i64, G<T>) }
+type L = List<R<i64>>
+";
+    for (over, place) in [
+        ("R<i64>", "R<i64>"),
+        ("H<i64>", "H<i64>"),
+        ("K<i64>", "K<i64>"),
+        ("G<i64>", "Option<T>"),
+    ] {
+        for written in [
+            "$",
+            "Map<$, S<i64>>",
+            "Map<S<i64>, $>",
+            "List<($, S<i64>)>",
+            "fn($, S<i64>) void",
+            "fn(S<i64>) $",
+            "S<$>",
+            "Option<$>",
+        ] {
+            let src = format!("{decls}fn f(k: {}) {{}}\n", written.replace('$', over));
+            let found = check_source(&src).diagnostics;
+            let found: Vec<(&str, &str)> = (found.iter())
+                .map(|d| (d.code, &src[d.span.clone()]))
+                .collect();
+            assert_eq!(found, [("E0311", place)], "{over} in {written}");
+        }
+    }
+    // One that only the alias names has no place of its own.
+    let src = format!("{decls}fn f(k: Option<L>) {{}}\n");
+    let found = check_source(&src).diagnostics;
+    assert_eq!(found.len(), 1);
+    assert_eq!(&src[found[0].span.clone()], "Option<L>");
+}
+
+#[test]
+fn a_generic_type_reached_through_an_alias_only_is_built() {
+    let decls = "struct Wrap<T> { v: T }
+enum Both<A, B> { Both(a: A, b: B) }
+enum En<A> { One(a: A) }
+type W = Wrap<i64>
+type V<B> = Both<Wrap<i64>, B>
+type O<B> = Both<Option<i64>, B>
+type E = En<Wrap<i64>>
+type P = Option<Wrap<i64>>
+";
+    for (body, want) in [
+        ("let x = W { v: 1 }", vec![]),
+        ("let x = W { v: true }", vec!["E0401"]),
+        ("let x = W {}", vec!["E0404"]),
+        ("let x = W { v: 1 }\n let y: bool = x.v", vec!["E0401"]),
+        ("let x = O.Both(Some(1), 3)", vec![]),
+        ("let x = O.Both(Some(true), 3)", vec!["E0401"]),
+        ("let x = V.Both(Wrap { v: 1 }, 3)", vec![]),
+        ("let x = V.Both(1, 3)", vec!["E0401"]),
+        ("let x = E.One(Wrap { v: 1 })", vec![]),
+        ("let x = E.One(W { v: 1 })", vec![]),
+        ("let x = E.One(1)", vec!["E0401"]),
+        (
+            "let x = P.Some(Wrap { v: 1 })\n let y: bool = x!.v",
+            vec!["E0401"],
+        ),
+        ("let x = [W { v: 1 }]", vec![]),
+    ] {
+        let found = check_source(&format!("{decls}fn f() {{\n {body}\n}}\n")).diagnostics;
+        let codes: Vec<&str> = found.iter().map(|d| d.code).collect();
+        assert_eq!(codes, want, "{body}");
+    }
+}
+
+#[test]
+fn a_type_over_a_limit_beside_an_alias_is_reported_where_it_is_written() {
+    let decls = "pub struct S<T> { next: List<S<List<T>>> }\npub type A = (i64, i64)\n";
+    let lib = format!("{decls}pub fn f(x: &(A, S<i64>)) {{ let y: (A, S<i64>) = x }}\n");
+    let main = "import app.lib\nfn g(x: &(lib.A, lib.S<i64>)) { let y: (lib.A, lib.S<i64>) = x }\n";
+    let sources = [("lib", lib.as_str()), ("main", main)].map(|(name, src)| ModuleSource {
+        path: format!("{name}.mob"),
+        package: "app".into(),
+        name: name.to_string(),
+        src: src.to_string(),
+    });
+    let found = crate::check_package(&sources);
+    for ((m, source), want) in found.iter().zip(&sources).zip(["S<i64>", "lib.S<i64>"]) {
+        let found: Vec<_> = (m.diagnostics.iter())
+            .map(|d| (d.code, &source.src[d.span.clone()]))
+            .collect();
+        assert_eq!(found, [("E0311", want)]);
+    }
+}
+
+#[test]
+fn many_types_over_a_limit_are_found_in_one_reading() {
+    let steps = |n: usize| {
+        let (mut decls, mut types) = (String::new(), Vec::new());
+        for i in 0..n {
+            decls += &format!("struct P{i} {{ a: i64 }}\n");
+            types.push(format!("S<P{i}>"));
+        }
+        let src = format!(
+            "struct S<T> {{ next: List<S<List<T>>> }}\n{decls}fn f(x: fn({}) void) {{}}\n",
+            types.join(", ")
+        );
+        STEPS.set(0);
+        assert_eq!(check_source(&src).diagnostics.len(), n);
+        STEPS.get()
+    };
+    let (few, many) = (steps(20), steps(80));
+    assert!(many <= few * 5, "{few} steps for 20 types, {many} for 80");
+}
+
+#[test]
+fn an_alias_says_the_same_at_each_use() {
+    let found = |src: &str| -> Vec<&str> {
+        let found = check_source(src).diagnostics;
+        found.into_iter().map(|d| d.code).collect()
+    };
+    let twice = "error X { A }\ntype R<T> = X | X!T\nfn f() R<i64> { 1 }\nfn g() R<i64> { 2 }\n";
+    assert_eq!(found(twice), ["W0801", "W0801"]);
+    // `Self` in an alias is an error, and stands for no type at a use.
+    let own = "struct A { x: i64 }
+struct B { y: i64 }
+type Me = List<Self>
+impl A { fn a(self: &Self, v: Me) i64 { v[0].x } }
+impl B { fn b(self: &Self, v: Me) i64 { v[0].y } }
+";
+    assert_eq!(found(own), ["E0308"]);
 }

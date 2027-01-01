@@ -3,9 +3,10 @@
 //! tuple of tuples costs one entry per level.
 
 use std::cell::RefCell;
-use std::ops::{Deref, Index};
+use std::ops::Index;
 
 use super::*;
+use crate::moves::MAX_TUPLE_SLOTS;
 
 /// A type as it is written, with all its parts. A value has the part of it
 /// that `compared` gives, which is a plain [`Ty`]. Two whole types are not
@@ -16,39 +17,50 @@ pub(super) struct Whole(Ty);
 impl Whole {
     pub(super) const UNKNOWN: Self = Whole(Ty::Unknown);
 
-    /// For a message.
-    pub(super) fn ty(self) -> Ty {
-        self.0
+    pub(super) fn named(self) -> bool {
+        self.0 != Ty::Unknown
     }
 
     /// For a message: `t` where no type is written.
-    pub(super) fn or(self, t: Ty) -> Ty {
-        if self.0 == Ty::Unknown { t } else { self.0 }
+    pub(super) fn or(self, t: Ty) -> Self {
+        if self.named() { self } else { Whole(t) }
     }
 }
 
-/// The fields of a struct or the cases of an enum. An instance of a generic
-/// one that only a whole type names has none yet: `compared` builds it, so the
-/// type of a value always has them.
-pub(super) struct Built<T>(Option<Vec<T>>);
-
-impl<T> Built<T> {
-    pub(super) const NAMED: Self = Built(None);
-
-    pub(super) fn built(&self) -> bool {
-        self.0.is_some()
-    }
-
-    pub(super) fn of(parts: Vec<T>) -> Self {
-        Built(Some(parts))
+/// A type with no parts that `compared` leaves out.
+impl From<Ty> for Whole {
+    fn from(ty: Ty) -> Self {
+        Whole(ty)
     }
 }
 
-impl<T> Deref for Built<T> {
-    type Target = [T];
+/// What a generic type in a whole type is an instance of.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Generic {
+    Struct(Box<str>),
+    /// By the index in `generics`.
+    Enum(u32),
+}
 
-    fn deref(&self) -> &[T] {
-        (self.0.as_deref()).expect("the instance is only named, `compared` builds it")
+/// The parts of a type that went over a limit when they were built: the
+/// type, the limit and a note. It is for the caller to report.
+#[derive(Default)]
+#[must_use]
+pub(super) struct Over(Vec<(Ty, String, &'static str)>);
+
+impl Over {
+    pub(super) fn structs_nest(&mut self) {
+        let limit = format!("generic struct types nest more than {MAX_INSTANCE_DEPTH} deep");
+        self.0.push((Ty::Unknown, limit, "a generic struct whose fields grow its own type arguments, such as `struct S<T> { next: List<S<List<T>>> }`, has no finite set of types"));
+    }
+
+    pub(super) fn enums(&mut self, many: bool) {
+        let limit = if many {
+            format!("the file needs more than {MAX_INSTANCES} generic enum types")
+        } else {
+            format!("generic enum types nest more than {MAX_INSTANCE_DEPTH} deep")
+        };
+        self.0.push((Ty::Unknown, limit, "a generic enum whose cases grow its own type arguments, such as `enum E<T> { A(E<Option<T>>) }`, has no finite set of types"));
     }
 }
 
@@ -100,11 +112,19 @@ struct TupleFacts {
 /// What is asked about every part of a whole type, kept for the same reason.
 #[derive(Clone, Copy)]
 struct PartFacts {
-    /// No part is unknown, nor is the length of an array.
+    /// No part is unknown, nor the length of an array or the error set of a
+    /// union.
     known: bool,
     /// A slice is inside another type, as in `Option<[]T>`.
     holds_slice: bool,
+    /// The slots that the type takes in a tuple, see `Storage::slots`.
+    slots: usize,
+    /// A tuple in it has too many.
+    too_wide: bool,
 }
+
+/// The target of an alias, the type arguments and the module that names it.
+type AliasUse = (SyntaxNode, Vec<Ty>, Option<usize>);
 
 /// The parts of composite types, by the index in [`Ty`].
 #[derive(Default)]
@@ -119,15 +139,20 @@ pub(super) struct Types {
     /// Mutability and pointee.
     pub(super) refs: Table<(bool, Ty)>,
     pub(super) tuples: Table<Rc<[Ty]>>,
+    pub(super) generics: Table<(Generic, Vec<Ty>)>,
     /// By the index in `tuples`.
     tuple_facts: Vec<TupleFacts>,
     part_facts: RefCell<HashMap<Ty, PartFacts>>,
     /// What `compared` gives for a type, and for a tuple its slots compared.
     compared: HashMap<Ty, Ty>,
-    /// The whole type of each alias with the type arguments it is used with.
-    pub(super) aliases: HashMap<(SyntaxNode, Vec<Ty>), Ty>,
-    /// What `whole` gave for a node.
-    read: HashMap<SyntaxNode, Ty>,
+    /// The whole type of each alias target. It depends on the type arguments
+    /// of the use, and on the module in which the use is read: a name that
+    /// module may not see is an error only in the checked one. An alias with
+    /// something to report has none here, since it is said at each use.
+    pub(super) aliases: HashMap<AliasUse, Whole>,
+    /// What `whole` gave for a node. That depends on `env` and `declaring`,
+    /// so nothing is kept under them, nor where something was reported.
+    read: HashMap<SyntaxNode, Whole>,
 }
 
 impl Checker<'_> {
@@ -213,20 +238,20 @@ impl Checker<'_> {
         // The parameters of an instance differ each time, and what is wrong
         // in `n` is reported each time.
         let keep = self.env.is_empty() && self.reported.is_empty();
-        if let Some(&ty) = self.composites.read.get(&n).filter(|_| keep) {
-            return Whole(ty);
+        if let Some(&whole) = self.composites.read.get(&n).filter(|_| keep) {
+            return whole;
         }
         let reported = self.diags.len();
-        let ty = self.lower_node(&n);
+        let whole = self.lower_node(&n);
         if keep && self.diags.len() == reported {
-            self.composites.read.insert(n, ty);
+            self.composites.read.insert(n, whole);
         }
         if discard {
             for d in self.diags.drain(reported..) {
                 self.reported.remove(&(d.code, d.span));
             }
         }
-        Whole(ty)
+        whole
     }
 
     /// Where `n`, a part of an expansion, is written, unless an alias around
@@ -247,66 +272,80 @@ impl Checker<'_> {
 
     /// The written type `n` seen as an item, its slots as they are compared.
     pub(super) fn written_item(&mut self, n: &SyntaxNode) -> IteratorItem {
+        self.item_to(n, None)
+    }
+
+    /// `written_item`, with `over` as in `lower_to`.
+    pub(super) fn item_to(&mut self, n: &SyntaxNode, over: Option<&mut Over>) -> IteratorItem {
         let whole = self.whole(n);
-        let slot = self.compared_slot(whole.0);
-        if !self.too_large.is_empty() {
-            self.report_too_large(n);
-        }
+        let mut found = Over::default();
+        let slot = self.compared_slot(whole.0, &mut found);
+        self.pass_over(n, found, over);
         self.type_item(slot)
     }
 
     /// The part of `whole` that values are compared with: no tuple, set or
     /// iterator, no reference inside another type, and a list for a slice or
     /// an array. Only a list or a map keeps a tuple that it holds. Instances
-    /// of generic types are built; one over a limit is unknown and noted in
-    /// `too_large`.
-    pub(super) fn compared(&mut self, whole: Whole) -> Ty {
-        let t = whole.0;
+    /// of generic types are built; one over a limit is unknown.
+    pub(super) fn compared(&mut self, whole: Whole) -> (Ty, Over) {
+        let mut over = Over::default();
+        (self.compared_in(whole.0, &mut over), over)
+    }
+
+    fn compared_in(&mut self, t: Ty, over: &mut Over) -> Ty {
         if matches!(t, Ty::Ref(_) | Ty::Tuple(_) | Ty::Set(_) | Ty::Iter(_)) {
             return Ty::Unknown;
         }
         if let Some(&done) = self.composites.compared.get(&t) {
             return done;
         }
-        let compared = self.compared_new(t);
+        let before = over.0.len();
+        let compared = self.compared_new(t, over);
         // Over a limit it depends on how deep the instances nest here.
-        if self.too_large.is_empty() && !self.struct_too_deep {
+        if over.0.len() == before {
             self.composites.compared.insert(t, compared);
         }
         compared
     }
 
-    fn compared_new(&mut self, t: Ty) -> Ty {
+    fn compared_new(&mut self, t: Ty, over: &mut Over) -> Ty {
         #[cfg(test)]
         STEPS.set(STEPS.get() + 1);
         match t {
             Ty::List(i) => {
-                let element = self.compared_item(self.composites.elems[i]);
+                let element = self.compared_item(self.composites.elems[i], over);
                 Ty::List(self.composites.elems.id(element))
             }
             Ty::Slice(i) => {
-                let element = self.compared_part(self.composites.elems[i]);
+                let element = self.compared_part(self.composites.elems[i], over);
                 self.list_of(element)
             }
             Ty::Array(i) => {
-                let element = self.compared_part(self.composites.arrays[i].0);
+                let element = self.compared_part(self.composites.arrays[i].0, over);
                 self.list_of(element)
             }
             Ty::Map(i) => {
                 let (key, value) = self.composites.maps[i];
-                let entry = (self.compared_part(key), self.compared_item(value));
+                let entry = (
+                    self.compared_part(key, over),
+                    self.compared_item(value, over),
+                );
                 Ty::Map(self.composites.maps.id(entry))
             }
             Ty::Union(i) => {
                 let UnionDef { set, ok } = self.unions[i as usize].clone();
-                let ok = self.compared_part(ok);
+                let ok = self.compared_part(ok, over);
                 Ty::Union(self.union(set, ok))
             }
             Ty::Func(i) => {
                 let mut def = self.fn_tys[i as usize].clone();
                 if def.items.is_empty() {
-                    let slots: Vec<Ty> =
-                        def.params.iter().map(|&p| self.compared_slot(p)).collect();
+                    let slots: Vec<Ty> = def
+                        .params
+                        .iter()
+                        .map(|&p| self.compared_slot(p, over))
+                        .collect();
                     def.items = (slots.iter())
                         .map(|&slot| match self.type_item(slot) {
                             IteratorItem::Value(_, None) => None,
@@ -315,74 +354,55 @@ impl Checker<'_> {
                         .collect();
                 }
                 for part in def.params.iter_mut().chain([&mut def.ret]) {
-                    *part = self.compared_part(*part);
+                    *part = self.compared_part(*part, over);
                 }
                 self.fn_id(def)
             }
-            Ty::Struct(i) if !self.structs[i as usize].args.is_empty() => {
-                let name = self.instance_of[&i].clone();
-                let args = self.structs[i as usize].args.clone();
-                let args = args.iter().map(|&a| self.compared_part(a)).collect();
-                if self.struct_depth == 0 {
-                    self.struct_too_deep = false;
-                }
-                let id = self.struct_instance(&name, args);
-                if self.struct_depth == 0 && std::mem::take(&mut self.struct_too_deep) {
-                    self.too_large.push((
-                        t,
-                        format!("generic struct types nest more than {MAX_INSTANCE_DEPTH} deep"),
-                        "a generic struct whose fields grow its own type arguments, such as `struct S<T> { next: List<S<List<T>>> }`, has no finite set of types",
-                    ));
-                }
-                id.map_or(Ty::Unknown, Ty::Struct)
-            }
-            Ty::Enum(i) => {
-                let Some((generic, args)) = self.enums[i as usize].generic.clone() else {
-                    return t;
+            Ty::Generic(i) => {
+                let (generic, args) = self.composites.generics[i].clone();
+                let compared: Vec<Ty> = args.iter().map(|&a| self.compared_part(a, over)).collect();
+                let mut inner = Over::default();
+                let built = match generic {
+                    Generic::Struct(name) => self
+                        .build_struct(&name, compared, &mut inner)
+                        .map(Ty::Struct),
+                    Generic::Enum(g) => {
+                        // `Option<&T>` is known without its payload.
+                        let option = self.prelude_option_id() == Some(g);
+                        let left_out = |(arg, &part): (&Ty, &Ty)| {
+                            part == Ty::Unknown && !(option && matches!(arg, Ty::Ref(_)))
+                        };
+                        if args.iter().zip(&compared).any(left_out) {
+                            return Ty::Unknown;
+                        }
+                        self.build_enum(g, compared, &mut inner).map(Ty::Enum)
+                    }
                 };
-                let compared: Vec<Ty> = args.iter().map(|&a| self.compared_part(a)).collect();
-                // `Option<&T>` is known without its payload.
-                let option = self.prelude_option_id() == Some(generic);
-                let left_out = |(arg, &part): (&Ty, &Ty)| {
-                    part == Ty::Unknown && !(option && matches!(arg, Ty::Ref(_)))
-                };
-                if args.iter().zip(&compared).any(left_out) {
-                    return Ty::Unknown;
+                // What is too large in its declaration is not written here.
+                if let Some((_, limit, note)) = inner.0.into_iter().next() {
+                    over.0.push((t, limit, note));
                 }
-                let id = self.instantiate(generic, compared);
-                if id.is_none() {
-                    let limit = if self.instance_count >= MAX_INSTANCES {
-                        format!("the file needs more than {MAX_INSTANCES} generic enum types")
-                    } else {
-                        format!("generic enum types nest more than {MAX_INSTANCE_DEPTH} deep")
-                    };
-                    self.too_large.push((
-                        t,
-                        limit,
-                        "a generic enum whose cases grow its own type arguments, such as `enum E<T> { A(E<Option<T>>) }`, has no finite set of types",
-                    ));
-                }
-                id.map_or(Ty::Unknown, Ty::Enum)
+                built.unwrap_or(Ty::Unknown)
             }
             _ => t,
         }
     }
 
-    fn compared_part(&mut self, t: Ty) -> Ty {
-        self.compared(Whole(t)).erased()
+    fn compared_part(&mut self, t: Ty, over: &mut Over) -> Ty {
+        self.compared_in(t, over).erased()
     }
 
     /// The element of a list or the value of a map.
-    fn compared_item(&mut self, t: Ty) -> Ty {
+    fn compared_item(&mut self, t: Ty, over: &mut Over) -> Ty {
         match t {
-            Ty::Tuple(_) => self.compared_slot(t),
-            _ => self.compared_part(t),
+            Ty::Tuple(_) => self.compared_slot(t, over),
+            _ => self.compared_part(t, over),
         }
     }
 
     /// A slot of a tuple, or a parameter of a function type as the item that
     /// its callback gets: a reference stays one, to what is compared.
-    fn compared_slot(&mut self, t: Ty) -> Ty {
+    fn compared_slot(&mut self, t: Ty, over: &mut Over) -> Ty {
         match t {
             Ty::Tuple(id) => {
                 if let Some(&done) = self.composites.compared.get(&t) {
@@ -390,36 +410,49 @@ impl Checker<'_> {
                 }
                 #[cfg(test)]
                 STEPS.set(STEPS.get() + 1);
+                let before = over.0.len();
                 let slots = self.composites.tuples[id].clone();
-                let slots = slots.iter().map(|&slot| self.compared_slot(slot)).collect();
+                let slots = slots
+                    .iter()
+                    .map(|&slot| self.compared_slot(slot, over))
+                    .collect();
                 let tuple = Ty::Tuple(self.tuple_type(slots));
-                if self.too_large.is_empty() && !self.struct_too_deep {
+                if over.0.len() == before {
                     self.composites.compared.insert(t, tuple);
                 }
                 tuple
             }
             Ty::Ref(r) => {
                 let (mutable, pointee) = self.composites.refs[r];
-                let pointee = self.compared_item(pointee);
+                let pointee = self.compared_item(pointee, over);
                 self.reference(mutable, pointee)
             }
             Ty::Slice(_) => {
-                let list = self.compared_part(t);
+                let list = self.compared_part(t, over);
                 self.reference(false, list)
             }
-            _ => self.compared_part(t),
+            _ => self.compared_part(t, over),
         }
     }
 
-    /// E0311 for what `compared` found too large in `n`, at each place where
-    /// it is written.
-    pub(super) fn report_too_large(&mut self, n: &SyntaxNode) {
-        for (ty, limit, note) in std::mem::take(&mut self.too_large) {
-            let mut at: Vec<SyntaxNode> = n.descendants().filter(|t| t.kind().is_type()).collect();
-            at.retain(|t| {
-                let (whole, _) = self.with_discarded_diagnostics(|c| c.lower_node(t));
-                whole == ty
-            });
+    /// Give `over` what `compared` found too large in `n`, or without it
+    /// report E0311 at each place where that is written.
+    pub(super) fn pass_over(&mut self, n: &SyntaxNode, found: Over, over: Option<&mut Over>) {
+        if let Some(over) = over {
+            return over.0.extend(found.0);
+        }
+        if found.0.is_empty() {
+            return;
+        }
+        // An expansion has no place in the source.
+        let n = &self.pkg.origin(n);
+        let mut places: HashMap<Ty, Vec<SyntaxNode>> = HashMap::new();
+        for t in n.descendants().filter(|t| t.kind().is_type()) {
+            let (whole, _) = self.with_discarded_diagnostics(|c| c.whole(&t));
+            places.entry(whole.0).or_default().push(t);
+        }
+        for (ty, limit, note) in found.0 {
+            let mut at = places.get(&ty).cloned().unwrap_or_default();
             // It may be in an alias, which has no place of its own here.
             if at.is_empty() {
                 at.push(n.clone());
@@ -440,7 +473,7 @@ impl Checker<'_> {
     }
 
     /// The element of a list or the value of a map, see `compared_item`.
-    pub(super) fn lower_held(&mut self, n: &SyntaxNode) -> Ty {
+    pub(super) fn lower_held(&mut self, n: &SyntaxNode) -> Whole {
         match n.kind() {
             K::TUPLE_TYPE => self.lower_item(n),
             _ => self.lower_node(n),
@@ -448,7 +481,7 @@ impl Checker<'_> {
     }
 
     /// A type that `compared_slot` reads.
-    pub(super) fn lower_item(&mut self, n: &SyntaxNode) -> Ty {
+    pub(super) fn lower_item(&mut self, n: &SyntaxNode) -> Whole {
         match n.kind() {
             K::TUPLE_TYPE | K::REF_TYPE => self.lower_composite(n, true),
             _ => self.lower_node(n),
@@ -456,7 +489,7 @@ impl Checker<'_> {
     }
 
     /// A reference, slice, array or tuple type. `item`: `lower_item` reads it.
-    pub(super) fn lower_composite(&mut self, n: &SyntaxNode, item: bool) -> Ty {
+    pub(super) fn lower_composite(&mut self, n: &SyntaxNode, item: bool) -> Whole {
         let inner: Vec<SyntaxNode> = n.children().filter(|c| c.kind().is_type()).collect();
         let lower = |c: &mut Self| -> Vec<Ty> {
             let part = if item {
@@ -464,7 +497,7 @@ impl Checker<'_> {
             } else {
                 Self::lower_node
             };
-            inner.iter().map(|t| part(c, t)).collect()
+            inner.iter().map(|t| part(c, t).0).collect()
         };
         let parts = match n.kind() {
             // No value is compared with these parts. `check_types` reports
@@ -472,14 +505,14 @@ impl Checker<'_> {
             K::REF_TYPE | K::TUPLE_TYPE if !item => self.with_discarded_diagnostics(lower).0,
             _ => lower(self),
         };
-        match (n.kind(), parts.as_slice()) {
+        Whole(match (n.kind(), parts.as_slice()) {
             (K::REF_TYPE, &[pointee]) => {
                 let mutable = first_token(n, K::AMP_MUT).is_some();
                 // `str` is another name for `&str`.
                 let named = self.pkg.expand(&inner[0]);
                 let str = child(&named, K::PATH).is_some_and(|p| p.text() == "str");
                 if str && !mutable {
-                    return pointee;
+                    return Whole(pointee);
                 }
                 self.reference(mutable, pointee)
             }
@@ -494,26 +527,26 @@ impl Checker<'_> {
             (K::TUPLE_TYPE, &[inner]) if first_token(n, K::COMMA).is_none() => inner,
             (K::TUPLE_TYPE, _) => Ty::Tuple(self.tuple_type(parts)),
             _ => Ty::Unknown,
-        }
+        })
     }
 
     /// `Set<T>` or `Iter<T>`, when `name` is one of them.
-    pub(super) fn std_items(&mut self, args: &SyntaxNode, name: &str) -> Option<Ty> {
+    pub(super) fn std_items(&mut self, args: &SyntaxNode, name: &str) -> Option<Whole> {
         let mut args = args.children().filter(|c| c.kind().is_type());
         let (Some(arg), None) = (args.next(), args.next()) else {
             return None;
         };
         let (item, _) = self.with_discarded_diagnostics(|c| c.lower_node(&arg));
-        let id = self.composites.elems.id(item);
+        let id = self.composites.elems.id(item.0);
         match name {
-            "Set" => Some(Ty::Set(id)),
-            "Iter" => Some(Ty::Iter(id)),
+            "Set" => Some(Whole(Ty::Set(id))),
+            "Iter" => Some(Whole(Ty::Iter(id))),
             _ => None,
         }
     }
 
     /// The alias that `n` names, with its type arguments.
-    pub(super) fn alias_use(&mut self, n: &SyntaxNode) -> Option<(SyntaxNode, Vec<Ty>)> {
+    pub(super) fn alias_use(&mut self, n: &SyntaxNode) -> Option<AliasUse> {
         // While declarations are read, their types are not known yet.
         if self.declaring {
             return None;
@@ -522,55 +555,71 @@ impl Checker<'_> {
         let args = child(n, K::GENERIC_ARGS);
         let args = (args.into_iter().flat_map(|args| args.children()))
             .filter(|c| c.kind().is_type())
-            .map(|a| self.lower_node(&a))
+            .map(|a| self.lower_node(&a).0)
             .collect();
-        Some((target, args))
+        Some((target, args, self.cur))
     }
 
-    /// The instance of the generic struct `name`, which may be only named.
-    pub(super) fn named_struct(&mut self, name: &str, args: Vec<Ty>) -> Option<u32> {
-        let key = (name.to_string(), args);
-        if let Some(&id) = self.struct_instances.get(&key) {
-            return Some(id);
-        }
-        let generic = self.generic_structs.get(name)?;
-        if generic.params.len() != key.1.len() {
-            return None;
-        }
-        let id = self.structs.len() as u32;
-        self.structs.push(StructDef {
-            name: name.to_string(),
-            args: key.1.clone(),
-            fields: Built::NAMED,
-            module: generic.module,
-        });
-        self.unbuilt_structs += 1;
-        self.struct_display
-            .insert(id, self.instance_name(name, &key.1));
-        self.instance_of.insert(id, name.to_string());
-        self.struct_instances.insert(key, id);
-        Some(id)
+    pub(super) fn whole_list(&mut self, element: Whole) -> Whole {
+        Whole(Ty::List(self.composites.elems.id(element.0)))
     }
 
-    /// The instance of the generic enum `g`, which may be only named.
-    pub(super) fn named_enum(&mut self, g: u32, args: Vec<Ty>) -> u32 {
-        let key = (g, args);
-        if let Some(&id) = self.instances.get(&key) {
-            return id;
+    pub(super) fn whole_map(&mut self, key: Whole, value: Whole) -> Whole {
+        Whole(Ty::Map(self.composites.maps.id((key.0, value.0))))
+    }
+
+    pub(super) fn whole_generic(&mut self, generic: Generic, args: Vec<Whole>) -> Whole {
+        let args = args.into_iter().map(|a| a.0).collect();
+        Whole(Ty::Generic(self.composites.generics.id((generic, args))))
+    }
+
+    pub(super) fn whole_union(&mut self, set: Option<Vec<u32>>, ok: Whole) -> Whole {
+        Whole(Ty::Union(self.union_id(set, ok.0)))
+    }
+
+    pub(super) fn whole_fn(
+        &mut self,
+        params: Vec<Whole>,
+        ret: Whole,
+        ret_access: Option<BorrowAccess>,
+        escaping: bool,
+    ) -> Whole {
+        Whole(self.fn_id(FnTy {
+            params: params.into_iter().map(|p| p.0).collect(),
+            items: Vec::new(),
+            ret: ret.0,
+            ret_access,
+            escaping,
+        }))
+    }
+
+    /// What `ok` is, when it cannot be the success type of an error union.
+    pub(super) fn no_success_type(&self, ok: Whole) -> Option<&'static str> {
+        match ok.0 {
+            Ty::Union(_) => Some("an error union"),
+            Ty::Enum(id) if self.enums[id as usize].error_set => Some("an error set"),
+            _ => None,
         }
-        let id = self.enums.len() as u32;
-        let def = &self.generics[g as usize];
-        self.enums.push(EnumDef {
-            display: self.instance_name(&def.name, &key.1),
-            name: def.name.clone(),
-            name_span: def.name_span.clone(),
-            cases: Built::NAMED,
-            generic: Some(key.clone()),
-            error_set: false,
-            foreign: def.module.is_some(),
-        });
-        self.instances.insert(key, id);
-        id
+    }
+
+    /// A type's name for messages. Not an identity: long names are cut.
+    pub(super) fn tn(&self, t: impl Into<Whole>) -> String {
+        let mut out = String::new();
+        self.write_tn(t.into().0, &mut out);
+        cut_type_name(out)
+    }
+
+    /// E0311 for a tuple with too many slots in the written type `n`, whether
+    /// or not a value has it. An alias is reported where it is used.
+    pub(super) fn check_tuple_slots(&mut self, n: &SyntaxNode) {
+        let inside = |a: SyntaxNode| a.kind().is_type() || a.kind() == K::TYPE_ALIAS;
+        if !n.kind().is_type() || n.ancestors().skip(1).any(inside) {
+            return;
+        }
+        let (whole, _) = self.with_discarded_diagnostics(|c| c.whole(n));
+        if self.part_facts(whole.0).too_wide {
+            self.diags.push(crate::moves::tuple_too_large(span(n)));
+        }
     }
 
     fn part_facts(&self, t: Ty) -> PartFacts {
@@ -580,16 +629,32 @@ impl Checker<'_> {
         let mut facts = PartFacts {
             known: match t {
                 Ty::Array(i) => self.composites.arrays[i].1.is_some(),
+                Ty::Union(u) => self.unions[u as usize].set.is_some(),
                 _ => t != Ty::Unknown,
             },
             holds_slice: false,
+            slots: 0,
+            too_wide: false,
         };
         self.any_part(t, |part| {
             let inner = self.part_facts(part);
             facts.known &= inner.known;
             facts.holds_slice |= matches!(part, Ty::Slice(_)) || inner.holds_slice;
+            facts.slots = facts.slots.saturating_add(inner.slots);
+            facts.too_wide |= inner.too_wide;
             false
         });
+        let option = self.prelude_option_id();
+        match t {
+            Ty::Tuple(_) => {
+                facts.too_wide |= facts.slots > MAX_TUPLE_SLOTS;
+                facts.slots = facts.slots.saturating_add(1);
+            }
+            Ty::List(_) | Ty::Iter(_) => {}
+            Ty::Generic(i) if matches!(self.composites.generics[i].0, Generic::Enum(g) if Some(g) == option) =>
+                {}
+            _ => facts.slots = 1,
+        }
         self.composites.part_facts.borrow_mut().insert(t, facts);
         facts
     }
@@ -624,6 +689,7 @@ impl Checker<'_> {
                 let f = &self.fn_tys[f as usize];
                 f.params.iter().any(|&p| test(p)) || test(f.ret)
             }
+            Ty::Generic(i) => parts.generics[i].1.iter().any(|&a| test(a)),
             Ty::Enum(e) => {
                 let generic = self.enums[e as usize].generic.as_ref();
                 generic.is_some_and(|(_, args)| args.iter().any(|&a| test(a)))
@@ -635,9 +701,9 @@ impl Checker<'_> {
 
     /// The whole type of the expression `e` when it names a local or a field
     /// with a written type, else its type `t`. Names must be in scope.
-    pub(super) fn shown_type(&self, e: &SyntaxNode, t: Ty) -> Ty {
+    pub(super) fn shown_type(&self, e: &SyntaxNode, t: Ty) -> Whole {
         if !self.record_types {
-            return t;
+            return t.into();
         }
         let name = first_token(e, K::IDENT).or_else(|| single_ident(e));
         let written = name.and_then(|name| match e.kind() {
@@ -653,7 +719,7 @@ impl Checker<'_> {
             }
             _ => None,
         });
-        written.map_or(t, |w| w.or(t))
+        written.map_or(t.into(), |w| w.or(t))
     }
 }
 

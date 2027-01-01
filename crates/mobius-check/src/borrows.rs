@@ -326,7 +326,7 @@ pub(super) fn param_slots(f: &SyntaxNode, pkg: &Pkg) -> Vec<ParamSlot> {
         .collect()
 }
 
-pub(super) fn fn_sig(f: &SyntaxNode, result_storage: Storage, pkg: &Pkg) -> FnSig {
+pub(super) fn fn_sig(f: &SyntaxNode, shadowed: &HashSet<String>, pkg: &Pkg) -> FnSig {
     let ret_written = ret_type(f).map(|t| pkg.expand(&t));
     let params = child(f, K::PARAM_LIST)
         .map(|l| {
@@ -376,7 +376,9 @@ pub(super) fn fn_sig(f: &SyntaxNode, result_storage: Storage, pkg: &Pkg) -> FnSi
         params,
         slots: param_slots(f, pkg),
         ret_carry: ret_written.as_ref().is_some_and(carrying),
-        result_storage,
+        result_storage: ret_written
+            .as_ref()
+            .map_or(Storage::Unknown, |ty| Storage::written(ty, shadowed)),
     }
 }
 

@@ -6445,7 +6445,7 @@ fn issue_187_struct_layouts_follow_module_imports() {
 }
 
 #[test]
-fn recursive_generic_struct_in_imported_module() {
+fn recursive_generic_type_in_imported_module() {
     let library = "pub struct A<T> { n: List<A<List<T>>> }";
     let unused = "import app.lib\nfn f() {}";
     assert_eq!(
@@ -6453,6 +6453,12 @@ fn recursive_generic_struct_in_imported_module() {
         NONE
     );
     let used = "import app.lib\nfn f(a: lib.A<i64>) {}";
+    assert_eq!(
+        all(&[("app", "lib", library), ("app", "main", used)]),
+        ["E0311"]
+    );
+    let library = "pub enum E<T> { A(n: List<E<Option<T>>>), B }";
+    let used = "import app.lib\nfn f(a: lib.E<i64>) {}";
     assert_eq!(
         all(&[("app", "lib", library), ("app", "main", used)]),
         ["E0311"]

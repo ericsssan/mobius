@@ -20,7 +20,7 @@ use rowan::NodeOrToken;
 
 mod types;
 
-use types::{Built, Types, Whole};
+use types::{Generic, Over, Types, Whole};
 #[cfg(test)]
 pub(crate) use types::{STEPS, same_parameter_types};
 
@@ -152,6 +152,9 @@ pub enum Ty {
     /// of another type, as in `(i64, _)`: two equal types with such a part are
     /// not known to be the same type.
     Unknown,
+    /// A generic struct or enum with its type arguments, in a whole type only:
+    /// `compared` gives the instance, `Struct` or `Enum`.
+    Generic(u32),
 }
 
 /// The std capability types (§10). Only the runtime creates them (E1001).
@@ -317,6 +320,7 @@ impl Ty {
             Ty::Caps => "Caps",
             Ty::Param(_) => "a type parameter",
             Ty::Map(_) => "a map",
+            Ty::Generic(_) => "a generic type",
             Ty::Ref(_) => "_",
             Ty::Unknown => "_",
         }
@@ -1140,7 +1144,7 @@ struct StructDef {
     name: String,
     /// The type arguments of an instance of a generic struct.
     args: Vec<Ty>,
-    fields: Built<Field>,
+    fields: Vec<Field>,
     /// The module that declares the struct.
     module: usize,
 }
@@ -1233,7 +1237,7 @@ struct EnumDef {
     /// The name with its type arguments (`Option<i64>`), for messages.
     display: String,
     name_span: Option<Span>,
-    cases: Built<EnumCase>,
+    cases: Vec<EnumCase>,
     /// For an instance of a generic enum: the generic and its arguments.
     generic: Option<(u32, Vec<Ty>)>,
     /// Declared with `error` (an error set, §8.1).
@@ -1650,15 +1654,8 @@ struct Checker<'a> {
     /// Set while a generic struct's declaration is checked: its field types
     /// report on their arguments but create no struct or enum instances.
     declaring: bool,
-    /// Set when `struct_instance` stops at `MAX_INSTANCE_DEPTH`, until the
-    /// outermost written type reports it.
-    struct_too_deep: bool,
     /// Instances created so far, against `MAX_INSTANCES`.
     instance_count: usize,
-    /// Struct instances that are only named, which the limit leaves out.
-    unbuilt_structs: usize,
-    /// Whole types whose instances went over a limit, with what it was.
-    too_large: Vec<(Ty, String, &'static str)>,
     /// Inside a construct the checker does not type (`for`,
     /// `if let`): an uninferred generic case there is not reported.
     loose: usize,
@@ -2035,10 +2032,7 @@ fn declared<'a>(
         depth: 0,
         struct_depth: 0,
         declaring: false,
-        struct_too_deep: false,
         instance_count: 0,
-        unbuilt_structs: 0,
-        too_large: Vec::new(),
         loose: 0,
         reported: std::collections::HashSet::new(),
         declared_names: None,
@@ -2266,6 +2260,18 @@ impl Checker<'_> {
         (value, had_errors)
     }
 
+    /// Run `f` with its diagnostics dropped. Whether there were none at all.
+    fn silently<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> (T, bool) {
+        let before = self.diags.len();
+        let (value, silent) = self
+            .with_discarded_diagnostics(|c| {
+                let value = f(c);
+                (value, c.diags.len() == before)
+            })
+            .0;
+        (value, silent)
+    }
+
     /// Run `f` over module `m`'s tree with names resolving in its scope and
     /// its diagnostics dropped (they are reported when `m` is checked).
     fn foreign(&mut self, m: usize, f: impl FnOnce(&mut Self, &SyntaxNode)) {
@@ -2337,7 +2343,7 @@ impl Checker<'_> {
     }
 
     /// The std `Map<K, V>` (no package type named `Map`).
-    fn std_map(&mut self, ga: &SyntaxNode, text: &str) -> Option<Ty> {
+    fn std_map(&mut self, ga: &SyntaxNode, text: &str) -> Option<Whole> {
         let builtin = ga.parent().is_some_and(|n| builtin_from_alias(&n));
         if text != "Map" || (self.cur.is_none() && self.items.contains_key("Map") && !builtin) {
             return None;
@@ -2347,7 +2353,7 @@ impl Checker<'_> {
             return None;
         };
         let (key, value) = (self.lower_node(k), self.lower_held(v));
-        Some(Ty::Map(self.composites.maps.id((key, value))))
+        Some(self.whole_map(key, value))
     }
 
     fn map_of(&mut self, key: Ty, value: Ty, tuple: Option<IteratorItem>) -> Ty {
@@ -2358,13 +2364,18 @@ impl Checker<'_> {
         Ty::Map(self.composites.maps.id((key.erased(), value)))
     }
 
+    /// The instance of generic struct `name` with type arguments `args` for
+    /// the type of a value, which is unknown over a limit.
+    fn struct_instance(&mut self, name: &str, args: Vec<Ty>) -> Option<u32> {
+        self.build_struct(name, args, &mut Over::default())
+    }
+
     /// The instance of generic struct `name` with type arguments `args`:
     /// its fields with the parameters substituted (§13).
-    fn struct_instance(&mut self, name: &str, args: Vec<Ty>) -> Option<u32> {
+    fn build_struct(&mut self, name: &str, args: Vec<Ty>, over: &mut Over) -> Option<u32> {
         let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
         let key = (name.to_string(), args.clone());
-        let named = self.struct_instances.get(&key).copied();
-        if let Some(id) = named.filter(|&id| self.structs[id as usize].fields.built()) {
+        if let Some(&id) = self.struct_instances.get(&key) {
             return Some(id);
         }
         let GenericStruct {
@@ -2372,17 +2383,25 @@ impl Checker<'_> {
             params,
             module,
         } = self.generic_structs.get(name)?;
-        if params.len() != args.len() || self.structs.len() - self.unbuilt_structs > MAX_INSTANCES {
+        if params.len() != args.len() || self.structs.len() > MAX_INSTANCES {
             return None;
         }
         if self.struct_depth >= MAX_INSTANCE_DEPTH {
-            self.struct_too_deep = true;
+            over.structs_nest();
             return None;
         }
         let (decl, params, module) = (decl.clone(), params.clone(), *module);
-        let id = self.named_struct(name, args.clone())?;
-        self.structs[id as usize].fields = Built::of(Vec::new());
-        self.unbuilt_structs -= 1;
+        let id = self.structs.len() as u32;
+        self.structs.push(StructDef {
+            name: name.to_string(),
+            args: args.clone(),
+            fields: Vec::new(),
+            module,
+        });
+        self.struct_instances.insert(key, id);
+        let display = self.instance_name(name, &args);
+        self.struct_display.insert(id, display);
+        self.instance_of.insert(id, name.to_string());
         let env = params.into_iter().zip(args).collect();
         let saved = std::mem::replace(&mut self.env, env);
         // The arguments were lowered in the use site's scope. The field
@@ -2390,9 +2409,9 @@ impl Checker<'_> {
         let saved_cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
         // Declaration errors are reported once, not per instance.
         self.struct_depth += 1;
-        let (fields, _) = self.with_discarded_diagnostics(|c| c.struct_fields(&decl));
+        let (fields, _) = self.with_discarded_diagnostics(|c| c.struct_fields(&decl, Some(over)));
         self.struct_depth -= 1;
-        self.structs[id as usize].fields = Built::of(fields);
+        self.structs[id as usize].fields = fields;
         self.cur = saved_cur;
         self.env = saved;
         Some(id)
@@ -2464,7 +2483,7 @@ impl Checker<'_> {
     }
 
     /// The std `List<X>` (no package type named `List`): a list of `X`.
-    fn std_list(&mut self, n: &SyntaxNode, text: &str) -> Option<Ty> {
+    fn std_list(&mut self, n: &SyntaxNode, text: &str) -> Option<Whole> {
         let shadowed =
             self.cur.is_none() && self.items.contains_key("List") && !builtin_from_alias(n);
         if text != "List" || shadowed {
@@ -2476,7 +2495,7 @@ impl Checker<'_> {
             return None;
         };
         let element = self.lower_held(a);
-        Some(Ty::List(self.composites.elems.id(element)))
+        Some(self.whole_list(element))
     }
 
     /// Whether `t` mentions a type parameter in `ps`.
@@ -2944,7 +2963,7 @@ impl Checker<'_> {
                 self.structs.push(StructDef {
                     name: text.clone(),
                     args: Vec::new(),
-                    fields: Built::of(Vec::new()),
+                    fields: Vec::new(),
                     module: self.scope_mod(),
                 });
             }
@@ -2957,7 +2976,7 @@ impl Checker<'_> {
                         display: text.clone(),
                         name: text,
                         name_span: self.here(tspan(&name)),
-                        cases: Built::of(Vec::new()),
+                        cases: Vec::new(),
                         generic: None,
                         error_set: item.kind() == K::ERROR_DECL,
                         foreign: self.cur.is_some(),
@@ -2996,7 +3015,7 @@ impl Checker<'_> {
                         continue;
                     }
                     if let Some(&id) = self.struct_ids.get(&key) {
-                        self.structs[id as usize].fields = Built::of(self.struct_fields(&item));
+                        self.structs[id as usize].fields = self.struct_fields(&item, None);
                     } else if self.cur.is_none() {
                         // A generic struct's instances report nothing, so
                         // its field types are checked here, once.
@@ -3006,7 +3025,7 @@ impl Checker<'_> {
                             params.into_iter().map(|p| (p, Ty::Unknown)).collect(),
                         );
                         self.declaring = true;
-                        self.struct_fields(&item);
+                        self.struct_fields(&item, None);
                         self.declaring = false;
                         self.env = saved;
                     }
@@ -3016,7 +3035,7 @@ impl Checker<'_> {
                         continue;
                     }
                     if let Some(&id) = self.enum_ids.get(&key) {
-                        self.enums[id as usize].cases = Built::of(self.enum_cases(&item, true));
+                        self.enums[id as usize].cases = self.enum_cases(&item, true, None);
                     } else if let Some(&g) = self.generic_ids.get(&key) {
                         // Report repeated cases once, on the declaration.
                         let params = self.generics[g as usize].params.clone();
@@ -3024,7 +3043,7 @@ impl Checker<'_> {
                             &mut self.env,
                             params.into_iter().map(|p| (p, Ty::Unknown)).collect(),
                         );
-                        self.enum_cases(&item, true);
+                        self.enum_cases(&item, true, None);
                         self.env = saved;
                     }
                 }
@@ -3035,7 +3054,8 @@ impl Checker<'_> {
 
     /// A struct's fields, with types lowered under `self.env`: E0302 for a
     /// repeated field name.
-    fn struct_fields(&mut self, decl: &SyntaxNode) -> Vec<Field> {
+    /// `over` takes what is too large, which is reported here without it.
+    fn struct_fields(&mut self, decl: &SyntaxNode, mut over: Option<&mut Over>) -> Vec<Field> {
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut fields = Vec::new();
         let Some(list) = child(decl, K::FIELD_LIST) else {
@@ -3059,9 +3079,12 @@ impl Checker<'_> {
             }
             seen.insert(text.clone(), tspan(&name));
             let tnode = f.children().find(|c| c.kind().is_type());
-            let ty = tnode.as_ref().map_or(Ty::Unknown, |t| self.lower(t));
+            let ty =
+                (tnode.as_ref()).map_or(Ty::Unknown, |t| self.lower_to(t, over.as_deref_mut()));
             let hint = tnode.as_ref().map_or(Hint::None, |t| self.type_hints(t));
-            let tuple = tnode.as_ref().and_then(|t| self.written_tuple_value(t));
+            let tuple = (tnode.as_ref())
+                .map(|t| self.item_to(t, over.as_deref_mut()))
+                .filter(|item| matches!(item, IteratorItem::Tuple(..)));
             let written = tnode.map_or(Whole::UNKNOWN, |t| self.whole(&t));
             fields.push(Field {
                 hint,
@@ -3118,37 +3141,56 @@ impl Checker<'_> {
         });
     }
 
+    /// The instance of generic enum `g` with type arguments `args` for the
+    /// type of a value, which is unknown over a limit.
+    fn instantiate(&mut self, g: u32, args: Vec<Ty>) -> Option<u32> {
+        self.build_enum(g, args, &mut Over::default())
+    }
+
     /// The instance of generic enum `g` with type arguments `args`, created
     /// on first use. None when instances nest too deep.
-    fn instantiate(&mut self, g: u32, args: Vec<Ty>) -> Option<u32> {
+    fn build_enum(&mut self, g: u32, args: Vec<Ty>, over: &mut Over) -> Option<u32> {
         let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
-        let named = self.instances.get(&(g, args.clone())).copied();
-        if let Some(id) = named.filter(|&id| self.enums[id as usize].cases.built()) {
+        if let Some(&id) = self.instances.get(&(g, args.clone())) {
             return Some(id);
         }
         if self.depth >= MAX_INSTANCE_DEPTH || self.instance_count >= MAX_INSTANCES {
+            over.enums(self.instance_count >= MAX_INSTANCES);
             return None;
         }
         self.instance_count += 1;
-        let id = self.named_enum(g, args.clone());
-        self.enums[id as usize].cases = Built::of(Vec::new());
         let def = &self.generics[g as usize];
-        let (decl, module) = (def.decl.clone(), def.module);
-        let env = def.params.iter().cloned().zip(args).collect();
+        let (name, name_span, decl) = (def.name.clone(), def.name_span.clone(), def.decl.clone());
+        let module = def.module;
+        let env = def.params.iter().cloned().zip(args.clone()).collect();
+        let id = self.enums.len() as u32;
+        self.enums.push(EnumDef {
+            display: self.instance_name(&name, &args),
+            name,
+            name_span,
+            cases: Vec::new(),
+            generic: Some((g, args.clone())),
+            error_set: false,
+            foreign: module.is_some(),
+        });
+        self.instances.insert((g, args), id);
         let saved = std::mem::replace(&mut self.env, env);
         self.depth += 1;
+        // What is reported while a generic struct is built is discarded.
+        let inside = self.struct_depth > 0;
         let cases = match module {
             Some(m) => {
                 let saved_cur = self.cur.replace(m);
-                let (cases, _) = self.with_discarded_diagnostics(|c| c.enum_cases(&decl, false));
+                let (cases, _) =
+                    self.with_discarded_diagnostics(|c| c.enum_cases(&decl, false, Some(over)));
                 self.cur = saved_cur;
                 cases
             }
-            None => self.enum_cases(&decl, false),
+            None => self.enum_cases(&decl, false, inside.then_some(over)),
         };
         self.depth -= 1;
         self.env = saved;
-        self.enums[id as usize].cases = Built::of(cases);
+        self.enums[id as usize].cases = cases;
         Some(id)
     }
 
@@ -3211,6 +3253,11 @@ impl Checker<'_> {
     /// arguments are all known. This is the part of the type that values are
     /// compared with.
     fn lower(&mut self, n: &SyntaxNode) -> Ty {
+        self.lower_to(n, None)
+    }
+
+    /// `lower`, where `over` takes what is too large in place of a report.
+    fn lower_to(&mut self, n: &SyntaxNode, over: Option<&mut Over>) -> Ty {
         // The arguments of an instance are compared types already.
         if !self.env.is_empty() && n.kind() == K::PATH_TYPE && !from_alias(n) {
             if let Some(t) = self.type_arg(n.text().to_string().trim()) {
@@ -3218,26 +3265,24 @@ impl Checker<'_> {
             }
         }
         let whole = self.whole(n);
-        let ty = self.compared(whole);
-        if !self.too_large.is_empty() {
-            self.report_too_large(n);
-        }
+        let (ty, found) = self.compared(whole);
+        self.pass_over(n, found, over);
         ty
     }
 
-    /// Lower what the written type `n` stands for. What is wrong with the
-    /// expansion, such as an argument that makes the alias's target
-    /// invalid, is reported at `n`.
-    fn lower_expansion(&mut self, n: &SyntaxNode, expanded: &SyntaxNode) -> Ty {
+    /// Run `f` on the expansion of `n`. What is wrong with the expansion,
+    /// such as an argument that makes the alias's target invalid, is
+    /// reported at `n`.
+    fn in_expansion<T>(&mut self, n: &SyntaxNode, f: impl FnOnce(&mut Self) -> T) -> T {
         let outer = self.expanding.replace(span(n));
-        let ty = self.whole(expanded).ty();
+        let value = f(self);
         self.expanding = outer;
-        ty
+        value
     }
 
     /// The whole type that `n` stands for, as a part of another or as
     /// `whole` gives it.
-    fn lower_node(&mut self, n: &SyntaxNode) -> Ty {
+    fn lower_node(&mut self, n: &SyntaxNode) -> Whole {
         #[cfg(test)]
         types::STEPS.set(types::STEPS.get() + 1);
         match n.kind() {
@@ -3252,7 +3297,8 @@ impl Checker<'_> {
                 }
                 let text = child(n, K::PATH).map_or_else(String::new, |p| p.text().to_string());
                 let text = text.trim();
-                if text == "Self" {
+                // In an alias it has no meaning, and is an error there.
+                if text == "Self" && !from_alias(n) {
                     // Use the declaring impl for both signature collection and body checking.
                     if let Some(owner) = self
                         .pkg
@@ -3265,14 +3311,14 @@ impl Checker<'_> {
                         .filter(|imp| first_token(imp, K::FOR_KW).is_none())
                         .and_then(|imp| self.concrete_impl_owner(&imp))
                     {
-                        return Ty::Struct(owner);
+                        return Ty::Struct(owner).into();
                     }
                 }
                 if let Some(t) = self.bound_name(n, text) {
-                    return t;
+                    return t.into();
                 }
                 if let Some(ty) = self.aliased_type(n) {
-                    return ty;
+                    return ty.into();
                 }
                 if let Some(t) = self.std_list(n, text) {
                     return t;
@@ -3280,7 +3326,7 @@ impl Checker<'_> {
                 if self.cur.is_none() && !detached(n) {
                     if let Some(p) = child(n, K::PATH) {
                         if !self.check_qualified(&p) {
-                            return Ty::Unknown;
+                            return Whole::UNKNOWN;
                         }
                     }
                 }
@@ -3301,11 +3347,11 @@ impl Checker<'_> {
                     }
                     // What an argument names is found faster without it.
                     if alias.is_some() || self.declaring {
-                        let (ty, wrong) =
-                            self.with_discarded_diagnostics(|c| c.lower_expansion(n, &expanded));
-                        if wrong {
-                            // It is reported at each use.
-                            return self.lower_expansion(n, &expanded);
+                        let read = |c: &mut Self| c.in_expansion(n, |c| c.whole(&expanded));
+                        let (ty, silent) = self.silently(read);
+                        if !silent {
+                            // It is said at each use.
+                            return read(self);
                         }
                         if let Some(alias) = alias {
                             self.composites.aliases.insert(alias, ty);
@@ -3329,36 +3375,38 @@ impl Checker<'_> {
                         }
                     }
                     if !builtin && self.generic_structs.contains_key(text) {
-                        let args: Vec<Ty> = ga
+                        let args: Vec<Whole> = ga
                             .children()
                             .filter(|c| c.kind().is_type())
                             .map(|a| self.lower_node(&a))
                             .collect();
                         if self.declaring {
-                            return Ty::Unknown;
+                            return Whole::UNKNOWN;
                         }
-                        let id = self.named_struct(text, args);
-                        return id.map_or(Ty::Unknown, Ty::Struct);
+                        if self.generic_structs[text].params.len() != args.len() {
+                            return Whole::UNKNOWN;
+                        }
+                        return self.whole_generic(Generic::Struct(text.into()), args);
                     }
                     let Some(&g) = self.generic_ids.get(text).filter(|&&g| {
                         !builtin
                             || self.generics[g as usize].decl.ancestors().last().as_ref()
                                 == Some(&self.prelude_root)
                     }) else {
-                        return Ty::Unknown;
+                        return Whole::UNKNOWN;
                     };
-                    let args: Vec<Ty> = ga
+                    let args: Vec<Whole> = ga
                         .children()
                         .filter(|c| c.kind().is_type())
                         .map(|a| self.lower_node(&a))
                         .collect();
                     if args.len() != self.generics[g as usize].params.len() {
-                        return Ty::Unknown;
+                        return Whole::UNKNOWN;
                     }
                     if self.declaring {
-                        return Ty::Unknown;
+                        return Whole::UNKNOWN;
                     }
-                    return Ty::Enum(self.named_enum(g, args));
+                    return self.whole_generic(Generic::Enum(g), args);
                 }
                 // Resolve declarations before the prelude: a module's
                 // `struct String` is distinct from std String. `canon`
@@ -3374,6 +3422,7 @@ impl Checker<'_> {
                     .or_else(|| prim(text))
                     .or_else(|| self.std_cap_type(n, text))
                     .unwrap_or(Ty::Unknown)
+                    .into()
             }
             K::ERROR_UNION_TYPE => self.lower_union(n),
             K::FN_TYPE => {
@@ -3384,21 +3433,15 @@ impl Checker<'_> {
                 let ret = match child(n, K::RET_TYPE) {
                     Some(_) => written_ret
                         .as_ref()
-                        .map_or(Ty::Unknown, |t| self.lower_node(t)),
-                    None => Ty::Void,
+                        .map_or(Whole::UNKNOWN, |t| self.lower_node(t)),
+                    None => Ty::Void.into(),
                 };
                 let escaping = first_token(n, K::ESCAPING_KW).is_some();
-                self.fn_id(FnTy {
-                    params,
-                    items: Vec::new(),
-                    ret,
-                    ret_access: written_ret
-                        .as_ref()
-                        .and_then(|t| ref_access(&self.pkg.expand(t))),
-                    escaping,
-                })
+                let ret_access =
+                    (written_ret.as_ref()).and_then(|t| ref_access(&self.pkg.expand(t)));
+                self.whole_fn(params, ret, ret_access, escaping)
             }
-            _ => Ty::Unknown,
+            _ => Whole::UNKNOWN,
         }
     }
 
@@ -3475,7 +3518,7 @@ impl Checker<'_> {
     /// `E!T`, `A | B!T` or `!T` (§8.1, §8.2). Each set must be an error
     /// set (E0401), and the sets of a union must not share a case name
     /// (E0801).
-    fn lower_union(&mut self, n: &SyntaxNode) -> Ty {
+    fn lower_union(&mut self, n: &SyntaxNode) -> Whole {
         let bang = first_token(n, K::BANG).map(|t| tspan(&t).start);
         let mut sets: Vec<SyntaxNode> = Vec::new();
         let mut ok = None;
@@ -3491,12 +3534,7 @@ impl Checker<'_> {
         let ok = match ok {
             Some(t) => {
                 let ty = self.lower_node(&t);
-                let bad = match ty {
-                    Ty::Union(_) => Some("an error union"),
-                    Ty::Enum(id) if self.enums[id as usize].error_set => Some("an error set"),
-                    _ => None,
-                };
-                match bad {
+                match self.no_success_type(ty) {
                     Some(what) => {
                         let d = Diagnostic::error(
                             "E0401",
@@ -3510,12 +3548,12 @@ impl Checker<'_> {
                             "an error union's success type must not be an error set or another error union; list every set before `!`: `A | B!T` (spec §8.2)",
                         );
                         self.report_once(&t, d);
-                        Ty::Unknown
+                        Whole::UNKNOWN
                     }
                     None => ty,
                 }
             }
-            None => Ty::Unknown,
+            None => Whole::UNKNOWN,
         };
         let mut ids: Vec<u32> = Vec::new();
         let mut known = true;
@@ -3573,7 +3611,7 @@ impl Checker<'_> {
         }
         ids.sort_unstable();
         let set = (known && bang.is_some() && !sets.is_empty()).then_some(ids);
-        Ty::Union(self.union_id(set, ok))
+        self.whole_union(set, ok)
     }
 
     /// W0801: a set listed twice in one union, with a fix removing the
@@ -3753,7 +3791,7 @@ impl Checker<'_> {
             name: display.clone(),
             display,
             name_span: None,
-            cases: Built::of(cases),
+            cases,
             generic: None,
             error_set: false,
             foreign: false,
@@ -3902,7 +3940,13 @@ impl Checker<'_> {
 
     /// An enum's cases, with payload types lowered under `self.env`.
     /// `report`: E0302 for a repeated case name.
-    fn enum_cases(&mut self, decl: &SyntaxNode, report: bool) -> Vec<EnumCase> {
+    /// `over` is as in `struct_fields`.
+    fn enum_cases(
+        &mut self,
+        decl: &SyntaxNode,
+        report: bool,
+        mut over: Option<&mut Over>,
+    ) -> Vec<EnumCase> {
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut cases = Vec::new();
         // Both enum and error declarations use CASE_LIST + CASE.
@@ -3945,7 +3989,7 @@ impl Checker<'_> {
                 .map(|f| {
                     f.children()
                         .find(|c| c.kind().is_type())
-                        .map_or(Ty::Unknown, |t| self.lower(&t))
+                        .map_or(Ty::Unknown, |t| self.lower_to(&t, over.as_deref_mut()))
                 })
                 .collect();
             let fields = nodes
@@ -4029,13 +4073,6 @@ impl Checker<'_> {
             Ty::Ref(r) => self.composites.refs[r].1,
             t => t,
         }
-    }
-
-    /// A type's name for messages. Not an identity: long names are cut.
-    fn tn(&self, t: Ty) -> String {
-        let mut out = String::new();
-        self.write_tn(t, &mut out);
-        cut_type_name(out)
     }
 
     /// The name of an instance of the generic type `name`.
@@ -4126,6 +4163,16 @@ impl Checker<'_> {
                     self.write_tn(def.ret, out);
                 }
             }
+            Ty::Generic(i) => {
+                let (generic, args) = &self.composites.generics[i];
+                out.push_str(match generic {
+                    Generic::Struct(name) => name,
+                    Generic::Enum(g) => &self.generics[*g as usize].name,
+                });
+                out.push('<');
+                self.write_tns(args, out);
+                out.push('>');
+            }
             t => out.push_str(t.name()),
         }
     }
@@ -4212,6 +4259,7 @@ impl Checker<'_> {
             self.skip_discarded_args(&n);
         }
         for n in root.descendants() {
+            self.check_tuple_slots(&n);
             self.check_type_args(&n);
             self.check_stored_args(&n);
             match n.kind() {
@@ -5003,7 +5051,7 @@ impl Checker<'_> {
         let (target, module) = self.alias_named(head, written, self.scope_mod())?;
         if target.parent().is_some_and(|p| own_generics(&p).is_empty()) {
             let expanded = self.pkg.expand_target(&target, module, self.me)?;
-            return match self.lower_expansion(head, &expanded) {
+            return match self.in_expansion(head, |c| c.lower(&expanded)) {
                 Ty::Struct(id) => Some(id),
                 _ => None,
             };
@@ -6424,7 +6472,7 @@ impl Checker<'_> {
                                 format!(
                                     "mismatched types: parameter expected {}, found {}",
                                     self.tn(from),
-                                    self.tn(whole.ty())
+                                    self.tn(whole)
                                 ),
                                 span(t),
                             )
@@ -9604,8 +9652,9 @@ impl Checker<'_> {
         }
     }
 
-    fn record_type(&mut self, at: Span, t: Ty) {
-        if self.record_types && t != Ty::Unknown {
+    fn record_type(&mut self, at: Span, t: impl Into<Whole>) {
+        let t = t.into();
+        if self.record_types && t.named() {
             let name = self.tn(t);
             self.types.push((at, name));
         }
@@ -9653,7 +9702,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             Ty::Slice(_) => Some(true),
             Ty::Array(i) => self.copy_of(self.composites.arrays[i].0),
             Ty::Tuple(id) => self.tuple_copies(id).then_some(true),
-            Ty::List(_) | Ty::Unknown | Ty::Ref(_) => None,
+            Ty::List(_) | Ty::Unknown | Ty::Ref(_) | Ty::Generic(_) => None,
         }
     }
 
@@ -11484,7 +11533,6 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 };
                 let mut copies = candidates
                     .iter()
-                    .filter(|def| def.fields.built())
                     .flat_map(|def| def.fields.iter())
                     .filter(|f| f.name == tok.text())
                     .map(|f| self.copy_of(f.ty));
@@ -14114,7 +14162,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let n = tok.text();
         let mut hidden: Option<(String, usize, Vis)> = None;
         let mut names: Vec<String> = Vec::new();
-        for def in self.structs.iter().filter(|def| def.fields.built()) {
+        for def in &self.structs {
             let mut found = def
                 .fields
                 .iter()
@@ -15703,7 +15751,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             let expanded = self.pkg.expand_target(&target, module, self.me)?;
             // What is wrong with the alias is reported where it is written
             // as a type.
-            let (ty, _) = self.with_discarded_diagnostics(|c| c.lower_expansion(recv, &expanded));
+            let (ty, _) =
+                self.with_discarded_diagnostics(|c| c.in_expansion(recv, |c| c.lower(&expanded)));
             let Ty::Enum(id) = ty else { return None };
             return Some(match &self.enums[id as usize].generic {
                 Some((g, args)) => CaseHead::Generic(*g, args.iter().copied().map(Some).collect()),
@@ -15739,7 +15788,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if open {
                     return None;
                 }
-                let (ty, _) = self.with_discarded_diagnostics(|c| c.lower_expansion(recv, arg));
+                let (ty, _) =
+                    self.with_discarded_diagnostics(|c| c.in_expansion(recv, |c| c.lower(arg)));
                 (ty != Ty::Unknown).then(|| ty.erased())
             })
             .collect();
