@@ -283,7 +283,8 @@ fn aliases_that_repeat_their_argument() {
     let main = "fn main() {\n    var u = U { name: \"a\".toString() }\n    f((&u, 1))\n}\n";
     let q = "Q<Q<Q<Q<Q<i64>>>>>";
     let program = format!("{user}{pair}fn f(p: (&mut U, {q})) {{}}\n{main}");
-    assert_eq!(codes(&program), ["E0401"]);
+    // With the slots of its parts it has more than a tuple may have.
+    assert_eq!(codes(&program), ["E0311", "E0401"]);
 
     let eight = "type K<T> = (T, T, T, T, T, T, T, T)\n";
     let run = |ty: &str| {
@@ -433,7 +434,7 @@ fn aliases_of_an_escaping_function_type() {
 
 #[test]
 fn an_alias_named_many_times() {
-    let many = vec!["A"; 2000].join(", ");
+    let many = vec!["A"; 1000].join(", ");
     let program = format!("type A = &i64\ntype T = ({many})\nfn f(x: T) {{}}\n");
     assert_eq!(codes(&program), NONE);
 }
@@ -909,8 +910,9 @@ fn checking_time_grows_in_line_with_the_width_of_a_type() {
     // The fastest of three, so that other tests running now matter less.
     let time = |width: usize| {
         let wide = vec!["i64"; width].join(", ");
-        let source =
-            format!("fn f(x: ({wide})) {{}}\nfn g(x: ({wide})) {{}}\nstruct S {{ x: ({wide}) }}\n");
+        let source: String = (0..8)
+            .map(|i| format!("fn f{i}(x: ({wide})) {{}}\nstruct S{i} {{ x: ({wide}) }}\n"))
+            .collect();
         let run = || {
             let start = std::time::Instant::now();
             assert_eq!(codes(&source), NONE);
@@ -918,7 +920,7 @@ fn checking_time_grows_in_line_with_the_width_of_a_type() {
         };
         run().min(run()).min(run())
     };
-    let (narrow, wide) = (time(500), time(4000));
+    let (narrow, wide) = (time(125), time(1000));
     // Eight times the width: about 8 times as long if linear, 64 if quadratic.
     assert!(wide < narrow * 24, "{narrow:?} then {wide:?}");
 }

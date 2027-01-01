@@ -1,7 +1,5 @@
 //! Types as they are written: read, printed, compared and nested.
 
-use std::rc::Rc;
-
 use crate::moves::Storage;
 use crate::{ModuleSource, check_source, type_at};
 
@@ -195,21 +193,93 @@ fn types_that_are_only_named_do_not_count_as_instances() {
     assert!(messages(&src).contains(&"no field `c` on type `Pair`".into()));
 }
 
+/// `n` slots of `1`.
+fn ones(n: usize) -> String {
+    vec!["1"; n].join(", ")
+}
+
 #[test]
-fn storage_of_tuples_is_shared_and_bounded() {
-    let pair = Storage::tuple([Storage::Owned, Storage::OwnedCopy]);
+fn a_tuple_with_too_many_slots_is_an_error() {
+    let codes = |src: &str| -> Vec<&str> {
+        let found = check_source(src).diagnostics;
+        found.into_iter().map(|d| d.code).collect()
+    };
+    let types = |n: usize| vec!["i64"; n].join(", ");
+    let body = |body: &str| format!("fn f(u: String, v: String, c: bool) {{\n{body}\n}}\n");
+    for (at_limit, over) in [
+        // A literal, flat and with nested slots that add up.
+        (
+            body(&format!("let t = ({})", ones(1024))),
+            body(&format!("let t = ({})", ones(1025))),
+        ),
+        (
+            body(&format!("let t = (1, ({}), ({}))", ones(500), ones(521))),
+            body(&format!("let t = (1, ({}), ({}))", ones(500), ones(522))),
+        ),
+        (
+            body(&format!("let a = ({})\nlet t = (1, a)", ones(1022))),
+            body(&format!("let a = ({})\nlet t = (1, a)", ones(1023))),
+        ),
+        // A written type: of a parameter, a result, a binding, through an alias.
+        (
+            format!("fn f(x: ({})) {{}}\n", types(1024)),
+            format!("fn f(x: ({})) {{}}\n", types(1025)),
+        ),
+        (
+            format!("fn f() ({}) = todo()\n", types(1024)),
+            format!("fn f() ({}) = todo()\n", types(1025)),
+        ),
+        (
+            format!("type A = ({})\nfn f(x: List<A>) {{}}\n", types(1024)),
+            format!("type A = ({})\nfn f(x: List<A>) {{}}\n", types(1025)),
+        ),
+        // Items that an adapter pairs.
+        (
+            body(&format!(
+                "for x in [({})].iter().enumerate() {{}}",
+                ones(1022)
+            )),
+            body(&format!(
+                "for x in [({})].intoIter().enumerate() {{}}",
+                ones(1023)
+            )),
+        ),
+        (
+            body(&format!(
+                "for x in [({0})].intoIter().zip([({0})].intoIter()) {{}}",
+                ones(511)
+            )),
+            body(&format!(
+                "for x in [({0})].intoIter().zip([({0})].intoIter()) {{}}",
+                ones(512)
+            )),
+        ),
+        // A field, which is reported where it is read.
+        (
+            format!(
+                "struct S {{ x: ({}) }}\nfn f(s: S) {{ let y = s.x }}\n",
+                types(1024)
+            ),
+            format!(
+                "struct S {{ x: ({}) }}\nfn f(s: S) {{ let y = s.x }}\n",
+                types(1025)
+            ),
+        ),
+    ] {
+        assert_eq!(codes(&at_limit), [""; 0], "{}", &at_limit[..60]);
+        assert_eq!(codes(&over), ["E0311"], "{}", &over[..60]);
+    }
+}
+
+#[test]
+fn joined_storage_is_shared() {
+    let pair = Storage::tuple([Storage::Owned, Storage::OwnedCopy]).unwrap();
     let (Storage::Tuple(a), Storage::Tuple(b)) = (&pair, &pair.common(&pair)) else {
         panic!("a pair has storage");
     };
-    assert!(Rc::ptr_eq(a, b));
-    let mut larger =
-        std::iter::successors(Some(pair), |t| Some(Storage::tuple([t.clone(), t.clone()])));
-    assert!(
-        larger
-            .nth(5)
-            .is_some_and(|t| matches!(t, Storage::Tuple(_)))
-    );
-    assert!(larger.take(12).any(|t| matches!(t, Storage::Unknown)));
+    assert!(a.is(b));
+    let copies = Storage::tuple([Storage::OwnedCopy, Storage::OwnedCopy]).unwrap();
+    assert_eq!(pair.common(&copies), pair);
 }
 
 /// `n` tuples, each holding the one before twice.
@@ -237,4 +307,27 @@ fn tuples_of_tuples_do_not_grow() {
             "fn id<T>(x: T) T {{ x }}\nfn f<T>(c: bool, t: T) {{\n{body}}}\n"
         ));
     }
+}
+
+#[test]
+fn a_tuple_that_is_too_large_is_reported_in_its_module() {
+    let wide = vec!["i64"; 1025].join(", ");
+    let sources = [
+        ("lib", format!("pub fn wide() ({wide}) = todo()\n")),
+        (
+            "main",
+            "import app.lib\nfn f() { let x = lib.wide() }\n".to_string(),
+        ),
+    ]
+    .map(|(name, src)| ModuleSource {
+        path: format!("{name}.mob"),
+        package: "app".into(),
+        name: name.to_string(),
+        src,
+    });
+    let found = crate::check_package(&sources);
+    let codes = found
+        .iter()
+        .map(|m| m.diagnostics.iter().map(|d| d.code).collect());
+    assert_eq!(codes.collect::<Vec<Vec<_>>>(), [vec!["E0311"], vec![]]);
 }
