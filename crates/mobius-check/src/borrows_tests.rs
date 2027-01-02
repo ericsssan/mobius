@@ -11146,3 +11146,125 @@ fn a_wide_alias_is_summarised_once_per_change() {
         assert_eq!(codes(&source), expected, "{borrow}");
     }
 }
+
+// ---- §7.5 a pattern binding ends with its match arm, as with `if let` ----
+
+const ARMS: &str = "enum Shape { Dot(n: i64), Blank }
+struct Pos { x: i64, y: i64 }
+error Bad { Code(n: i64) }
+fn opt() Option<i64> = Some(1)
+fn shape() Shape = Shape.Dot(1)
+fn parsed() Bad!i64 = 1
+fn pos() Pos = Pos { x: 1, y: 2 }
+fn pair() (i64, i64) = (1, 2)
+fn nested() Option<Option<i64>> = Some(Some(1))
+fn inner() Option<(Pos, i64)> = Some((pos(), 1))
+fn text() Option<String> = Some(\"a\".toString())
+fn showText(s: &String) {}
+";
+
+/// Codes for a body in which `y` borrows the outer `z`.
+fn arm_codes(src: &str) -> Vec<&'static str> {
+    codes(&format!(
+        "{ARMS}fn f() {{\n var z = 0\n var y = &z\n{src}\n}}\n"
+    ))
+}
+
+/// `match scrutinee { pattern => body, _ => {} }` and the `if let` form,
+/// each followed by `after`.
+fn both_forms(scrutinee: &str, pattern: &str, body: &str, after: &str, expected: &[&str]) {
+    for src in [
+        format!("match {scrutinee} {{\n {pattern} => {body}\n _ => {{}}\n }}\n{after}"),
+        format!("if let {pattern} = {scrutinee} {body}\n{after}"),
+    ] {
+        assert_eq!(arm_codes(&src), expected, "{src}");
+    }
+}
+
+#[test]
+fn a_borrow_of_an_arm_binding_cannot_leave_the_arm() {
+    for (scrutinee, pattern, name) in [
+        ("opt()", "Some(v)", "v"),
+        ("parsed()", "ok(v)", "v"),
+        ("parsed()", "error.Code(v)", "v"),
+        ("shape()", "Dot(v)", "v"),
+        ("pos()", "{ x: v, .. }", "v"),
+        ("pos()", "{ x, .. }", "x"),
+        ("pair()", "(v, _)", "v"),
+        ("nested()", "Some(Some(v))", "v"),
+        ("inner()", "Some(({ x: v, .. }, _))", "v"),
+    ] {
+        let store = format!("{{ y = &{name} }}");
+        both_forms(scrutinee, pattern, &store, "print(y)", &["E0707"]);
+    }
+    // A payload that owns its data.
+    for src in [
+        "match text() {\n Some(s) => { w = &s }\n None => {}\n }",
+        "if let Some(s) = text() { w = &s }",
+    ] {
+        let src = format!("var t = \"b\".toString()\n var w = &t\n {src}\n showText(w)");
+        assert_eq!(arm_codes(&src), ["E0707"], "{src}");
+    }
+}
+
+#[test]
+fn an_arm_binding_ends_with_the_arm_wherever_the_match_is() {
+    for body in ["{ { y = &v } }", "{ if v > 0 { y = &v } }"] {
+        both_forms("opt()", "Some(v)", body, "print(y)", &["E0707"]);
+    }
+    for src in [
+        "match opt() {\n Some(v) if v > 0 => { y = &v }\n _ => {}\n }\n print(y)",
+        "match opt() {\n Some(v) if { y = &v\n true } => {}\n _ => {}\n }\n print(y)",
+        "match opt() {\n Some(v) => if v > 0 { y = &v }\n None => {}\n }\n print(y)",
+        "match parsed() {\n ok(_) => {}\n error e => { y = &e.n }\n }\n print(y)",
+    ] {
+        assert_eq!(arm_codes(src), ["E0707"], "{src}");
+    }
+    for (matched, if_let) in [
+        (
+            "loop {\n match opt() { Some(v) => { y = &v }, None => {} }\n print(y)\n }",
+            "loop {\n if let Some(v) = opt() { y = &v }\n print(y)\n }",
+        ),
+        (
+            "for i in 0..2 {\n print(y)\n match opt() { Some(v) => { y = &v }, None => {} }\n }",
+            "for i in 0..2 {\n print(y)\n if let Some(v) = opt() { y = &v }\n }",
+        ),
+        (
+            "let g = (n: i64) => {\n var w = &n\n match opt() { Some(v) => { w = &v }, None => {} }\n print(w)\n }",
+            "let g = (n: i64) => {\n var w = &n\n if let Some(v) = opt() { w = &v }\n print(w)\n }",
+        ),
+        (
+            "match opt() { Some(v) => { y = &v }, None => {} }\n defer print(y)",
+            "if let Some(v) = opt() { y = &v }\n defer print(y)",
+        ),
+        (
+            "let r = match opt() { Some(v) => &v, None => &z }\n print(r)",
+            "let r = if let Some(v) = opt() { (&v) } else { (&z) }\n print(r)",
+        ),
+    ] {
+        assert_eq!(arm_codes(matched), ["E0707"], "{matched}");
+        assert_eq!(arm_codes(if_let), ["E0707"], "{if_let}");
+    }
+}
+
+#[test]
+fn borrows_that_do_not_outlive_an_arm_binding_are_accepted() {
+    // Used only inside the arm, replaced before the next use, or never used.
+    both_forms("opt()", "Some(v)", "{ y = &v\n print(y) }", "", &NONE);
+    both_forms("opt()", "Some(v)", "{ y = &v }", "y = &z\n print(y)", &NONE);
+    both_forms("opt()", "Some(v)", "{ y = &v }", "", &NONE);
+    // Nothing borrows the binding itself.
+    both_forms("Some(&z)", "Some(r)", "{ y = r }", "print(y)", &NONE);
+    both_forms("(&z, 1)", "(r, _)", "{ y = r }", "print(y)", &NONE);
+    both_forms("opt()", "Some(v)", "{ y = &z }", "print(y)", &NONE);
+    both_forms("&opt()", "Some(v)", "{ print(v) }", "print(y)", &NONE);
+    both_forms("&(pos(), 1)", "(p, _)", "{ print(p.x) }", "print(y)", &NONE);
+    for src in [
+        "let t = (pos(), 1)\n match &t {\n (p, _) => { y = &p.x }\n }\n print(y)",
+        "let t = (pos(), 1)\n if let (p, _) = &t { y = &p.x }\n print(y)",
+        "let r = match opt() { Some(v) => &z, None => &z }\n print(r)",
+        "let r = if let Some(v) = opt() { (&z) } else { (&z) }\n print(r)",
+    ] {
+        assert_eq!(arm_codes(src), NONE, "{src}");
+    }
+}

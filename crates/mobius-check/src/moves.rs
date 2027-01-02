@@ -4679,7 +4679,6 @@ impl Mover<'_> {
             self.state = start.clone();
             self.scopes.push(Vec::new());
             let first_binding = self.vars.len();
-            let mut checked_pattern = false;
             let mut tail = None;
             for c in arm.children() {
                 if c.kind() == K::MATCH_GUARD {
@@ -4690,8 +4689,7 @@ impl Mover<'_> {
                     self.expr(&c, mode);
                     tail = Some(c);
                 } else {
-                    checked_pattern |=
-                        self.declare_option_binders(&c, scrutinee.as_ref(), &srcs, live_holder);
+                    self.declare_option_binders(&c, scrutinee.as_ref(), &srcs, live_holder);
                 }
             }
             if !self.state.dead {
@@ -4708,11 +4706,9 @@ impl Mover<'_> {
                     self.vars[id].scope_end = Some(span(arm).end);
                 }
             }
-            if checked_pattern {
-                let end = span(arm).end;
-                let is_local = |id| bindings.contains(&id);
-                self.state.end_local_scope(is_local, end, &self.bw.loans);
-            }
+            let is_local = |id| bindings.contains(&id);
+            self.state
+                .end_local_scope(is_local, span(arm).end, &self.bw.loans);
             let after = std::mem::take(&mut self.state);
             out = Some(match out {
                 None => after,
@@ -4820,7 +4816,7 @@ impl Mover<'_> {
         scrutinee: Option<&SyntaxNode>,
         srcs: &[borrows::Src],
         live_holder: bool,
-    ) -> bool {
+    ) {
         if let Some((token, binding, scrutinee)) =
             self.pattern_binders(pat).into_iter().find_map(|token| {
                 let binding = self.facts.borrowed_option_bindings.get(&tspan(&token))?;
@@ -4875,13 +4871,11 @@ impl Mover<'_> {
                 } else {
                     self.hold(id, sources, at, false);
                 }
-                return true;
+                return;
             }
         }
         let storage = scrutinee.map_or(Storage::Unknown, |e| self.expression_storage(e));
         self.declare_binders(pat, srcs, storage);
-        pat.descendants()
-            .any(|p| self.facts.borrowed_match_tuples.contains_key(&span(&p)))
     }
 
     /// Revisit moves on the second iteration, and propagate iterator loans
