@@ -307,3 +307,23 @@ fn main() { let h = H<i64>{ f: \"s\" }
         assert_eq!(codes(src), ["E0401"], "{src}");
     }
 }
+
+/// Each value holds the one before it twice, so the type written out doubles.
+#[test]
+fn types_that_share_parts_are_read_once() {
+    let items = "struct P<A, B> { a: A, b: B }
+fn pair<A, B>(a: A, b: B) P<A, B> = P { a: a, b: b }
+";
+    for (make, count) in [("P { a: @, b: @ }", 30), ("pair(@, @)", 30)] {
+        let lines = (1..count).map(|i| {
+            let last = format!("a{}.clone()", i - 1);
+            format!("    let a{i} = {}\n", make.replace('@', &last))
+        });
+        let body: String = lines.collect();
+        let src = format!(
+            "{items}fn f() {{\n    let a0 = {}\n{body}}}\n",
+            make.replace('@', "1")
+        );
+        assert_eq!(codes(&src), [""; 0], "{make}");
+    }
+}
