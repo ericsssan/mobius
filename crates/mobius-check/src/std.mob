@@ -183,7 +183,7 @@ trait Str {
     fn splitWhitespace(self: &str) Iter<&str>
     fn chars(self: &str) Iter<char>
     fn bytes(self: &str) Iter<u8>
-    fn parse<N>(self: &str) ParseError!N
+    fn parse<N>(self: &str) !N
 }
 
 // What only an owned `String` has.

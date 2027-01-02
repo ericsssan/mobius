@@ -1637,6 +1637,8 @@ struct Checker<'a> {
     /// The functions declared under each type name and method name, with
     /// their modules, and the signatures read from them so far.
     method_decls: HashMap<(String, String), Vec<(usize, SyntaxNode)>>,
+    /// The impls that give a method of each name, with their modules.
+    method_impls: HashMap<String, Vec<(usize, SyntaxNode)>>,
     method_sigs: HashMap<(Ty, String, String), Option<Rc<FnSig>>>,
     /// The lambda arguments whose expected result is a type parameter that the
     /// call has to solve.
@@ -1972,6 +1974,7 @@ fn declared<'a>(
         untyped_joins: HashMap::new(),
         declared_results: HashMap::new(),
         method_decls: HashMap::new(),
+        method_impls: HashMap::new(),
         method_sigs: HashMap::new(),
         result_param_lambdas: HashSet::new(),
         lambda_returns: Vec::new(),
@@ -5670,6 +5673,10 @@ impl Checker<'_> {
         for (name, f) in methods(&decl) {
             let has_body = child(&f, K::BLOCK).is_some() || child(&f, K::FN_BODY).is_some();
             if has_body && !written.iter().any(|(n, _)| *n == name) {
+                self.method_impls
+                    .entry(name.clone())
+                    .or_default()
+                    .push((scope, item.clone()));
                 self.method_decls
                     .entry((owner.to_string(), name))
                     .or_default()
@@ -5726,6 +5733,10 @@ impl Checker<'_> {
                                 .is_none_or(|other| other.mode == Some(*mode))
                         });
                     let module = self.scope_mod();
+                    self.method_impls
+                        .entry(key.1.clone())
+                        .or_default()
+                        .push((module, item.clone()));
                     self.method_decls
                         .entry(key.clone())
                         .or_default()
@@ -11363,7 +11374,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 rt
             };
             // A method the package declares for a std type is not the std one.
-            if callee && self.declares_method(rt, tok.text()) {
+            if callee
+                && recv
+                    .as_ref()
+                    .is_some_and(|r| self.declares_method(r, rt, tok.text()))
+            {
                 return Ty::Unknown;
             }
             let (rt, through_shared) = if rt.is_opaque()
@@ -11468,9 +11483,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 Some(rt)
             };
             if let Some(ty) = string_receiver.filter(|&ty| {
-                self.string_result(ty, tok.text()).is_some()
+                (self.string_result(ty, tok.text()).is_some()
                     || (matches!(ty, Ty::String | Ty::Str)
-                        && matches!(tok.text(), "startsWith" | "endsWith"))
+                        && matches!(tok.text(), "startsWith" | "endsWith")))
+                    && !recv
+                        .as_ref()
+                        .is_some_and(|r| self.declares_method(r, ty, tok.text()))
             }) {
                 self.method_recv.insert(span(e), ty);
                 return Ty::Unknown;
@@ -11893,20 +11911,100 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         }
     }
 
-    /// Whether the package declares `method` for the std type of `receiver`.
-    /// A `String` also has the methods of `str`.
-    fn declares_method(&self, receiver: Ty, method: &str) -> bool {
-        let receiver = self.deref_ty(receiver);
-        if matches!(receiver, Ty::Struct(_) | Ty::Unknown) {
+    /// Whether the package declares `method` for the type `t` of `receiver`,
+    /// by an impl whose target that type matches.
+    fn declares_method(&mut self, receiver: &SyntaxNode, t: Ty, method: &str) -> bool {
+        if matches!(self.deref_ty(t), Ty::Struct(_) | Ty::Unknown) {
             return false;
         }
-        let name = self.tn(receiver);
-        let name = name.split('<').next().unwrap_or_default();
-        let declared = |ty: &str| {
-            let key = (ty.to_string(), method.to_string());
-            self.method_decls.contains_key(&key)
+        let Some(impls) = self.method_impls.get(method).cloned() else {
+            return false;
         };
-        declared(name) || (receiver == Ty::String && declared("str"))
+        // A slice or an array is typed as a list, so the written type of a
+        // name or a field is matched where there is one.
+        let receiver = Self::ungroup_expr(receiver);
+        let written = self.written_whole(&receiver, t).filter(|w| w.named());
+        impls.iter().any(|(module, imp)| {
+            let target = self.impl_target(*module, imp).part();
+            let (target, found) = match written {
+                Some(written) => (target, written.part()),
+                None => {
+                    let target = self.deref_ty(target);
+                    (self.compared(target.into()).0, t)
+                }
+            };
+            self.implements(target, found, &mut HashMap::new())
+        })
+    }
+
+    /// The type that the impl `imp` of the module `module` is for, with its
+    /// aliases expanded.
+    fn impl_target(&mut self, module: usize, imp: &SyntaxNode) -> Whole {
+        let after_for = first_token(imp, K::FOR_KW).map(|t| t.text_range().end());
+        let Some(target) = imp
+            .children()
+            .filter(|c| c.kind().is_type())
+            .find(|c| after_for.is_none_or(|end| c.text_range().start() >= end))
+        else {
+            return Whole::UNKNOWN;
+        };
+        let env = std::mem::take(&mut self.env);
+        let cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
+        let (target, _) = self.with_discarded_diagnostics(|c| c.whole(&target));
+        self.cur = cur;
+        self.env = env;
+        target
+    }
+
+    /// Whether a value of type `found` is one of the impl target `target`,
+    /// whose type parameters stand for the types in `bound`.
+    fn implements(&mut self, target: Ty, found: Ty, bound: &mut HashMap<u32, Ty>) -> bool {
+        let (target, found) = (self.deref_ty(target), self.deref_ty(found));
+        let parts: Vec<(Ty, Ty)> = match (target, found) {
+            (Ty::Param(p), _) => {
+                let first = *bound.entry(p).or_insert(found);
+                return first == found || found == Ty::Unknown;
+            }
+            (Ty::Unknown, _) => return false,
+            (_, Ty::Unknown) | (Ty::Str, Ty::String) => return true,
+            (_, Ty::IntLit) => return target == Ty::Int(Int::I64),
+            (Ty::List(a), Ty::List(b))
+            | (Ty::Slice(a), Ty::Slice(b))
+            | (Ty::Set(a), Ty::Set(b))
+            | (Ty::Iter(a), Ty::Iter(b)) => {
+                vec![(self.composites.elems[a], self.composites.elems[b])]
+            }
+            (Ty::Array(a), Ty::Array(b)) => {
+                let (a, m) = self.composites.arrays[a];
+                let (b, n) = self.composites.arrays[b];
+                if m.zip(n).is_some_and(|(m, n)| m != n) {
+                    return false;
+                }
+                vec![(a, b)]
+            }
+            (Ty::Map(a), Ty::Map(b)) => {
+                let ((ak, av), (bk, bv)) = (self.composites.maps[a], self.composites.maps[b]);
+                vec![(ak, bk), (av, bv)]
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                let (a, b) = (&self.composites.tuples[a], &self.composites.tuples[b]);
+                if a.len() != b.len() {
+                    return false;
+                }
+                a.iter().copied().zip(b.iter().copied()).collect()
+            }
+            (Ty::Enum(a), Ty::Enum(b)) if a != b => {
+                let generic = |e: u32| self.enums[e as usize].generic.clone();
+                match (generic(a), generic(b)) {
+                    (Some((g, a)), Some((h, b))) if g == h => a.into_iter().zip(b).collect(),
+                    _ => return false,
+                }
+            }
+            _ => return target == found,
+        };
+        parts
+            .into_iter()
+            .all(|(target, found)| self.implements(target, found, bound))
     }
 
     /// Whether a field copies. A tuple field has no compared type.
@@ -18323,14 +18421,17 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
 
     /// Note borrowed values that a standard method stores or returns.
     fn record_std_use(&mut self, callee: &SyntaxNode, args: &[Option<(Ty, SyntaxNode)>]) {
-        let borrowed = || {
-            let list = callee.children().find(|c| is_expr(c.kind()))?;
-            let ty = self.pointee_of(&list)?;
-            let method = first_token(callee, K::IDENT)?.text().to_string();
-            (matches!(ty, Ty::List(_) | Ty::Map(_)) && !self.declares_method(ty, &method))
+        let mut found = self.std_callee(Some(callee));
+        if found.is_none() {
+            found = (callee.children().find(|c| is_expr(c.kind()))).and_then(|list| {
+                let ty = self.pointee_of(&list)?;
+                let method = first_token(callee, K::IDENT)?.text().to_string();
+                (matches!(ty, Ty::List(_) | Ty::Map(_))
+                    && !self.declares_method(&list, ty, &method))
                 .then_some((ty, method))
-        };
-        let Some((receiver, method)) = self.std_callee(Some(callee)).or_else(borrowed) else {
+            });
+        }
+        let Some((receiver, method)) = found else {
             return;
         };
         let Some(holder) = callee.children().find(|c| is_expr(c.kind())) else {
