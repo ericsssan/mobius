@@ -853,7 +853,8 @@ pub(crate) fn is_expr(k: K) -> bool {
 const PRELUDE: &str = "pub enum Option<T> { Some(value: T), None }\n";
 
 /// How deep generic instances may nest (`Option<Option<...>>`); deeper types,
-/// such as a recursive enum or struct that grows its argument, stay unknown.
+/// such as a recursive enum or struct that grows its argument, stay unknown
+/// and are E0311.
 const MAX_INSTANCE_DEPTH: usize = 32;
 
 /// How many instances of generic enums, and of generic structs, one file may
@@ -2171,10 +2172,7 @@ impl Checker<'_> {
     fn foreign(&mut self, m: usize, f: impl FnOnce(&mut Self, &SyntaxNode)) {
         let saved = self.cur.replace(m);
         let root = self.pkg.mods[m].root.clone();
-        // A limit that `m`'s declarations go over is reported when `m` is checked.
-        let over_limit = self.over_limit.take();
         self.with_discarded_diagnostics(|c| f(c, &root));
-        self.over_limit = over_limit;
         self.cur = saved;
     }
 

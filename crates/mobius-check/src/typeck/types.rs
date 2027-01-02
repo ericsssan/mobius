@@ -466,7 +466,7 @@ impl Checker<'_> {
     pub(super) fn went_over(&mut self, kind: &str, name: &str, at: Option<Span>, many: bool) {
         self.over_limit.get_or_insert_with(|| {
             let limit = if many {
-                format!("the file needs more than {MAX_INSTANCES} generic {kind} types")
+                format!("checking the file needs more than {MAX_INSTANCES} generic {kind} types")
             } else {
                 format!("generic {kind} types nest more than {MAX_INSTANCE_DEPTH} deep")
             };

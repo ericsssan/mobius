@@ -6533,16 +6533,17 @@ fn recursive_generic_type_in_imported_module() {
         all(&[("app", "lib", library), ("app", "main", unused)]),
         NONE
     );
+    // Where it is written, and in the library, whose check builds that too.
     let used = "import app.lib\nfn f(a: lib.A<i64>) {}";
     assert_eq!(
         all(&[("app", "lib", library), ("app", "main", used)]),
-        ["E0311"]
+        ["E0311", "E0311"]
     );
     let library = "pub enum E<T> { A(n: List<E<Option<T>>>), B }";
     let used = "import app.lib\nfn f(a: lib.E<i64>) {}";
     assert_eq!(
         all(&[("app", "lib", library), ("app", "main", used)]),
-        ["E0311"]
+        ["E0311", "E0311"]
     );
 }
 
@@ -6550,10 +6551,18 @@ fn recursive_generic_type_in_imported_module() {
 fn a_limit_passed_where_diagnostics_are_dropped_is_reported_across_modules() {
     let library = "pub struct S<T> { next: List<S<List<T>>> }\npub type E = Option<S<i64>>";
     let used = "import app.lib\nfn main() { let x = lib.E.None }";
-    assert_eq!(
-        all(&[("app", "lib", library), ("app", "main", used)]),
-        ["E0311"]
-    );
+    let found = all(&[("app", "lib", library), ("app", "main", used)]);
+    assert_eq!(found, ["E0311"]);
+    // Each module builds the other's type first, among what it imports.
+    let library = "pub struct S<T> { next: List<S<List<T>>> }";
+    let main = "import app.lib\nimport app.b\nfn f(a: lib.S<i64>) {}";
+    let b = "import app.lib\npub fn g(a: lib.S<i64>) {}";
+    let files = [
+        ("app", "lib", library),
+        ("app", "main", main),
+        ("app", "b", b),
+    ];
+    assert!(all(&files).contains(&"E0311"));
 }
 
 #[test]
