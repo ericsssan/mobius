@@ -438,14 +438,210 @@ fn a_literal_in_a_part_covers_nothing() {
         assert_eq!(codes(&src("")), ["E0501"], "{ty}");
         assert_eq!(codes(&src(", _ => 3")), [""; 0], "{ty}");
     }
-    // A guard may fail, and a field named twice has to match both.
-    for arms in [
-        "{ c: A, .. } if true => 1, { c: B(_), .. } => 2",
-        "{ c: A, c: B(_), .. } => 1, { c: A, .. } => 2",
+    // A guard may fail.
+    let arms = "{ c: A, .. } if true => 1, { c: B(_), .. } => 2";
+    let src =
+        format!("{ITEMS}struct S {{ c: C, n: i64 }}\nfn f(v: S) i64 = match v {{ {arms} }}\n");
+    assert_eq!(codes(&src), ["E0501"]);
+}
+
+#[test]
+fn a_field_is_named_once_in_a_pattern() {
+    for pattern in [
+        "{ n: 1, n: _, .. }",
+        "{ n: _, n: 1, .. }",
+        "{ n, n: m, c }",
+        "{ n, c, n }",
     ] {
-        let src =
-            format!("{ITEMS}struct S {{ c: C, n: i64 }}\nfn f(v: S) i64 = match v {{ {arms} }}\n");
-        assert_eq!(codes(&src), ["E0501"], "{arms}");
+        for body in [
+            format!("match v {{ {pattern} => {{}}, _ => {{}} }}"),
+            format!("if let {pattern} = v {{}}"),
+        ] {
+            let src = format!("{ITEMS}fn f(v: P) {{ {body} }}\n");
+            assert_eq!(codes(&src), ["E0310"], "{body}");
+        }
+    }
+    for body in [
+        "fn f(v: P) { let { n, n: m, .. } = v }",
+        "fn f({ n, n: m, .. }: P) {}",
+    ] {
+        assert_eq!(codes(&format!("{ITEMS}{body}\n")), ["E0310"], "{body}");
+    }
+}
+
+/// All codes, warnings too, of a match with `arms` on a value of type `ty`.
+fn match_codes(items: &str, ty: &str, arms: &str) -> Vec<&'static str> {
+    let src = format!("{ITEMS}{items}\nfn f(v: {ty}) i64 = match v {{ {arms} }}\n");
+    let found = check_source(&src).diagnostics;
+    found.iter().map(|d| d.code).collect()
+}
+
+/// A tuple or a set inside a case has no type of its own. Beside one, a match is
+/// complete only when it is so without a look into structs and `bool`s.
+#[test]
+fn a_part_of_unknown_type_does_not_make_a_match_complete() {
+    let items = "enum D { L(x: i64), M(x: i64) }
+struct S { c: C, b: bool }
+struct G { d: D }
+enum E { X(a: Option<(i64, bool)>, b: bool, s: S, g: G), Y }
+struct H { a: Option<(i64, bool)>, b: bool }";
+    for (ty, arms, want) in [
+        // `X(Some(_), ..)` is missing.
+        (
+            "E",
+            "Y => 1, X(None, true, _, _) => 2, X(None, false, _, _) => 3",
+            "E0501",
+        ),
+        (
+            "E",
+            "Y => 1, X(None, _, { b: true, .. }, _) => 2, X(None, _, { b: false, .. }, _) => 3",
+            "E0501",
+        ),
+        (
+            "E",
+            "Y => 1, X(None, _, _, { d: L(_) }) => 2, X(None, _, _, { d: M(_) }) => 3",
+            "E0501",
+        ),
+        (
+            "E",
+            "Y => 1, X(Zed, true, _, _) => 2, X(Zed, false, _, _) => 3",
+            "E0501",
+        ),
+        (
+            "E",
+            "Y => 1, X(None, true, _, _) => 2, X(None, false, _, _) => 3, X(Some(_), false, _, _) => 4",
+            "E0501",
+        ),
+        // Right ones, also when a part that is known is covered by names.
+        ("E", "Y => 1, X(None, ..) => 2, X(Some(_), ..) => 3", ""),
+        (
+            "E",
+            "Y => 1, X(None, _, { c: A, .. }, _) => 2, X(None, _, { c: B(_), .. }, _) => 3, X(_, ..) => 4",
+            "",
+        ),
+        (
+            "E",
+            "Y => 1, X(_, _, { c: A, .. }, _) => 2, X(Some(_), ..) => 3, X(None, ..) => 4",
+            "",
+        ),
+        (
+            "E",
+            "Y => 1, X(None, true, _, _) => 2, X(None, false, _, _) => 3, X(..) => 4",
+            "",
+        ),
+        ("Option<(bool, i64)>", "Some((x, y)) => 1, None => 2", ""),
+        ("Option<P>", "Some({ n, c }) => 1, None => 2", ""),
+        (
+            "Option<(P, i64)>",
+            "Some(({ n, .. }, _)) => 1, None => 2",
+            "",
+        ),
+        (
+            "Option<(C, i64)>",
+            "Some((A, _)) => 1, Some((B, _)) => 2, None => 3",
+            "",
+        ),
+        // A match on a struct is refused when a value is missing for sure.
+        (
+            "H",
+            "{ a: Some(_), b: true } => 1, { a: None, b: true } => 2",
+            "E0501",
+        ),
+        (
+            "H",
+            "{ a: Some(_), .. } => 1, { a: None, b: true } => 2, { a: None, b: false } => 3",
+            "",
+        ),
+        (
+            "H",
+            "{ a: Some((1, _)), .. } => 1, { a: Some((_, _)), .. } => 2, { a: None, .. } => 3",
+            "",
+        ),
+    ] {
+        let found = match_codes(items, ty, arms);
+        assert_eq!(found.join(" "), want, "{arms}");
+    }
+}
+
+#[test]
+fn a_part_without_values_needs_no_arm() {
+    let items = "enum Z {}
+enum Y { One(z: Z), Two(n: never), Three }
+struct S { z: Z, b: bool }
+struct T { y: Y, b: bool }
+struct R { r: List<R>, b: bool }";
+    for (ty, arms, want) in [
+        ("S", "", ""),
+        ("&S", "", ""),
+        ("(never, bool)", "", ""),
+        ("(never, bool)", "(_, true) => 1", ""),
+        ("S", "{ b: true, .. } => 1", ""),
+        ("T", "{ y: Three, .. } => 1", ""),
+        ("T", "{ y: Three, b: true } => 1", "E0501"),
+        ("Y", "Three => 1", ""),
+        ("Y", "One(_) => 1", "E0501"),
+        ("Option<S>", "None => 1", ""),
+        ("Option<S>", "Some(_) => 1", "E0501"),
+        ("R", "{ b: true, .. } => 1", "E0501"),
+    ] {
+        assert_eq!(match_codes(items, ty, arms).join(" "), want, "{ty}: {arms}");
+    }
+}
+
+/// A last arm for everything is enough however large the match is. Without one,
+/// a match over the limit is refused, never accepted, also when it is complete.
+#[test]
+fn a_match_too_large_to_check_needs_an_arm_for_the_rest() {
+    for (flags, fits) in [(8, true), (30, false)] {
+        let fields: Vec<String> = (0..=flags).map(|i| format!("f{i}: bool")).collect();
+        let fields = fields.join(", ");
+        let items = format!("struct S {{ {fields} }}\nenum E {{ X({fields}), Y }}");
+        // Each flag is the same as the last one, or all of them differ from it.
+        let mut rows = Vec::new();
+        for (value, other) in [("true", "false"), ("false", "true")] {
+            rows.extend((0..flags).map(|i| vec![(i, value), (flags, value)]));
+            let differ = (0..flags).map(|i| (i, value));
+            rows.push(differ.chain([(flags, other)]).collect());
+        }
+        let in_struct = rows.iter().map(|row| {
+            let parts: Vec<_> = row.iter().map(|(i, v)| format!("f{i}: {v}")).collect();
+            format!("{{ {}, .. }} => 1", parts.join(", "))
+        });
+        let in_case = rows.iter().map(|row| {
+            let mut parts = vec!["_"; flags + 1];
+            row.iter().for_each(|&(i, v)| parts[i] = v);
+            format!("X({}) => 1", parts.join(", "))
+        });
+        let in_case = in_case.chain(["Y => 1".to_string()]);
+        for (ty, mut arms) in [
+            ("S", in_struct.collect::<Vec<_>>()),
+            ("E", in_case.collect()),
+        ] {
+            let check = |arms: &[String]| {
+                let arms = arms.join(", ");
+                let src = format!("{items}\nfn f(v: {ty}) i64 = match v {{ {arms} }}\n");
+                check_source(&src).diagnostics
+            };
+            let found = check(&arms);
+            if fits {
+                assert!(found.is_empty(), "{ty}: {found:?}");
+                arms.remove(3);
+                let found = check(&arms);
+                assert!(found[0].message.contains("not exhaustive"), "{found:?}");
+                continue;
+            }
+            let [d] = found.as_slice() else {
+                panic!("{ty}: {found:?}");
+            };
+            assert_eq!(d.code, "E0501");
+            assert!(d.message.contains("too large to check"), "{}", d.message);
+            for at in [0, 3, arms.len()] {
+                let mut arms = arms.clone();
+                arms.insert(at, "_ => 2".to_string());
+                let found = check(&arms);
+                assert!(found.iter().all(|d| d.code == "W0502"), "{ty}: {found:?}");
+            }
+        }
     }
 }
 

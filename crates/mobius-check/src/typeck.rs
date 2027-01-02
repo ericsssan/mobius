@@ -18,10 +18,12 @@ use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
 use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 use rowan::NodeOrToken;
 
+mod cover;
 mod patterns;
 pub(crate) mod places;
 mod types;
 
+use cover::{Cover, Pat};
 use types::{Generic, Over, Types, Whole};
 #[cfg(test)]
 pub(crate) use types::{STEPS, same_parameters};
@@ -843,70 +845,6 @@ fn insert_arms(last: &SyntaxNode, arms: &[String]) -> (usize, String) {
     }
 }
 
-/// A match pattern lowered for the exhaustiveness check.
-#[derive(Clone)]
-enum Pat {
-    /// Matches every value.
-    Wild,
-    /// Matches some values of a type with no finite set of constructors.
-    Lit,
-    /// Matches some or all values of a type that is not known.
-    Unseen,
-    /// Constructor `.1` of type `.0`, with one pattern per field: a case of an
-    /// enum, the only one of a struct or a tuple, or `false` or `true`.
-    Ctor(Ty, usize, Vec<Pat>),
-    Or(Vec<Pat>),
-}
-
-/// Rows with or-patterns in the first column split into one row per
-/// alternative.
-fn expand_or(row: &[Pat], out: &mut Vec<Vec<Pat>>) {
-    match row.first() {
-        Some(Pat::Or(alts)) => {
-            for a in alts {
-                let r: Vec<Pat> = std::iter::once(a.clone())
-                    .chain(row[1..].iter().cloned())
-                    .collect();
-                expand_or(&r, out);
-            }
-        }
-        _ => out.push(row.to_vec()),
-    }
-}
-
-impl Pat {
-    fn has_unseen(&self) -> bool {
-        match self {
-            Self::Unseen => true,
-            Self::Wild | Self::Lit => false,
-            Self::Ctor(_, _, parts) | Self::Or(parts) => parts.iter().any(Self::has_unseen),
-        }
-    }
-}
-
-/// The rows that match constructor `c` (with `n` fields) in the first column,
-/// with that column replaced by the patterns of its fields.
-fn specialize(rows: &[Vec<Pat>], c: usize, n: usize) -> Vec<Vec<Pat>> {
-    rows.iter()
-        .filter_map(|r| {
-            let head: Vec<Pat> = match &r[0] {
-                Pat::Ctor(_, c2, fs) if *c2 == c => fs.clone(),
-                Pat::Wild => vec![Pat::Wild; n],
-                _ => return None,
-            };
-            Some(head.into_iter().chain(r[1..].iter().cloned()).collect())
-        })
-        .collect()
-}
-
-/// The rows whose first column matches everything, without that column.
-fn default_rows(rows: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
-    rows.iter()
-        .filter(|r| matches!(r[0], Pat::Wild))
-        .map(|r| r[1..].to_vec())
-        .collect()
-}
-
 pub(crate) fn is_expr(k: K) -> bool {
     matches!(
         k,
@@ -1678,6 +1616,9 @@ struct Checker<'a> {
     reported: std::collections::HashSet<(&'static str, Span)>,
     /// The pattern being checked cannot name a case: its names are new ones.
     new_names: bool,
+    /// Patterns are lowered without a look into a struct, a tuple or a `bool`
+    /// (see `readings`).
+    blunt_patterns: bool,
     /// The errors and warnings found so far, also those said before or
     /// dropped.
     found: [usize; 2],
@@ -2055,6 +1996,7 @@ fn declared<'a>(
         loose: 0,
         reported: std::collections::HashSet::new(),
         new_names: false,
+        blunt_patterns: false,
         found: [0; 2],
         declared_names: None,
         cap_rets: HashMap::new(),
@@ -15072,8 +15014,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         for d in std::mem::replace(&mut self.diags, diags) {
             self.reported.remove(&(d.code, d.span));
         }
-        (ty.is_opaque() && (union == [true; 2] || self.covers_named_enums(&cases)))
-            || !self.useful(&rows, &[Pat::Wild])
+        if ty.is_opaque() && (union == [true; 2] || self.covers_named_enums(&cases)) {
+            return true;
+        }
+        let readings = self.readings(arms, ty, rows);
+        let cover = Cover::new(self);
+        readings.iter().all(|r| !cover.useful(r, &[Pat::Wild]))
     }
 
     /// Whether `cases` holds all cases of every enum that has one of them,
@@ -15520,14 +15466,18 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     fn struct_pattern_fields(&mut self, pat: &SyntaxNode, id: u32) -> Option<Vec<Ty>> {
         let before = self.diags.len();
         let mut types = Vec::new();
-        let mut named = HashSet::new();
+        let mut named = HashMap::new();
         let mut has_rest = false;
         for field in pat.children() {
             let mut ty = Ty::Unknown;
             if field.kind() == K::REST_PAT {
                 has_rest = true;
             } else if let Some(name) = first_token(&field, K::IDENT) {
-                named.insert(name.text().to_owned());
+                if let Some(first) = named.insert(name.text().to_owned(), tspan(&name)) {
+                    let message = format!("field `{}` is named more than once", name.text());
+                    let d = Diagnostic::error("E0310", message, tspan(&name));
+                    self.diags.push(d.with_label(first, "first named here"));
+                }
                 match self.checked_field(id, &name) {
                     Some((t, tuple)) => ty = tuple.map_or(t, |item| self.item_type(item)),
                     None => {
@@ -15539,7 +15489,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         if !has_rest {
             let def = &self.structs[id as usize];
-            let missing = def.fields.iter().filter(|f| !named.contains(&f.name));
+            let missing = def.fields.iter().filter(|f| !named.contains_key(&f.name));
             let (visible, hidden): (Vec<_>, Vec<_>) =
                 missing.partition(|f| self.pkg.visible(self.me, def.module, f.vis));
             if !visible.is_empty() || !hidden.is_empty() {
@@ -16460,7 +16410,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         }
                         return None;
                     }
-                    return Some(Pat::Wild);
+                    // Here a case has the same look as a new name.
+                    let case = names_capital(pat) || self.is_case_name(tok.text());
+                    return Some(if case && !self.blunt_patterns {
+                        Pat::Unseen
+                    } else {
+                        Pat::Wild
+                    });
                 };
                 match self.case_index(id, tok.text()) {
                     Some(c) => {
@@ -16569,7 +16525,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     return None;
                 }
                 Some(match ty {
-                    Ty::Bool => {
+                    Ty::Bool if !self.blunt_patterns => {
                         Pat::Ctor(ty, first_token(pat, K::TRUE_KW).is_some().into(), vec![])
                     }
                     Ty::Unknown => Pat::Unseen,
@@ -16586,6 +16542,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.bad_pattern(pat, what, id);
                     return None;
                 }
+                let ty = if self.blunt_patterns { Ty::Unknown } else { ty };
                 let parts = self.pattern_parts(pat, ty)?;
                 let mut slots = match ty {
                     Ty::Struct(id) => vec![Pat::Wild; self.structs[id as usize].fields.len()],
@@ -16604,23 +16561,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         _ => (Some(c), i),
                     };
                     if let Some(s) = sub {
-                        let p = self.lower_pattern(&s, part)?;
-                        slots[slot] = match slots[slot] {
-                            Pat::Wild => p,
-                            // A field named twice has to match both.
-                            _ => Pat::Lit,
-                        };
+                        slots[slot] = self.lower_pattern(&s, part)?;
                     }
                 }
-                Some(match (pat.kind(), ty) {
-                    (K::SLICE_PAT, _) if ty != Ty::Unknown => Pat::Lit,
-                    (K::STRUCT_PAT | K::TUPLE_PAT, _)
-                        if slots.iter().all(|p| matches!(p, Pat::Wild)) =>
-                    {
-                        Pat::Wild
-                    }
-                    (_, Ty::Unknown) => Pat::Unseen,
-                    _ => Pat::Ctor(ty, 0, slots),
+                Some(match pat.kind() {
+                    K::SLICE_PAT if ty == Ty::Unknown => Pat::Unseen,
+                    K::SLICE_PAT => Pat::Lit,
+                    _ => Pat::whole(ty, slots),
                 })
             }
             K::OK_PAT | K::ERROR_CASE_PAT | K::ERROR_BIND_PAT => {
@@ -16780,59 +16727,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.diags.push(d);
     }
 
-    /// The number of fields of each constructor in the first column of `rows`,
-    /// and whether a row has it. Empty when no row has one.
-    fn constructors(&self, rows: &[Vec<Pat>]) -> Vec<(usize, bool)> {
-        let mut all = Vec::new();
-        for r in rows {
-            let Pat::Ctor(ty, c, fs) = &r[0] else {
-                continue;
-            };
-            if all.is_empty() {
-                all = match ty {
-                    Ty::Enum(e) => {
-                        let cases = &self.enums[*e as usize].cases;
-                        cases.iter().map(|c| (c.payload.len(), false)).collect()
-                    }
-                    Ty::Bool => vec![(0, false); 2],
-                    _ => vec![(fs.len(), false)],
-                };
-            }
-            all[*c].1 = true;
-        }
-        all
-    }
-
-    /// Whether pattern row `q` matches a value that no row of `rows` matches:
-    /// the usefulness check behind exhaustiveness and reachability.
-    fn useful(&self, rows: &[Vec<Pat>], q: &[Pat]) -> bool {
-        let Some((head, rest)) = q.split_first() else {
-            return rows.is_empty();
-        };
-        let mut flat = Vec::new();
-        for r in rows {
-            expand_or(r, &mut flat);
-        }
-        let concat = |a: &[Pat], b: &[Pat]| -> Vec<Pat> { a.iter().chain(b).cloned().collect() };
-        match head {
-            Pat::Or(alts) => alts
-                .iter()
-                .any(|a| self.useful(&flat, &concat(std::slice::from_ref(a), rest))),
-            Pat::Ctor(_, c, fs) => self.useful(&specialize(&flat, *c, fs.len()), &concat(fs, rest)),
-            Pat::Lit | Pat::Unseen => self.useful(&default_rows(&flat), rest),
-            Pat::Wild => {
-                let all = self.constructors(&flat);
-                if all.is_empty() || all.iter().any(|(_, seen)| !seen) {
-                    return self.useful(&default_rows(&flat), rest);
-                }
-                all.iter().enumerate().any(|(c, &(n, _))| {
-                    let q = concat(&vec![Pat::Wild; n], rest);
-                    self.useful(&specialize(&flat, c, n), &q)
-                })
-            }
-        }
-    }
-
     /// Exhaustiveness (E0501) of a match on a struct or a tuple of type `ty`,
     /// whose arms without a guard have the patterns `rows`.
     fn whole_covered(&mut self, e: &SyntaxNode, arms: &[SyntaxNode], rows: &[Vec<Pat>], ty: Ty) {
@@ -16842,16 +16736,24 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Ty::Tuple(_) => "tuple",
             _ => return,
         };
-        if rows.iter().any(|r| r[0].has_unseen()) {
+        // What is not known may match everything.
+        let rows: Vec<_> = rows.iter().map(|r| vec![r[0].at_most()]).collect();
+        let cover = Cover::new(self);
+        if !cover.has_values(ty) {
             return;
         }
-        let Some(missing) = self.witness(rows, 1) else {
+        let Some(missing) = cover.witness(&rows, 1) else {
             return;
         };
+        let too_large = cover.too_large();
         // Reported here, so not again as a `never` that is not proven.
         self.open_matches.remove(&span(e));
         let missing = &missing[0];
         let at = first_token(e, K::MATCH_KW).map_or_else(|| span(e), |t| tspan(&t));
+        if too_large {
+            self.match_too_large(at);
+            return;
+        }
         let shown = self.tn(ty);
         let message = format!("match on {what} `{shown}` is not exhaustive: missing `{missing}`");
         let mut d = Diagnostic::error("E0501", message, at);
@@ -16887,9 +16789,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return false;
         }
         let mut rows: Vec<Vec<Pat>> = Vec::new();
+        let mut unreachable = Vec::new();
+        let cover = Cover::new(self);
         for (arm, p) in arms.iter().zip(pats.into_iter().flatten()) {
-            if !self.useful(&rows, std::slice::from_ref(&p)) {
-                self.unreachable_arm(arm);
+            if !cover.useful(&rows, std::slice::from_ref(&p)) {
+                unreachable.push(arm);
                 continue;
             }
             // A guarded arm may fail, so it covers nothing for exhaustiveness.
@@ -16897,26 +16801,34 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 rows.push(vec![p]);
             }
         }
+        for arm in unreachable {
+            self.unreachable_arm(arm);
+        }
+        let readings = self.readings(arms, ty, rows);
+        let at = first_token(e, K::MATCH_KW).map_or_else(|| span(e), |t| tspan(&t));
+        let cover = Cover::new(self);
         let def = &self.enums[id as usize];
-        let missing: Vec<(&EnumCase, Option<String>)> = def
+        let missing: Vec<(&EnumCase, String)> = def
             .cases
             .iter()
             .enumerate()
-            .filter(|(c, case)| {
-                let whole = Pat::Ctor(ty, *c, vec![Pat::Wild; case.payload.len()]);
-                self.useful(&rows, &[whole])
+            .filter_map(|(c, case)| {
+                let missing = readings.iter().find_map(|r| cover.missing_case(r, id, c));
+                Some((case, missing?))
             })
-            .map(|(c, case)| (case, self.case_witness(&rows, id, c)))
             .collect();
         if missing.is_empty() {
             return true;
         }
+        if cover.too_large() {
+            self.match_too_large(at);
+            return true;
+        }
         let names = missing
             .iter()
-            .map(|(c, w)| format!("`{}`", w.as_deref().unwrap_or(&c.name)))
+            .map(|(_, w)| format!("`{w}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        let at = first_token(e, K::MATCH_KW).map_or_else(|| span(e), |t| tspan(&t));
         let mut d = Diagnostic::error(
             "E0501",
             format!(
@@ -16938,12 +16850,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         if let Some(last) = arms.last() {
             let arms_text: Vec<String> = missing
                 .iter()
-                .map(|(c, w)| match w {
-                    Some(w) => format!("{w} => todo()"),
-                    None => {
-                        let payload = if c.payload.is_empty() { "" } else { "(..)" };
-                        format!("{}{payload} => todo()", c.name)
-                    }
+                .map(|(c, w)| {
+                    let whole = *w == c.name && !c.payload.is_empty();
+                    format!("{w}{} => todo()", if whole { "(..)" } else { "" })
                 })
                 .collect();
             let (at, text) = insert_arms(last, &arms_text);
@@ -16958,83 +16867,6 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         self.diags.push(d);
         true
-    }
-
-    /// For case `c` of enum `id` that `rows` do not fully cover, the payload
-    /// patterns no row matches (`Wrap(Blue)` when only `Wrap(Red)` is
-    /// written), or None when the whole case is missing.
-    fn case_witness(&self, rows: &[Vec<Pat>], id: u32, c: usize) -> Option<String> {
-        let mut flat = Vec::new();
-        for r in rows {
-            expand_or(r, &mut flat);
-        }
-        let n = self.enums[id as usize].cases[c].payload.len();
-        let fields = self.witness(&specialize(&flat, c, n), n)?;
-        if fields.iter().all(|f| f == "_") {
-            return None;
-        }
-        Some(self.render(Ty::Enum(id), c, &fields))
-    }
-
-    /// A value no row of `rows` matches, as one pattern for each of the
-    /// `columns` (`_` where any value will do), or None if every value is
-    /// matched.
-    fn witness(&self, rows: &[Vec<Pat>], columns: usize) -> Option<Vec<String>> {
-        let Some(rest) = columns.checked_sub(1) else {
-            return rows.is_empty().then(Vec::new);
-        };
-        let mut flat = Vec::new();
-        for r in rows {
-            expand_or(r, &mut flat);
-        }
-        let ty = flat.iter().find_map(|r| match &r[0] {
-            Pat::Ctor(ty, ..) => Some(*ty),
-            _ => None,
-        });
-        let all = self.constructors(&flat);
-        let missing = all.iter().position(|(_, seen)| !seen);
-        let (Some(ty), None) = (ty, missing) else {
-            let mut w = vec!["_".to_string()];
-            w.extend(self.witness(&default_rows(&flat), rest)?);
-            if let (Some(ty), Some(c)) = (ty, missing) {
-                w[0] = self.render(ty, c, &vec!["_".to_string(); all[c].0]);
-            }
-            return Some(w);
-        };
-        all.iter().enumerate().find_map(|(c, &(n, _))| {
-            let mut w = self.witness(&specialize(&flat, c, n), n + rest)?;
-            let head = self.render(ty, c, &w[..n]);
-            w.splice(..n, [head]);
-            Some(w)
-        })
-    }
-
-    /// Constructor `c` of type `ty` as a pattern with the patterns `fields`.
-    fn render(&self, ty: Ty, c: usize, fields: &[String]) -> String {
-        let any = fields.iter().all(|f| f == "_");
-        let name = match ty {
-            Ty::Enum(e) => &self.enums[e as usize].cases[c].name,
-            Ty::Bool => return (c == 1).to_string(),
-            _ if any => return "_".to_string(),
-            Ty::Struct(id) => {
-                let names = self.structs[id as usize].fields.iter().map(|f| &f.name);
-                let written = names.zip(fields).filter(|(_, f)| *f != "_");
-                let mut parts: Vec<String> = written.map(|(n, f)| format!("{n}: {f}")).collect();
-                if parts.len() < fields.len() {
-                    parts.push("..".to_string());
-                }
-                return format!("{{ {} }}", parts.join(", "));
-            }
-            _ if fields.len() == 1 => return format!("({},)", fields[0]),
-            _ => return format!("({})", fields.join(", ")),
-        };
-        if fields.is_empty() {
-            name.clone()
-        } else if any {
-            format!("{name}(..)")
-        } else {
-            format!("{name}({})", fields.join(", "))
-        }
     }
 
     fn unreachable_arm(&mut self, arm: &SyntaxNode) {
