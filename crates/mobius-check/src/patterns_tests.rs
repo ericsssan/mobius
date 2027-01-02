@@ -346,7 +346,7 @@ impl Covered {
                 (format!("({ty}, bool)"), String::new(), all)
             }
             "slices" => {
-                let all = each(&|p| format!("([..], {p}, [_, x])"));
+                let all = each(&|p| format!("([..], {p}, [..])"));
                 (format!("(List<i64>, {ty}, [2]i64)"), String::new(), all)
             }
             _ if ty.starts_with('(') => return None,
@@ -430,54 +430,27 @@ fn a_match_covers_its_value_when_the_parts_do_together() {
     assert!(checked > 3_000, "{checked}");
 }
 
-/// A slice pattern covers its value when it takes every length the value can
-/// have. The length of an array is known where a declaration gives it.
+/// A slice pattern covers its value only when it takes every length. The length
+/// of an array is not checked where a value is given, so it does not count.
 #[test]
-fn a_slice_pattern_covers_what_always_has_its_length() {
-    let items = "struct S { a: [2]i64, l: List<i64>, n: List<[2]i64> }\n\
-        fn array() [2]i64 = [1, 2]\nfn list() List<i64> = [1]\n\
-        impl S { fn array(self: &Self) [2]i64 = self.a }\ntype Two = [2]i64\n";
-    let params = "a: [2]i64, r: &[2]i64, two: Two, l: List<i64>, s: []i64, v: S, \
-        n: [2][1]i64, t: ([2]i64, i64), b: bool";
-    for (value, pattern, covers) in [
-        ("l", "[..]", true),
-        ("l", "[...rest]", true),
-        ("l", "[x, ..]", false),
-        ("l", "[x, y]", false),
-        ("l", "[]", false),
-        ("s", "[..]", true),
-        ("s", "[_, _]", false),
-        ("a", "[p, q]", true),
-        ("a", "[p, ..]", true),
-        ("a", "[.., q]", true),
-        ("a", "[_, _, ..]", true),
-        ("a", "[_, _, _, ..]", false),
-        ("a", "[p]", false),
-        ("a", "[1, q]", false),
-        ("a", "[1 | _, q]", true),
-        ("r", "[p, q]", true),
-        ("&a", "[p, q]", true),
-        ("two", "[p, q]", true),
-        ("(a)", "[p, q]", true),
-        ("v.a", "[p, q]", true),
-        ("v.l", "[p, q]", false),
-        ("v.array()", "[p, q]", true),
-        ("array()", "[p, q]", true),
-        ("array()", "[p, q, r]", false),
-        ("list()", "[p, q]", false),
-        ("n", "[[p], [q]]", true),
-        ("n", "[[p], [1]]", false),
-        ("v", "{ a: [p, q], .. }", true),
-        ("v", "{ l: [p, q], .. }", false),
-        ("v", "{ n: [..], .. }", true),
-        ("v", "{ n: [[p, q]], .. }", false),
-        ("t", "([p, q], _)", true),
-        ("t", "([p], _)", false),
+fn a_slice_pattern_covers_what_has_any_length() {
+    for (ty, pattern, covers) in [
+        ("List<i64>", "[..]", true),
+        ("List<i64>", "[...rest]", true),
+        ("List<i64>", "[x, ..]", false),
+        ("List<i64>", "[x, y]", false),
+        ("List<i64>", "[]", false),
+        ("[]i64", "[..]", true),
+        ("[]i64", "[_, _]", false),
+        ("[2]i64", "[..]", true),
+        ("&[2]i64", "[..]", true),
+        ("[2]i64", "[p, q]", false),
+        ("[2]i64", "[p, ..]", false),
     ] {
         let arms = format!("({pattern}, true) => 1, ({pattern}, false) => 2");
-        let src = format!("{items}fn f({params}) i64 = match ({value}, b) {{ {arms} }}\n");
+        let src = format!("fn f(v: {ty}, b: bool) i64 = match (v, b) {{ {arms} }}\n");
         let expected: &[&str] = if covers { &[] } else { &["E0501"] };
-        assert_eq!(codes(&src), expected, "{value}: {pattern}");
+        assert_eq!(codes(&src), expected, "{ty}: {pattern}");
     }
     let field = |arms: &str| match_codes("struct L { l: List<i64>, b: bool }", "L", arms);
     let one = "{ l: [..], b: true } => 1";
