@@ -1065,6 +1065,30 @@ fn an_errdefer_runs_before_the_bindings_of_its_block_end() {
 }
 
 #[test]
+fn an_errdefer_runs_only_at_a_return_that_may_be_an_error() {
+    let f = |defer: &str, inner: &str| {
+        codes(&format!(
+            "error E {{ A }}\nfn g(b: bool) E!i64 = if b {{ error.A }} else {{ 1 }}\nfn f(b: bool) E!i64 {{\n    let o = mk()\n    var keep = &o\n    {defer} show(keep)\n    {{\n        let t = mk()\n        keep = &t\n        if b {{ {inner} }}\n        keep = &o\n    }}\n    1\n}}\n"
+        ))
+    };
+    for defer in ["errdefer", "errdefer |e|"] {
+        for success in ["return 1", "return 1 + 2", "return ok(1)"] {
+            assert_eq!(f(defer, success), NONE, "{defer} {success}");
+        }
+        for error in [
+            "return error.A",
+            "return E.A",
+            "return g(b)",
+            "return try g(b)",
+            "let n = try g(b)",
+            "return if b { error.A } else { 1 }",
+        ] {
+            assert_eq!(f(defer, error), ["E0707"], "{defer} {error}");
+        }
+    }
+}
+
+#[test]
 fn the_fallback_of_a_catch_moves() {
     for catch in ["catch { take(u)\n1 }", "catch e => { take(u)\n1 }"] {
         let f = |after: &str| {
@@ -1075,6 +1099,11 @@ fn the_fallback_of_a_catch_moves() {
         assert_eq!(f("take(u)"), ["E0701"], "{catch}");
         assert_eq!(f("print(\"${n}\")"), NONE, "{catch}");
     }
+    // A bare name as the fallback is no binder: it is moved.
+    let code = codes(
+        "error E { A }\nfn load() E!User = error.A\nfn f(d: User) {\n    let x = load() catch d\n    take(x)\n    take(d)\n}\n",
+    );
+    assert_eq!(code, ["E0701"]);
 }
 
 #[test]

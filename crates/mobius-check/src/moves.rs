@@ -3282,7 +3282,8 @@ impl Mover<'_> {
                     }
                 }
                 let saved = self.state.clone();
-                self.run_exits(0, true);
+                let may_fail = !self.facts.success_returns.contains(&span(e));
+                self.run_exits(0, may_fail);
                 if !self.state.dead {
                     if let Some(exits) = self
                         .lambdas

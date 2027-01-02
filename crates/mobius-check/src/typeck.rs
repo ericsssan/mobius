@@ -1686,6 +1686,7 @@ struct Checker<'a> {
     /// one `error.Case` per case of its sets.
     union_enums: HashMap<u32, u32>,
     /// Expressions whose type is an error union, for E0807.
+    success_returns: std::collections::HashSet<Span>,
     union_exprs: std::collections::HashSet<Span>,
     fn_tys: Vec<FnTy>,
     fn_ty_ids: HashMap<FnTy, u32>,
@@ -1923,6 +1924,8 @@ pub struct Facts {
     /// While-let conditions that produce an owned prelude Option.
     pub owned_while_conditions: std::collections::HashSet<Span>,
     /// Expressions whose type is an error union.
+    /// `return`s whose value is known not to be an error.
+    pub(crate) success_returns: std::collections::HashSet<Span>,
     pub union_exprs: std::collections::HashSet<Span>,
     /// Member accesses reported as E1505 (the whole `x.f` span).
     pub hidden_exprs: std::collections::HashSet<Span>,
@@ -2037,6 +2040,7 @@ fn declared<'a>(
         union_ids: HashMap::new(),
         union_enums: HashMap::new(),
         union_exprs: std::collections::HashSet::new(),
+        success_returns: std::collections::HashSet::new(),
         fn_tys: Vec::new(),
         fn_ty_ids: HashMap::new(),
         composites: Types::default(),
@@ -2202,6 +2206,7 @@ pub(crate) fn check_module(
         owned_pattern_bindings: c.owned_pattern_bindings,
         owned_while_conditions: c.owned_while_conditions,
         union_exprs: c.union_exprs,
+        success_returns: c.success_returns,
         hidden_exprs: c.hidden_exprs,
         types: c.types,
     };
@@ -9954,6 +9959,18 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     self.expect(self.ret, Ty::Void, e);
                     Ty::Void
                 };
+                // An `errdefer` runs unless the value is known to be a success.
+                let success = operand.as_ref().is_none_or(|v| {
+                    Self::ungroup_expr(v).kind() == K::OK_EXPR
+                        || self
+                            .known_return(found, v)
+                            .is_some_and(|t| !matches!(t, Ty::Union(_)))
+                });
+                if success {
+                    self.success_returns.insert(span(e));
+                } else {
+                    self.success_returns.remove(&span(e));
+                }
                 if self.lambdas > 0 {
                     let at = operand.as_ref().unwrap_or(e);
                     let known = self.known_return(found, at);
