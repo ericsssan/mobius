@@ -126,7 +126,7 @@ const REJECTED: &[Case] = &[
     case("ref_literal_case_type", 152, "E0401", NONE,
         "fn val(o: &Option<bool>) {}\nfn f() { val(&Some(1)) }",
         "fn val(o: &Option<u8>) {}\nfn f() { val(&Some(1)) }"),
-    case("ref_literal_case_range", 152, "E0401", NONE,
+    case("ref_literal_case_range", 152, "E0101", NONE,
         "fn val(o: &Option<u8>) {}\nfn f() { val(&Some(256)) }",
         "fn val(o: &Option<u8>) {}\nfn f() { val(&Some(255)) }"),
     case("ref_assignment", 152, "E0401", REFS,

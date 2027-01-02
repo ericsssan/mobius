@@ -3494,23 +3494,25 @@ fn reference_pointee_check_takes_literals_in_generic_cases_as_written() {
 
 #[test]
 fn reference_pointee_check_still_rejects_literals_that_do_not_fit() {
-    for (accepted, rejected) in [
-        ("val(&Some(255))", "val(&Some(256))"),
-        ("val(&Some(0))", "val(&Some(-1))"),
-        ("walk(&Node(1, 2))", "walk(&Node(1, 300))"),
+    for (accepted, rejected, code) in [
+        ("val(&Some(255))", "val(&Some(256))", "E0101"),
+        ("val(&Some(0))", "val(&Some(-1))", "E0101"),
+        ("walk(&Node(1, 2))", "walk(&Node(1, 300))", "E0101"),
         (
             "let a: u8 = 1\nwalk(&Node(a, 2))",
             "let a = 1\nwalk(&Node(a, 2))",
+            "E0401",
         ),
         (
             "let o: Option<u8> = Some(1)\nval(&o)",
             "let o = Some(1)\nval(&o)",
+            "E0401",
         ),
     ] {
         let src = format!("{LITERALS}fn f() {{\n{accepted}\n}}");
         assert_eq!(codes(&src), Vec::<&str>::new(), "{src}");
         let wrong = src.replace(accepted, rejected);
-        assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+        assert_eq!(codes(&wrong), [code], "{wrong}");
     }
     let src = format!("{LITERALS}fn g(o: &Option<Id>) {{}}\nfn f() {{ g(&Some(1)) }}");
     assert_eq!(codes(&src), ["E0401"], "{src}");
@@ -3541,17 +3543,23 @@ fn reference_pointee_check_ignores_branches_that_never_return() {
         let wrong = src.replace("Some(1)", "Some(300)");
         let wrong = wrong.replace("Leaf(1)", "Leaf(300)");
         let wrong = wrong.replace("if c { 1 }", "if c { 300 }");
-        assert_eq!(codes(&wrong), ["E0401"], "{wrong}");
+        assert_eq!(codes(&wrong), ["E0101"], "{wrong}");
     }
-    for body in [
-        "val(&Some(-(1)))",
-        "val(&Some(-(300)))",
-        "val(&Some(if c { 1 } else { 300 }))",
-        "val(&(if c { id(Some(1)) } else { panic(\"x\") }))",
-        "let o = Some(1)\nval(&(if c { o } else { panic(\"x\") }))",
+    for (body, code) in [
+        ("val(&Some(-(1)))", "E0101"),
+        ("val(&Some(-(300)))", "E0101"),
+        ("val(&Some(if c { 1 } else { 300 }))", "E0101"),
+        (
+            "val(&(if c { id(Some(1)) } else { panic(\"x\") }))",
+            "E0401",
+        ),
+        (
+            "let o = Some(1)\nval(&(if c { o } else { panic(\"x\") }))",
+            "E0401",
+        ),
     ] {
         let src = format!("{LITERALS}fn id<T>(t: T) T = t\nfn f(c: bool) {{\n{body}\n}}");
-        assert_eq!(codes(&src), ["E0401"], "{src}");
+        assert_eq!(codes(&src), [code], "{src}");
     }
 }
 
@@ -3773,7 +3781,7 @@ fn borrowed_list_literal_takes_its_expected_width() {
         "fn acc(a: []u8) {}\n",
         &[
             "fn f() { acc(&[1, 2]) }",
-            "fn f() { acc(&[1 + 2, -(3)]) }",
+            "fn f() { acc(&[1 + 2, 3]) }",
             "fn f(x: u8) { acc(&[x, 1]) }",
             "fn f(c: bool) { acc(if c { (&[1]) } else { (&[]) }) }",
             "fn f() { let k = acc\nk(&[1]) }",
@@ -3785,6 +3793,38 @@ fn borrowed_list_literal_takes_its_expected_width() {
             "fn f(x: &List<u8>) { var a = x\na = &[1, 2] }",
         ],
     );
+}
+
+/// Brackets do not change which number it is. What is not a plain number is
+/// not looked into.
+#[test]
+fn a_negative_number_in_brackets_is_in_the_range_of_its_type() {
+    for place in [
+        "let x: TYPE = @",
+        "let x: Option<TYPE> = Some(@)",
+        "let x: &Option<TYPE> = &Some(@)",
+        "let x: List<TYPE> = [1 + 2, @]",
+        "take(@)",
+        "let q = [y, @]",
+    ] {
+        for (ty, value, expected) in [
+            ("i8", "-128", &[][..]),
+            ("i8", "-(128)", &[]),
+            ("i8", "-(129)", &["E0101"]),
+            ("u8", "-3", &["E0101"]),
+            ("u8", "-(3)", &["E0101"]),
+            ("u8", "-((3))", &["E0101"]),
+            ("u8", "-(300)", &["E0101"]),
+            ("u8", "-(1 + 2)", &[]),
+            ("i8", "-(y)", &[]),
+            ("u8", "-(-(3))", &[]),
+        ] {
+            let body = place.replace('@', value);
+            let src = format!("fn take(n: TYPE) {{}}\nfn f(y: TYPE) {{\n{body}\n}}\n");
+            let src = src.replace("TYPE", ty);
+            assert_eq!(codes(&src), expected, "{src}");
+        }
+    }
 }
 
 #[test]
@@ -5190,7 +5230,12 @@ fn real(xs: &List<i64>) Option<fn() i64> = Some(one)
         "let o: W<List<u8>> = q.look() catch W.V([\"a\"])",
     ] {
         let (found, src) = check(&format!("fn f<T>(c: bool, q: T) {{ {body} }}"));
-        assert_eq!(found, ["E0401"], "{src}");
+        let code = if body.contains("300") {
+            "E0101"
+        } else {
+            "E0401"
+        };
+        assert_eq!(found, [code], "{src}");
     }
     for body in [
         "let o: W<List<u8>> = q.look() catch W.V([1])",
@@ -5315,9 +5360,12 @@ fn a_branch_without_a_type_does_not_hide_a_wrong_one() {
             assert!(found.is_empty(), "{src}\n{found:?}");
         }
     }
-    for value in ["q.look() catch [\"a\"]", "p.unwrapOr([300])"] {
+    for (value, code) in [
+        ("q.look() catch [\"a\"]", "E0401"),
+        ("p.unwrapOr([300])", "E0101"),
+    ] {
         let (found, src) = check(value, "let xs: List<u8> = VALUE\n1");
-        assert_eq!(found, ["E0401"], "{src}");
+        assert_eq!(found, [code], "{src}");
     }
     let place = "let g = () => { return (1, 2) }\nlet v: bool = VALUE\n1";
     let (found, src) = check("if c { g() } else { 5 }", place);

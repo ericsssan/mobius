@@ -327,3 +327,263 @@ fn pair<A, B>(a: A, b: B) P<A, B> = P { a: a, b: b }
         assert_eq!(codes(&src), [""; 0], "{make}");
     }
 }
+
+const PLACES: &str = "struct H<T> { f: T }
+struct W<A> { a: A, b: A }
+struct X<A> { a: H<A>, b: List<A>, c: Option<A>, d: (A, i64), e: fn() A, g: fn(A) A }
+enum C<A> { V(a: H<A>, b: (A, i64), c: fn() A), N }
+fn two<A>(a: A, b: A) {}
+fn read(h: &H<u8>) {}
+fn write(h: &mut H<u8>) {}
+fn h8() H<u8> = H { f: 1 }
+fn b8() u8 = 1
+fn id8(x: u8) u8 = x
+fn no() bool = true
+fn stop8() never = panic(\"a\")
+";
+
+/// The code of `body` in a function with a `c: bool` and a `y: u8`.
+fn in_places(body: &str) -> Vec<&'static str> {
+    codes(&format!("{PLACES}fn f(c: bool, y: u8) {{\n{body}\n}}\n"))
+}
+
+/// Every field in turn is the one that says the type, before or after the
+/// others.
+#[test]
+fn each_field_can_say_the_arguments_of_a_literal() {
+    let open = [
+        "H { f: 1 }",
+        "[1, 2]",
+        "None",
+        "(1, 2)",
+        "() => 1",
+        "x => x",
+    ];
+    let known = ["h8()", "[1, y]", "Some(y)", "(y, 2)", "b8", "id8"];
+    let wrong = [
+        "H { f: true }",
+        "[true]",
+        "Some(300)",
+        "(true, 2)",
+        "no",
+        "(x: bool) => x",
+    ];
+    let names = ["a", "b", "c", "d", "e", "g"];
+    let literal = |values: &[&str], order: &mut dyn Iterator<Item = usize>| {
+        let fields: Vec<_> = order
+            .map(|i| format!("{}: {}", names[i], values[i]))
+            .collect();
+        format!("X {{ {} }}", fields.join(", "))
+    };
+    for i in 0..names.len() {
+        let mut values = open;
+        values[i] = known[i];
+        for literal in [
+            literal(&values, &mut (0..6)),
+            literal(&values, &mut (0..6).rev()),
+        ] {
+            let right = format!("let q = {literal}\nlet z: X<u8> = q");
+            assert_eq!(in_places(&right), [""; 0], "{right}");
+            let other = right.replace("X<u8>", "X<i64>");
+            assert_eq!(in_places(&other), ["E0401"], "{other}");
+        }
+        for (j, &bad) in wrong.iter().enumerate().filter(|(j, _)| *j != i) {
+            let mut values = values;
+            values[j] = bad;
+            for literal in [
+                literal(&values, &mut (0..6)),
+                literal(&values, &mut (0..6).rev()),
+            ] {
+                let found = in_places(&format!("let q = {literal}"));
+                assert!(!found.is_empty(), "{literal}");
+            }
+        }
+    }
+    for (body, expected) in [
+        (
+            "let q = C.V(H { f: 1 }, (y, 2), () => 1)\nlet z: C<u8> = q",
+            &[][..],
+        ),
+        ("let q = C.V(h8(), (true, 2), b8)", &["E0401"]),
+        ("let q = W { a: 1, b: 2 }\nlet z: W<i64> = q", &[]),
+        ("let q = W { a: 1, b: 2 }\nlet z: W<u8> = q", &["E0401"]),
+        ("let h = h8()\nlet q = H { ...h }\nlet z: H<u8> = q", &[]),
+        ("let h = h8()\nlet q = H { ...h, f: 300 }", &["E0101"]),
+    ] {
+        assert_eq!(in_places(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_literal_in_a_literal_is_checked_once() {
+    let deep = (0..40).fold("y".to_string(), |v, _| format!("H {{ f: {v} }}"));
+    assert_eq!(in_places(&format!("let q = {deep}")), [""; 0]);
+    let wide = (0..40).fold("1".to_string(), |v, _| format!("[{v}]"));
+    assert_eq!(in_places(&format!("let q = {wide}")), [""; 0]);
+}
+
+/// Each table of types, and a value that is in it when its number is settled.
+const TABLES: [(&str, &str); 10] = [
+    ("value_types", "let q = [H { f: 1 }, h8()]"),
+    ("call_args", "read(&H { f: 1 })"),
+    ("shared_pointees", "read(&H { f: 1 })"),
+    ("exclusive_pointees", "write(&mut H { f: 1 })"),
+    ("noncopy_reference_pointees", "read(&H { f: 1 })"),
+    ("checked_expression_items", "let q = [() => 1, () => y]"),
+    (
+        "checked_inner_items",
+        "let q = () => [[H { f: 1 }], [h8()]]",
+    ),
+    ("callback_items", "let q = [() => 1, () => y]"),
+    (
+        "callback_iterable_items",
+        "let q = [(n: u8) => [H { f: 1 }], (n: u8) => [h8()]]",
+    ),
+    (
+        "callback_option_items",
+        "let q = [(n: u8) => Some(1), (n: u8) => Some(n)]",
+    ),
+];
+
+#[test]
+fn a_table_that_is_not_settled_is_an_internal_error() {
+    use crate::typeck::open::FORGOTTEN;
+    for (table, body) in TABLES {
+        assert_eq!(in_places(body), [""; 0], "{body}");
+        FORGOTTEN.set(table);
+        let found = std::panic::catch_unwind(|| in_places(body));
+        FORGOTTEN.set("");
+        let error = found.expect_err(table);
+        let message = error.downcast_ref::<String>().expect("a message");
+        assert!(message.starts_with(table), "{table}: {message}");
+    }
+}
+
+/// A new table by span is settled with the others, or named here with the
+/// reason why no number in it can be open.
+#[test]
+fn every_table_of_types_is_settled() {
+    let source = include_str!("typeck.rs");
+    let fields = source
+        .split("\nstruct Checker<")
+        .nth(1)
+        .expect("the checker");
+    let fields = fields.split("\n}\n").next().expect("its fields");
+    let plain = [
+        "BorrowAccess",
+        "Option",
+        "Ownership",
+        "Owner",
+        "SelfMode",
+        "Span",
+        "Storage",
+        "SyntaxNode",
+        "Vec",
+        "bool",
+        "usize",
+        "CaseCall",
+        "BorrowedOptionBinding",
+    ];
+    let named = [
+        // The open and the settled values themselves.
+        "open",
+        "settled",
+        // Receivers: nothing beside a receiver gives it a type.
+        "method_recv",
+        "borrowed_field_receivers",
+        "enumerated",
+        "iterator_values",
+        // Results of calls, which have no open number.
+        "checked_method_results",
+        "call_ref_access",
+        "option_call_results",
+        "method_ref_results",
+        "method_callees",
+        "cap_rets",
+        // Values with a type that is declared or a type parameter.
+        "declared_results",
+        "param_values",
+        "scalar_referents",
+        "indexed_tuple_items",
+        "borrowed_struct_places",
+        // Filled for a lambda only where its result is wanted.
+        "contextual_lambda_bodies",
+        // `expect_argument` asks the branch again.
+        "untyped_joins",
+    ];
+    let mut tables = 0;
+    for field in fields.lines().map(str::trim) {
+        let Some((name, held)) = field.split_once(": HashMap<Span, ") else {
+            continue;
+        };
+        let mut types = held
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty());
+        if types.all(|t| plain.contains(&t)) {
+            continue;
+        }
+        let settled = TABLES.iter().any(|(table, _)| *table == name);
+        assert!(settled != named.contains(&name), "{name}");
+        tables += usize::from(settled);
+    }
+    assert_eq!(tables, TABLES.len());
+}
+
+/// Beside an open number too, a value without a type is no capability.
+#[test]
+fn nothing_untyped_is_a_capability_in_a_literal() {
+    let items = "struct H<T> { c: Fs, n: T }
+struct O<T> { c: Option<Fs>, n: T }
+struct M<T> { c: Map<i64, Fs>, n: T }
+struct L<T> { c: List<Fs>, n: T }
+struct T2<T> { c: (i64, (Fs, u8)), n: T }
+struct P { c: (Fs, i64) }
+struct F { c: (Fs, fn() u8) }
+struct N { c: (i64, (Fs, u8)) }
+struct G<T> { c: (Fs, T, fn() u8) }
+enum D<T> { V(c: (Fs, fn() u8), n: T) }
+fn stop() never = panic(\"a\")
+enum E<T> { V(c: (Fs, i64), n: T) }
+";
+    for place in [
+        "let q = H { c: @, n: 1 }",
+        "let q = [H { c: fs, n: 1 }, #]",
+        "let q = [#, H { c: fs, n: 1 }]",
+        "let q = [Some(H { c: fs, n: 1 }), Some(#)]",
+        "let q = O { c: Some(@), n: 1 }",
+        "let q = L { c: [@], n: 1 }",
+        "let q = T2 { c: (1, (@, 2)), n: 1 }",
+        "let q = P { c: (@, 1) }",
+        "let q = P { c: if c { (fs, 1) } else { (@, 1) } }",
+        "let t = (@, 1)\nlet q = P { c: t }",
+        "let t = (@, stop)\nlet q = F { c: t }",
+        "let u = (@, y)\nlet t = (1, u)\nlet q = T2 { c: t, n: 1 }",
+        "let t = (@, 1, stop)\nlet q = G { c: t }",
+        "let t = (@, stop)\nlet q = D.V(t, 1)",
+        "let q = E.V((@, 1), 1)",
+        "let q: E<u8> = E.V((@, 1), 1)",
+    ] {
+        let check = |value: &str, whole: &str| {
+            let body = place.replace('@', value).replace('#', whole);
+            let params = "fs: Fs, c: bool, xs: List<i64>, y: u8";
+            let src = format!("{items}fn f({params}) {{\nlet w = xs.handle()\n{body}\n}}\n");
+            (codes(&src), src)
+        };
+        let (found, src) = check("fs", "H { c: fs, n: 2 }");
+        assert_eq!(found, [""; 0], "{src}");
+        for (value, whole) in [("w", "w"), ("\"a\"", "\"a\"")] {
+            let (found, src) = check(value, whole);
+            assert_eq!(found, ["E0401"], "{src}");
+        }
+    }
+    for body in [
+        "M { c: xs.handle(), n: 1 }",
+        "{ let t = (1, xs.handle())\nT2 { c: t, n: 1 } }",
+        "{ let t = (1, xs.handle())\nN { c: t } }",
+        "P { c: if c { (fs, 1) } }",
+        "P { c: {} }",
+    ] {
+        let src = format!("{items}fn f(fs: Fs, c: bool, xs: List<i64>) {{ let q = {body} }}\n");
+        assert_eq!(codes(&src), ["E0401"], "{src}");
+    }
+}

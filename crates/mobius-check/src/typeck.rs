@@ -19,12 +19,14 @@ use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
 use rowan::NodeOrToken;
 
 mod cover;
+pub(crate) mod open;
 mod patterns;
 pub(crate) mod places;
 mod types;
 mod values;
 
 use cover::{Cover, Pat};
+use open::{Open, Part};
 use types::{Generic, Over, Types, Whole};
 #[cfg(test)]
 pub(crate) use types::{STEPS, same_parameters};
@@ -1154,16 +1156,10 @@ struct EnumCase {
     name_span: Option<Span>,
     /// Payload field types (empty for unit cases like `Empty`).
     payload: Vec<Ty>,
+    /// The payload fields that are tuples, parallel to `payload`.
+    tuples: Vec<Option<IteratorItem>>,
     /// Payload field names, parallel to `payload`.
     fields: Vec<String>,
-}
-
-/// What a generic enum case was built from: its generic, its case and each
-/// argument's payload field, type and value.
-struct InferredCase {
-    generic: u32,
-    case: usize,
-    args: Vec<(usize, Ty, SyntaxNode)>,
 }
 
 /// The enum that the receiver of `q.Case` names.
@@ -1678,7 +1674,11 @@ struct Checker<'a> {
     option_payload_values: HashMap<Span, SyntaxNode>,
     /// Unit cases, and payload cases typed without an expected type, of
     /// generic enums.
-    inferred_cases: HashMap<Span, InferredCase>,
+    inferred_cases: HashMap<Span, Vec<SyntaxNode>>,
+    /// The values of this function with numbers that nothing settled yet.
+    open: HashMap<Span, Open>,
+    /// The values whose numbers got a type after they were checked.
+    settled: HashMap<Span, (SyntaxNode, Ty)>,
     prelude_some_calls: HashSet<Span>,
     param_values: HashMap<Span, (Ty, Option<BorrowAccess>)>,
     unions: Vec<UnionDef>,
@@ -2032,6 +2032,8 @@ fn declared<'a>(
         inferred_reference_bindings: HashSet::new(),
         option_payload_values: HashMap::new(),
         inferred_cases: HashMap::new(),
+        open: HashMap::new(),
+        settled: HashMap::new(),
         prelude_some_calls: HashSet::new(),
         param_values: HashMap::new(),
         unions: Vec::new(),
@@ -2129,6 +2131,7 @@ pub(crate) fn check_module(
     c.inferred_sets(root);
     for item in root.children() {
         c.item(&item);
+        c.settle_rest();
     }
     // After the items: a lowered union words its sets from the resolved type.
     c.check_types(root);
@@ -3037,12 +3040,8 @@ impl Checker<'_> {
             }
             seen.insert(text.clone(), tspan(&name));
             let tnode = f.children().find(|c| c.kind().is_type());
-            let ty =
-                (tnode.as_ref()).map_or(Ty::Unknown, |t| self.lower_to(t, over.as_deref_mut()));
+            let (ty, tuple) = self.field_type(tnode.as_ref(), over.as_deref_mut());
             let hint = tnode.as_ref().map_or(Hint::None, |t| self.type_hints(t));
-            let tuple = (tnode.as_ref())
-                .map(|t| self.item_to(t, over.as_deref_mut()))
-                .filter(|item| matches!(item, IteratorItem::Tuple(..)));
             let written = tnode.map_or(Whole::UNKNOWN, |t| self.whole(&t));
             fields.push(Field {
                 hint,
@@ -3055,6 +3054,21 @@ impl Checker<'_> {
             });
         }
         fields
+    }
+
+    /// The type of a field written as `written`, and the tuple that it is.
+    fn field_type(
+        &mut self,
+        written: Option<&SyntaxNode>,
+        mut over: Option<&mut Over>,
+    ) -> (Ty, Option<IteratorItem>) {
+        let Some(written) = written else {
+            return (Ty::Unknown, None);
+        };
+        let ty = self.lower_to(written, over.as_deref_mut());
+        let whole = self.whole(written);
+        let tuple = matches!(self.matched(whole), Ty::Tuple(_));
+        (ty, tuple.then(|| self.item_to(written, over)))
     }
 
     /// Register a generic enum declaration.
@@ -3729,6 +3743,7 @@ impl Checker<'_> {
             name: "ok".into(),
             name_span: None,
             payload: vec![def.ok],
+            tuples: vec![None],
             fields: vec!["value".into()],
         }];
         match &def.set {
@@ -3739,6 +3754,7 @@ impl Checker<'_> {
                             name: format!("error.{}", c.name),
                             name_span: c.name_span.clone(),
                             payload: c.payload.clone(),
+                            tuples: c.tuples.clone(),
                             fields: c.fields.clone(),
                         });
                     }
@@ -3748,6 +3764,7 @@ impl Checker<'_> {
                 name: "error e".into(),
                 name_span: None,
                 payload: Vec::new(),
+                tuples: Vec::new(),
                 fields: Vec::new(),
             }),
         }
@@ -3956,14 +3973,13 @@ impl Checker<'_> {
                 .map_or(Vec::new(), |fl| {
                     fl.children().filter(|f| f.kind() == K::FIELD).collect()
                 });
-            let payload: Vec<Ty> = nodes
+            let (payload, tuples) = nodes
                 .iter()
                 .map(|f| {
-                    f.children()
-                        .find(|c| c.kind().is_type())
-                        .map_or(Ty::Unknown, |t| self.lower_to(&t, over.as_deref_mut()))
+                    let written = f.children().find(|c| c.kind().is_type());
+                    self.field_type(written.as_ref(), over.as_deref_mut())
                 })
-                .collect();
+                .unzip();
             let fields = nodes
                 .iter()
                 .map(|f| {
@@ -3975,6 +3991,7 @@ impl Checker<'_> {
                 name: text,
                 name_span: has_spans.then(|| tspan(&name_tok)),
                 payload,
+                tuples,
                 fields,
             });
         }
@@ -4030,10 +4047,7 @@ impl Checker<'_> {
                     .inferred_cases
                     .get(&span(&result))
                     .is_some_and(|built| {
-                        built
-                            .args
-                            .iter()
-                            .any(|(.., arg)| self.is_slice_or_untyped_list(arg))
+                        built.iter().any(|arg| self.is_slice_or_untyped_list(arg))
                     }),
             }
         })
@@ -6183,6 +6197,7 @@ impl Checker<'_> {
         self.reference_values.clear();
         self.option_payload_values.clear();
         self.inferred_cases.clear();
+        self.settle_rest();
         self.param_values.clear();
         self.scopes.pop();
     }
@@ -6681,8 +6696,15 @@ impl Checker<'_> {
         {
             self.contextual_lambda_bodies.insert(span(e), found);
         }
+        let mut open = None;
         let ret = match ret_want {
             Ty::Unknown | Ty::Ref(_) => {
+                let values = returns
+                    .iter()
+                    .map(|(t, v)| (t.unwrap_or(Ty::Unknown), v.clone()));
+                let tail = operand.iter().filter(|_| found != Ty::Void);
+                let values: Vec<_> = values.chain(tail.map(|v| (found, v.clone()))).collect();
+                open = self.common_type(&values).map(|t| (t, values));
                 // An expected result such as `dyn Trait` has no type here, and
                 // the returns need not agree on one.
                 let report = (expected.is_none() && !method_arg)
@@ -6718,13 +6740,20 @@ impl Checker<'_> {
                 self.require_exclusive_value(&value);
             }
         }
-        self.intern_fn(FnTy {
+        let mut def = FnTy {
             params,
             items,
             ret,
             ret_access,
             escaping,
-        })
+        };
+        if let Some((open, values)) = open.filter(|_| !ret.is_opaque()) {
+            def.ret = open;
+            let ty = self.intern_fn(def);
+            let parts = values.into_iter().map(|(_, v)| (Part::Result, v));
+            return self.note_open(e, ty, parts.collect());
+        }
+        self.intern_fn(def)
     }
 
     /// E0809 for control flow in `n` that leaves the defer body `d`:
@@ -7916,6 +7945,9 @@ impl Checker<'_> {
         if self.untyped_authority(expected, found, at) {
             return;
         }
+        if self.takes(expected, at) {
+            return self.settle(expected, at);
+        }
         if self.fits(expected, found) {
             if let (Ty::Int(i), Ty::IntLit) = (expected, found) {
                 self.literal_range(i, at);
@@ -7927,11 +7959,6 @@ impl Checker<'_> {
             }
             return;
         }
-        // Behind a borrow, a generic case's literals have not taken their
-        // type from the destination.
-        if matches!(found, Ty::Ref(_)) && self.literals_fit(self.deref_ty(expected), at) {
-            return;
-        }
         self.type_mismatch(expected, found, at);
     }
 
@@ -7940,18 +7967,7 @@ impl Checker<'_> {
         if matches!(expected, Ty::Unknown | Ty::Void | Ty::Never) {
             return;
         }
-        let mut at = Self::ungroup_expr(at);
-        while at.kind() == K::BLOCK {
-            let last = at.children().last().and_then(|s| {
-                if s.kind() == K::EXPR_STMT {
-                    s.children().find(|c| is_expr(c.kind()))
-                } else {
-                    Some(s).filter(|s| is_expr(s.kind()))
-                }
-            });
-            let Some(last) = last else { return };
-            at = Self::ungroup_expr(&last);
-        }
+        let at = Self::inner_value(at);
         for (t, branch) in self
             .untyped_joins
             .get(&span(&at))
@@ -7960,42 +7976,6 @@ impl Checker<'_> {
         {
             self.expect_argument(&(expected, None, false), t, &branch);
         }
-    }
-
-    /// Whether the literals of a branch that was checked without the expected
-    /// type, such as a `break` value, fit `want`.
-    fn literal_branch_fits(&self, want: Ty, branch: &SyntaxNode) -> bool {
-        let mut results = Vec::new();
-        tails(branch, &mut results);
-        results.iter().all(|value| match (want, value.kind()) {
-            (Ty::Union(u), _) if !self.fits(want, self.value_type(value)) => {
-                self.literal_branch_fits(self.unions[u as usize].ok, value)
-            }
-            (Ty::List(l), K::LIST_EXPR) => value
-                .children()
-                .filter(|c| is_expr(c.kind()))
-                .all(|item| self.literal_branch_fits(self.element(l), &item)),
-            (Ty::Int(int), _) if mobius_syntax::integer_literal(value).is_some() => {
-                literal_fits(int, Some(value.clone()))
-            }
-            (Ty::Struct(id), K::STRUCT_LIT) if self.struct_literal_fits(id, value) => true,
-            (Ty::Enum(id), _) if self.inferred_cases.contains_key(&span(value)) => {
-                self.case_literals_fit(id, &self.inferred_cases[&span(value)])
-            }
-            _ => self.fits(want, self.value_type(value)) || self.literals_fit(want, value),
-        })
-    }
-
-    /// Whether a generic enum case that was checked without the expected type
-    /// fits the enum `id`, with the literals in its arguments.
-    fn case_literals_fit(&self, id: u32, built: &InferredCase) -> bool {
-        let def = &self.enums[id as usize];
-        def.generic.as_ref().is_some_and(|g| g.0 == built.generic)
-            && built.args.iter().all(|(field, found, arg)| {
-                let want = def.cases[built.case].payload[*field];
-                (*found != Ty::IntLit && self.fits(want, *found))
-                    || self.literal_branch_fits(want, arg)
-            })
     }
 
     fn note_branches(&mut self, e: &SyntaxNode, branches: &[(Ty, SyntaxNode)]) {
@@ -8253,7 +8233,7 @@ impl Checker<'_> {
     }
 
     fn reference_mismatch<'a>(
-        &self,
+        &mut self,
         reference: &'a ReferenceExpectation,
         found: Ty,
         result: &SyntaxNode,
@@ -8351,7 +8331,7 @@ impl Checker<'_> {
     /// unions, function types, type parameters, untyped literals and unknown
     /// types are not compared, nor are two instances of one generic type when
     /// a type argument is one of those.
-    fn incompatible_pointee(&self, want: Ty, found: Ty, value: &SyntaxNode) -> Option<String> {
+    fn incompatible_pointee(&mut self, want: Ty, found: Ty, value: &SyntaxNode) -> Option<String> {
         let have = self.deref_ty(self.pointee_of(value).unwrap_or(found));
         let same_generic = self
             .generic_name(want)
@@ -8361,8 +8341,11 @@ impl Checker<'_> {
             || (same_generic && !(self.is_concrete(want) && self.is_concrete(have)))
             || self.fits(want, have)
             || (want == Ty::Str && have == Ty::String)
-            || self.literals_fit(want, value)
         {
+            return None;
+        }
+        if self.takes(want, value) {
+            self.settle(want, value);
             return None;
         }
         // A written `&mut T` binding keeps its mode in the message.
@@ -8385,51 +8368,6 @@ impl Checker<'_> {
             _ => "",
         };
         Some(format!("{prefix}{}", self.tn(have)))
-    }
-
-    /// Whether `value` is a generic enum case, possibly borrowed, whose type
-    /// is not `want` only because its number literals defaulted to `i64`.
-    fn literals_fit(&self, want: Ty, value: &SyntaxNode) -> bool {
-        let value = Self::ungroup_expr(value);
-        if value.kind() == K::PREFIX_EXPR && ref_access(&value).is_some() {
-            return value
-                .children()
-                .find(|c| is_expr(c.kind()))
-                .is_some_and(|operand| self.literals_fit(want, &operand));
-        }
-        let mut results = Vec::new();
-        tails(&value, &mut results);
-        // A branch that never returns yields no value to compare.
-        results.retain(|result| !self.never_exprs.contains(&span(result)));
-        !results.is_empty()
-            && results.iter().all(|result| {
-                if result.kind() == K::PREFIX_EXPR && ref_access(result).is_some() {
-                    return self.literals_fit(want, result);
-                }
-                let (Ty::Enum(id), Some(built)) = (want, self.inferred_cases.get(&span(result)))
-                else {
-                    return false;
-                };
-                let def = &self.enums[id as usize];
-                if def.generic.as_ref().is_none_or(|g| g.0 != built.generic) {
-                    return false;
-                }
-                built.args.iter().all(|(field, found, arg)| {
-                    let want = def.cases[built.case].payload[*field];
-                    match (want, *found) {
-                        (Ty::Int(int), Ty::IntLit) => {
-                            let mut literals = Vec::new();
-                            tails(arg, &mut literals);
-                            literals.into_iter().all(|literal| {
-                                mobius_syntax::integer_literal(&literal).is_none()
-                                    || literal_fits(int, Some(literal))
-                            })
-                        }
-                        (_, Ty::IntLit) => false,
-                        _ => self.fits(want, *found) || self.literals_fit(want, arg),
-                    }
-                })
-            })
     }
 
     fn is_comparable(ty: Ty) -> bool {
@@ -8571,9 +8509,10 @@ impl Checker<'_> {
         let (neg, lit) = match at.kind() {
             K::LITERAL => (false, at.clone()),
             K::PREFIX_EXPR if first_token(at, K::MINUS).is_some() => {
-                match at.children().find(|c| c.kind() == K::LITERAL) {
-                    Some(l) => (true, l),
-                    None => return,
+                let operand = at.children().find(|c| is_expr(c.kind()));
+                match operand.map(|c| Self::ungroup_expr(&c)) {
+                    Some(l) if l.kind() == K::LITERAL => (true, l),
+                    _ => return,
                 }
             }
             _ => return,
@@ -8590,9 +8529,9 @@ impl Checker<'_> {
     fn check_literal_range(&mut self, ty: Int, at: &SyntaxNode, neg: bool, v: u128) -> bool {
         let ok = ty.holds_literal(neg, v);
         if !ok {
-            self.diags.push(Diagnostic::error(
+            self.say(Diagnostic::error(
                 "E0101",
-                format!("literal out of range for {}", ty.name()),
+                format!("literal `{}` is out of range for {}", at.text(), ty.name()),
                 span(at),
             ));
         }
@@ -9054,8 +8993,8 @@ impl Checker<'_> {
     }
 
     /// Whether a lambda with the result `want` may return `value`.
-    fn return_fits(&self, want: Ty, have: Ty, value: &SyntaxNode) -> bool {
-        self.fits(want, have) || have != Ty::Void && self.literal_branch_fits(want, value)
+    fn return_fits(&mut self, want: Ty, have: Ty, value: &SyntaxNode) -> bool {
+        self.fits(want, have) || self.takes(want, value)
     }
 
     /// The non-generic enum whose case `recv.name` is, and whether the case
@@ -9385,34 +9324,6 @@ impl Checker<'_> {
             sources += 1;
         }
         sources > 0
-    }
-
-    /// Whether no part of `t` is unknown.
-    fn fully_known(&self, t: Ty) -> bool {
-        match t {
-            Ty::Unknown => false,
-            Ty::Ref(r) => self.fully_known(self.composites.refs[r].1),
-            Ty::List(l) => self.fully_known(self.element(l)),
-            Ty::Map(m) => {
-                let (k, v) = self.entry(m);
-                self.fully_known(k) && self.fully_known(v)
-            }
-            Ty::Union(u) => self.fully_known(self.unions[u as usize].ok),
-            Ty::Func(f) => {
-                let f = &self.fn_tys[f as usize];
-                self.fully_known(f.ret) && f.params.iter().all(|&t| self.fully_known(t))
-            }
-            Ty::Enum(id) => self.enums[id as usize]
-                .generic
-                .as_ref()
-                .is_none_or(|(_, args)| args.iter().all(|&t| self.fully_known(t))),
-            Ty::Struct(id) => self
-                .struct_instances
-                .iter()
-                .filter(|(_, known)| **known == id)
-                .all(|((_, args), _)| args.iter().all(|&t| self.fully_known(t))),
-            _ => true,
-        }
     }
 
     /// Whether `expected` promises `never` where the type of `found` is not
@@ -10051,6 +9962,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 // Infer the element type locally, including deferred enum cases.
                 // An empty list retains an unknown element type.
                 let mut first = Ty::Unknown;
+                let mut items = Vec::new();
                 let mut late = Vec::new();
                 let mut owned_items = self.lambdas > 0;
                 if owned_items {
@@ -10070,23 +9982,37 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                         }
                         if first.is_opaque() && !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never) {
                             first = t;
-                        } else {
-                            self.expect(first.defaulted(), t, &c);
                         }
+                        items.push((t, c));
                     } else {
                         self.walk(&c);
                     }
                 }
-                if owned_items && late.is_empty() && !first.is_opaque() {
+                let owned_items = owned_items && late.is_empty() && !first.is_opaque();
+                let mut all = self.common_type(&items);
+                for c in std::mem::take(&mut late) {
+                    items.push((self.deferred(&c, all.unwrap_or(first)), c));
+                    all = self.common_type(&items).or(all);
+                }
+                let first = all.map_or(first, |t| self.settled(t));
+                if owned_items {
                     self.checked_inner_items
                         .insert(span(e), IteratorItem::value(first.defaulted(), None));
                 }
-                for c in late {
-                    let t = self.deferred(&c, first);
-                    self.expect(first.defaulted(), t, &c);
+                let open = all.filter(|&t| self.has_open(t));
+                for (t, c) in &items {
+                    if open.is_none() {
+                        self.expect(first, *t, c);
+                    } else if t.is_opaque() {
+                        self.untyped_authority(first, *t, c);
+                    }
                 }
-                if !first.is_opaque() {
-                    self.list_of(first.defaulted())
+                if let Some(open) = open {
+                    let parts = items.into_iter().map(|(_, c)| (Part::Item, c));
+                    let list = self.list_of(open);
+                    self.note_open(e, list, parts.collect())
+                } else if !first.is_opaque() {
+                    self.list_of(first)
                 } else {
                     let mut items = e.children().map(|c| self.iterator_value(&c));
                     match items.next() {
@@ -10890,8 +10816,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let generic = path.as_ref().filter(|_| id.is_none());
         let generic = generic.and_then(|p| self.generic_literal(p, want));
         let id = id.or(generic);
-        // The instance with its type arguments left open, and its values.
-        let open = generic.filter(|&id| !self.is_known(Ty::Struct(id)));
+        // With arguments left open, its parameters and their values.
+        let open = generic.filter(|&id| !self.fully_known(Ty::Struct(id)));
+        let open = open.and_then(|id| self.struct_template(id));
         let mut given = Vec::new();
         if let (Some(id), Some(p)) = (id, &path) {
             let def = &self.structs[id as usize];
@@ -10926,16 +10853,23 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         continue;
                     };
                     let value = c.children().find(|x| is_expr(x.kind()));
-                    let field_ty = id
-                        .and_then(|i| {
-                            self.structs[i as usize]
-                                .fields
-                                .iter()
-                                .find(|f| f.name == tok.text())
-                                .map(|f| f.ty)
-                        })
-                        .unwrap_or(Ty::Unknown);
+                    let field = id.and_then(|i| {
+                        let mut fields = self.structs[i as usize].fields.iter();
+                        fields.position(|f| f.name == tok.text())
+                    });
+                    let field_ty = id.zip(field).map_or(Ty::Unknown, |(id, at)| {
+                        self.structs[id as usize].fields[at].ty
+                    });
+                    // The value of an open field is looked at with the others.
+                    let later = open.as_ref().zip(field).filter(|((template, ids), at)| {
+                        let field = &self.structs[*template as usize].fields[*at];
+                        !seen.contains_key(&field.name)
+                            && (self.mentions_params(field.ty, ids)
+                                || (field.tuple)
+                                    .is_some_and(|t| self.iterator_item_mentions_params(t, ids)))
+                    });
                     let found = match &value {
+                        Some(_) if later.is_some() => Ty::Unknown,
                         Some(v) => self.expr_as(v, field_ty),
                         None => {
                             let found = self.shorthand(&tok);
@@ -10971,6 +10905,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         continue;
                     }
                     seen.insert(name, tspan(&tok));
+                    if let (Some((_, at)), Some(value)) = (later, &value) {
+                        given.push((Part::Field(0, at), None, value.clone()));
+                        continue;
+                    }
                     match &value {
                         Some(value) => {
                             if let Some(item) = tuple {
@@ -10985,16 +10923,28 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             self.ownerships.insert(span(&c), ownership);
                         }
                     }
-                    let value = value.unwrap_or(c);
-                    self.expect_owned(want, found, &value);
-                    given.push((tok.text().to_string(), found, value));
+                    if let Some((_, at)) = later {
+                        given.push((Part::Field(0, at), Some(found), c));
+                        continue;
+                    }
+                    let value = value.as_ref().unwrap_or(&c);
+                    match tuple {
+                        Some(tuple) => {
+                            let want = self.item_type(tuple);
+                            let found = self.open_type(value, found);
+                            self.expect_part(want, found, value);
+                        }
+                        None => self.expect_owned(want, found, value),
+                    }
                 }
                 K::SPREAD => {
                     spread = true;
                     if let Some(v) = c.children().find(|x| is_expr(x.kind())) {
                         let t = self.expr(&v);
-                        if let Some(id) = id.filter(|_| open.is_none()) {
-                            self.expect_owned(Ty::Struct(id), t, &v);
+                        match id {
+                            _ if open.is_some() => given.push((Part::Same, Some(t), v)),
+                            Some(id) => self.expect_owned(Ty::Struct(id), t, &v),
+                            None => {}
                         }
                     }
                 }
@@ -11030,8 +10980,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
         }
         match open {
-            Some(_) if spread => Ty::Unknown,
-            Some(open) => self.solve_literal(open, &given),
+            Some((template, ids)) => (self)
+                .construct(e, Ty::Struct(template), &ids, &[], given)
+                .unwrap_or(Ty::Unknown),
             None => Ty::Struct(id),
         }
     }
@@ -13548,6 +13499,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .any(|c| c.payload.iter().any(|&p| self.holds_authority_in(p, seen))),
             Ty::Union(u) => self.holds_authority_in(self.unions[u as usize].ok, seen),
             Ty::List(l) => self.holds_authority_in(self.element(l), seen),
+            Ty::Tuple(t) => {
+                (self.composites.tuples[t].iter()).any(|&slot| self.holds_authority_in(slot, seen))
+            }
             Ty::Map(m) => {
                 let (k, v) = self.entry(m);
                 self.holds_authority_in(k, seen) || self.holds_authority_in(v, seen)
@@ -14765,6 +14719,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             return result;
         }
+        let common = self.common_branches(e, &vals);
         self.declared_results.remove(&span(e));
         if vals.iter().all(|(t, _)| *t != Ty::Void) {
             let values: Vec<_> = vals.iter().map(|(_, v)| v.clone()).collect();
@@ -14772,6 +14727,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             self.declared_results.insert(span(e), shared);
         }
         self.note_branches(e, &vals);
+        if let Some(t) = common {
+            return t;
+        }
         let mut ty = Ty::Never;
         let mut known = Ty::Never;
         for (t, v) in &vals {
@@ -14805,11 +14763,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let (then, els) = match (parts.get(1), parts.get(2)) {
             (Some(t), Some(b)) if want.is_opaque() && self.defers(t) && !self.defers(b) => {
                 let et = self.expr(b);
-                (Some(self.deferred(t, et)), Some((et, b.clone())))
+                let open = self.open_type(b, et);
+                (Some(self.deferred(t, open)), Some((et, b.clone())))
             }
             (Some(t), Some(b)) if want.is_opaque() && self.defers(b) => {
                 let tt = self.expr_as(t, want);
-                let w = if self.defers(t) { Ty::Unknown } else { tt };
+                let w = match self.defers(t) {
+                    true => Ty::Unknown,
+                    false => self.open_type(t, tt),
+                };
                 (Some(tt), Some((self.deferred(b, w), b.clone())))
             }
             (t, b) => (
@@ -14826,7 +14788,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 self.expect_owned(want, et, &eb);
                 want
             }
-            (Some(t), Some((et, eb))) => match self.join_branches(t, et, false) {
+            (Some(t), Some((et, eb))) => match (self)
+                .common_branches(e, &[(t, parts[1].clone()), (et, eb.clone())])
+                .or_else(|| self.join_branches(t, et, false))
+            {
                 Some(j) => j,
                 None => {
                     self.type_mismatch(t, et, &eb);
@@ -14916,10 +14881,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         } else {
                             self.expr_as(&c, want)
                         };
-                        if first_known.is_opaque()
-                            && !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never)
-                        {
-                            first_known = t;
+                        let open = self.open_type(&c, t);
+                        if first_known.is_opaque() && !open.is_opaque() {
+                            first_known = open;
+                        } else if let Some(both) = self.unite(first_known, open) {
+                            first_known = both;
                         }
                         bodies[i] = Some((t, c));
                     }
@@ -14975,7 +14941,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 return Ty::Unknown;
             }
             // When every arm diverges, the patterns may still leave a value out.
-            return match self.join_match_bodies(&bodies) {
+            return match self.join_match_bodies(e, &bodies) {
                 Ty::Never => Ty::Unknown,
                 t => t,
             };
@@ -14988,7 +14954,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             return as_union(self, &bodies);
         }
         self.note_branches(e, &bodies);
-        self.join_match_bodies(&bodies)
+        self.join_match_bodies(e, &bodies)
     }
 
     /// Whether the arms of a match on a value that is not typed as an enum
@@ -15366,7 +15332,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         Some(binding.clone())
     }
 
-    fn join_match_bodies(&mut self, bodies: &[(Ty, SyntaxNode)]) -> Ty {
+    fn join_match_bodies(&mut self, e: &SyntaxNode, bodies: &[(Ty, SyntaxNode)]) -> Ty {
+        if let Some(t) = self.common_branches(e, bodies) {
+            return t;
+        }
         // Keep compatibility evidence even when an unknown arm prevents us
         // from reporting a known result type.
         let mut known = Ty::Never;
@@ -16189,14 +16158,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             if self.lambdas > 0 && Some(g) == self.prelude_option_id() && tok.text() == "None" {
                 self.prelude_none_values.insert(span(e));
             }
-            // A sibling's type may have been passed down as `want`, so a
-            // unit case is recorded either way.
-            let case = InferredCase {
-                generic: g,
-                case: c,
-                args: Vec::new(),
-            };
-            self.inferred_cases.insert(span(e), case);
+            self.inferred_cases.insert(span(e), Vec::new());
             if want.is_none() && direct {
                 self.cannot_infer(e, &tok, g);
             }
@@ -16226,59 +16188,39 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             for (v, &k) in values.iter().zip(&slots) {
                 let Some(v) = v else { continue };
                 let t = self.expr_as(v, payload[k]);
-                self.expect(payload[k], t, v);
+                match self.part_type(Ty::Enum(id), Part::Field(c, k)) {
+                    want @ Ty::Tuple(_) => {
+                        let found = self.open_type(v, t);
+                        self.expect_part(want, found, v);
+                    }
+                    want => self.expect(want, t, v),
+                }
             }
             return Some(Ty::Enum(id));
         }
         // Infer the arguments from the payload values.
-        let mut inferred = known;
-        // A parameter whose value is untyped: not inferable, but no error.
-        let mut blocked = false;
-        let mut typed = Vec::new();
-        let mut built = Vec::new();
-        for (v, &k) in values.iter().zip(&slots) {
-            let Some(v) = v else { continue };
-            let t = if self.lambdas > 0 && self.prelude_some_calls.contains(&span(e)) {
-                self.expr_as(v, Ty::Unknown)
-            } else {
-                self.expr(v)
-            };
-            built.push((k, t, v.clone()));
-            if let Some(p) = fields[k].1 {
-                if t == Ty::IntLit && inferred[p].is_none() {
-                    self.literal_range(Int::I64, v);
-                }
-                match inferred[p] {
-                    None if !matches!(t, Ty::Unknown | Ty::Ref(_) | Ty::Never) => {
-                        inferred[p] = Some(t.defaulted());
-                    }
-                    Some(prev) => self.expect(prev, t, v),
-                    None => blocked = true,
-                }
-            } else {
-                typed.push((k, t, v.clone()));
-            }
-        }
-        let Some(args) = inferred.into_iter().collect::<Option<Vec<Ty>>>() else {
-            if !blocked && direct {
-                self.cannot_infer(e, &tok, g);
+        let given: Vec<_> = (values.into_iter().zip(slots))
+            .filter_map(|(v, k)| Some((Part::Field(c, k), None, v?)))
+            .collect();
+        let built = given.iter().map(|(.., v)| v.clone()).collect();
+        let Some((template, ids)) = self.enum_template(g) else {
+            for (.., v) in &given {
+                self.expr(v);
             }
             return Some(Ty::Unknown);
         };
-        let Some(id) = self.instantiate(g, args) else {
-            return Some(Ty::Unknown);
-        };
-        for (k, t, v) in typed {
-            let p = self.enums[id as usize].cases[c].payload[k];
-            self.expect_owned(p, t, &v);
+        match self.construct(e, Ty::Enum(template), &ids, &known, given) {
+            Ok(t) => {
+                self.inferred_cases.insert(span(e), built);
+                Some(t)
+            }
+            Err(blocked) => {
+                if !blocked && direct {
+                    self.cannot_infer(e, &tok, g);
+                }
+                Some(Ty::Unknown)
+            }
         }
-        let case = InferredCase {
-            generic: g,
-            case: c,
-            args: built,
-        };
-        self.inferred_cases.insert(span(e), case);
-        Some(Ty::Enum(id))
     }
 
     /// E0401 for a generic enum case whose type arguments nothing fixes:
@@ -16350,7 +16292,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             self.loose -= 1;
             return t;
         }
-        self.expr_as(e, want)
+        let settled = self.settled(want);
+        let t = self.expr_as(e, settled);
+        self.note_open(e, want, Vec::new());
+        t
     }
 
     /// Whether `name` is a case of any enum, generic or not. A lowercase case of
@@ -19159,12 +19104,15 @@ fn option_callback_tails(expr: &SyntaxNode, out: &mut Vec<SyntaxNode>) -> bool {
     }
 }
 
-fn lambda_arity(lambda: &SyntaxNode) -> usize {
+fn lambda_params(lambda: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
     child(lambda, K::PARAM_LIST)
         .unwrap_or_else(|| lambda.clone())
         .children()
         .filter(|p| p.kind() == K::LAMBDA_PARAM)
-        .count()
+}
+
+fn lambda_arity(lambda: &SyntaxNode) -> usize {
+    lambda_params(lambda).count()
 }
 
 fn lambda_has_explicit_return(lambda: &SyntaxNode) -> bool {

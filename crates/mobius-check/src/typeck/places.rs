@@ -167,7 +167,11 @@ impl Checker<'_> {
             (Ty::Struct(_), Ty::Struct(_)) if !self.is_known(found) => true,
             (Ty::Enum(_), Ty::Enum(_)) if !self.is_known(found) => true,
             (_, Ty::Func(_) | Ty::Ref(_)) => false,
-            _ => self.literal_branch_fits(ty, at),
+            _ if self.takes(ty, at) => {
+                self.settle(ty, at);
+                true
+            }
+            _ => false,
         };
         if self.fits(ty, found) || !open {
             self.expect_reference(ty, reference.as_ref(), found, at, true);

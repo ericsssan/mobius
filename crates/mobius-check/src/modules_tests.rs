@@ -2049,9 +2049,9 @@ fn checked_list_map_requires_contextual_explicit_returns_to_fit() {
 fn checked_list_map_requires_literals_to_fit_the_default_integer() {
     for (literal, expected) in [
         ("9223372036854775807", &["E0401"][..]),
-        ("9223372036854775808", NONE.as_slice()),
+        ("9223372036854775808", &["E0101"][..]),
         ("-(9223372036854775808)", &["E0401"][..]),
-        ("-(9223372036854775809)", NONE.as_slice()),
+        ("-(9223372036854775809)", &["E0101"][..]),
     ] {
         for (binding, callback) in [
             (String::new(), format!("n => ({literal})")),
