@@ -1722,7 +1722,7 @@ struct Checker<'a> {
     /// The functions declared under each type name and method name, with
     /// their modules, and the signatures read from them so far.
     method_decls: HashMap<(String, String), Vec<(usize, SyntaxNode)>>,
-    method_sigs: HashMap<(String, String), Option<Rc<FnSig>>>,
+    method_sigs: HashMap<(Ty, String, String), Option<Rc<FnSig>>>,
     /// The lambda arguments whose expected result is a type parameter that the
     /// call has to solve.
     result_param_lambdas: HashSet<Span>,
@@ -9140,7 +9140,7 @@ impl Checker<'_> {
         let method = first_token(callee, K::IDENT)?.text().to_string();
         let receiver = self.receiver_type(&recv);
         if let Some(owner) = self.owner_name(receiver) {
-            return Some((self.declared_signature(owner, method)?, 1));
+            return Some((self.declared_signature(owner, method, receiver)?, 1));
         }
         // `Type.method(...)`
         if !matches!(recv.kind(), K::PATH_EXPR | K::FIELD_EXPR) {
@@ -9154,7 +9154,7 @@ impl Checker<'_> {
         let owner = self
             .alias_head(&recv, &path)
             .unwrap_or_else(|| self.canon(&path));
-        Some((self.declared_signature(owner, method)?, 0))
+        Some((self.declared_signature(owner, method, Ty::Unknown)?, 0))
     }
 
     /// The name that the methods of `t`, a declared type, are declared under.
@@ -9189,12 +9189,25 @@ impl Checker<'_> {
             .map_or(Ty::Unknown, Ty::Enum)
     }
 
-    /// The signature of `owner`'s function `name`, if it is declared once.
-    fn declared_signature(&mut self, owner: String, name: String) -> Option<Rc<FnSig>> {
-        let key = (owner, name);
-        if let Some(known) = self.method_sigs.get(&key) {
+    /// The signature of `owner`'s function `name`, if it is declared once, with
+    /// the type arguments of `receiver` where that is an instance of `owner`.
+    fn declared_signature(
+        &mut self,
+        owner: String,
+        name: String,
+        receiver: Ty,
+    ) -> Option<Rc<FnSig>> {
+        let args = match receiver {
+            Ty::Struct(id) => self.structs[id as usize].args.clone(),
+            Ty::Enum(id) => (self.enums[id as usize].generic.clone()).map_or(Vec::new(), |g| g.1),
+            _ => Vec::new(),
+        };
+        let receiver = (!args.is_empty()).then_some(receiver);
+        let cached = (receiver.unwrap_or(Ty::Unknown), owner.clone(), name.clone());
+        if let Some(known) = self.method_sigs.get(&cached) {
             return known.clone();
         }
+        let key = (owner, name);
         let sig = match self.method_decls.get(&key).map(Vec::as_slice) {
             Some([(module, f)]) => {
                 let (module, f) = (*module, f.clone());
@@ -9204,18 +9217,30 @@ impl Checker<'_> {
                     .map(|&id| Ty::Struct(id))
                     .or_else(|| self.enum_ids.get(&key.0).map(|&id| Ty::Enum(id)))
                     .or_else(|| self.distinct_types.get(&key.0).copied())
+                    .or(receiver)
                     .unwrap_or_else(|| self.open_instance(&key.0));
-                // The parameters of the impl or trait are not filled in here.
+                // A parameter of the impl or trait is the argument where the
+                // impl names it, and not filled in elsewhere.
                 let own = own_generics(&f);
-                let params = f
-                    .ancestors()
-                    .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+                let holder =
+                    (f.ancestors()).find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL));
+                let target = holder.as_ref().and_then(implementing_type);
+                let target = target.and_then(|t| child(&t, K::GENERIC_ARGS));
+                let named: Vec<String> = (target.iter().flat_map(|args| args.children()))
+                    .filter(|a| a.kind().is_type())
+                    .map(|a| a.text().to_string().trim().to_string())
+                    .collect();
+                let params = holder
                     .and_then(|n| child(&n, K::GENERIC_PARAMS))
                     .into_iter()
                     .flat_map(|params| params.children().collect::<Vec<_>>())
                     .filter_map(|p| Some(first_token(&p, K::IDENT)?.text().to_string()))
                     .filter(|name| !own.contains(name))
-                    .map(|name| (name, Ty::Unknown));
+                    .map(|name| {
+                        let at = named.iter().position(|n| *n == name);
+                        let arg = at.and_then(|i| args.get(i).copied());
+                        (name, arg.unwrap_or(Ty::Unknown))
+                    });
                 let env = std::iter::once(("Self".to_string(), owner))
                     .chain(params)
                     .collect();
@@ -9228,7 +9253,7 @@ impl Checker<'_> {
             }
             _ => None,
         };
-        self.method_sigs.insert(key, sig.clone());
+        self.method_sigs.insert(cached, sig.clone());
         sig
     }
 

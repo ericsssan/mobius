@@ -1,5 +1,5 @@
-//! Values that take their type from a declaration: cases and literals of
-//! generic structs.
+//! Values that take their type from a declaration: cases, literals of generic
+//! structs and calls of methods.
 
 use crate::check_source;
 
@@ -142,13 +142,168 @@ fn f(f: u8) { let h = H { f }
 }
 
 #[test]
+fn a_method_with_arguments_gives_its_written_result() {
+    let items = r#"struct Box<T> { v: T }
+impl<T> Box<T> {
+  fn get(self) T = self.v
+  fn two(self: &Self, k: i64) i64 = k
+  fn with(self, v: T) Box<T> = Box { v: v }
+  fn make(v: T) Box<T> = Box { v: v }
+  fn map<U>(self, f: fn(T) U) Box<U> = Box { v: f(self.v) }
+  fn refr(self: &Self, k: i64) &T = &self.v
+}
+struct Pr<A, B> { a: A, b: B }
+impl<X, Y> Pr<Y, X> { fn first(self, k: i64) Y = self.a }
+trait Name { fn name(self: &Self, k: i64) String }
+struct S { s: String }
+impl Name for S { fn name(self: &Self, k: i64) String = "a".toString() }
+impl S { fn view(self: &Self, k: i64) &str = self.s
+  fn err(self: &Self, k: i64) !i64 = k }
+fn take(s: String) {}
+"#;
+    let right = r#"
+fn f(b: Box<i64>) i64 = b.with(2).get()
+fn f(b: Box<i64>) Box<i64> = b.with(2)
+fn f(b: Box<u8>) Box<u8> = b.with(2)
+fn f() Box<i64> = Box.make(1)
+fn f(b: Box<i64>) Box<bool> = b.map(x => x > 1)
+fn f(s: S) String = s.name(1)
+fn f(s: &S) &str = s.view(1)
+fn f(p: Pr<i64, bool>) i64 = p.first(1)
+fn f<T>(b: Box<T>) T = b.get()
+fn f(b: &Box<i64>) &i64 = b.refr(1)
+fn f(b: &Box<i64>) i64 = b.two(1) + 1
+fn f<N: Name>(n: N) String = n.name(1)
+fn f(s: S) !i64 = s.err(1)
+fn f(b: &Box<i64>) u8 = b.two(1) as u8
+fn f(b: Box<List<i64>>) { for x in b.get() { let y: i64 = x } }
+fn f(s: S) { take(s.view(1).toString()) }
+fn f(o: Box<Option<i64>>) i64 = match o.get() { Some(n) => n, None => 0 }"#;
+    let wrong = r#"
+fn f(b: Box<i64>) bool = b.get()
+fn f(b: Box<i64>) Box<bool> = b.with(2)
+fn f(b: Box<i64>) { let x = b.with("s") }
+fn f(s: S) { let t: String = s.view(1) }
+fn f(p: Pr<i64, bool>) bool = p.first(1)
+fn f(s: S) i64 = s.name(1)
+fn f(s: S) { take(s.view(1)) }
+fn f(s: S) { s.err(1) }
+fn f(b: &Box<i64>) bool = b.two(1) + 1
+fn f(o: Box<Option<i64>>) i64 = match o.get() { Some(n) => n }
+fn f(o: Box<Option<i64>>) bool = match o.get() { Some(n) => n, None => 1 }"#;
+    check(items, right, wrong);
+}
+
+/// Borrows, narrow literals, `never`, casts and operators.
+#[test]
+fn a_typed_value_keeps_its_uses() {
+    let items = r#"struct P { n: i64 }
+struct G<T> { v: T }
+struct Two<A, B> { a: A, b: B }
+trait Area { fn area(self: &Self, k: i64) i64 }
+impl Area for P { fn area(self: &Self, k: i64) i64 = self.n * k }
+impl P { fn w(self: &Self, k: i64) i64 = k
+ fn u8s(self: &Self, k: i64) u8 = 3
+ fn r(self: &Self, k: i64) &P = self
+ fn dead(self: &Self, k: i64) never = panic("x")
+ fn st(self: &Self, k: i64) &str = "a"
+ fn so(self: &Self, k: i64) String = "a".toString()
+ fn tw(self: &Self, k: i64) (i64, bool) = (k, true)
+ fn no(self: &Self, k: i64) {}
+ fn op(self: &Self, k: i64) Option<i64> = Some(k)
+ fn m(self: &mut Self, k: i64) &mut i64 = &mut self.n }
+impl<T> G<T> { fn g(self: &Self, k: i64) &T = &self.v
+ fn mk(v: T) G<T> = G { v: v } }
+"#;
+    let right = r#"
+fn f(p: P) i64 = p.w(1) + 2
+fn f(p: P) i64 = p.area(1) * 2
+fn f(p: P) i64 = p.u8s(1) as i64
+fn f(p: P) i64 { if p.n > 1 { return 1 }
+    p.dead(1) }
+fn f(p: P, b: bool) i64 = if b { 1 } else { p.dead(1) }
+fn f(p: P) { let (a, b) = p.tw(1)
+    let c: i64 = a }
+fn f(p: P) { p.no(1) }
+fn f(p: P) i64 = p.op(1).unwrapOr(3)
+fn f(p: P) { let n: i64 = p.op(1)! }
+fn f(g: G<i64>) { let r: &i64 = g.g(1) }
+fn f(g: G<String>) { let r: &String = g.g(1) }
+fn f() { let g: G<u8> = G { v: 1 } }
+fn f() { let g = G { v: 1 }
+    let n: i64 = g.v }
+fn f() { let g = G<u8> { v: 255 }
+    let n: u8 = g.v }
+fn f() f64 = G<f64> { v: 1.5 }.v
+fn f() { let g: G<Option<i64>> = G { v: None } }
+fn f(p: P) bool = p.w(1) == 3 && p.w(2) < 3
+fn f(p: P) { let t: &str = p.st(1) }
+fn f(p: &P) i64 = p.r(1).n
+fn f(p: &P) i64 = p.r(1).w(2)
+fn f(p: &P) { let q: &P = p.r(1) }
+fn f(var p: P) { p.r(1)
+    p.n = 2 }
+fn f<T>(x: T) G<T> = G { v: x }
+fn f<T>(x: T) G<T> = G<T> { v: x }
+fn f(p: P) f64 = p.w(1) as f64
+fn f(b: bool) { let g: G<i64> = if b { G { v: 1 } } else { G { v: 2 } } }
+fn f() { let g: G<fn(i64) i64> = G { v: (x) => x + 1 } }
+fn f(p: P) i64 = -p.w(1)
+fn f(p: P) { let x: u8 = p.u8s(1) + 1 }
+fn f() { let g = G { v: panic("x") } }
+fn f() { var g = G<i64> { v: 1 }
+    g.v += 2
+    g = G { v: 3 } }
+fn f() { let xs: List<G<u8>> = [G { v: 1 }, G { v: 2 }] }
+fn f() Option<G<u8>> = Some(G { v: 1 })
+fn f(xs: List<i64>) { let g: G<List<i64>> = G { v: xs } }
+fn f() { let g: G<List<i64>> = G { v: [1, 2] } }
+fn f() { let g: G<List<i64>> = G { v: [] } }
+fn f() { let g: G<G<u8>> = G { v: G { v: 1 } } }"#;
+    let wrong = r#"
+fn f(p: P) bool = p.w(1)
+fn f(p: P) { let s: String = p.w(1) }
+fn f(p: P) { let s: String = p.st(1) }
+fn f(p: P) bool = p.area(1)
+fn f(p: P) u8 = p.w(1)
+fn f(p: P) i64 = p.u8s(1)
+fn f(p: P) i64 = p.op(1)
+fn f() { let g: G<String> = G { v: 1 } }
+fn f() i64 = G { v: "s" }.v
+fn f() { let g = G<u8> { v: 300 } }
+fn f() { let g = G<i64> { v: "s" } }
+fn f() { let g = G<i64> { v: 1 }
+    let b: bool = g.v }
+fn f() { let g = G<i64, i64> { v: 1 } }
+fn f() { let t = Two<i64> { a: 1, b: 2 } }
+fn f<T>(x: T) G<i64> = G { v: x }
+fn f(p: P) { if p.w(1) { } }
+fn f(p: P) bool = p.w(1) + 1
+fn f() { let g: G<G<u8>> = G { v: G { v: "s" } } }
+fn f() i64 = G { v: 1 }
+fn f(p: P) { let n: i64 = p.no(1) }"#;
+    check(items, right, wrong);
+}
+
+#[test]
 fn programs_that_ran_with_a_value_of_a_wrong_type() {
+    let add = "struct P { n: i64 }
+impl P { fn add(self: &Self, k: i64) i64 = self.n + k }
+fn main() { let p = P { n: 1 }
+    let s: String = p.add(1) }
+";
+    let view = "struct P { s: String }
+impl P { fn view(self: &Self, k: i64) &str = self.s }
+fn keep(s: String) i64 = s.len()
+fn f(p: P) { let s: String = p.view(1)
+    let n = keep(s) }
+";
     let literal = "struct H<X> { f: X }
 fn main() { let h = H<i64>{ f: \"s\" }
     let n: i64 = h.f }
 ";
     let case = "enum T { A }\nfn main() { let y: i64 = T.A }\n";
-    for src in [literal, case] {
+    for src in [add, view, literal, case] {
         assert_eq!(codes(src), ["E0401"], "{src}");
     }
 }

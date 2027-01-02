@@ -12,13 +12,21 @@ struct P { n: i64 }
 struct Box<T> { v: T }
 struct W { p: P, xs: List<char>, map: Map<char, char>, set: Set<char>, t: (List<char>, P) }
 enum E { A, B(n: i64) }
+trait Area { fn area(self: &Self, k: i64) i64 }
+impl Area for P { fn area(self: &Self, k: i64) i64 = k }
 distinct Id = u8
 impl P {
     fn take(self: &Self, x: char) {}
     fn give(x: char, n: i64 = 1) {}
+    fn letter(self: &Self, k: i64) char = 'c'
+    fn text(self: &Self, k: i64) &str = "s"
+    fn even(self: &Self, k: i64) bool = true
+    fn option(self: &Self, k: i64) Option<i64> = Some(k)
+    fn own(self: &Self, k: i64) P = P { n: k }
 }
 impl<T> Box<T> {
     fn take(self: &Self, x: char) {}
+    fn get(self: &Self, k: i64) &T = &self.v
 }
 impl E {
     fn take(self: &Self, x: char) {}
@@ -71,6 +79,12 @@ const VALUES: &[(K, &str, &str)] = &[
     (K::STRUCT_LIT, "Box<i64> { v: 7 }", "Box"),
     (K::FIELD_EXPR, "Box { v: 'c' }.v", "char"),
     (K::FIELD_EXPR, "Box<i64> { v: 7 }.v", "int"),
+    (K::CALL_EXPR, "mk().letter(1)", "char"),
+    (K::CALL_EXPR, "mk().text(1)", "str"),
+    (K::CALL_EXPR, "mk().even(1)", "bool"),
+    (K::CALL_EXPR, "mk().option(1)", "Option"),
+    (K::CALL_EXPR, "mk().own(1)", "P"),
+    (K::CALL_EXPR, "mk().area(1)", "int"),
     (K::INDEX_EXPR, "[7][0]", "int"),
     (K::UNWRAP_EXPR, "maybe()!", "int"),
     (K::CATCH_EXPR, "fails() catch 7", "int"),
