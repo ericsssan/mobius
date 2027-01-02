@@ -16251,18 +16251,17 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             return Some(Ty::Unknown);
         };
-        let Some(id) = self.instantiate(g, args) else {
+        let Some(id) = self.instantiate(g, args.clone()) else {
             return Some(Ty::Unknown);
         };
-        let number = built
-            .iter()
-            .any(|(k, t, v)| fields[*k].1.is_some() && self.may_change(*t, v));
         for (k, t, v) in typed {
             let p = self.enums[id as usize].cases[c].payload[k];
-            // A literal of a generic struct may say what the number is.
-            if number && !self.fits(p, t) && self.holds_typed_literal(&v) {
-                continue;
-            }
+            // Such a literal may say what the number is, so it counts as a
+            // value without a type.
+            let open = !self.fits(p, t)
+                && self.made_of_literal(&v)
+                && self.left_open((g, c, k), &args, &built, p);
+            let t = if open { Ty::Unknown } else { t };
             self.expect_owned(p, t, &v);
         }
         let case = InferredCase {

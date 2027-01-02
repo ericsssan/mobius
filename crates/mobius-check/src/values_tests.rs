@@ -382,6 +382,47 @@ fn maybe(fs: Fs) Option<(Fs, i64)> = Some((fs, 1))
     }
 }
 
+#[test]
+fn a_literal_in_a_case_may_say_what_a_number_beside_it_is() {
+    let items = r#"
+struct H<T> { f: T }
+enum E<T> { C(n: T, x: Option<T>), L(n: T, x: List<H<T>>), O(n: T, x: Option<List<H<T>>>),
+    H(n: T, x: H<T>), Fn(n: T, x: fn() H<T>), S(n: T, x: String), I(n: T, x: H<i64>),
+    Fs(n: T, x: Fs), Cap(n: T, x: H2<T>) }
+struct H2<T> { f: T, fs: Fs }
+fn some(h: H<u8>) Option<String> = None
+fn flag(h: H<u8>) bool = true
+fn clock(h: H<u8>) Clock = todo()
+fn same(h: H<u8>) H<u8> = h
+"#;
+    let right = r#"
+fn f(y: u8) { let e = E.H(1, H { f: y }) }
+fn f(y: u8) { let e = E.H(x: H { f: y }, n: 1) }
+fn f(y: u8) { let e = E.H(1, H<u8> { f: 1 }) }
+fn f(y: u8) { let e = E.L(1, [H { f: y }]) }
+fn f(y: u8) { let e = E.O(1, Some([H { f: y }])) }
+fn f(y: u8) { let e = E.Fn(1, () => H { f: y }) }
+fn f(y: u8, b: bool) { let e = E.H(1, if b { H { f: y } } else { H { f: y } }) }
+fn f(y: u8) { let e = E.H(1, { H { f: y } }) }
+fn f(y: u8) { let e = E.H(1, H { f: H { f: y } }.f) }
+fn f() { let e = E.S(1, "a".toString()) }
+fn f(fs: Fs) { let e = E.Fs(1, fs) }"#;
+    let wrong = r#"
+fn f() { let e = E.C(1, some(H<u8> { f: 1 })) }
+fn f() { let e = E.S(1, flag(H<u8> { f: 1 })) }
+fn f() { let e = E.Fs(1, clock(H<u8> { f: 1 })) }
+fn f() { let e = E.Fs(x: clock(H<u8> { f: 1 }), n: 1) }
+fn f(c: Clock) { let e = E.Fs(1, H { f: c }.f) }
+fn f(y: u8) { let e = E.S(1, H { f: y }) }
+fn f(y: u8) { let e = E.I(1, H { f: y }) }
+fn f(y: u8) { let e = E.H(300, same(H { f: y })) }
+fn f(b: bool, y: u8) { let e = E.H(b, H { f: y }) }
+fn f(c: Clock, y: u8) { let e = E.Cap(1, H2 { f: y, fs: c }) }
+fn f(y: u8) { let e = E.H(1, H { f: y })
+    let d: E<bool> = e }"#;
+    check(items, right, wrong);
+}
+
 /// Two values for one type parameter, in fields of each form and in places
 /// with two sides, in both orders: a known type beside the same one, another
 /// one, a value without a type, one that never comes, and a number.

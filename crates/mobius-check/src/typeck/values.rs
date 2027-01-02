@@ -113,13 +113,45 @@ impl Checker<'_> {
         never || holds_number && value.descendants_with_tokens().any(number)
     }
 
-    /// Whether a literal of a generic struct in `value` got its type.
-    pub(super) fn holds_typed_literal(&self, value: &SyntaxNode) -> bool {
-        let typed = |n: SyntaxNode| match self.value_type(&n) {
-            t @ Ty::Struct(s) => self.is_known(t) && !self.structs[s as usize].args.is_empty(),
-            _ => false,
+    /// Whether the type `want` of field `k` of case `c` of the generic enum `g`
+    /// mentions a type parameter whose argument in `args` is only the default
+    /// of numbers in the values `built`.
+    pub(super) fn left_open(
+        &mut self,
+        (g, c, k): (u32, usize, usize),
+        args: &[Ty],
+        built: &[(usize, Ty, SyntaxNode)],
+        want: Ty,
+    ) -> bool {
+        let fields = &self.generics[g as usize].cases[c].1;
+        let by_number = |i: usize| {
+            let mut given =
+                (built.iter()).filter(|(k, t, _)| fields[*k].1 == Some(i) && *t != Ty::Unknown);
+            given.all(|(_, t, v)| self.may_change(*t, v))
         };
-        (value.descendants().filter(|n| n.kind() == K::STRUCT_LIT)).any(typed)
+        let other = (args.iter().enumerate())
+            .map(|(i, &a)| if by_number(i) { Ty::Never } else { a })
+            .collect();
+        let (other, _) = self.with_discarded_diagnostics(|c| c.instantiate(g, other));
+        other.is_some_and(|id| self.enums[id as usize].cases[c].payload[k] != want)
+    }
+
+    /// Whether `value` is, or is built from, a literal of a generic struct with
+    /// a type. One in the arguments of a call says nothing about its result.
+    pub(super) fn made_of_literal(&self, value: &SyntaxNode) -> bool {
+        let value = Self::ungroup_expr(value);
+        let mut results = Vec::new();
+        tails(&value, &mut results);
+        if results != [value.clone()] {
+            return results.iter().any(|r| self.made_of_literal(r));
+        }
+        match (value.kind(), self.value_type(&value)) {
+            (K::STRUCT_LIT, t @ Ty::Struct(s)) => {
+                self.is_known(t) && !self.structs[s as usize].args.is_empty()
+            }
+            (K::CALL_EXPR, _) if !self.inferred_cases.contains_key(&span(&value)) => false,
+            _ => value.children().any(|c| self.made_of_literal(&c)),
+        }
     }
 
     /// Compare the slots of the tuple `want` that hold a capability with those
