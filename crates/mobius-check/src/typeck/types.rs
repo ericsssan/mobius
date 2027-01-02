@@ -867,13 +867,8 @@ impl Checker<'_> {
         if !self.record_types {
             return t.into();
         }
-        self.written_whole(e, t).map_or(t.into(), |w| w.or(t))
-    }
-
-    /// The whole type written for the local or field that `e` names.
-    pub(super) fn written_whole(&self, e: &SyntaxNode, t: Ty) -> Option<Whole> {
         let name = first_token(e, K::IDENT).or_else(|| single_ident(e));
-        name.and_then(|name| match e.kind() {
+        let written = name.and_then(|name| match e.kind() {
             K::PATH_EXPR => Some(self.lookup(name.text())?.written),
             // A field without a type may be hidden or not proven to be there.
             K::FIELD_EXPR if t != Ty::Unknown => {
@@ -885,7 +880,8 @@ impl Checker<'_> {
                 Some(fields.iter().find(|f| f.name == name.text())?.written)
             }
             _ => None,
-        })
+        });
+        written.map_or(t.into(), |w| w.or(t))
     }
 }
 

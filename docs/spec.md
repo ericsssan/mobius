@@ -583,6 +583,8 @@ u.rename("Bo".toString())
 ```
 Methods with a reference receiver auto-borrow it (`u.greet()` borrows `u`). Each other argument must have its parameter's type (E0401), as for a function. No extension functions: you cannot add methods to a type outside its module (E0601).
 
+A program may not declare a method on a standard type under a name that the standard library has on that type (E0316): a list, set, map, string, number, `bool`, `char`, slice, array, iterator, `Option`, error union, capability or any other built-in type, however it is named (through an alias, a generic alias or a reference). A blanket impl such as `impl<T> Tr for T` may declare no name that the standard library has on any type. Structs, enums and distinct types are the program's own, and the rule does not apply to them: the standard library declares no method on a distinct type.
+
 `Self` names the implementing type inside functions declared in an `impl` or a trait (§6.2). A use outside those contexts is E0308, including in a struct field, enum payload or error-set payload.
 
 ### 6.2 Traits
@@ -1303,6 +1305,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0313 | a struct, enum or error set contains itself by value (§4.5) | |
 | E0314 | type alias refers to itself (§4.7) | |
 | E0315 | a local variable in `comptime` code that is not usable as a generic argument (§14) | |
+| E0316 | a standard method name declared on a standard type (§6.1) | use another name, or a struct or distinct type |
 | E0403 | operator on borrows of a non-copy type without an `impl` for `&T` (§6.3) | clone the operands |
 | E0404 | struct literal missing a field without a default (§4.5) | add the field or a `...old` spread |
 | E0416 | refined-type literal out of range (§4.10) | use `T.tryFrom(x)` |

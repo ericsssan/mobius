@@ -192,6 +192,7 @@ const CALLS: &[Call] = &[
     ("String", "clear", W, "fn()", "fn() String"),
 
     ("Number", "toString", "i64", "fn() String", "fn() &str"),
+    ("Scalar", "toString", "bool", "fn() String", "fn() &str"),
     ("Number", "abs", "i64", "fn() i64", "fn() u64"),
     ("Number", "sqrt", "f64", "fn() f64", "fn() i64"),
     ("Number", "saturatingAdd", "u8", "fn(u8) u8", "fn(i64) u8"),
@@ -380,8 +381,9 @@ fn a_list_of_tuples_lends_its_items_too() {
                   fn f(xs: List<(String, i64)>) {\nlet _ = xs.map(p => take(p.0))\n}\n";
     assert_eq!(codes(source), ["E0702"]);
 }
+/// The standard type is named in many ways here.
 #[test]
-fn a_method_the_package_declares_is_not_the_std_one() {
+fn a_std_name_declared_on_a_std_type_is_refused() {
     for (source, expected) in [
         (
             r#"trait Tally { fn count(self: &Self) String }
@@ -392,7 +394,7 @@ fn f(xs: List<i64>) {
     let b = n
 }
 "#,
-            &["E0701"] as &[&str],
+            &["E0316"] as &[&str],
         ),
         (
             r#"trait Tally { fn len(self: &Self) String }
@@ -403,7 +405,7 @@ fn f(m: Map<i64, i64>) {
     let b = n
 }
 "#,
-            &["E0701"] as &[&str],
+            &["E0316"] as &[&str],
         ),
         (
             r#"trait Each { fn any(self: &Self, f: fn(String) bool) bool }
@@ -411,7 +413,7 @@ impl Each for List<String> { fn any(self: &Self, f: fn(String) bool) bool = true
 fn take(s: String) bool = true
 fn f(xs: List<String>) bool = xs.any(take)
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait Tally { fn count(self: &Self) String }
@@ -420,14 +422,14 @@ fn f(xs: List<i64>) {
     let s: String = xs.count()
 }
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait Put { fn insert(self: &mut Self, k: &str) }
 impl Put for Map<String, i64> { fn insert(self: &mut Self, k: &str) {} }
 fn f(m: &mut Map<String, i64>) { m.insert("a") }
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait Tally { fn len(self: &Self) u32 }
@@ -436,14 +438,14 @@ fn f(m: Map<i64, i64>) {
     let n: u32 = m.len()
 }
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait Pre { fn startsWith(self: &Self, c: char) bool }
 impl Pre for String { fn startsWith(self: &Self, c: char) bool = true }
 fn f(s: String) bool = s.startsWith('a')
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait T {
@@ -454,7 +456,7 @@ impl T for List<i64> {
 }
 fn f(xs: List<i64>) bool = xs.count()
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait T { fn forEach(self: &Self, f: fn(String)) }
@@ -464,7 +466,7 @@ impl T for List<String> {
 fn consume(s: String) {}
 fn g(names: List<String>) { names.forEach(consume) }
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait T { fn indexOf(self, v: i64) i64 }
@@ -478,7 +480,7 @@ fn f() {
     take(xs)
 }
 "#,
-            &["E0701"] as &[&str],
+            &["E0316", "E0701"] as &[&str],
         ),
         (
             r#"struct S { n: i64 }
@@ -493,7 +495,7 @@ fn f(xs: List<i64>) {
     s.eat()
 }
 "#,
-            &["E0701"] as &[&str],
+            &["E0316"] as &[&str],
         ),
         (
             r#"trait T {
@@ -509,7 +511,7 @@ fn f(xs: List<i64>) {
     take(a)
 }
 "#,
-            &["E0701"] as &[&str],
+            &["E0316"] as &[&str],
         ),
         (
             r#"trait T {
@@ -520,7 +522,7 @@ impl T for Map<i64, i64> {
 }
 fn f(m: Map<i64, i64>) bool = m.len()
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
         ),
         (
             r#"trait T {
@@ -531,7 +533,267 @@ impl T for String {
 }
 fn f(s: String) bool = s.startsWith('c')
 "#,
-            &[] as &[&str],
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"type L = List<i64>
+trait Tally { fn count(self: &Self) String }
+impl Tally for L { fn count(self: &Self) String = "n".toString() }
+fn f(xs: List<i64>) {
+    let n = xs.count()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0316"] as &[&str],
+        ),
+        (
+            r#"type Many<T> = List<T>
+trait Tally { fn count(self: &Self) String }
+impl<T> Tally for Many<T> { fn count(self: &Self) String = "n".toString() }
+fn f(xs: List<i64>) {
+    let n = xs.count()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0316"] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn count(self: &Self) String }
+impl Tally for []i64 { fn count(self: &Self) String = "n".toString() }
+fn f(xs: []i64) {
+    let n = xs.count()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0316"] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn count(self: &Self) String }
+impl Tally for [2]i64 { fn count(self: &Self) String = "n".toString() }
+fn f(xs: [2]i64) {
+    let n = xs.count()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0316"] as &[&str],
+        ),
+        (
+            r#"type M = Map<i64, i64>
+trait Tally { fn len(self: &Self) String }
+impl Tally for M { fn len(self: &Self) String = "n".toString() }
+fn f(m: Map<i64, i64>) {
+    let n = m.len()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0316"] as &[&str],
+        ),
+        (
+            r#"type L = List<i64>
+trait Tally { fn count(self: &Self) String }
+impl Tally for L { fn count(self: &Self) String = "n".toString() }
+fn f(xs: List<i64>) {
+    let s: String = xs.count()
+}
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"type Many<T> = List<T>
+trait Pre { fn count(self: &Self) String }
+impl<T> Pre for Many<T> { fn count(self: &Self) String = "n".toString() }
+fn f(s: List<i64>) { let c: String = s.count() }
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"type M = Map<i64, i64>
+trait Pre { fn len(self: &Self) String }
+impl Pre for M { fn len(self: &Self) String = "n".toString() }
+fn f(s: M) { let c: String = s.len() }
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"type Name = String
+trait Pre { fn startsWith(self: &Self, c: char) bool }
+impl Pre for Name { fn startsWith(self: &Self, c: char) bool = true }
+fn f(s: String) bool = s.startsWith('a')
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn count(self: &Self) String }
+impl Tally for []i64 { fn count(self: &Self) String = "n".toString() }
+fn f(xs: []i64) {
+    let s: String = xs.count()
+}
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Pre { fn count(self: &Self) String }
+impl Pre for [2]i64 { fn count(self: &Self) String = "n".toString() }
+fn f(s: [2]i64) { let c: String = s.count() }
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait T { fn len(self: &Self) bool }
+impl T for [2]i64 { fn len(self: &Self) bool = true }
+fn f(xs: [2]i64) bool = xs.len()
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait T { fn len(self: &Self) bool }
+impl T for []i64 { fn len(self: &Self) bool = true }
+fn f(xs: []i64) bool = xs.len()
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn len(self: &Self) bool }
+impl<T> Tr for T { fn len(self: &Self) bool = true }
+fn f(s: List<i64>) bool = s.len()
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Pre { fn startsWith(self: &Self, c: char) bool }
+impl Pre for str { fn startsWith(self: &Self, c: char) bool = true }
+fn f(s: &str) bool = s.startsWith('a')
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Pre { fn endsWith(self: &Self, c: char) bool }
+impl Pre for str { fn endsWith(self: &Self, c: char) bool = true }
+fn f() bool = "abc".endsWith('c')
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Pre { fn startsWith(self: &Self, c: char) bool }
+impl Pre for &str { fn startsWith(self: &Self, c: char) bool = true }
+fn f(s: &str) bool = s.startsWith('a')
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait T { fn startsWith(self: &Self, c: char) bool }
+impl T for str { fn startsWith(self: &Self, c: char) bool = true }
+fn f(s: &str) bool = s.startsWith('a')
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn endsWith(self: &str, c: char) bool }
+impl Tr for str { fn endsWith(self: &str, c: char) bool = true }
+fn f(s: &str) bool = s.endsWith('a')
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn len(self: &Self) char }
+impl Tr for []String { fn len(self: &Self) char = 'a' }
+fn f(s: String) {
+    let n: usize = s.len()
+}
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn len(self: &Self) char }
+impl Tr for []String { fn len(self: &Self) char = 'a' }
+fn f(s: String) {
+    let n: bool = s.len()
+}
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn clone(self: &Self) i64 }
+impl Tr for List<i64> { fn clone(self: &Self) i64 = 1 }
+fn f(s: List<String>) i64 = s.clone()
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn contains(self: &Self, v: i64) i64 }
+impl Tr for List<i64> { fn contains(self: &Self, v: i64) i64 = 1 }
+fn f(s: List<String>) i64 = s.contains("a".toString())
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn get(self: &Self, k: i64) i64 }
+impl Tr for Map<i64, i64> { fn get(self: &Self, k: i64) i64 = 1 }
+fn f(m: Map<String, i64>, k: String) i64 = m.get(k)
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn isSome(self: &Self) i64 }
+impl Tr for Option<i64> { fn isSome(self: &Self) i64 = 1 }
+fn f(s: Option<String>) i64 = s.isSome()
+"#,
+            &["E0316", "E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn len(self: &Self) String }
+impl Tally for List<String> { fn len(self: &Self) String = "n".toString() }
+fn g(x: i64) {}
+fn f(xs: List<i64>) {
+    let n = xs.len()
+    g(n)
+    g(n)
+}
+"#,
+            &["E0316"] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn count(self: &Self) String }
+impl Tally for List<i64> { fn count(self: &Self) String = "n".toString() }
+fn f(xs: List<String>) {
+    let n = xs.count()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0316"] as &[&str],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn another_name_or_the_users_own_type_is_not_refused() {
+    for (source, expected) in [
+        (
+            r#"trait Tr { fn trim(self: &Self) char }
+impl Tr for []String { fn trim(self: &Self) char = 'a' }
+fn take(s: String) {}
+fn f(s: String) {
+    let n: bool = s.trim()
+}
+"#,
+            &["E0401"] as &[&str],
+        ),
+        (
+            r#"trait Tr { fn toString(self) i64 }
+impl Tr for (i64, i64) { fn toString(self) i64 = 1 }
+fn f(n: i64) {
+    let s: bool = n.toString()
+}
+"#,
+            &["E0401"] as &[&str],
         ),
     ] {
         assert_eq!(codes(source), expected, "{source}");
@@ -817,294 +1079,6 @@ fn the_chained_example_of_the_spec_checks() {
 }
 
 #[test]
-fn a_declared_method_is_found_through_a_borrow_and_for_a_str() {
-    let insert = "trait Add { fn insert(self: &mut Self, k: &str) }\n\
-                  impl Add for Map<String, i64> { fn insert(self: &mut Self, k: &str) {} }\n\
-                  fn f(m: &mut Map<String, i64>) {\nm.insert(\"k\")\n}\n";
-    assert_eq!(codes(insert), [""; 0]);
-    let str = "trait Starts { fn startsWith(self: &Self, c: char) bool }\n\
-               impl Starts for str { fn startsWith(self: &Self, c: char) bool = true }\n\
-               fn f(s: String) bool = s.startsWith('a')\n";
-    assert_eq!(codes(str), [""; 0]);
-}
-
-#[test]
-fn an_impl_target_is_matched_with_its_aliases_and_arguments() {
-    for (source, expected) in [
-        (
-            r#"type L = List<i64>
-trait Tally { fn count(self: &Self) String }
-impl Tally for L { fn count(self: &Self) String = "n".toString() }
-fn f(xs: List<i64>) {
-    let n = xs.count()
-    let a = n
-    let b = n
-}
-"#,
-            &["E0701"] as &[&str],
-        ),
-        (
-            r#"type Many<T> = List<T>
-trait Tally { fn count(self: &Self) String }
-impl<T> Tally for Many<T> { fn count(self: &Self) String = "n".toString() }
-fn f(xs: List<i64>) {
-    let n = xs.count()
-    let a = n
-    let b = n
-}
-"#,
-            &["E0701"] as &[&str],
-        ),
-        (
-            r#"trait Tally { fn count(self: &Self) String }
-impl Tally for []i64 { fn count(self: &Self) String = "n".toString() }
-fn f(xs: []i64) {
-    let n = xs.count()
-    let a = n
-    let b = n
-}
-"#,
-            &["E0701"] as &[&str],
-        ),
-        (
-            r#"trait Tally { fn count(self: &Self) String }
-impl Tally for [2]i64 { fn count(self: &Self) String = "n".toString() }
-fn f(xs: [2]i64) {
-    let n = xs.count()
-    let a = n
-    let b = n
-}
-"#,
-            &["E0701"] as &[&str],
-        ),
-        (
-            r#"type M = Map<i64, i64>
-trait Tally { fn len(self: &Self) String }
-impl Tally for M { fn len(self: &Self) String = "n".toString() }
-fn f(m: Map<i64, i64>) {
-    let n = m.len()
-    let a = n
-    let b = n
-}
-"#,
-            &["E0701"] as &[&str],
-        ),
-        (
-            r#"type L = List<i64>
-trait Tally { fn count(self: &Self) String }
-impl Tally for L { fn count(self: &Self) String = "n".toString() }
-fn f(xs: List<i64>) {
-    let s: String = xs.count()
-}
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"type Many<T> = List<T>
-trait Pre { fn count(self: &Self) String }
-impl<T> Pre for Many<T> { fn count(self: &Self) String = "n".toString() }
-fn f(s: List<i64>) { let c: String = s.count() }
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"type M = Map<i64, i64>
-trait Pre { fn len(self: &Self) String }
-impl Pre for M { fn len(self: &Self) String = "n".toString() }
-fn f(s: M) { let c: String = s.len() }
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"type Name = String
-trait Pre { fn startsWith(self: &Self, c: char) bool }
-impl Pre for Name { fn startsWith(self: &Self, c: char) bool = true }
-fn f(s: String) bool = s.startsWith('a')
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait Tally { fn count(self: &Self) String }
-impl Tally for []i64 { fn count(self: &Self) String = "n".toString() }
-fn f(xs: []i64) {
-    let s: String = xs.count()
-}
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait Pre { fn count(self: &Self) String }
-impl Pre for [2]i64 { fn count(self: &Self) String = "n".toString() }
-fn f(s: [2]i64) { let c: String = s.count() }
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait T { fn len(self: &Self) bool }
-impl T for [2]i64 { fn len(self: &Self) bool = true }
-fn f(xs: [2]i64) bool = xs.len()
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait T { fn len(self: &Self) bool }
-impl T for []i64 { fn len(self: &Self) bool = true }
-fn f(xs: []i64) bool = xs.len()
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn len(self: &Self) bool }
-impl<T> Tr for T { fn len(self: &Self) bool = true }
-fn f(s: List<i64>) bool = s.len()
-"#,
-            &[] as &[&str],
-        ),
-    ] {
-        assert_eq!(codes(source), expected, "{source}");
-    }
-}
-
-#[test]
-fn a_str_impl_is_a_method_of_strings_and_literals() {
-    for (source, expected) in [
-        (
-            r#"trait Pre { fn startsWith(self: &Self, c: char) bool }
-impl Pre for str { fn startsWith(self: &Self, c: char) bool = true }
-fn f(s: &str) bool = s.startsWith('a')
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait Pre { fn endsWith(self: &Self, c: char) bool }
-impl Pre for str { fn endsWith(self: &Self, c: char) bool = true }
-fn f() bool = "abc".endsWith('c')
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait Pre { fn startsWith(self: &Self, c: char) bool }
-impl Pre for &str { fn startsWith(self: &Self, c: char) bool = true }
-fn f(s: &str) bool = s.startsWith('a')
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait T { fn startsWith(self: &Self, c: char) bool }
-impl T for str { fn startsWith(self: &Self, c: char) bool = true }
-fn f(s: &str) bool = s.startsWith('a')
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn endsWith(self: &str, c: char) bool }
-impl Tr for str { fn endsWith(self: &str, c: char) bool = true }
-fn f(s: &str) bool = s.endsWith('a')
-"#,
-            &[] as &[&str],
-        ),
-    ] {
-        assert_eq!(codes(source), expected, "{source}");
-    }
-}
-
-#[test]
-fn an_impl_for_another_type_leaves_the_std_method() {
-    for (source, expected) in [
-        (
-            r#"trait Tr { fn len(self: &Self) char }
-impl Tr for []String { fn len(self: &Self) char = 'a' }
-fn f(s: String) {
-    let n: usize = s.len()
-}
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn len(self: &Self) char }
-impl Tr for []String { fn len(self: &Self) char = 'a' }
-fn f(s: String) {
-    let n: bool = s.len()
-}
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn trim(self: &Self) char }
-impl Tr for []String { fn trim(self: &Self) char = 'a' }
-fn take(s: String) {}
-fn f(s: String) {
-    let n: bool = s.trim()
-}
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn toString(self) i64 }
-impl Tr for (i64, i64) { fn toString(self) i64 = 1 }
-fn f(n: i64) {
-    let s: bool = n.toString()
-}
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn clone(self: &Self) i64 }
-impl Tr for List<i64> { fn clone(self: &Self) i64 = 1 }
-fn f(s: List<String>) i64 = s.clone()
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn contains(self: &Self, v: i64) i64 }
-impl Tr for List<i64> { fn contains(self: &Self, v: i64) i64 = 1 }
-fn f(s: List<String>) i64 = s.contains("a".toString())
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn get(self: &Self, k: i64) i64 }
-impl Tr for Map<i64, i64> { fn get(self: &Self, k: i64) i64 = 1 }
-fn f(m: Map<String, i64>, k: String) i64 = m.get(k)
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tr { fn isSome(self: &Self) i64 }
-impl Tr for Option<i64> { fn isSome(self: &Self) i64 = 1 }
-fn f(s: Option<String>) i64 = s.isSome()
-"#,
-            &["E0401"] as &[&str],
-        ),
-        (
-            r#"trait Tally { fn len(self: &Self) String }
-impl Tally for List<String> { fn len(self: &Self) String = "n".toString() }
-fn g(x: i64) {}
-fn f(xs: List<i64>) {
-    let n = xs.len()
-    g(n)
-    g(n)
-}
-"#,
-            &[] as &[&str],
-        ),
-        (
-            r#"trait Tally { fn count(self: &Self) String }
-impl Tally for List<i64> { fn count(self: &Self) String = "n".toString() }
-fn f(xs: List<String>) {
-    let n = xs.count()
-    let a = n
-    let b = n
-}
-"#,
-            &[] as &[&str],
-        ),
-    ] {
-        assert_eq!(codes(source), expected, "{source}");
-    }
-}
-
-#[test]
 fn parse_has_no_result_type() {
     for (source, expected) in [
         (
@@ -1125,7 +1099,60 @@ fn f(s: String) ParseError!i64 = try s.parse<i64>()
 }
 
 #[test]
-fn an_impl_in_another_module_is_matched_there() {
+fn every_way_of_naming_a_std_type_is_covered() {
+    for (head, name) in [
+        ("impl T for List<i64>", "count"),
+        ("impl T for &List<i64>", "count"),
+        ("type Many<X> = List<X>\nimpl<X> T for Many<X>", "count"),
+        ("type Text = String\nimpl T for Text", "trim"),
+        ("impl T for String", "len"),
+        ("impl T for str", "len"),
+        ("impl T for []i64", "len"),
+        ("impl T for [2]i64", "len"),
+        ("impl T for Iter<i64>", "count"),
+        ("impl T for []fn()", "len"),
+        ("impl T for [](i64, i64)", "len"),
+        ("impl T for Set<i64>", "insert"),
+        ("impl T for Map<i64, i64>", "keys"),
+        ("impl T for Option<i64>", "isSome"),
+        ("impl<X> T for Option<X>", "unwrap"),
+        ("impl T for i64", "abs"),
+        ("impl T for List", "count"),
+        ("impl T for Set", "insert"),
+        ("impl T for Map", "keys"),
+        ("impl T for Option", "isSome"),
+        ("impl T for Iter", "count"),
+        ("impl T for bool", "toString"),
+        ("impl T for Fs", "open"),
+        ("impl T for (i64, i64)", "clone"),
+        ("impl<X> T for X", "len"),
+        ("impl<X: Clone> T for &X", "push"),
+    ] {
+        let source = |name: &str| {
+            let method = format!("fn {name}(self: &Self) bool");
+            format!("trait T {{ {method} }}\n{head} {{ {method} = true }}\n")
+        };
+        assert_eq!(codes(&source(name)), ["E0316"], "{head} {name}");
+        assert_eq!(codes(&source("own")), [""; 0], "{head}");
+    }
+}
+
+#[test]
+fn a_default_method_and_the_users_own_types() {
+    let default = "trait T { fn len(self: &Self) bool = true }\nimpl T for List<i64> {}\n";
+    assert_eq!(codes(default), ["E0316"]);
+    for target in ["S", "E", "Id", "Wrap<i64>"] {
+        let source = format!(
+            "struct S {{ n: i64 }}\nstruct Wrap<X> {{ x: X }}\nenum E {{ A }}\ndistinct Id = u64\n\
+             trait T {{ fn len(self: &Self) bool }}\n\
+             impl T for {target} {{ fn len(self: &Self) bool = true }}\n"
+        );
+        assert_eq!(codes(&source), [""; 0], "{target}");
+    }
+}
+
+#[test]
+fn a_type_of_another_module_is_followed() {
     let module = |name: &str, src: &str| crate::ModuleSource {
         path: format!("{name}.mob"),
         package: "app".to_string(),
@@ -1135,16 +1162,15 @@ fn an_impl_in_another_module_is_matched_there() {
     let files = [
         module(
             "main",
-            "import app.m\nfn f(xs: List<i64>) {\nlet n = xs.count()\nlet a = n\nlet b = n\n}\n",
+            "import app.m\nimpl m.Tally for m.Numbers { fn count(self: &Self) bool = true }\n",
         ),
         module(
             "m",
-            "pub trait Tally { fn count(self: &Self) String }\ntype Numbers = List<i64>\n\
-             impl Tally for Numbers { fn count(self: &Self) String = \"n\".toString() }\n",
+            "pub trait Tally { fn count(self: &Self) bool }\npub type Numbers = List<i64>\n",
         ),
     ];
     let found: Vec<_> = (crate::check_package(&files).iter())
         .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
         .collect();
-    assert_eq!(found, ["E0701"]);
+    assert_eq!(found, ["E0316"]);
 }

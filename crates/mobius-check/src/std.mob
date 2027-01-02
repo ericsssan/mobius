@@ -193,7 +193,12 @@ trait String {
     fn clear(self: &mut Self)
 }
 
-// Numbers, and `bool` for `toString`.
+// `bool` and `char`.
+trait Scalar {
+    fn toString(self) String
+}
+
+// Numbers.
 trait Number<N> {
     fn toString(self) String
     fn abs(self) Self
