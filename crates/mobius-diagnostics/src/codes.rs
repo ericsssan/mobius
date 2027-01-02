@@ -159,7 +159,8 @@ argument must be named too: `greet(\"Ada\", greeting: \"Hi\")` (spec §3).",
 must be constant or pure: it may not use a capability (`Fs`, `Env`, `Clock`, `Stdio`, `Caps`, or a \
 value holding one). Take the capability as an ordinary parameter and let the caller pass it. A \
 lambda used as a default is its own function, so its body may use the capabilities it is passed \
-(spec §3, §3.1).",
+(spec §3, §3.1). The same code is reported when an impl's method is not `pure`, or lists more \
+effects, where its trait declares the method `pure` (spec §6.2).",
     },
     CodeInfo {
         code: "E0308",
@@ -276,6 +277,27 @@ as in `let A = t` (spec §5.3).",
         code: "E0503",
         title: "missing fields in struct pattern",
         explain: "A struct pattern must name all fields or end with `..` to ignore the remaining fields (spec §2).",
+    },
+    CodeInfo {
+        code: "E0603",
+        title: "trait method missing from an impl",
+        explain: "An `impl Trait for Type` of a trait declared in the program has every method of \
+the trait that has no default body (spec §6.2).",
+    },
+    CodeInfo {
+        code: "E0604",
+        title: "method not declared by the trait",
+        explain: "An `impl Trait for Type` has only methods that the trait declares. Declare the \
+method in the trait, or move it to an `impl Type` block (spec §6.2).",
+    },
+    CodeInfo {
+        code: "E0605",
+        title: "method does not match the trait",
+        explain: "A method of an `impl Trait for Type` has the signature the trait declares, with \
+`Self` replaced by the type and the trait's type parameters by the impl's arguments: the same type \
+parameters and bounds, receiver, parameter types and result. Type parameters may have other names, \
+a bare `self` is `self: Self` and an omitted result is `void`. An `= expr` body writes its result \
+type (spec §6.2).",
     },
     CodeInfo {
         code: "E0701",

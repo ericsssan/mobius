@@ -19,6 +19,7 @@ use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, jump_target};
 use rowan::NodeOrToken;
 
 mod cover;
+mod impls;
 mod patterns;
 pub(crate) mod places;
 mod stdlib;
@@ -2062,6 +2063,8 @@ pub(crate) fn check_module(
     }
     // After the items: a lowered union words its sets from the resolved type.
     c.check_types(root);
+    // After the names, so that an unknown trait is said once.
+    c.trait_impls(root);
     // A mismatched type is already reported where the value is used.
     let diags = &c.diags;
     c.borrowed_owned_uses.retain(|at, _| {

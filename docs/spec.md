@@ -594,6 +594,13 @@ impl Display for User { fn fmt(self, out: &mut Formatter) { out.write(self.name)
 ```
 An `impl Trait for Type` must appear in the module of `Trait` or of `Type` (orphan rule, E0602). An impl for `&T` counts as an impl for `T`: `impl Add for &Money` must appear in the module of `Add` or of `Money`. Traits may give default method bodies. No trait inheritance; a bound may require several traits (`T: Eq + Hash`).
 
+An impl of a trait that the program declares matches the trait:
+- it has every method of the trait that has no default body (E0603), and no method that the trait does not declare (E0604);
+- each method has the trait's signature, with `Self` replaced by the implementing type (`&A` in `impl T for &A`) and the trait's type parameters by the impl's type arguments (E0605): the same type parameters with the same bounds, the same receiver, parameter types and result. Type parameters and parameters may have other names. A bare `self` is `self: Self`, and an omitted result is `void`; a method with an `= expr` body writes its result type. Types are compared whole, after aliases are expanded: `&str` is not `String`, and `&T` is not `&mut T`. A type that does not resolve matches nothing;
+- a method that the trait declares `pure` is `pure` in the impl, with no effects that the trait's does not list (E0307, §3.1).
+
+A name after `impl` and before `for` that is not a trait is E0308, and a wrong number of type arguments for it is E0309. Bounds and built-in traits (§6.5) are not covered by these checks yet.
+
 ### 6.3 Operator overloading
 Only via std traits: `Add Sub Mul Div Rem Neg` (`+ - * / % -x`), `Eq` (`== !=`), `Ord` (`< <= > >=`), `Index` (`[]`). No other operators are overloadable. Operator traits take `self` (and the right operand) by value, so `a + b` moves non-copy operands. For a non-copy `T`, `&a + &b` uses `impl Add for &T` if one is defined; its result (`Output`) is the owned `T` (`fn add(self: &T, rhs: &T) T`), never a borrow; otherwise it is E0403 with a fix-it suggesting `a.clone() + b.clone()`.
 
@@ -1296,7 +1303,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0304 | `pure fn` takes, captures or builds a capability or process handle (§3.1) | remove `pure` |
 | E0305 | `pure fn` calls a non-pure function or one with more effects (§3.1) | add the effect or remove `pure` |
 | E0306 | `pure fn` may panic or diverge without declaring it (§3.1) | add `effects(panic)` / `effects(diverge)` |
-| E0307 | effectful function or capturing lambda used as `pure fn(...)`, effectful impl of a `pure` trait method (§3.1), or a capability used in a default argument (§3) | remove the effect |
+| E0307 | effectful function or capturing lambda used as `pure fn(...)`, effectful impl of a `pure` trait method (§3.1, §6.2), or a capability used in a default argument (§3) | remove the effect |
 | E0308 | unknown name or type name (§3), incl. another parameter in a default, or an unknown enum case in an expression | the closest name in scope |
 | E0309 | wrong number of arguments or type arguments (§3, §4.6) | |
 | E0310 | argument or struct field given more than once (§3, §4.5, §5.3) | |

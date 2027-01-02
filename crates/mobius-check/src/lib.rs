@@ -334,6 +334,8 @@ mod borrows_tests;
 #[cfg(test)]
 mod caps_tests;
 #[cfg(test)]
+mod impls_tests;
+#[cfg(test)]
 mod modules_tests;
 #[cfg(test)]
 mod moves_tests;
