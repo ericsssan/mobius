@@ -412,12 +412,12 @@ fn defer_in_loop_consumes_each_iteration() {
 fn unknown_type_is_treated_as_moved() {
     // Strict: a value whose type the checker does not know is moved, and the
     // diagnostic says why.
-    let src = "fn f(xs: List<i64>) {\n    let n = xs.len()\n    let a = n\n    let b = n\n}\n";
+    let src = "fn f(xs: List<i64>) {\n    let n = xs.sum()\n    let a = n\n    let b = n\n}\n";
     assert_eq!(codes(src), ["E0701"]);
     assert!(notes(src).iter().any(|n| n.contains("does not know")));
     assert_eq!(
         codes(
-            "fn f(xs: List<i64>) {\n    let n: usize = xs.len()\n    let a = n\n    let b = n\n}\n"
+            "fn f(xs: List<i64>) {\n    let n: i64 = xs.sum()\n    let a = n\n    let b = n\n}\n"
         ),
         NONE
     );
@@ -547,13 +547,14 @@ fn operator_operands_are_read() {
     // Passing the same unknown value on twice still moves it.
     assert_eq!(
         codes(
-            "fn g(x: i64) {}\nfn f(xs: List<i64>) {\n    let n = xs.len()\n    g(n)\n    g(n)\n}\n"
+            "fn g(x: i64) {}\nfn f(xs: List<i64>) {\n    let n = xs.sum()\n    g(n)\n    g(n)\n}\n"
         ),
         ["E0701"]
     );
+    // A length is an `i64`, which copies (§4.1).
     assert_eq!(
         codes("fn f(xs: List<i64>) {\n    let n = xs.len()\n    let a = n\n    let b = n\n}\n"),
-        ["E0701"]
+        NONE
     );
 }
 

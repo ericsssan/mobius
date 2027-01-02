@@ -3195,9 +3195,9 @@ fn list_predicate_results_require_a_resolved_compatible_callback() {
 fn list_position_infers_the_index_payload() {
     let defs = "pub struct P { pub n: i64 }\npub struct Hidden { n: i64 }\n";
     for (ty, ret, expected) in [
-        ("P", "usize", NONE.as_slice()),
-        ("P", "i64", &["E0401"][..]),
-        ("Hidden", "usize", &["E1505"][..]),
+        ("P", "i64", NONE.as_slice()),
+        ("P", "usize", &["E0401"][..]),
+        ("Hidden", "i64", &["E1505"][..]),
     ] {
         let main = format!(
             "import app.m\nfn f(xs: &List<m.{ty}>) {ret} {{\n let alias = xs\n let found = alias.iter().position((p => p.n == 0))\n found!\n}}\n"

@@ -1028,7 +1028,7 @@ fn std_methods_on_generic_receivers_are_typed() {
     );
     for src in [
         "fn f<T>(xs: List<T>) List<T> = xs.filter(x => true)\n",
-        "fn f<T>(xs: List<T>) List<T> = xs.map(x => x)\n",
+        "fn f<T: Clone>(xs: List<T>) List<T> = xs.map(x => x.clone())\n",
         "fn f<T>(xs: List<T>) List<T> = xs.sorted()\n",
         "fn f<T>(xs: List<T>) List<T> {\n    let ys = xs.sorted()\n    ys\n}\n",
         "fn f<T>(xs: List<T>) List<T> = xs.reversed()\n",

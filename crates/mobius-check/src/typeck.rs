@@ -21,8 +21,12 @@ use rowan::NodeOrToken;
 mod cover;
 mod patterns;
 pub(crate) mod places;
+mod stdlib;
 mod types;
 mod values;
+
+#[cfg(test)]
+pub(crate) use stdlib::{declared_functions, matches_call, payload_is_whole, substitutes};
 
 use cover::{Cover, Pat};
 use types::{Generic, Over, Types, Whole};
@@ -180,10 +184,6 @@ pub enum Cap {
     Writer,
 }
 
-/// What a capability method returns, when it is a capability or handle:
-/// the kind, and whether it comes as an error union (`FsError!File`).
-type CapRet = Option<(Cap, bool)>;
-
 impl Cap {
     const ALL: [Cap; 8] = [
         Cap::Fs,
@@ -248,33 +248,6 @@ impl Cap {
             Cap::File => "fs",
             Cap::Reader | Cap::Writer => "io",
         }
-    }
-
-    /// The methods std gives it in M1 (§10, §18), with the capability or
-    /// handle each returns. `None` for the types whose API is not typed
-    /// yet (M2 capabilities, `Reader`, `Writer`).
-    fn methods(self) -> Option<&'static [(&'static str, CapRet)]> {
-        Some(match self {
-            Cap::Fs => &[
-                ("open", Some((Cap::File, true))),
-                ("create", Some((Cap::File, true))),
-                ("readToString", None),
-                ("writeString", None),
-                ("listDir", None),
-                ("remove", None),
-                ("subdir", Some((Cap::Fs, false))),
-                ("readOnly", Some((Cap::Fs, false))),
-            ],
-            Cap::Env => &[("get", None), ("args", None)],
-            Cap::Clock => &[("now", None)],
-            Cap::Stdio => &[
-                ("stdout", Some((Cap::Writer, false))),
-                ("stderr", Some((Cap::Writer, false))),
-                ("stdin", Some((Cap::Reader, false))),
-            ],
-            Cap::File => &[("read", None), ("write", None), ("close", None)],
-            _ => return None,
-        })
     }
 }
 
@@ -429,6 +402,13 @@ const PRIM_NAMES: &[&str] = &[
 const STD_TYPES: &[&str] = &[
     "f32", "f64", "char", "Fs", "Env", "Clock", "Stdio", "Spawn", "Exec", "Random", "Net", "Caps",
     "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set", "Iter",
+];
+
+/// The methods that std does not declare for an iterator and that the
+/// checker types on one it takes for a list, such as `xs.iter()`.
+const LIST_METHODS_ON_ITERATORS: &[&str] = &[
+    "len", "isEmpty", "first", "get", "getMut", "indexOf", "contains", "iter", "iterMut",
+    "intoIter", "dedup", "reversed", "sorted", "sortedBy", "push", "insert",
 ];
 
 /// The built-in traits (spec §6.3 to §6.5): known where a trait is named.
@@ -701,19 +681,6 @@ fn generic_in_scope(n: &SyntaxNode, name: &str) -> bool {
     })
 }
 
-/// Functions in scope everywhere: the panicking built-ins of §11 and §21.
-const BUILTIN_FNS: &[&str] = &[
-    "panic",
-    "todo",
-    "unimplemented",
-    "assert",
-    "assertEq",
-    "skip",
-];
-
-/// Output functions every program may call without a capability (spec §10).
-const AMBIENT_FNS: &[&str] = &["print", "eprint"];
-
 fn span(n: &SyntaxNode) -> Span {
     let r = n.text_range();
     r.start().into()..r.end().into()
@@ -980,7 +947,8 @@ struct FnSig {
     /// Parameters without a default value.
     required: usize,
     ret: Ty,
-    ret_access: Option<BorrowAccess>,
+    /// The whole type of the result.
+    result: Whole,
     ret_pointee: Ty,
     option_ref_result: Option<((u32, BorrowAccess), usize, bool)>,
     /// The sole borrow parameter of a generic function with a concrete mutable result.
@@ -1154,6 +1122,8 @@ struct EnumCase {
     name_span: Option<Span>,
     /// Payload field types (empty for unit cases like `Empty`).
     payload: Vec<Ty>,
+    /// The whole type of each payload field, which `payload` is a part of.
+    written: Vec<Whole>,
     /// Payload field names, parallel to `payload`.
     fields: Vec<String>,
 }
@@ -1489,52 +1459,6 @@ impl Hint {
     }
 }
 
-/// Std methods that keep a collection's elements (`xs.iter()`).
-const SAME_ELEMS: &[&str] = &[
-    "iter",
-    "iterMut",
-    "intoIter",
-    "rev",
-    "reversed",
-    "filter",
-    "take",
-    "skip",
-    "takeWhile",
-    "skipWhile",
-    "sorted",
-    "sortedBy",
-    "toList",
-    "collect",
-    "clone",
-];
-/// Std string methods that return a string.
-const STR_RESULT: &[&str] = &[
-    "toString", "trim", "toUpper", "toLower", "replace", "repeat",
-];
-/// Std methods whose result is a std value (§7.1, §18).
-const STD_RESULT: &[&str] = &[
-    "toString",
-    "len",
-    "count",
-    "isEmpty",
-    "contains",
-    "containsKey",
-    "startsWith",
-    "endsWith",
-    "trim",
-    "toUpper",
-    "toLower",
-    "sum",
-    "join",
-    "indexOf",
-    "any",
-    "all",
-    "position",
-    "parse",
-    "replace",
-    "repeat",
-    "abs",
-];
 struct Checker<'a> {
     option_predicate_calls: HashSet<Span>,
     iterator_producers: HashMap<Span, Option<BorrowAccess>>,
@@ -2131,6 +2055,9 @@ pub(crate) fn check_module(
     c.leaks(root);
     c.inferred_sets(root);
     for item in root.children() {
+        if item.kind() == K::IMPL_DECL {
+            c.reused_std_names(&item);
+        }
         c.item(&item);
     }
     // After the items: a lowered union words its sets from the resolved type.
@@ -2386,9 +2313,13 @@ impl Checker<'_> {
         Ty::List(self.composites.elems.id(tuple))
     }
 
-    /// The element type of a list, as far as values are compared with it.
+    /// The element type of a list, as far as values are compared with it: a
+    /// list of borrows is read as one of what they borrow.
     fn element(&self, list: u32) -> Ty {
-        self.composites.elems[list].erased()
+        match self.composites.elems[list] {
+            Ty::Ref(r) => self.composites.refs[r].1.erased(),
+            element => element.erased(),
+        }
     }
 
     /// The key and value types of a map, likewise.
@@ -2503,8 +2434,7 @@ impl Checker<'_> {
     }
 
     /// `t` with each type parameter in `ps` replaced by its type in `map`,
-    /// or the unknown type when it has none. `t` is a type that values are
-    /// compared with, so it is no tuple, slice, array or set.
+    /// or the unknown type when it has none.
     fn subst(&mut self, t: Ty, ps: &[u32], map: &HashMap<u32, Ty>) -> Ty {
         if !self.mentions_params(t, ps) {
             return t;
@@ -2525,6 +2455,25 @@ impl Checker<'_> {
                     return Ty::Unknown;
                 }
                 self.instantiate(g, args).map_or(Ty::Unknown, Ty::Enum)
+            }
+            Ty::Tuple(id) => {
+                let slots = self.composites.tuples[id].clone();
+                let slots = slots.iter().map(|&s| self.subst(s, ps, map)).collect();
+                Ty::Tuple(self.tuple_type(slots))
+            }
+            Ty::Slice(i) | Ty::Iter(i) | Ty::Set(i) => {
+                let element = self.subst(self.composites.elems[i], ps, map);
+                let id = self.composites.elems.id(element);
+                match t {
+                    Ty::Slice(_) => Ty::Slice(id),
+                    Ty::Iter(_) => Ty::Iter(id),
+                    _ => Ty::Set(id),
+                }
+            }
+            Ty::Array(i) => {
+                let (element, length) = self.composites.arrays[i];
+                let element = self.subst(element, ps, map);
+                Ty::Array(self.composites.arrays.id((element, length)))
             }
             Ty::Union(u) => {
                 let (set, ok) = (
@@ -2555,14 +2504,11 @@ impl Checker<'_> {
                 self.map_of(k, v, tuple)
             }
             Ty::Struct(i) => {
-                let Some(((name, args), _)) = self
-                    .struct_instances
-                    .iter()
-                    .find(|(_, id)| **id == i)
-                    .map(|(k, v)| (k.clone(), *v))
-                else {
+                let def = &self.structs[i as usize];
+                if def.args.is_empty() {
                     return t;
-                };
+                }
+                let (name, args) = (def.name.clone(), def.args.clone());
                 let args: Vec<Ty> = args.into_iter().map(|a| self.subst(a, ps, map)).collect();
                 if args.iter().any(|a| a.is_opaque()) {
                     return Ty::Unknown;
@@ -3732,6 +3678,7 @@ impl Checker<'_> {
             name: "ok".into(),
             name_span: None,
             payload: vec![def.ok],
+            written: vec![def.ok.into()],
             fields: vec!["value".into()],
         }];
         match &def.set {
@@ -3742,6 +3689,7 @@ impl Checker<'_> {
                             name: format!("error.{}", c.name),
                             name_span: c.name_span.clone(),
                             payload: c.payload.clone(),
+                            written: c.written.clone(),
                             fields: c.fields.clone(),
                         });
                     }
@@ -3751,6 +3699,7 @@ impl Checker<'_> {
                 name: "error e".into(),
                 name_span: None,
                 payload: Vec::new(),
+                written: Vec::new(),
                 fields: Vec::new(),
             }),
         }
@@ -3809,8 +3758,11 @@ impl Checker<'_> {
         // Two lists fit when their elements do, so a list of `Env` is not
         // a list of `Fs`.
         if let (Ty::List(a), Ty::List(b)) = (expected, found) {
+            let borrows = |list| matches!(self.composites.elems[list], Ty::Ref(_));
+            // A list of borrows is not one of values.
+            let owned = borrows(b) && !borrows(a);
             let (a, b) = (self.element(a), self.element(b));
-            return a == b || self.fits(a, b);
+            return (!owned || a == Ty::Unknown) && (a == b || self.fits(a, b));
         }
         if let (Ty::Map(a), Ty::Map(b)) = (expected, found) {
             let ((ak, av), (bk, bv)) = (self.entry(a), self.entry(b));
@@ -3967,6 +3919,12 @@ impl Checker<'_> {
                         .map_or(Ty::Unknown, |t| self.lower_to(&t, over.as_deref_mut()))
                 })
                 .collect();
+            let written = (nodes.iter())
+                .map(|f| {
+                    let t = f.children().find(|c| c.kind().is_type());
+                    t.map_or(Whole::UNKNOWN, |t| self.whole(&t))
+                })
+                .collect();
             let fields = nodes
                 .iter()
                 .map(|f| {
@@ -3978,6 +3936,7 @@ impl Checker<'_> {
                 name: text,
                 name_span: has_spans.then(|| tspan(&name_tok)),
                 payload,
+                written,
                 fields,
             });
         }
@@ -4192,7 +4151,7 @@ impl Checker<'_> {
             return Ty::Unknown;
         };
         let (mut params, mut ret) = (sig.params.clone(), sig.ret);
-        let ret_access = sig.ret_access;
+        let ret_access = sig.result.access(self);
         let items = sig
             .param_references
             .iter()
@@ -5462,7 +5421,7 @@ impl Checker<'_> {
             defaults,
             required,
             ret,
-            ret_access: whole_ret.access(self),
+            result: whole_ret,
             ret_pointee: match &written_ret {
                 _ if ret == Ty::Str => ret,
                 Some(t) => self.concrete_ref_pointee(t, None),
@@ -5687,9 +5646,11 @@ impl Checker<'_> {
     /// Each clashing name is reported once, however many impls repeat it.
     /// List the default methods of the trait that `item` implements for
     /// `owner`, except those the impl replaces.
-    fn default_methods(&mut self, item: &SyntaxNode, owner: &str) {
+    /// The methods with a body that the trait of the impl `item` gives it,
+    /// with the trait's module.
+    fn trait_defaults(&self, item: &SyntaxNode) -> Vec<(String, usize, SyntaxNode)> {
         let Some(end) = first_token(item, K::FOR_KW).map(|t| t.text_range().start()) else {
-            return;
+            return Vec::new();
         };
         let scope = self.scope_mod();
         let Some((module, decl)) = item
@@ -5707,7 +5668,7 @@ impl Checker<'_> {
             })
             .filter(|(_, decl)| decl.kind() == K::TRAIT_DECL)
         else {
-            return;
+            return Vec::new();
         };
         let methods = |n: &SyntaxNode| -> Vec<(String, SyntaxNode)> {
             n.children()
@@ -5718,13 +5679,127 @@ impl Checker<'_> {
                 .collect()
         };
         let written = methods(item);
-        for (name, f) in methods(&decl) {
-            let has_body = child(&f, K::BLOCK).is_some() || child(&f, K::FN_BODY).is_some();
-            if has_body && !written.iter().any(|(n, _)| *n == name) {
-                self.method_decls
-                    .entry((owner.to_string(), name))
-                    .or_default()
-                    .push((module, f));
+        (methods(&decl).into_iter())
+            .filter(|(name, f)| {
+                let has_body = child(f, K::BLOCK).is_some() || child(f, K::FN_BODY).is_some();
+                has_body && !written.iter().any(|(n, _)| n == name)
+            })
+            .map(|(name, f)| (name, module, f))
+            .collect()
+    }
+
+    fn default_methods(&mut self, item: &SyntaxNode, owner: &str) {
+        for (name, module, f) in self.trait_defaults(item) {
+            self.method_decls
+                .entry((owner.to_string(), name))
+                .or_default()
+                .push((module, f));
+        }
+    }
+
+    /// The blocks of `std.mob` that give methods to the type `t`. A type
+    /// parameter stands for any type, and the user's own types have none.
+    fn std_blocks(&self, t: Ty) -> &'static [&'static str] {
+        match self.deref_ty(t) {
+            Ty::Param(_) => &[
+                "Seq", "List", "Iter", "Set", "Map", "Option", "Union", "Str", "String", "Number",
+                "Scalar", "Clone", "Fs", "Env", "Clock", "Stdio", "File",
+            ],
+            Ty::List(_) => &["Seq", "List", "Clone"],
+            Ty::Slice(_) | Ty::Array(_) => &["Seq", "Clone"],
+            Ty::Iter(_) => &["Iter", "Clone"],
+            Ty::Set(_) => &["Set", "Clone"],
+            Ty::Map(_) => &["Map", "Clone"],
+            t if self.is_prelude_option(t) => &["Option", "Clone"],
+            Ty::Generic(i) if matches!(self.composites.generics[i].0, Generic::Enum(g) if Some(g) == self.prelude_option_id()) => {
+                &["Option", "Clone"]
+            }
+            Ty::Union(_) => &["Union", "Clone"],
+            Ty::String => &["Str", "String", "Clone"],
+            Ty::Str => &["Str", "Clone"],
+            Ty::Int(_) | Ty::F64 => &["Number", "Clone"],
+            Ty::Bool | Ty::Char => &["Scalar", "Clone"],
+            Ty::Cap(Cap::Fs) => &["Fs", "Clone"],
+            Ty::Cap(Cap::Env) => &["Env", "Clone"],
+            Ty::Cap(Cap::Clock) => &["Clock", "Clone"],
+            Ty::Cap(Cap::Stdio) => &["Stdio", "Clone"],
+            Ty::Cap(Cap::File) => &["File", "Clone"],
+            Ty::Cap(_) | Ty::Caps | Ty::Tuple(_) | Ty::Func(_) | Ty::Void | Ty::Never => &["Clone"],
+            _ => &[],
+        }
+    }
+
+    /// [`Self::std_blocks`] for a built-in type that `n` names and the
+    /// checker does not type: a generic one without its arguments, or one
+    /// of the opaque std types.
+    fn opaque_std_blocks(&self, n: &SyntaxNode) -> &'static [&'static str] {
+        let Some(path) = child(n, K::PATH).filter(|_| n.kind() == K::PATH_TYPE) else {
+            return &[];
+        };
+        let written: String = path.text().to_string().split_whitespace().collect();
+        let name = match written.split_once('.') {
+            Some((module, name)) if self.std_alias(module).is_some() => name,
+            _ if builtin_from_alias(n) || self.prelude_name_unshadowed(&written) => &written,
+            _ => return &[],
+        };
+        match name {
+            "List" => &["Seq", "List", "Clone"],
+            "Set" => &["Set", "Clone"],
+            "Map" => &["Map", "Clone"],
+            "Iter" => &["Iter", "Clone"],
+            "Option" => &["Option", "Clone"],
+            "f32" => &["Number", "Clone"],
+            _ if STD_TYPES.contains(&name) => &["Clone"],
+            _ => &[],
+        }
+    }
+
+    /// E0316 for a method that the impl `item` gives a standard type under a
+    /// name that the standard library has on it.
+    fn reused_std_names(&mut self, item: &SyntaxNode) {
+        let after_for = first_token(item, K::FOR_KW).map(|t| t.text_range().end());
+        let Some(target) = item
+            .children()
+            .filter(|c| c.kind().is_type())
+            .find(|c| after_for.is_none_or(|end| c.text_range().start() >= end))
+        else {
+            return;
+        };
+        // Decide on what the checker takes the target to be: aliases
+        // expanded, and what references and parentheses are around.
+        let mut named = self.pkg.expand(&target);
+        while matches!(named.kind(), K::REF_TYPE | K::TUPLE_TYPE) {
+            let mut inner = named.children().filter(|c| c.kind().is_type());
+            match (inner.next(), first_token(&named, K::COMMA)) {
+                (Some(only), None) if inner.next().is_none() => named = only,
+                _ => break,
+            }
+        }
+        let (ty, _) = self.with_discarded_diagnostics(|c| c.whole(&named));
+        let blocks = match ty.part() {
+            Ty::Unknown => self.opaque_std_blocks(&named),
+            part => self.std_blocks(part),
+        };
+        let written = (item.children().filter(|c| c.kind() == K::ITEM_LIST))
+            .flat_map(|l| l.children())
+            .filter_map(|f| first_token(&f, K::IDENT))
+            .map(|name| (name.text().to_string(), tspan(&name)));
+        let inherited =
+            (self.trait_defaults(item).into_iter()).map(|(name, ..)| (name, span(&target)));
+        let declared: Vec<(String, Span)> = written.chain(inherited).collect();
+        for (name, at) in declared {
+            let on_iterator =
+                blocks.contains(&"Iter") && LIST_METHODS_ON_ITERATORS.contains(&name.as_str());
+            if on_iterator || blocks.iter().any(|block| stdlib::declares(block, &name)) {
+                let ty = target.text().to_string();
+                self.diags.push(Diagnostic::error(
+                    "E0316",
+                    format!(
+                        "cannot declare `{name}` on `{}`: the standard library has a method of that name",
+                        ty.trim()
+                    ),
+                    at,
+                ));
             }
         }
     }
@@ -8462,11 +8537,10 @@ impl Checker<'_> {
     /// The generic struct or enum that `ty` instantiates.
     fn generic_name(&self, ty: Ty) -> Option<&str> {
         match ty {
-            Ty::Struct(id) => self
-                .struct_instances
-                .iter()
-                .find(|&(_, &instance)| instance == id)
-                .map(|((name, _), _)| name.as_str()),
+            Ty::Struct(id) => {
+                let def = &self.structs[id as usize];
+                (!def.args.is_empty()).then_some(def.name.as_str())
+            }
             Ty::Enum(id) => {
                 let (generic, _) = self.enums[id as usize].generic.as_ref()?;
                 Some(self.generics[*generic as usize].name.as_str())
@@ -8479,11 +8553,10 @@ impl Checker<'_> {
     fn is_concrete(&self, ty: Ty) -> bool {
         Self::is_comparable(ty)
             && match ty {
-                Ty::Struct(id) => self
-                    .struct_instances
-                    .iter()
-                    .filter(|&(_, &instance)| instance == id)
-                    .all(|((_, args), _)| args.iter().all(|&arg| self.is_concrete(arg))),
+                Ty::Struct(id) => {
+                    let args = &self.structs[id as usize].args;
+                    args.iter().all(|&arg| self.is_concrete(arg))
+                }
                 Ty::Enum(id) => self.enums[id as usize]
                     .generic
                     .as_ref()
@@ -9425,11 +9498,10 @@ impl Checker<'_> {
                 .generic
                 .as_ref()
                 .is_some_and(|(_, args)| args.iter().any(|&t| self.never_unproven(t, found))),
-            (Ty::Struct(a), _) if found.is_opaque() => self
-                .struct_instances
-                .iter()
-                .find(|(_, id)| **id == a)
-                .is_some_and(|((_, args), _)| args.iter().any(|&t| self.never_unproven(t, found))),
+            (Ty::Struct(a), _) if found.is_opaque() => {
+                let args = &self.structs[a as usize].args;
+                args.iter().any(|&t| self.never_unproven(t, found))
+            }
             _ => false,
         }
     }
@@ -10743,8 +10815,8 @@ parameter without a default and let the caller pass it (spec §3, §10)",
         }
         if self.items.contains_key(name)
             || self.generic_ids.contains_key(name)
-            || BUILTIN_FNS.contains(&name)
-            || AMBIENT_FNS.contains(&name)
+            || stdlib::declares("Builtin", name)
+            || stdlib::declares("Ambient", name)
             || prim(name).is_some()
             || name == "std"
         {
@@ -11381,6 +11453,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             }
             let rt = if rt.is_opaque()
                 && (matches!(tok.text(), "contains" | "containsKey")
+                    || stdlib::gives_index(tok.text())
                     || (zero_args
                         && matches!(
                             tok.text(),
@@ -11407,6 +11480,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             pointee
                         }
                         (ty, "isSome" | "isNone") if self.is_prelude_option(ty) => ty,
+                        (Ty::List(_) | Ty::Map(_), method) if stdlib::gives_index(method) => {
+                            pointee
+                        }
                         _ => rt,
                     })
             } else {
@@ -11514,17 +11590,22 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 Some(rt)
             };
             if let Some(ty) = string_receiver.filter(|&ty| {
-                Self::string_result(ty, tok.text()).is_some()
+                self.string_result(ty, tok.text()).is_some()
                     || (matches!(ty, Ty::String | Ty::Str)
                         && matches!(tok.text(), "startsWith" | "endsWith"))
             }) {
                 self.method_recv.insert(span(e), ty);
                 return Ty::Unknown;
             }
-            let zero_arg_ret = match (tok.text(), rt) {
-                ("toString", Ty::Int(_) | Ty::IntLit | Ty::Bool) => Some(Ty::String),
-                _ => None,
-            };
+            let number = matches!(rt, Ty::Int(_) | Ty::IntLit | Ty::Bool);
+            let zero_arg_ret = number
+                .then(|| {
+                    let block = if rt == Ty::Bool { "Scalar" } else { "Number" };
+                    self.std_signature(block, tok.text(), &[("Self", rt)])
+                })
+                .flatten()
+                .filter(|sig| sig.params.is_empty() && sig.result.part() == Ty::String)
+                .map(|_| Ty::String);
             let ret = zero_arg_ret
                 .filter(|_| {
                     child(&call, K::ARG_LIST).is_some_and(|args| args.children().next().is_none())
@@ -11593,7 +11674,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .iter()
                     .flat_map(|def| def.fields.iter())
                     .filter(|f| f.name == tok.text())
-                    .map(|f| self.copy_of(f.ty));
+                    .map(|f| self.field_copy(f.ty, f.tuple));
                 if let Some(Some(copy)) = copies.next() {
                     if copies.all(|c| c == Some(copy)) {
                         self.expr_copy.insert(span(e), Some(copy));
@@ -11672,10 +11753,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .entry(span(e))
                     .or_insert(IteratorValue::Item(IteratorItem::Tuple(tuple, access)));
             }
-            if through_shared && self.copy_of(ty) != Some(true) {
+            let copy = self.field_copy(ty, f.tuple);
+            if through_shared && copy != Some(true) {
                 // Keep non-copy projections on the existing borrow path.
-                self.expr_copy.insert(span(e), self.copy_of(ty));
+                self.expr_copy.insert(span(e), copy);
                 return Ty::Unknown;
+            }
+            if ty == Ty::Unknown && copy == Some(true) {
+                self.expr_copy.insert(span(e), copy);
             }
             return ty;
         }
@@ -11930,6 +12015,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .filter(|result| result.access == BorrowAccess::Shared)
                 .map_or(Ty::Unknown, |result| result.pointee),
             _ => Ty::Unknown,
+        }
+    }
+
+    /// Whether a field copies. A tuple field has no compared type.
+    fn field_copy(&self, ty: Ty, tuple: Option<IteratorItem>) -> Option<bool> {
+        match tuple {
+            Some(IteratorItem::Tuple(id, None)) => self.copy_of(Ty::Tuple(id)),
+            _ => self.copy_of(ty),
         }
     }
 
@@ -12473,15 +12566,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             && (expected == found || matches!((expected, found), (Ty::Int(_), Ty::IntLit)))
     }
 
-    /// The existing standard zero-argument string signatures.
-    fn string_result(receiver: Ty, method: &str) -> Option<Ty> {
-        match (method, receiver) {
-            ("isEmpty", Ty::String | Ty::Str) => Some(Ty::Bool),
-            ("len", Ty::String | Ty::Str) => Some(Ty::Int(Int::I64)),
-            ("trim", Ty::String | Ty::Str) | ("asStr", Ty::String) => Some(Ty::Str),
-            ("toUpper" | "toLower" | "toString", Ty::String | Ty::Str) => Some(Ty::String),
-            _ => None,
-        }
+    /// The result of a string method that takes no argument and gives one
+    /// value.
+    fn string_result(&mut self, receiver: Ty, method: &str) -> Option<Ty> {
+        let block = match receiver {
+            Ty::String if stdlib::declares("String", method) => "String",
+            Ty::String | Ty::Str => "Str",
+            _ => return None,
+        };
+        let sig = self.std_signature(block, method, &[("Self", receiver)])?;
+        let result = sig.result.part();
+        let value = matches!(result, Ty::Bool | Ty::Int(_) | Ty::Str | Ty::String);
+        (sig.params.is_empty() && value).then_some(result)
     }
 
     /// The receiver type and method name of a std method callee.
@@ -13018,14 +13114,25 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
 
     /// A resolved collection can supply a value type and separate access
     /// evidence. The current List representation also covers list iterators.
-    fn collection_callback_item(&self, callee: &SyntaxNode) -> Option<(Ty, Option<IteratorItem>)> {
+    fn collection_callback_item(
+        &mut self,
+        callee: &SyntaxNode,
+    ) -> Option<(Ty, Option<IteratorItem>)> {
         let receiver = callee.children().find(|c| is_expr(c.kind()))?;
         let item = self.iterable_item(&receiver);
         if let Some((Ty::List(list), _)) = self.std_callee(Some(callee)) {
             let ty = self.element(list);
+            let method = first_token(callee, K::IDENT)?;
+            let lent = item.is_none() && self.lends_items(method.text(), ty).is_some();
             let item = item.or_else(|| match self.composites.elems[list] {
-                Ty::Tuple(id) => Some(IteratorItem::Tuple(id, None)),
-                _ => None,
+                Ty::Tuple(id) => {
+                    let access = self.lends_items(method.text(), Ty::Tuple(id));
+                    Some(IteratorItem::Tuple(
+                        id,
+                        access.map(|_| BorrowAccess::Shared),
+                    ))
+                }
+                _ => lent.then(|| IteratorItem::value(ty, Some(BorrowAccess::Shared))),
             });
             return (!ty.is_opaque() || item.is_some()).then_some((ty, item));
         }
@@ -13143,12 +13250,24 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return None;
         };
         let callback = &self.fn_tys[*fun as usize];
-        if callback.params.as_slice() != [element]
+        if !self.takes_items(callback, &[element])
             || matches!(callback.ret, Ty::Unknown | Ty::Ref(_) | Ty::Never)
         {
             return None;
         }
-        Some(self.list_of(callback.ret))
+        let ret = callback.ret;
+        let lambda = ungrouped_lambda(first_call_argument(call)?);
+        let returned = lambda.and_then(|l| self.callback_items.get(&span(&l)).copied());
+        let list = (call.first_child())
+            .and_then(|callee| callee.children().find(|c| is_expr(c.kind())))
+            .is_some_and(|receiver| self.iterable_item(&receiver).is_none());
+        if let (Some(IteratorItem::Value(ty, Some(_))), true) = (returned, list) {
+            if ty == ret && ty != Ty::Str && !Self::scalar_copies(ty) {
+                let borrowed = self.reference(false, ret);
+                return Some(Ty::List(self.composites.elems.id(borrowed)));
+            }
+        }
+        Some(self.list_of(ret))
     }
 
     /// The result of a std method whose type follows the receiver and its
@@ -13170,7 +13289,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         let f = &self.fn_tys[*f as usize];
                         if !has_single_positional_arg(e)
                             || el.is_opaque()
-                            || f.params.as_slice() != [el]
+                            || !self.takes_items(f, &[el])
                         {
                             return None;
                         }
@@ -13194,17 +13313,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             return None;
                         };
                         let f = &self.fn_tys[*f as usize];
-                        if f.params.as_slice() != [el]
+                        if !self.takes_items(f, &[el])
                             || !matches!(self.callback_return(e, f), Ty::Bool | Ty::Never)
                         {
                             return None;
                         }
-                        if m == "position" {
-                            let g = self.prelude_option_id()?;
-                            self.instantiate(g, vec![Ty::Int(Int::Usize)]).map(Ty::Enum)
-                        } else {
-                            Some(Ty::Bool)
-                        }
+                        let result = self.std_signature("Seq", &m, &[("T", el)])?.result;
+                        Some(self.compared(result).0)
                     }
                     "reduce" if !el.is_opaque() && has_single_positional_arg(e) => {
                         let [Ty::Func(f)] = args.as_slice() else {
@@ -13212,7 +13327,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         };
                         let f = &self.fn_tys[*f as usize];
                         let ret = self.callback_return(e, f);
-                        if f.params.as_slice() != [el, el] || !self.callback_result_fits(e, el, ret)
+                        if !self.takes_items(f, &[el, el]) || !self.callback_result_fits(e, el, ret)
                         {
                             return None;
                         }
@@ -13262,6 +13377,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         None
                     }
                 } else {
+                    let found = if arg.is_opaque() { pointee } else { *arg };
+                    // A borrow of a `String` may be typed as a `String`, so
+                    // only a `char` is certainly no `&str`.
+                    if found == Ty::Char {
+                        self.type_mismatch(Ty::Str, found, &argument);
+                    }
                     (*arg == Ty::Str || shared_string).then_some(Ty::Bool)
                 }
             }
@@ -13359,6 +13480,107 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         );
     }
 
+    /// Whether `found` is a borrow of a key of type `key`, which a lookup
+    /// takes as the key: `&str` is one for a `String`.
+    fn borrows_key(&self, key: Ty, found: Ty) -> bool {
+        match found {
+            Ty::Str => key == Ty::String,
+            Ty::Ref(_) => !key.is_opaque() && self.deref_ty(found) == key,
+            _ => false,
+        }
+    }
+
+    /// The result of a std method that gives a length, an index or a
+    /// position, which are `i64` (§4.1), on a call with its arguments.
+    fn std_index_result(&mut self, call: &SyntaxNode, rt: Ty, method: &str) -> Option<Ty> {
+        let block = match rt {
+            Ty::List(_) => "Seq",
+            Ty::Map(_) => "Map",
+            _ => return None,
+        };
+        let sig = self.std_signature(block, method, &[])?;
+        let mut params = sig.params.iter();
+        if params.any(|p| matches!(p.part(), Ty::Func(_)))
+            || !has_positional_args(call, sig.params.len())
+            || has_positional_args(call, sig.params.len() + 1)
+        {
+            return None;
+        }
+        let (result, _) = self.compared(sig.result);
+        let index = self.option_of(Ty::Int(Int::I64));
+        (result == Ty::Int(Int::I64) || Some(result) == index).then_some(result)
+    }
+
+    /// Whether the callback `f` takes items of the types `items`, by value
+    /// or as a borrow of each.
+    fn takes_items(&self, f: &FnTy, items: &[Ty]) -> bool {
+        f.params.len() == items.len()
+            && items.iter().enumerate().all(|(i, &item)| {
+                let lent = matches!(
+                    f.items.get(i),
+                    Some(Some(IteratorItem::Value(ty, Some(_)))) if *ty == item
+                );
+                lent || f.params[i] == item
+            })
+    }
+
+    /// Whether the callback of the list method `method` gets a borrow of an
+    /// item of type `item`: it is written `&T`, and no number, `bool` or
+    /// `char`, which are passed as copies.
+    fn lends_items(&mut self, method: &str, item: Ty) -> Option<usize> {
+        // A fixed array is typed as a list here, and may copy.
+        if item.is_opaque() || self.copy_of(item) == Some(true) || matches!(item, Ty::List(_)) {
+            return None;
+        }
+        let borrowed = self.reference(false, item);
+        let sig = self.std_signature("Seq", method, &[("T", item)])?;
+        sig.params.iter().find_map(|p| match p.part() {
+            Ty::Func(f) => (self.fn_tys[f as usize].params.iter()).position(|&p| p == borrowed),
+            _ => None,
+        })
+    }
+
+    /// E0401 for a function that takes by value the item that the callback
+    /// of a list method lends it.
+    fn check_lent_item(&mut self, callee: &SyntaxNode, args: &[Option<(Ty, SyntaxNode)>]) {
+        let Some((Ty::List(list), method)) = self.std_callee(Some(callee)) else {
+            return;
+        };
+        let receiver = callee.children().find(|c| is_expr(c.kind()));
+        if receiver.is_none_or(|r| self.iterable_item(&r).is_some()) {
+            return;
+        }
+        let item = self.element(list);
+        // A type parameter may stand for a type that copies.
+        if matches!(item, Ty::Param(_)) {
+            return;
+        }
+        let Some(position) = self.lends_items(&method, item) else {
+            return;
+        };
+        for (found, arg) in args.iter().flatten() {
+            let Ty::Func(f) = *found else { continue };
+            // A lambda's written parameter type is compared with its item.
+            let def = &self.fn_tys[f as usize];
+            let by_value = ungrouped_lambda(arg.clone()).is_none()
+                && def.params.get(position) == Some(&item)
+                && def.param_access(position).is_none();
+            if by_value {
+                let name = self.tn(item);
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0401",
+                        format!("mismatched types: expected &{name}, found {name}"),
+                        span(arg),
+                    )
+                    .with_note(
+                        "the callback of a list method gets a borrow of each item (spec §4.8)",
+                    ),
+                );
+            }
+        }
+    }
+
     /// A Map or prelude Option result needs evidence from the checked arguments.
     fn map_option_result(&mut self, call: &SyntaxNode, rt: Ty, method: &str) -> Option<Ty> {
         let args = self.call_args.get(&span(call))?.as_slice();
@@ -13375,7 +13597,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     self.checked_map_views.insert(span(call));
                     Some(self.list_of(element))
                 }
-                "containsKey" if has_matching_positional_arg(call, args, key) => {
+                "containsKey"
+                    if has_matching_positional_arg(call, args, key)
+                        || matches!(args, [arg] if self.borrows_key(key, *arg)) =>
+                {
                     self.checked_collection_receiver_access
                         .insert(span(call), BorrowAccess::Shared);
                     Some(Ty::Bool)
@@ -13471,32 +13696,37 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// ones return the same capability). Anything else is E0308.
     fn cap_member(&mut self, rt: Ty, tok: &SyntaxToken, e: &SyntaxNode, callee: bool) -> Ty {
         let name = tok.text();
-        let (found, known): (Option<Ty>, Vec<&str>) = match rt {
+        let (found, known): (Option<Ty>, Vec<String>) = match rt {
             Ty::Caps if !callee => (
                 Cap::ALL
                     .into_iter()
                     .find(|c| c.field() == name)
                     .map(Ty::Cap),
-                Cap::ALL.iter().map(|c| c.field()).collect(),
+                Cap::ALL.iter().map(|c| c.field().to_string()).collect(),
             ),
             Ty::Cap(c) if callee => {
-                let Some(methods) = c.methods() else {
+                let methods = stdlib::names(c.name());
+                if methods.is_empty() {
                     // Spawn, Exec, Random and Net: their APIs are M2 and
                     // later, not typed yet.
                     return Ty::Unknown;
-                };
-                let m = methods.iter().find(|(m, _)| *m == name);
-                if let Some(&(_, Some((k, fallible)))) = m {
-                    let t = if fallible {
-                        Ty::Union(self.union(None, Ty::Cap(k)))
-                    } else {
-                        Ty::Cap(k)
-                    };
+                }
+                let sig = self.std_signature(c.name(), name, &[]);
+                // Only the capability or handle that a method returns is
+                // typed.
+                let result = sig.and_then(|sig| match sig.result.part() {
+                    t @ Ty::Cap(_) => Some(t),
+                    Ty::Union(u) if matches!(self.unions[u as usize].ok, Ty::Cap(_)) => {
+                        Some(Ty::Union(u))
+                    }
+                    _ => None,
+                });
+                if let Some(t) = result {
                     self.cap_rets.insert(span(e), t);
                 }
                 (
-                    m.map(|_| Ty::Unknown),
-                    methods.iter().map(|(m, _)| *m).collect(),
+                    methods.iter().any(|m| m == name).then_some(Ty::Unknown),
+                    methods,
                 )
             }
             _ => (None, Vec::new()),
@@ -13510,7 +13740,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             format!("no {what} `{name}` on type `{}`", rt.name()),
             tspan(tok),
         );
-        let d = with_suggestion(d, tok, closest(name, known.into_iter()));
+        let d = with_suggestion(d, tok, closest(name, known.iter().map(String::as_str)));
         self.diags.push(d);
         Ty::Unknown
     }
@@ -14482,20 +14712,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             Hint::None => (!declared && matches!(m, "toString" | "len" | "count" | "isEmpty"))
                 .then_some(Hint::Std),
             Hint::Map => None,
-            Hint::Coll(_) => {
-                if SAME_ELEMS.contains(&m) {
-                    Some(rh)
-                } else {
-                    STD_RESULT.contains(&m).then_some(Hint::Std)
-                }
-            }
-            Hint::Str => match m {
-                "lines" | "split" | "splitWhitespace" => Some(Hint::Coll(1)),
-                "chars" | "bytes" => Some(Hint::Coll(0)),
-                _ if STR_RESULT.contains(&m) => Some(Hint::Str),
-                _ => STD_RESULT.contains(&m).then_some(Hint::Std),
+            Hint::Coll(_) if stdlib::keeps_elements(m) => Some(rh),
+            Hint::Str => match stdlib::string_items(m) {
+                Some(depth) => Some(Hint::Coll(depth)),
+                None if stdlib::gives_string(m) => Some(Hint::Str),
+                None => stdlib::gives_std_value(m).then_some(Hint::Std),
             },
-            Hint::Std => STD_RESULT.contains(&m).then_some(Hint::Std),
+            Hint::Coll(_) | Hint::Std => stdlib::gives_std_value(m).then_some(Hint::Std),
         }
     }
 
@@ -14545,14 +14768,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
     }
 
     fn suggest(&self, name: &str) -> Option<String> {
+        let (builtin, ambient) = (stdlib::names("Builtin"), stdlib::names("Ambient"));
         let candidates = self
             .scopes
             .iter()
             .flat_map(|s| s.keys())
             .chain(self.items.keys().filter(|k| !k.contains('.')))
             .map(String::as_str)
-            .chain(BUILTIN_FNS.iter().copied())
-            .chain(AMBIENT_FNS.iter().copied());
+            .chain(builtin.iter().chain(&ambient).map(String::as_str));
         closest(name, candidates)
     }
 
@@ -17156,9 +17379,20 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 return t;
             }
             if checked_args && has_positional_args(e, 0) {
-                if let Some(ret) = Self::string_result(rt, &method) {
+                if let Some(ret) = self.string_result(rt, &method) {
                     let access = (ret == Ty::Str).then_some(BorrowAccess::Shared);
                     self.checked_string_results.insert(span(e), access);
+                    self.checked_method_results.insert(span(e), ret);
+                    return ret;
+                }
+            }
+            if checked_args {
+                if let Some(ret) = self.std_index_result(e, rt, &method) {
+                    // An optional position borrows nothing of the receiver.
+                    if ret == Ty::Int(Int::I64) {
+                        self.checked_collection_receiver_access
+                            .insert(span(e), BorrowAccess::Shared);
+                    }
                     self.checked_method_results.insert(span(e), ret);
                     return ret;
                 }
@@ -18224,6 +18458,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             (Ty::List(list), "insert") => vec![Ty::Unknown, self.element(list)],
             (Ty::Map(map), "insert") => {
                 let (key, value) = self.entry(map);
+                // A lookup takes `&str` for a `String` key; `insert` stores
+                // the key, so it needs the owned one.
+                if let Some(Some((Ty::Str, arg))) = args.first() {
+                    if key == Ty::String {
+                        self.type_mismatch(key, Ty::Str, arg);
+                    }
+                }
                 vec![key, value]
             }
             (option, "unwrapOr") => match self.prelude_option_payload(option) {
@@ -18398,7 +18639,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             .and_then(|n| self.fns.get(n));
         let direct_call = named_sig.is_some();
         let option_ref_result = named_sig.and_then(|s| s.option_ref_result);
-        let ret_access = named_sig.and_then(|s| s.ret_access);
+        let ret_access = named_sig.and_then(|s| s.result.access(self));
         let ret_pointee = named_sig.map_or(Ty::Unknown, |s| s.ret_pointee);
         let param_references = named_sig.map(|s| s.param_references.clone());
         let written = named_sig.map(|s| s.written.clone());
@@ -18716,6 +18957,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         }
         if let Some(callee) = &callee {
             self.record_std_use(callee, &arg_tys);
+            self.check_lent_item(callee, &arg_tys);
         }
         self.call_ownerships.remove(&span(e));
         if let (Some(result), Some(params)) = (ret_ownership, &param_references) {
@@ -18743,7 +18985,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 .map_or(Ty::Unknown, |(ty, _)| ty.defaulted());
         }
         if let Some(n) = name.as_deref() {
-            if AMBIENT_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {
+            if stdlib::declares("Ambient", n) && !local_shadows && !self.items.contains_key(n) {
                 for (_, arg) in arg_tys.iter().flatten() {
                     let at = span(&Self::ungroup_expr(arg));
                     if self.scalar_referents.contains_key(&at) {
@@ -18751,7 +18993,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     }
                 }
             }
-            if BUILTIN_FNS.contains(&n) && !local_shadows && !self.items.contains_key(n) {
+            if stdlib::declares("Builtin", n) && !local_shadows && !self.items.contains_key(n) {
                 match n {
                     "assert" => {}
                     "assertEq" => {
