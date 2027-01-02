@@ -1119,3 +1119,21 @@ fn an_index_of_unknown_type_is_accepted_in_a_plain_catch_fallback() {
     assert_eq!(f("(num() catch 1, eat(names[0]))"), ["E0702"]);
     assert_eq!(f("(num() catch 1, a[0..1])"), ["E0702"]);
 }
+
+#[test]
+fn a_block_before_the_body_is_not_the_body() {
+    let f = |body: &str| codes(&format!("fn f(c: bool) {{\n    let a = mk()\n{body}\n}}\n"));
+    assert_eq!(f("    for i in { 0..2 } { take(a) }"), ["E0701"]);
+    assert_eq!(f("    for i in { 0..2 } { show(&a) }\n    take(a)"), NONE);
+    assert_eq!(
+        f("    if { c } { } else { take(a) }\n    take(a)"),
+        ["E0701"]
+    );
+    assert_eq!(f("    if { c } { take(a) } else { take(a) }"), NONE);
+    let g = |body: &str| codes(&format!("fn f() {{\n    var v = [1]\n{body}\n}}\n"));
+    assert_eq!(g("    for x in { v.iter() } { v.push(2) }"), ["E0709"]);
+    assert_eq!(
+        g("    for x in { v.iter() } { print(\"${x}\") }\n    v.push(2)"),
+        NONE
+    );
+}

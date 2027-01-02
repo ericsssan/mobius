@@ -1623,7 +1623,7 @@ fn primary(p: &mut Parser) -> Option<(CompletedMarker, bool)> {
             with_no_struct(p, true, |p| {
                 pattern(p);
                 if p.expect(IN_KW) {
-                    expr(p);
+                    head(p);
                 }
             });
             body_block(p);
@@ -1749,9 +1749,20 @@ fn cond(p: &mut Parser) {
             }
             m.complete(p, LET_COND);
         } else {
-            expr(p);
+            head(p);
         }
     });
+}
+
+/// The expression before the block of `if`, `while` or `for`. A block or an
+/// `if` here is wrapped as if parenthesized, so that no block or `else`
+/// branch of the head is a child of the construct it heads.
+fn head(p: &mut Parser) {
+    if let Some(e) = expr(p) {
+        if matches!(e.kind, BLOCK | IF_EXPR) {
+            e.precede(p).complete(p, PAREN_EXPR);
+        }
+    }
 }
 
 fn if_expr(p: &mut Parser) -> CompletedMarker {

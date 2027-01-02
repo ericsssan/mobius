@@ -1942,10 +1942,7 @@ impl Lower {
 
     fn for_expr(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
         let sp = span(n);
-        let iter = exprs(n)
-            .into_iter()
-            .find(|e| e.kind() != K::BLOCK)
-            .ok_or(())?;
+        let iter = exprs(n).into_iter().next().ok_or(())?;
         if iter.kind() != K::RANGE_EXPR {
             self.unsupported(&iter, "`for` over anything but an integer range");
             return Err(());
