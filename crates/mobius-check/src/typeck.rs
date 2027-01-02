@@ -11058,7 +11058,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return Ty::Unknown;
         };
         let case = (recv.as_ref()).and_then(|r| self.named_case(r, tok.text()));
-        if let Some((id, false)) = case.filter(|_| !callee) {
+        if let Some((id, false)) = case {
             return Ty::Enum(id);
         }
         if recv.as_ref().is_some_and(|r| self.missing_case(r, &tok)) {

@@ -383,6 +383,27 @@ fn maybe(fs: Fs) Option<(Fs, i64)> = Some((fs, 1))
 }
 
 #[test]
+fn a_capability_in_a_nested_tuple_comes_from_one() {
+    let items = r#"
+struct P { c: ((Fs, i64), i64) }
+fn clocks() ((Clock, i64), i64) = todo()
+fn files() ((Fs, i64), i64) = todo()
+"#;
+    let right = "
+fn f() { let p = P { c: files() } }
+fn f(fs: Fs, b: bool) { let p = P { c: (if b { (fs, 1) } else { (fs, 2) }, 1) } }";
+    let wrong = "
+fn f() { let p = P { c: clocks() } }
+fn f(c: Clock) { let p = P { c: ((c, 1), 1) } }
+fn f(fs: Fs, c: Clock, b: bool) { let p = P { c: (if b { (fs, 1) } else { (c, 1) }, 1) } }";
+    check(items, right, wrong);
+
+    let src = format!("{items}fn f(c: Clock) {{ let p = P {{ c: ((c, 1), 1) }} }}\n");
+    let message = "mismatched types: expected Fs, found Clock";
+    assert_eq!(check_source(&src).diagnostics[0].message, message);
+}
+
+#[test]
 fn every_field_of_a_case_is_compared() {
     let items = r#"
 struct H<T> { f: T }
@@ -467,6 +488,80 @@ fn a_literal_has_the_widest_type_of_its_values() {
             assert!(found.is_empty() == right, "{body}: {found:?}");
         }
     }
+}
+
+/// A literal with a number, and one named as a local is, has no type yet.
+#[test]
+fn the_parts_of_a_literal_give_its_type() {
+    let items = r#"
+error A { X }
+struct H<T> { f: T }
+struct P<T> { a: T, b: T }
+struct S3<T> { a: T, b: T, c: T }
+struct P2<A, B> { a: A, b: B, c: A }
+struct D<A, B> { a: A, b: B }
+struct M<T> { m: Map<String, T> }
+struct F<T> { f: fn(T) bool }
+type Swapped<X, Y> = D<Y, X>
+fn byte(x: u8) bool = true
+"#;
+    let right = r#"
+fn f(y: u8) { let p = P { a: [panic("a")], b: [y] } }
+fn f(s: String) { let p = P { a: &s, b: "x" } }
+fn f(s: String) { let p = P { a: "x", b: &s } }
+fn f(y: u8, r: &u8) P<u8> { let p = P { a: r, b: y }
+    p }
+fn f(y: u8, r: &u8) P<u8> { let p = P { b: y, a: r }
+    p }
+fn f(H: i64) { let h: i64 = H { f: 1 == 2 } }
+fn f() { let h: i64 = H { f: 1 } }
+fn f() { let h: i64 = H { f: 1.5 } }
+fn f(y: u8, e: A!u8, t: bool) { let p = P2 { a: Some(y), b: t, c: Some(e) } }
+fn f(y: u8, e: P<A!u8>) P<A!u8> { let p = P { a: y, ...e }
+    p }
+fn f() { let d = Swapped<i64, String> { a: "s".toString(), b: 1 } }"#;
+    let wrong = r#"
+fn f() { let h = H { f: 1 == 2 }
+    let s: i64 = h }
+fn f(s: String) { let p = P { a: s, b: "x" } }
+fn f(s: String) { let p = P { a: "x", b: s } }
+fn f(y: u8, t: bool) { let s = S3 { a: y, b: y, c: t } }
+fn f(m: Map<String, u8>) { let m = M { m: m }
+    let s: i64 = m }
+fn f() { let g = F { f: byte }
+    let s: i64 = g }"#;
+    check(items, right, wrong);
+
+    // A parameter in a tuple of a function type counts as one.
+    let open = "struct Q { n: i64 }
+impl Q { fn id<U>(self: &Self, u: U) U = u }
+fn f<T>(q: &Q) { let f: fn((T, i64)) bool = q.id(q.n) }";
+    assert_eq!(codes(open), ["E0401"]);
+}
+
+#[test]
+fn a_method_result_follows_its_receiver() {
+    let items = r#"
+struct Box<T> { v: T }
+struct Pr<A, B> { a: A, b: B }
+enum C { A, B(n: i64) }
+impl<T> Box<T> { fn own(self, k: i64) T = self.v
+  fn me(self, k: i64) Self = self
+  fn id<T>(self: &Self, x: T) T = x }
+impl<X, Y> Pr<Y, X> { fn second(self, k: i64) X = self.b }
+"#;
+    let right = r#"
+fn f(a: Box<u8>, b: Box<bool>) { let x: u8 = a.own(1)
+    let y: bool = b.own(1) }
+fn f(p: Pr<u8, bool>) bool = p.second(1)
+fn f(b: Box<u8>) bool = b.id(true)
+fn f(b: Box<u8>) Box<u8> = b.me(1)"#;
+    let wrong = r#"
+fn f(p: Pr<u8, bool>) u8 = p.second(1)
+fn f(b: Box<u8>) i64 = b.me(1)
+fn f(b: Box<u8>) Box<bool> = b.me(1)
+fn f() { let y: bool = (C.B)(1) }"#;
+    check(items, right, wrong);
 }
 
 /// Two values for one type parameter, in fields of each form and in places

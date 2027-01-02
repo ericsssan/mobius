@@ -186,10 +186,10 @@ impl Checker<'_> {
         };
         match want {
             Ty::Param(p) if ids.contains(&p) => {
-                if self.fully_known(found) && !matches!(found, Ty::Ref(_) | Ty::Never) {
+                if self.fully_known(found) {
                     let known = solved.entry(p).or_insert(found);
                     // The others fit the widest, as `u8` fits `E!u8`.
-                    if !self.fits(*known, found) && self.fits(found, *known) {
+                    if self.fits(found, *known) {
                         *known = found;
                     }
                 }

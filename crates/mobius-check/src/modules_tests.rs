@@ -6690,3 +6690,18 @@ fn arguments_of_imported_methods_take_the_type_of_the_parameter() {
         assert_eq!(found, expected);
     }
 }
+
+#[test]
+fn a_literal_of_an_imported_generic_struct_takes_the_expected_type() {
+    let model = "pub struct H<T> { pub f: T }\npub struct P<T> { pub a: T }\n";
+    for (body, expected) in [
+        ("let h: m.H<u8> = m.H { f: 3 }", &[][..]),
+        ("let h: m.H<u8> = m.H { f: 300 }", &["E0101"]),
+        ("let h: m.H<u8> = m.H { f: \"s\" }", &["E0401"]),
+        ("let p: m.P<u8> = m.H { f: y }", &["E0401"]),
+    ] {
+        let main = format!("import app.model as m\nfn f(y: u8) {{ {body} }}\n");
+        let found = all(&[("app", "main", &main), ("app", "model", model)]);
+        assert_eq!(found, expected, "{body}");
+    }
+}

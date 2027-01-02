@@ -682,6 +682,22 @@ fn a_match_too_large_to_check_needs_an_arm_for_the_rest() {
     }
 }
 
+/// Each case is checked against its own rows, so the work does not grow with
+/// the square of the cases.
+#[test]
+fn the_rows_of_the_other_cases_do_not_count() {
+    let names = |of: &dyn Fn(usize) -> String| (0..900).map(of).collect::<Vec<_>>();
+    let fields = (0..15).map(|i| format!("f{i}: bool")).collect::<Vec<_>>();
+    let cases = names(&|i| format!("C{i}({})", fields.join(", ")));
+    let rest = ", _".repeat(14);
+    let arms = [true, false].map(|b| {
+        let each = names(&|i| format!("C{}({b}{rest}) | C{}({b}{rest}) => 1", 2 * i, 2 * i + 1));
+        each[..450].join(", ")
+    });
+    let items = format!("enum E {{ {} }}\n", cases.join(", "));
+    assert_eq!(match_codes(&items, "E", &arms.join(", ")), [""; 0]);
+}
+
 /// The rows that alternatives make are counted before they are built, and what
 /// was found before the limit is still said.
 #[test]
