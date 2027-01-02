@@ -187,10 +187,11 @@ or a struct literal or a struct pattern names the same field twice (spec §3, §
         code: "E0311",
         title: "type too large",
         explain: "Each use of a generic enum with new type arguments makes a new type. A type that \
-nests more than 32 deep, or a file that needs more than 10,000 such types, is rejected: usually an \
-enum whose cases grow their own type arguments, such as `enum E<T> { A(a: E<Option<T>>) }`, which \
-has no finite set of types. Generic struct fields that name generic structs more than 32 deep \
-are rejected the same way. A tuple with more than 1,024 slots, those of the tuples in it included, \
+nests more than 32 deep is rejected, and so is a file that needs more than 10,000 such types: \
+usually an enum whose cases grow their own type arguments, such as \
+`enum E<T> { A(a: E<Option<T>>) }`, which has no finite set of types. Generic struct fields that \
+name generic structs more than 32 deep are rejected the same way, and so is a file that needs \
+more than 10,000 generic struct types. A tuple with more than 1,024 slots, those of the tuples in it included, \
 is rejected too: usually tuples built from copies of a tuple, such as `let b = (a, a)` repeated. \
 Use a list or a struct instead (spec §4.6).",
     },

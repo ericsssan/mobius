@@ -66,12 +66,8 @@ impl Over {
         self.0.push((Ty::Unknown, limit, "a generic struct whose fields grow its own type arguments, such as `struct S<T> { next: List<S<List<T>>> }`, has no finite set of types"));
     }
 
-    pub(super) fn enums(&mut self, many: bool) {
-        let limit = if many {
-            format!("the file needs more than {MAX_INSTANCES} generic enum types")
-        } else {
-            format!("generic enum types nest more than {MAX_INSTANCE_DEPTH} deep")
-        };
+    pub(super) fn enums_nest(&mut self) {
+        let limit = format!("generic enum types nest more than {MAX_INSTANCE_DEPTH} deep");
         self.0.push((Ty::Unknown, limit, "a generic enum whose cases grow its own type arguments, such as `enum E<T> { A(E<Option<T>>) }`, has no finite set of types"));
     }
 }
@@ -123,14 +119,14 @@ struct TupleFacts {
 
 /// What is asked about every part of a whole type, kept for the same reason.
 #[derive(Clone, Copy)]
-struct PartFacts {
+pub(super) struct PartFacts {
     /// No part is unknown, nor the length of an array or the error set of a
     /// union.
     known: bool,
     /// Mentions a type parameter.
-    params: bool,
+    pub(super) params: bool,
     /// As `known`, but for the error sets of unions.
-    typed: bool,
+    pub(super) typed: bool,
     /// Holds a type that a number has when nothing else gives it one.
     number: bool,
     never: bool,
@@ -163,7 +159,7 @@ pub(super) struct Types {
     tuple_facts: Vec<TupleFacts>,
     part_facts: RefCell<HashMap<Ty, PartFacts>>,
     /// What `compared` gives for a type, and for a tuple its slots compared.
-    compared: HashMap<Ty, Ty>,
+    pub(super) compared: HashMap<Ty, Ty>,
     /// What `whole_of` gives for a type.
     whole_of: HashMap<Ty, Whole>,
     /// The whole type of each alias target. It depends on the type arguments
@@ -303,7 +299,7 @@ impl Checker<'_> {
     pub(super) fn item_to(&mut self, n: &SyntaxNode, over: Option<&mut Over>) -> IteratorItem {
         let whole = self.whole(n);
         let mut found = Over::default();
-        let slot = self.compared_slot(whole.0, &mut found);
+        let slot = self.reading(span(n), |c| c.compared_slot(whole.0, &mut found));
         self.pass_over(n, found, over);
         self.type_item(slot)
     }
@@ -322,10 +318,11 @@ impl Checker<'_> {
             return Ty::Unknown;
         }
         if let Some(&done) = self.composites.compared.get(&t) {
+            self.ask_for(t);
             return done;
         }
         let before = over.0.len();
-        let compared = self.compared_new(t, over);
+        let compared = self.part(t, |c| c.compared_new(t, over));
         // Over a limit it depends on how deep the instances nest here.
         if over.0.len() == before {
             self.composites.compared.insert(t, compared);
@@ -435,16 +432,18 @@ impl Checker<'_> {
         match t {
             Ty::Tuple(id) => {
                 if let Some(&done) = self.composites.compared.get(&t) {
+                    self.ask_for(t);
                     return done;
                 }
                 #[cfg(test)]
                 STEPS.set(STEPS.get() + 1);
                 let before = over.0.len();
                 let slots = self.composites.tuples[id].clone();
-                let slots = slots
-                    .iter()
-                    .map(|&slot| self.compared_slot(slot, over))
-                    .collect();
+                let slots = self.part(t, |c| {
+                    (slots.iter())
+                        .map(|&slot| c.compared_slot(slot, over))
+                        .collect()
+                });
                 let tuple = Ty::Tuple(self.tuple_type(slots));
                 if over.0.len() == before {
                     self.composites.compared.insert(t, tuple);
@@ -719,7 +718,7 @@ impl Checker<'_> {
         }
     }
 
-    fn part_facts(&self, t: Ty) -> PartFacts {
+    pub(super) fn part_facts(&self, t: Ty) -> PartFacts {
         if let Some(&facts) = self.composites.part_facts.borrow().get(&t) {
             return facts;
         }

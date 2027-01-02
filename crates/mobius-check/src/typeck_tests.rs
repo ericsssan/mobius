@@ -756,6 +756,101 @@ fn used_recursive_generic_structs_are_capped() {
 }
 
 #[test]
+fn a_type_too_deep_is_reported_where_diagnostics_are_dropped() {
+    let s = "struct S<T> { next: List<S<List<T>>> }\n";
+    let w = "struct W<T> { v: T, g: List<S<T>> }\n";
+    for rest in [
+        "type E = Option<S<i64>>\nfn main() { let x = E.None }",
+        "type E = Option<S<i64>>\nfn main() {\n    let x = E.None\n    let y: Option<S<i64>> = None\n}",
+        "enum P<A, B> { Both(a: A, b: B), Neither }\ntype Q<B> = P<S<i64>, B>\nfn main() { let x = Q.Neither }",
+        &format!("{w}fn main() {{ let x = W {{ v: 1, g: [] }} }}"),
+        &format!("{w}fn main() {{\n    let x = W {{ v: 1, g: [] }}\n    let n: bool = x.g\n}}"),
+    ] {
+        let src = format!("{s}{rest}");
+        assert_eq!(codes(&src), ["E0311"], "{src}");
+    }
+}
+
+/// A program with `n` instances of `P`, from 101 types for each of its two
+/// arguments: `part` is written for each, 100 to a function `f`.
+fn instances(decl: &str, n: usize, part: fn(usize, &str, &str) -> String, f: &str) -> String {
+    let names: String = (0..101).map(|i| format!("struct S{i} {{}}\n")).collect();
+    let parts: Vec<String> = (0..n)
+        .map(|i| part(i, &format!("S{}", i / 101), &format!("S{}", i % 101)))
+        .collect();
+    let fns: String = (parts.chunks(100).enumerate())
+        .map(|(i, c)| {
+            f.replace("NAME", &format!("f{i}"))
+                .replace("PARTS", &c.concat())
+        })
+        .collect();
+    format!("{decl}\n{names}{fns}")
+}
+
+fn assert_written_instances_are_capped(decl: &str) {
+    let part = |i, a: &str, b: &str| format!("a{i}: P<{a}, {b}>, ");
+    let src = instances(decl, 10_000, part, "fn NAME(PARTS) {}\n");
+    assert!(codes(&src).is_empty(), "{decl}");
+    // Two types too many: said once, where the first of them is written.
+    let src = instances(decl, 10_002, part, "fn NAME(PARTS) {}\n");
+    assert_eq!(codes(&src), ["E0311"], "{decl}");
+    let span = check_source(&src).diagnostics[0].span.clone();
+    assert!(src[..span.start].ends_with("a10000: "), "{decl}");
+}
+
+fn assert_inferred_instances_are_capped(decl: &str, part: fn(usize, &str, &str) -> String) {
+    let src = instances(decl, 10_001, part, "fn NAME() {\nPARTS}\n");
+    assert_eq!(codes(&src), ["E0311"], "{decl}");
+}
+
+#[test]
+fn written_generic_enum_instances_are_capped_once() {
+    assert_written_instances_are_capped("enum P<A, B> { X(a: A, b: B), N }");
+}
+
+#[test]
+fn written_generic_struct_instances_are_capped_once() {
+    assert_written_instances_are_capped("struct P<A, B> { a: List<A>, b: List<B> }");
+}
+
+#[test]
+fn instances_that_are_not_types_of_values_do_not_count() {
+    // The literal and the call need only types that are there already.
+    let part = |i, a: &str, b: &str| format!("a{i}: P<{a}, {b}>, ");
+    let decl =
+        "struct P<A, B> { a: List<A>, b: List<B> }\nimpl<A, B> P<A, B> { fn make() i64 { 1 } }";
+    let mut src = instances(decl, 10_000, part, "fn NAME(PARTS) {}\n");
+    src.push_str(
+        "fn main() {\n    let n = P { a: [S0 {}], b: [S1 {}] }\n    let k = P.make()\n}\n",
+    );
+    assert!(codes(&src).is_empty());
+}
+
+#[test]
+fn the_first_limit_that_a_file_goes_over_is_reported() {
+    let src = "struct A<T> { n: List<A<List<T>>> }\nstruct B<T> { n: List<B<List<T>>> }
+type E = Option<A<i64>>\ntype F = Option<B<i64>>
+fn main() {\n    let x = E.None\n    let y = F.None\n}";
+    let found = check_source(src).diagnostics;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].message.starts_with("type `A` "), "{found:?}");
+}
+
+#[test]
+fn inferred_generic_enum_instances_are_capped_once() {
+    assert_inferred_instances_are_capped("enum P<A, B> { X(a: A, b: B), N }", |i, a, b| {
+        format!("let a{i} = P.X({a} {{}}, {b} {{}})\n")
+    });
+}
+
+#[test]
+fn inferred_generic_struct_instances_are_capped_once() {
+    assert_inferred_instances_are_capped("struct P<A, B> { a: A, b: B }", |i, a, b| {
+        format!("let a{i} = P {{ a: {a} {{}}, b: {b} {{}} }}\n")
+    });
+}
+
+#[test]
 fn long_generic_struct_chains_leave_enum_instances_their_own_limit() {
     let chain = |n: usize| -> String {
         (0..n)
