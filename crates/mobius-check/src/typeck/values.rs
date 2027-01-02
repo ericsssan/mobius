@@ -85,11 +85,16 @@ impl Checker<'_> {
             return Ty::Unknown;
         }
         let mut solved = HashMap::new();
+        // References, for a parameter that no other value gives.
+        let mut references = HashMap::new();
         for (i, (field, found, value)) in given.iter().enumerate() {
-            self.solve(*field, *found, ids, &mut solved);
+            self.solve(*field, *found, ids, &mut solved, &mut references);
             // The others may fit this one only as written, as `Some(1 as u8)`
             // fits an `Option<E!u8>`.
             let Ty::Param(p) = field else { continue };
+            if matches!(found, Ty::Ref(_)) {
+                continue;
+            }
             let Some(known) = solved.get_mut(p).filter(|t| **t != *found) else {
                 continue;
             };
@@ -99,6 +104,11 @@ impl Checker<'_> {
             {
                 *known = *found;
             }
+        }
+        // The instance keeps no reference, so a literal with only references
+        // for a parameter has no type, but they are still compared.
+        for (p, t) in references {
+            solved.entry(p).or_insert(t);
         }
         let blank = ids
             .iter()
@@ -169,8 +179,16 @@ impl Checker<'_> {
     }
 
     /// Note what the parameters `ids` in `want` stand for where a value of
-    /// type `found` is. A value without a type says nothing.
-    fn solve(&self, want: Ty, found: Ty, ids: &[u32], solved: &mut HashMap<u32, Ty>) {
+    /// type `found` is. A value without a type says nothing, and references
+    /// are noted apart.
+    fn solve(
+        &self,
+        want: Ty,
+        found: Ty,
+        ids: &[u32],
+        solved: &mut HashMap<u32, Ty>,
+        references: &mut HashMap<u32, Ty>,
+    ) {
         let parts = |t: Ty| -> Option<Vec<Ty>> {
             Some(match t {
                 Ty::List(l) => vec![self.element(l)],
@@ -187,7 +205,11 @@ impl Checker<'_> {
         match want {
             Ty::Param(p) if ids.contains(&p) => {
                 if self.fully_known(found) {
-                    let known = solved.entry(p).or_insert(found);
+                    let map = match found {
+                        Ty::Ref(_) => references,
+                        _ => solved,
+                    };
+                    let known = map.entry(p).or_insert(found);
                     // The others fit the widest, as `u8` fits `E!u8`.
                     if self.fits(found, *known) {
                         *known = found;
@@ -197,7 +219,7 @@ impl Checker<'_> {
             _ if std::mem::discriminant(&want) == std::mem::discriminant(&found) => {
                 let both = parts(want).zip(parts(found)).into_iter();
                 for (want, found) in both.flat_map(|(a, b)| a.into_iter().zip(b)) {
-                    self.solve(want, found, ids, solved);
+                    self.solve(want, found, ids, solved, references);
                 }
             }
             _ => {}

@@ -673,3 +673,31 @@ fn two<A>(a: A, b: A) {}
     }
     assert!(checked > 500, "{checked}");
 }
+
+#[test]
+fn a_reference_does_not_give_a_literal_its_type() {
+    let items = r#"
+error A { X }
+struct P<T> { a: T, b: T }
+struct O<T> { x: Option<T>, a: T }
+struct L<T> { x: List<T>, a: T }
+struct N { v: u8 }
+struct B<T> { v: T }
+"#;
+    let right = r#"
+fn f(y: u8, r: &u8) u8 = P { a: r, b: y }.b
+fn f(e: A!u8, r: &u8) { let p = P { a: r, b: e } }
+fn f() { var n = N { v: 1 }
+    let b = B { v: &mut n }
+    b.v.v = 2 }"#;
+    // The first value of each literal of one type is not enough to refuse it.
+    let wrong = r#"
+fn f(o: Option<bool>, r: &u8) { let p = O { x: o, a: r } }
+fn f(o: Option<bool>, r: &u8) { let p = O { a: r, x: o } }
+fn f(o: List<Clock>, r: &Fs) { let p = L { x: o, a: r } }
+fn f(y: u8, r: &u8) { let s: String = P { a: y, b: r } }
+fn f(y: u8, r: &u8) { let s: String = P { a: r, b: y } }
+fn f(r: &u8, t: &bool) { let p = P { a: r, b: t } }
+fn f(y: u8, e: A!u8) { let p = P { a: y, b: &e } }"#;
+    check(items, right, wrong);
+}
