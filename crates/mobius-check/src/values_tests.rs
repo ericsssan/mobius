@@ -381,3 +381,84 @@ fn maybe(fs: Fs) Option<(Fs, i64)> = Some((fs, 1))
         assert_eq!(codes(&body), [""; 0], "{body}");
     }
 }
+
+/// Two values for one type parameter, in fields of each form and in places
+/// with two sides, in both orders: a known type beside the same one, another
+/// one, a value without a type, one that never comes, and a number.
+#[test]
+fn values_beside_each_other_agree_on_a_type_parameter() {
+    let items = "struct Pr<X> { p: X }
+struct Q { n: i64 }
+impl Q { fn id<X>(self: &Self, x: X) X = x }
+fn two<A>(a: A, b: A) {}
+";
+    let codes = |decl: &str, body: &str| {
+        let params = "y: u8, t: bool, c: bool, q: &Q";
+        codes(&format!("{items}{decl}fn f({params}) {{\n{body}\n}}\n"))
+    };
+    let fields = [
+        ("T", "@"),
+        ("List<T>", "[@]"),
+        ("Option<T>", "Some(@)"),
+        ("Pr<T>", "Pr { p: @ }"),
+        ("fn() T", "() => @"),
+    ];
+    let mut checked = 0;
+    let mut expect = |found: Vec<&str>, right: bool, program: &str| {
+        assert_eq!(found.is_empty(), right, "{program}: {found:?}");
+        checked += 1;
+    };
+    for (a, known) in fields {
+        for (b, other) in fields {
+            for (value, right, typed) in [
+                ("y", true, true),
+                ("t", false, false),
+                ("q.id(y)", true, true),
+                ("panic(\"a\")", true, false),
+                ("1", true, false),
+            ] {
+                let (one, two) = (known.replace('@', "y"), other.replace('@', value));
+                for (decl, values) in [
+                    (format!("struct S<T> {{ a: {a}, b: {b} }}\n"), "S { # }"),
+                    (format!("enum S<T> {{ C(a: {a}, b: {b}), D }}\n"), "S.C(#)"),
+                ] {
+                    // A case takes its arguments from a field of type `T`.
+                    let simple = a == "T" && b != "fn() T" && value != "1";
+                    if values == "S.C(#)" && !simple {
+                        continue;
+                    }
+                    for given in [format!("a: {one}, b: {two}"), format!("b: {two}, a: {one}")] {
+                        let made = values.replace('#', &given);
+                        let program = format!("{decl}let s = {made}");
+                        expect(codes(&decl, &format!("let s = {made}")), right, &program);
+                        for (to, fits) in [("u8", true), ("bool", false)] {
+                            if typed {
+                                let body = format!("let s = {made}\nlet r: S<{to}> = s");
+                                expect(codes(&decl, &body), fits, &program);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for place in [
+        "two(@, #)",
+        "let s = @ == #",
+        "let s = [@, #]",
+        "let s = if c { @ } else { # }",
+        "let s = match y { 0 => @, _ => # }",
+        "let s = loop { if c { break @ }\nbreak # }",
+    ] {
+        for (value, right) in [("y", true), ("t", false), ("q.id(y)", true), ("1", true)] {
+            for (one, two) in [("y", value), (value, "y")] {
+                let literal = |v: &str| format!("Pr {{ p: {v} }}");
+                let body = place
+                    .replace('@', &literal(one))
+                    .replace('#', &literal(two));
+                expect(codes("", &body), right, &body);
+            }
+        }
+    }
+    assert!(checked > 500, "{checked}");
+}
