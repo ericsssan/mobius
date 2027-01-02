@@ -5455,3 +5455,88 @@ fn f<T, B: Src>(c: bool, p: Option<T>, q: T, b: B) {{ {body} }}\n"
         assert!(found.is_empty(), "{src}\n{found:?}");
     }
 }
+
+#[test]
+fn an_error_in_a_block_with_no_value_is_e0807() {
+    let f = |body: &str| {
+        codes(&format!(
+            "error E {{ A }}\nfn fail() E!void {{ return error.A }}\nfn g() {{}}\n\
+             fn f(b: bool, o: Option<i64>) E!void {{\n{body}\n}}\n"
+        ))
+    };
+    for body in [
+        "return if b { error.A }",
+        "if b { error.A }",
+        "if b { error.A }\ng()",
+        "if b { fail() }",
+        "if b { fail() }\ng()",
+        "let x = if b { fail() }",
+        "if let Some(x) = o { fail() }",
+        "if b { g() } else if b { fail() }",
+        "if b { g() } else if let Some(x) = o { fail() }",
+        "if b { { error.A } }",
+        "match b {\n true => if b { error.A },\n false => g(),\n }",
+        "let h: fn() E!void = () => if b { error.A }",
+        "fail() catch e => {\n if b { e }\n return ok(())\n }",
+        "for i in 0..2 { fail() }",
+        "for i in 0..2 { error.A }",
+        "while b { fail() }",
+        "loop {\n fail()\n }",
+    ] {
+        assert_eq!(f(body), ["E0807"], "{body}");
+    }
+    for body in [
+        "if b { return error.A }",
+        "if b { try fail() }",
+        "if b { error.A } else {}",
+        "if b { fail() } else { g() }",
+        "return if let Some(x) = o { fail() } else { g() }",
+        "if b { 1 }",
+        "if b { ok(()) }",
+        "for i in 0..2 { try fail() }",
+    ] {
+        assert!(f(body).is_empty(), "{body}: {:?}", f(body));
+    }
+}
+
+#[test]
+fn e0807_suggests_a_fix_that_fits_the_function() {
+    let note = |ret: &str, body: &str| {
+        let r = check_source(&format!(
+            "error E {{ A }}\nerror F {{ B }}\nfn fail() E!void {{ return error.A }}\n\
+             fn pick() E = E.A\nfn f(b: bool) {ret} {{\n{body}\n}}\n"
+        ));
+        r.diagnostics[0].notes.join(" ")
+    };
+    for (ret, body, fix) in [
+        ("E!void", "if b { fail() }", "write `try fail()`"),
+        (
+            "E!void",
+            "return if b { error.A }",
+            "write `return error.A`",
+        ),
+        ("E!void", "for i in 0..2 { fail() }", "write `try fail()`"),
+        (
+            "E!void",
+            "for i in 0..2 { error.A }",
+            "write `return error.A`",
+        ),
+        (
+            "E!void",
+            "for i in 0..2 { pick() }",
+            "bind it with `let` and use it",
+        ),
+        (
+            "F!void",
+            "for i in 0..2 { fail() }",
+            "handle it here with `match`",
+        ),
+        ("F!void", "if b { error.A }", "remove it"),
+        ("", "for i in 0..2 { error.A }", "remove it"),
+    ] {
+        let want = format!("this value is thrown away: {fix} (spec §8.4)");
+        assert_eq!(note(ret, body), want, "{ret} {body}");
+    }
+    let plain = note("E", "if b { error.A }\nE.A");
+    assert!(plain.contains("write `return error.A` (spec"), "{plain}");
+}

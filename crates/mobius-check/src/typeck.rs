@@ -6883,7 +6883,7 @@ impl Checker<'_> {
                 if !self.union_exprs.contains(&span(e)) {
                     return false;
                 }
-                self.diags.push(
+                self.say(
                     Diagnostic::error(
                         "E0807",
                         format!(
@@ -6904,6 +6904,74 @@ impl Checker<'_> {
             any |= self.discarded(&i);
         }
         any
+    }
+
+    /// E0807 when `body`, whose value is thrown away, ends in an error: the
+    /// branch of an `if` without `else` and a loop body (§8.4).
+    fn check_dropped(&mut self, body: &SyntaxNode) {
+        let mut values = Vec::new();
+        tails(body, &mut values);
+        for v in values {
+            let ty = self.value_type(&v);
+            let union = v.kind() != K::OK_EXPR && self.union_exprs.contains(&span(&v));
+            let bare = v.kind() == K::ERROR_EXPR || self.is_error(ty);
+            let union = union && (v.kind() == K::CALL_EXPR || !bare);
+            if !union && !bare {
+                continue;
+            }
+            let text = v.text().to_string();
+            let text = text.trim();
+            let message = if union {
+                format!("error union discarded: `{text}` may fail, and its error is not handled")
+            } else {
+                format!("error value discarded: `{text}` is not returned")
+            };
+            // The error sets the function returns: `Some(None)` for any set.
+            let sets = match self.ret {
+                Ty::Union(u) => Some(self.unions[u as usize].set.clone()),
+                Ty::Enum(id) if self.enums[id as usize].error_set => Some(Some(vec![id])),
+                _ => None,
+            };
+            let holds =
+                |id: &u32| matches!(&sets, Some(s) if s.as_ref().is_none_or(|s| s.contains(id)));
+            let returnable = match ty {
+                Ty::Enum(id) => holds(&id),
+                Ty::Union(u) => {
+                    matches!(self.ret, Ty::Union(_))
+                        && match &self.unions[u as usize].set {
+                            Some(have) => have.iter().all(holds),
+                            None => matches!(sets, Some(None)),
+                        }
+                }
+                _ => first_token(&v, K::IDENT).is_some_and(|case| {
+                    matches!(&sets, Some(s) if s.as_ref().is_none_or(|s| s.iter().any(|&id| {
+                        self.enums[id as usize].cases.iter().any(|c| c.name == case.text())
+                    })))
+                }),
+            };
+            // A call's plain error value may be its ordinary result.
+            let named = matches!(
+                v.kind(),
+                K::ERROR_EXPR | K::PATH_EXPR | K::FIELD_EXPR | K::INDEX_EXPR | K::UNWRAP_EXPR
+            );
+            let fix = match (union, returnable) {
+                (true, true) => format!("write `try {text}`"),
+                (true, false) => "handle it here with `match`".to_string(),
+                (false, true) if named => format!("write `return {text}`"),
+                (false, _) if v.kind() == K::ERROR_EXPR => "remove it".to_string(),
+                (false, _) => "bind it with `let` and use it".to_string(),
+            };
+            self.say(
+                Diagnostic::error("E0807", message, span(&v))
+                    .with_note(format!("this value is thrown away: {fix} (spec §8.4)")),
+            );
+        }
+    }
+
+    fn check_loop_body(&mut self, e: &SyntaxNode) {
+        if let Some(body) = child(e, K::BLOCK) {
+            self.check_dropped(&body);
+        }
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
@@ -10053,6 +10121,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 } else {
                     self.scoped_with_patterns(e);
                 }
+                self.check_loop_body(e);
                 Ty::Void
             }
             K::CATCH_EXPR => self.catch_expr(e, Ty::Unknown),
@@ -10061,6 +10130,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::LAMBDA => self.lambda(e, Ty::Unknown),
             K::FOR_EXPR => {
                 self.scoped_with_patterns(e);
+                self.check_loop_body(e);
                 Ty::Unknown
             }
             K::MATCH_EXPR => self.match_expr(e, Ty::Unknown),
@@ -14968,6 +15038,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.breaks.push(Vec::new());
         self.walk(e);
         let vals = self.breaks.pop().unwrap_or_default();
+        self.check_loop_body(e);
         if matches!(want, Ty::Union(_)) {
             let mut result = Ty::Never;
             for (exit, site) in &vals {
@@ -15046,7 +15117,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     Ty::Unknown
                 }
             },
-            _ => Ty::Void,
+            _ => {
+                if let Some(t) = parts.get(1) {
+                    self.check_dropped(t);
+                }
+                Ty::Void
+            }
         }
     }
 
@@ -15071,9 +15147,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             self.expr(&success);
             self.scopes.pop();
-        }
-        if let Some(failure) = branches.next() {
-            self.expr(&failure);
+            let failure = branches.next();
+            match &failure {
+                Some(failure) => {
+                    self.expr(failure);
+                }
+                None => self.check_dropped(&success),
+            }
         }
         self.loose -= 1;
     }
