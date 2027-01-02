@@ -16251,18 +16251,24 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             return Some(Ty::Unknown);
         };
-        let Some(id) = self.instantiate(g, args.clone()) else {
+        let Some(id) = self.instantiate(g, args) else {
             return Some(Ty::Unknown);
         };
+        let number = built.iter().find(|(k, _, v)| {
+            fields[*k].1.is_some() && mobius_syntax::integer_literal(v).is_some()
+        });
         for (k, t, v) in typed {
             let p = self.enums[id as usize].cases[c].payload[k];
-            // Such a literal may say what the number is, so it counts as a
-            // value without a type.
-            let open = !self.fits(p, t)
-                && self.made_of_literal(&v)
-                && self.left_open((g, c, k), &args, &built, p);
-            let t = if open { Ty::Unknown } else { t };
+            let before = self.diags.len();
             self.expect_owned(p, t, &v);
+            if let Some((_, _, n)) = number.filter(|_| self.holds_default(p).0) {
+                for d in &mut self.diags[before..] {
+                    d.notes.push(format!(
+                        "`{}` is an `i64` here; write another number type, as in `1 as u8`",
+                        n.text()
+                    ));
+                }
+            }
         }
         let case = InferredCase {
             generic: g,

@@ -383,44 +383,53 @@ fn maybe(fs: Fs) Option<(Fs, i64)> = Some((fs, 1))
 }
 
 #[test]
-fn a_literal_in_a_case_may_say_what_a_number_beside_it_is() {
+fn every_field_of_a_case_is_compared() {
     let items = r#"
 struct H<T> { f: T }
-enum E<T> { C(n: T, x: Option<T>), L(n: T, x: List<H<T>>), O(n: T, x: Option<List<H<T>>>),
-    H(n: T, x: H<T>), Fn(n: T, x: fn() H<T>), S(n: T, x: String), I(n: T, x: H<i64>),
-    Fs(n: T, x: Fs), Cap(n: T, x: H2<T>) }
-struct H2<T> { f: T, fs: Fs }
+struct Q<X, Y> { a: X, b: Y }
+enum E<T> { C(n: T, x: Option<T>), L(n: T, x: List<T>), H(n: T, x: H<T>), K(n: T, x: List<H<T>>),
+    Q(n: T, x: Q<T, String>), S(n: T, x: String), Fs(n: T, x: Fs) }
+enum E2<T, U> { C(u: U, x: Option<T>) }
+type A<U> = E2<i64, U>
 fn some(h: H<u8>) Option<String> = None
 fn flag(h: H<u8>) bool = true
 fn clock(h: H<u8>) Clock = todo()
-fn same(h: H<u8>) H<u8> = h
 "#;
     let right = r#"
-fn f(y: u8) { let e = E.H(1, H { f: y }) }
-fn f(y: u8) { let e = E.H(x: H { f: y }, n: 1) }
-fn f(y: u8) { let e = E.H(1, H<u8> { f: 1 }) }
-fn f(y: u8) { let e = E.L(1, [H { f: y }]) }
-fn f(y: u8) { let e = E.O(1, Some([H { f: y }])) }
-fn f(y: u8) { let e = E.Fn(1, () => H { f: y }) }
-fn f(y: u8, b: bool) { let e = E.H(1, if b { H { f: y } } else { H { f: y } }) }
-fn f(y: u8) { let e = E.H(1, { H { f: y } }) }
-fn f(y: u8) { let e = E.H(1, H { f: H { f: y } }.f) }
+fn f(y: u8) { let e = E.H(1 as u8, H { f: y }) }
+fn f(y: u8) { let e = E.K(x: [H { f: y }], n: 1 as u8) }
+fn f(y: u8) { let e: E<u8> = E.H(1, H { f: y }) }
+fn f(x: i64) { let e = E.H(1, H { f: x }) }
+fn f(s: String) { let e = E.Q(1, Q { a: 2, b: s }) }
+fn f() { let e = E.H(1, H { f: 2 }) }
 fn f() { let e = E.S(1, "a".toString()) }
 fn f(fs: Fs) { let e = E.Fs(1, fs) }"#;
     let wrong = r#"
+fn f(y: u8) { let e = E.H(1, H { f: y }) }
+fn f(y: u8) { let e = E.K(1, [H { f: y }]) }
+fn f(y: u8, q: H<u8>) { let e = E.K(1, [H { f: y }, q]) }
+fn f(b: bool, s: String, q: H<String>) { let e = E.H(1, if b { H { f: s } } else { q }) }
+fn f(b: bool, c: Clock, q: H<Clock>) { let e = E.H(1, if b { H { f: c } } else { q }) }
+fn f(b: bool, y: u8, q: H<u8>) { let e = E.H(1, match b { true => H { f: y }, false => q }) }
+fn f(b: bool, x: i64, q: Q<i64, bool>) { let e = E.Q(1, if b { Q { a: x, b: true } } else { q }) }
+fn f(b: bool, y: u8, q: Q<u8, bool>) { let e = E.Q(1, if b { Q { a: y, b: true } } else { q }) }
 fn f() { let e = E.C(1, some(H<u8> { f: 1 })) }
 fn f() { let e = E.S(1, flag(H<u8> { f: 1 })) }
 fn f() { let e = E.Fs(1, clock(H<u8> { f: 1 })) }
-fn f() { let e = E.Fs(x: clock(H<u8> { f: 1 }), n: 1) }
-fn f(c: Clock) { let e = E.Fs(1, H { f: c }.f) }
-fn f(y: u8) { let e = E.S(1, H { f: y }) }
-fn f(y: u8) { let e = E.I(1, H { f: y }) }
-fn f(y: u8) { let e = E.H(300, same(H { f: y })) }
-fn f(b: bool, y: u8) { let e = E.H(b, H { f: y }) }
-fn f(c: Clock, y: u8) { let e = E.Cap(1, H2 { f: y, fs: c }) }
-fn f(y: u8) { let e = E.H(1, H { f: y })
-    let d: E<bool> = e }"#;
+fn f() { let e = E.C(1, Some(H<u8> { f: 1 } == H<u8> { f: 1 })) }
+fn f() { let e = E.C(1, Some(H<u8> { f: 1 }.f as u8)) }
+fn f() { let e = E.C(1, Some(["a"][H<u8> { f: 0 }.f])) }
+fn f() { let e = E.C(1, Some([H<u8> { f: 1 }.f, 1])) }
+fn f() { let e = E.L(1, [!H<bool> { f: true }.f]) }
+fn f(b: bool) { let e = A.C(b, Some(H<u8> { f: 1 } == H<u8> { f: 1 })) }"#;
     check(items, right, wrong);
+
+    let src = format!("{items}fn f(y: u8) {{ let e = E.H(1, H {{ f: y }}) }}\n");
+    let found = check_source(&src).diagnostics;
+    let note = "`1` is an `i64` here; write another number type, as in `1 as u8`";
+    assert_eq!(found[0].notes, [note]);
+    let src = format!("{items}fn f() {{ let e = E.S(1, true) }}\n");
+    assert_eq!(check_source(&src).diagnostics[0].notes, [""; 0]);
 }
 
 /// Two values for one type parameter, in fields of each form and in places
