@@ -427,6 +427,15 @@ impl Lower {
         self.diags.push((self.module, d));
     }
 
+    /// E1805 for a capability, or another value, where `want` is needed. The
+    /// checker gave the value no type, or it would have reported it.
+    fn wrong_capability(&mut self, at: Span, want: &str, found: &str) {
+        let msg = format!("wrong capability: expected {want}, found {found}");
+        let d = Diagnostic::error("E1805", msg, at)
+            .with_note("a capability fits only where the same capability is wanted (spec §10)");
+        self.diags.push((self.module, d));
+    }
+
     fn run(mut self, test: Option<usize>) -> Lowered {
         let mut cases = Vec::new();
         for c in FS_ERROR {
@@ -524,7 +533,7 @@ impl Lower {
             module: m,
             params: vec![Param {
                 name: "caps".into(),
-                ty: Ty::Cap,
+                ty: Ty::Cap("Caps"),
                 default: None,
             }],
             ret: Some(Ty::Union(Box::new(Ty::Void), None)),
@@ -860,7 +869,7 @@ impl Lower {
             Ty::Never => "never".into(),
             Ty::Err(_) => "an error value".into(),
             Ty::Union(ok, _) => format!("an error union with success type {}", self.ty_name(ok)),
-            Ty::Cap => "a capability".into(),
+            Ty::Cap(c) => (*c).into(),
             Ty::Writer => "Writer".into(),
         }
     }
@@ -983,7 +992,11 @@ impl Lower {
             "String" | "str" => Ty::Str,
             "void" => Ty::Void,
             "never" => Ty::Never,
-            "Caps" | "Fs" | "Env" | "Clock" | "Stdio" => Ty::Cap,
+            "Caps" => Ty::Cap("Caps"),
+            "Fs" => Ty::Cap("Fs"),
+            "Env" => Ty::Cap("Env"),
+            "Clock" => Ty::Cap("Clock"),
+            "Stdio" => Ty::Cap("Stdio"),
             "Writer" => Ty::Writer,
             "FsError" => return Ok(TypeRef::ErrSet(0)),
             "Self" => return self.self_ty_hint.clone().map(TypeRef::Ty).ok_or(()),

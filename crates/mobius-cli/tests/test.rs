@@ -329,6 +329,17 @@ fn tests_get_no_file_system_before_the_sandbox() {
 }
 
 #[test]
+fn test_blocks_use_their_capabilities() {
+    let r = mobius_test(
+        "caps",
+        "test \"env\" {\n    match caps.env.get(\"MOBIUS_E2E_UNSET\") {\n        \
+         Some(_) => assert(false),\n        None => {}\n    }\n}\n",
+        &[],
+    );
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stdout, r.stderr);
+}
+
+#[test]
 fn unsupported_test_kinds_fail_the_build() {
     let r = mobius_test(
         "deterministic",

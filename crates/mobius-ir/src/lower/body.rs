@@ -163,6 +163,11 @@ impl Lower {
                 Ok(mk(ExprKind::WrapOk(Box::new(e)), want.clone(), sp))
             }
             _ => {
+                let (inner, found) = (self.payload(want), self.payload(&e.ty));
+                if matches!(inner, Ty::Cap(_)) && inner != found {
+                    self.wrong_capability(sp, &self.ty_name(&inner), &self.ty_name(&found));
+                    return Err(());
+                }
                 let what = format!(
                     "implicit conversion from {} to {}",
                     self.ty_name(&e.ty),
@@ -171,6 +176,16 @@ impl Lower {
                 self.unsupported_span(sp, &what);
                 Err(())
             }
+        }
+    }
+
+    /// What `t` holds inside an error union or `Option`, else `t`.
+    fn payload(&self, t: &Ty) -> Ty {
+        match t {
+            Ty::Union(ok, _) => self.payload(ok),
+            t => self
+                .option_payload(t)
+                .map_or_else(|| t.clone(), |inner| self.payload(&inner)),
         }
     }
 
@@ -1421,7 +1436,17 @@ impl Lower {
                     sp,
                 ));
             }
-            Ty::Cap => {
+            Ty::Cap(c) => {
+                let wanted = match m {
+                    "readToString" | "writeString" | "remove" => "Fs",
+                    "get" => "Env",
+                    "stdout" | "stderr" => "Stdio",
+                    _ => c,
+                };
+                if c != wanted {
+                    self.wrong_capability(recv.span, wanted, c);
+                    return Err(());
+                }
                 let (i, tys, ret): (Intrinsic, Vec<Option<&Ty>>, Ty) = match m {
                     "stdout" => (Intrinsic::Stdout, vec![], Ty::Writer),
                     "stderr" => (Intrinsic::Stderr, vec![], Ty::Writer),
@@ -1564,8 +1589,18 @@ impl Lower {
                 let fty = fields[i].1.clone();
                 Ok(mk(ExprKind::Field(Box::new(b), i), fty, sp))
             }
-            Ty::Cap if matches!(name.as_str(), "fs" | "env" | "clock" | "stdio") => {
-                Ok(mk(ExprKind::Unit, Ty::Cap, sp))
+            Ty::Cap(c) if matches!(name.as_str(), "fs" | "env" | "clock" | "stdio") => {
+                if c != "Caps" {
+                    self.wrong_capability(b.span, "Caps", c);
+                    return Err(());
+                }
+                let kind = match name.as_str() {
+                    "fs" => "Fs",
+                    "env" => "Env",
+                    "clock" => "Clock",
+                    _ => "Stdio",
+                };
+                Ok(mk(ExprKind::Unit, Ty::Cap(kind), sp))
             }
             _ => {
                 self.unsupported(n, "this field access");
@@ -2412,6 +2447,115 @@ mod tests {
             .find(|f| f.name.ends_with("unions"))
             .unwrap();
         assert_eq!(unions.ret, union(Ty::Int(IntTy::I64), Some(sets.to_vec())));
+    }
+
+    /// `@` is a `Clock` where an `Env` is wanted. The checker is not run here.
+    #[test]
+    fn one_capability_never_stands_in_for_another() {
+        let items = "error Bad { A }
+struct F { e: Env }
+struct G { e: Env = pass(make()) }
+enum C { One(e: Env), None }
+fn make() Clock = todo()
+fn pass(c: Clock) Clock = c
+fn fails(c: Clock) Bad!Clock = c
+fn some(c: Clock) Option<Clock> = Some(c)
+fn take(e: Env, n: i64 = 1) {}
+fn given(e: Env = pass(make())) {}
+fn both(c: Clock, e: Env) {}
+impl F {
+    fn take(self: &Self, e: &Env) {}
+    fn new(e: Env) F = F { e }
+}
+";
+        let lower = |body: &str, ret: &str| {
+            let src = format!(
+                "{items}fn t(env: Env, stdio: Stdio, clock: Clock, fs: Fs, f: F, b: bool) {ret} {{\n{body}\n}}\n\
+                 pub fn main(caps: Caps) {{\n let r = t(caps.env, caps.stdio, caps.clock, caps.fs, F {{ e: caps.env }}, true)\n}}\n"
+            );
+            let modules = [("main.mob".into(), "test".into(), "main".into(), src)];
+            lower_package(&modules, BuildOptions::default())
+                .map(|_| ())
+                .map_err(|d| d[0].1.message.clone())
+        };
+        let wrong = |want: &str, found: &str| {
+            Err(format!("wrong capability: expected {want}, found {found}"))
+        };
+        for (body, ret) in [
+            ("take(@)", "void"),
+            ("take(&@)", "void"),
+            ("take(n: 2, e: @)", "void"),
+            ("@ |> take()", "void"),
+            ("both(clock, @)", "void"),
+            ("f.take(@)", "void"),
+            ("@ |> f.take()", "void"),
+            ("let x = F.new(@)", "void"),
+            ("let e: Env = @", "void"),
+            ("let e: &Env = @", "void"),
+            ("var e = env\n e = @", "void"),
+            ("var g = f\n g.e = @", "void"),
+            ("let g = F { e: @ }", "void"),
+            ("let e = @\n let g = F { e }", "void"),
+            ("let c = C.One(@)", "void"),
+            ("let o: Option<Env> = Some(@)", "void"),
+            ("@", "Env"),
+            ("return @", "Env"),
+            ("@", "Bad!Env"),
+            ("ok(@)", "Bad!Env"),
+            ("Some(@)", "Option<Env>"),
+            ("if b { env } else { @ }", "Env"),
+            ("let e = if b { env } else { @ }", "void"),
+            (
+                "let e = if let Some(x) = some(clock) { env } else { @ }",
+                "void",
+            ),
+            ("match b { true => env, false => @ }", "Env"),
+            ("let e = match b { true => env, false => @ }", "void"),
+            ("let e = loop { if b { break env }\n break @ }", "void"),
+            ("loop { break @ }", "Env"),
+        ] {
+            let with = |value: &str| lower(&body.replace('@', value), ret);
+            assert_eq!(with("env"), Ok(()), "{body}");
+            assert_eq!(with("clock"), wrong("Env", "Clock"), "{body}");
+            assert_eq!(with("pass(clock)"), wrong("Env", "Clock"), "{body}");
+        }
+        for (body, ret, want, found) in [
+            ("given()", "void", "Env", "Clock"),
+            ("let g = G { }", "void", "Env", "Clock"),
+            ("let e = fails(clock) catch env", "void", "Clock", "Env"),
+            ("fails(clock)", "Bad!Env", "Env", "Clock"),
+            ("some(clock)", "Option<Env>", "Env", "Clock"),
+            ("take(fails(clock)!)", "void", "Env", "Clock"),
+            (
+                "match some(clock) { Some(x) => take(x), None => {} }",
+                "void",
+                "Env",
+                "Clock",
+            ),
+            (
+                "match fails(clock) { ok(x) => take(x), error(x) => {} }",
+                "void",
+                "Env",
+                "Clock",
+            ),
+            ("take(\"x\")", "void", "Env", "string"),
+            ("let s = clock.get(\"X\")", "void", "Env", "Clock"),
+            ("let w = env.stdout()", "void", "Stdio", "Env"),
+            ("let w = env.stderr()", "void", "Stdio", "Env"),
+            ("let s = env.readToString(\"x\")", "void", "Fs", "Env"),
+            ("let s = env.writeString(\"x\", \"y\")", "void", "Fs", "Env"),
+            ("let s = env.remove(\"x\")", "void", "Fs", "Env"),
+            ("let e = clock.env", "void", "Caps", "Clock"),
+            ("let e: Stdio = fs", "void", "Stdio", "Fs"),
+        ] {
+            assert_eq!(lower(body, ret), wrong(want, found), "{body}");
+        }
+        for body in [
+            "let w = stdio.stdout()\n let x = stdio.stderr()",
+            "let s = env.get(\"X\")",
+        ] {
+            assert_eq!(lower(body, "void"), Ok(()), "{body}");
+        }
     }
 
     #[test]

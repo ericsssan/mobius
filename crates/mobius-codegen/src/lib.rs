@@ -196,7 +196,7 @@ impl<'p> Codegen<'p> {
             }),
             Ty::Bool => out.push(types::I8),
             Ty::Str => out.extend([PTR, types::I64]),
-            Ty::Void | Ty::Never | Ty::Cap => {}
+            Ty::Void | Ty::Never | Ty::Cap(_) => {}
             Ty::Writer => out.push(types::I32),
             Ty::Struct(s) => {
                 for f in &self.prog.structs[*s as usize].fields {

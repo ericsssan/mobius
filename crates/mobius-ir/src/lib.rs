@@ -76,8 +76,9 @@ pub enum Ty {
     Err(Sets),
     /// `E!T`.
     Union(Box<Ty>, Sets),
-    /// A capability or `Caps`: no run-time data.
-    Cap,
+    /// A capability or `Caps`, by name: no run-time data. The kinds are told
+    /// apart so that none stands in for another where the checker lost a type.
+    Cap(&'static str),
     /// A `Writer` from `Stdio`: a file descriptor.
     Writer,
 }

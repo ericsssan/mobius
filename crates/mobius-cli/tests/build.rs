@@ -728,6 +728,49 @@ pub fn main(caps: Caps) {
     assert_eq!(stderr, "to stderr\n");
 }
 
+/// The checker gives `Hold.pass(clock)` and the `match` no type. The code
+/// generator still tells the capabilities apart.
+#[test]
+fn one_capability_never_stands_in_for_another() {
+    for (i, (body, error)) in [
+        ("(&clock).get(\"HOME\")", "no method `get` on type `Clock`"),
+        (
+            "read(Hold.pass(clock))",
+            "wrong capability: expected Env, found Clock",
+        ),
+        (
+            "let o = Some(clock)\n    let e = match &o { Some(x) => x, None => &clock }\n    e.get(\"HOME\")",
+            "wrong capability: expected Env, found Clock",
+        ),
+        (
+            "let o = Some(clock)\n    let e = match &o { Some(x) => x, None => &clock }\n    e.env.get(\"HOME\")",
+            "wrong capability: expected Caps, found Clock",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let src = format!(
+            "struct Hold {{ n: i64 }}
+impl Hold {{
+    fn pass(c: Clock) Clock = c
+}}
+fn read(e: &Env) Option<String> = e.get(\"HOME\")
+fn home(clock: Clock) Option<String> {{
+    {body}
+}}
+pub fn main(caps: Caps) {{
+    if let Some(s) = home(caps.clock) {{ print(s) }}
+}}
+"
+        );
+        let r = run(&format!("one_capability_{i}"), &src);
+        assert_eq!(r.code, Some(1), "{body}: {}", r.stdout);
+        assert!(r.stdout.is_empty(), "{body}: {}", r.stdout);
+        assert!(r.stderr.contains(error), "{body}: {}", r.stderr);
+    }
+}
+
 /// The root of `caps.fs` is not enforced by M1 builds, so its path methods
 /// are refused rather than given the whole file system.
 #[test]
