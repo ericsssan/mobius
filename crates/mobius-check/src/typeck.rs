@@ -979,6 +979,8 @@ struct FnSig {
     /// Parameters without a default value.
     required: usize,
     ret: Ty,
+    /// The whole type the result is written with.
+    written_ret: Whole,
     ret_access: Option<BorrowAccess>,
     ret_pointee: Ty,
     option_ref_result: Option<((u32, BorrowAccess), usize, bool)>,
@@ -5456,6 +5458,7 @@ impl Checker<'_> {
             defaults,
             required,
             ret,
+            written_ret: whole_ret,
             ret_access: whole_ret.access(self),
             ret_pointee: match &written_ret {
                 _ if ret == Ty::Str => ret,
@@ -15375,6 +15378,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 t => self.reference(false, t),
             },
         };
+        let known = self.with_lengths(&scrutinee, known);
         (ty, iterator, known)
     }
 
@@ -15479,7 +15483,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.diags.push(d.with_label(first, "first named here"));
                 }
                 match self.checked_field(id, &name) {
-                    Some((t, tuple)) => ty = tuple.map_or(t, |item| self.item_type(item)),
+                    Some((t, tuple)) => {
+                        let fields = &self.structs[id as usize].fields;
+                        let field = fields.iter().find(|f| f.name == name.text());
+                        let written = field.map_or(Whole::UNKNOWN, |f| f.written);
+                        ty = tuple.map_or(t, |item| self.item_type(item));
+                        ty = self.arrays_of(ty, written.part());
+                    }
                     None => {
                         self.hidden_exprs.insert(span(&field));
                     }
@@ -16542,6 +16552,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.bad_pattern(pat, what, id);
                     return None;
                 }
+                let length = self.slice_length(pat, ty);
                 let ty = if self.blunt_patterns { Ty::Unknown } else { ty };
                 let parts = self.pattern_parts(pat, ty)?;
                 let mut slots = match ty {
@@ -16565,6 +16576,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     }
                 }
                 Some(match pat.kind() {
+                    K::SLICE_PAT if length && slots.iter().all(Pat::is_wild) => Pat::Wild,
                     K::SLICE_PAT if ty == Ty::Unknown => Pat::Unseen,
                     K::SLICE_PAT => Pat::Lit,
                     _ => Pat::whole(ty, slots),

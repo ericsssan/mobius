@@ -345,6 +345,10 @@ impl Covered {
                 all.extend(each(&|p| format!("({p}, false)")));
                 (format!("({ty}, bool)"), String::new(), all)
             }
+            "slices" => {
+                let all = each(&|p| format!("([..], {p}, [_, x])"));
+                (format!("(List<i64>, {ty}, [2]i64)"), String::new(), all)
+            }
             _ if ty.starts_with('(') => return None,
             "Option" => {
                 let mut all = each(&|p| format!("Some({p})"));
@@ -381,7 +385,7 @@ fn a_match_covers_its_value_when_the_parts_do_together() {
     let mut level = bases.to_vec();
     let mut checked = 0;
     for _ in 0..3 {
-        let kinds = ["struct", "tuple", "Option", "union", "case"];
+        let kinds = ["struct", "tuple", "slices", "Option", "union", "case"];
         level = level
             .iter()
             .flat_map(|t| kinds.iter().filter_map(|k| t.inside(k)))
@@ -424,6 +428,66 @@ fn a_match_covers_its_value_when_the_parts_do_together() {
         }
     }
     assert!(checked > 3_000, "{checked}");
+}
+
+/// A slice pattern covers its value when it takes every length the value can
+/// have. The length of an array is known where a declaration gives it.
+#[test]
+fn a_slice_pattern_covers_what_always_has_its_length() {
+    let items = "struct S { a: [2]i64, l: List<i64>, n: List<[2]i64> }\n\
+        fn array() [2]i64 = [1, 2]\nfn list() List<i64> = [1]\n\
+        impl S { fn array(self: &Self) [2]i64 = self.a }\ntype Two = [2]i64\n";
+    let params = "a: [2]i64, r: &[2]i64, two: Two, l: List<i64>, s: []i64, v: S, \
+        n: [2][1]i64, t: ([2]i64, i64), b: bool";
+    for (value, pattern, covers) in [
+        ("l", "[..]", true),
+        ("l", "[...rest]", true),
+        ("l", "[x, ..]", false),
+        ("l", "[x, y]", false),
+        ("l", "[]", false),
+        ("s", "[..]", true),
+        ("s", "[_, _]", false),
+        ("a", "[p, q]", true),
+        ("a", "[p, ..]", true),
+        ("a", "[.., q]", true),
+        ("a", "[_, _, ..]", true),
+        ("a", "[_, _, _, ..]", false),
+        ("a", "[p]", false),
+        ("a", "[1, q]", false),
+        ("a", "[1 | _, q]", true),
+        ("r", "[p, q]", true),
+        ("&a", "[p, q]", true),
+        ("two", "[p, q]", true),
+        ("(a)", "[p, q]", true),
+        ("v.a", "[p, q]", true),
+        ("v.l", "[p, q]", false),
+        ("v.array()", "[p, q]", true),
+        ("array()", "[p, q]", true),
+        ("array()", "[p, q, r]", false),
+        ("list()", "[p, q]", false),
+        ("n", "[[p], [q]]", true),
+        ("n", "[[p], [1]]", false),
+        ("v", "{ a: [p, q], .. }", true),
+        ("v", "{ l: [p, q], .. }", false),
+        ("v", "{ n: [..], .. }", true),
+        ("v", "{ n: [[p, q]], .. }", false),
+        ("t", "([p, q], _)", true),
+        ("t", "([p], _)", false),
+    ] {
+        let arms = format!("({pattern}, true) => 1, ({pattern}, false) => 2");
+        let src = format!("{items}fn f({params}) i64 = match ({value}, b) {{ {arms} }}\n");
+        let expected: &[&str] = if covers { &[] } else { &["E0501"] };
+        assert_eq!(codes(&src), expected, "{value}: {pattern}");
+    }
+    let field = |arms: &str| match_codes("struct L { l: List<i64>, b: bool }", "L", arms);
+    let one = "{ l: [..], b: true } => 1";
+    assert_eq!(field(&format!("{one}, {{ l: [..], .. }} => 2")), [""; 0]);
+    assert_eq!(field(one), ["E0501"]);
+    let case = |arms: &str| match_codes("enum E { X(l: List<i64>, b: bool) }", "E", arms);
+    let all = "X([..], true) => 1, X([..], false) => 2";
+    assert_eq!(case(all), [""; 0]);
+    assert_eq!(case(&format!("{all}, X([], _) => 3")), ["W0502"]);
+    assert_eq!(case("X([..], true) => 1, X([_, ..], _) => 2"), ["E0501"]);
 }
 
 #[test]
@@ -643,6 +707,17 @@ fn a_match_too_large_to_check_needs_an_arm_for_the_rest() {
             }
         }
     }
+}
+
+/// The rows that alternatives make are counted before they are built, and what
+/// was found before the limit is still said.
+#[test]
+fn alternatives_count_as_the_rows_they_make() {
+    let many = vec!["One"; 120].join(" | ");
+    let columns = vec![format!("({many})"); 4].join(", ");
+    let arms = format!("Y => 1, Y => 2, X({columns}, true) => 3, X({columns}, false) => 4");
+    let items = "enum K { One }\nenum E { X(a: K, b: K, c: K, d: K, e: bool), Y }\n";
+    assert_eq!(match_codes(items, "E", &arms), ["E0501", "W0502"]);
 }
 
 #[test]

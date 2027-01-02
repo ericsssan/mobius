@@ -769,10 +769,10 @@ impl Checker<'_> {
     }
 
     /// The type of a value as patterns compare it. Unlike other places, they
-    /// look into tuples, sets and iterators. `never` can be any of them.
+    /// look into tuples, arrays, sets and iterators. `never` can be any of them.
     pub(super) fn matched(&mut self, whole: Whole) -> Ty {
         match self.deref_ty(whole.0) {
-            t @ (Ty::Tuple(_) | Ty::Set(_) | Ty::Iter(_)) => t,
+            t @ (Ty::Tuple(_) | Ty::Array(_) | Ty::Set(_) | Ty::Iter(_)) => t,
             Ty::Never => Ty::Unknown,
             t => self.compared(Whole(t)).0,
         }
@@ -826,24 +826,32 @@ impl Checker<'_> {
     /// The whole type of the expression `e` when it names a local or a field
     /// with a written type, else its type `t`. Names must be in scope.
     pub(super) fn shown_type(&self, e: &SyntaxNode, t: Ty) -> Whole {
-        if !self.record_types {
+        // A field without a type may be hidden or not proven to be there.
+        let hidden = e.kind() == K::FIELD_EXPR && t == Ty::Unknown;
+        if !self.record_types || hidden {
             return t.into();
         }
-        let name = first_token(e, K::IDENT).or_else(|| single_ident(e));
-        let written = name.and_then(|name| match e.kind() {
-            K::PATH_EXPR => Some(self.lookup(name.text())?.written),
-            // A field without a type may be hidden or not proven to be there.
-            K::FIELD_EXPR if t != Ty::Unknown => {
-                let owner = e.children().find(|c| is_expr(c.kind()))?;
-                let Ty::Struct(id) = self.place_type(&owner)? else {
-                    return None;
-                };
-                let fields = &self.structs[id as usize].fields;
-                Some(fields.iter().find(|f| f.name == name.text())?.written)
+        self.written_place(e).or(t)
+    }
+
+    /// The type that the local or the field that `e` names is declared with.
+    pub(super) fn written_place(&self, e: &SyntaxNode) -> Whole {
+        let written = || {
+            let name = first_token(e, K::IDENT).or_else(|| single_ident(e))?;
+            match e.kind() {
+                K::PATH_EXPR => Some(self.lookup(name.text())?.written),
+                K::FIELD_EXPR => {
+                    let owner = e.children().find(|c| is_expr(c.kind()))?;
+                    let Ty::Struct(id) = self.place_type(&owner)? else {
+                        return None;
+                    };
+                    let fields = &self.structs[id as usize].fields;
+                    Some(fields.iter().find(|f| f.name == name.text())?.written)
+                }
+                _ => None,
             }
-            _ => None,
-        });
-        written.map_or(t.into(), |w| w.or(t))
+        };
+        written().unwrap_or(Whole::UNKNOWN)
     }
 }
 

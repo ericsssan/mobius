@@ -90,6 +90,9 @@ impl Checker<'_> {
             (K::SLICE_PAT, Ty::List(list)) => {
                 return Some(vec![self.composites.elems[list]; count]);
             }
+            (K::SLICE_PAT, Ty::Array(array)) => {
+                return Some(vec![self.composites.arrays[array].0; count]);
+            }
             (K::STRUCT_PAT, _) => "struct pattern".to_string(),
             (K::TUPLE_PAT, _) => format!("tuple pattern with {count} parts"),
             _ => "slice pattern".to_string(),
@@ -101,5 +104,80 @@ impl Checker<'_> {
         ));
         self.hidden_exprs.insert(span(pat));
         None
+    }
+
+    /// Whether every value of type `ty` has as many items as the slice pattern
+    /// `pat` wants.
+    pub(super) fn slice_length(&self, pat: &SyntaxNode, ty: Ty) -> bool {
+        let rest = child(pat, K::REST_PAT).is_some();
+        let items = pat.children().count() - usize::from(rest);
+        let length = match ty {
+            Ty::Array(array) => self.composites.arrays[array].1,
+            _ => None,
+        };
+        match length {
+            Some(n) if rest => items as u128 <= n,
+            Some(n) => items as u128 == n,
+            None => rest && items == 0,
+        }
+    }
+
+    /// The type `known` of the matched value `e`, with the lengths of its arrays
+    /// where a declaration gives them: values are compared as lists.
+    pub(super) fn with_lengths(&mut self, e: &SyntaxNode, known: Ty) -> Ty {
+        let e = Self::ungroup_expr(e);
+        let inner: Vec<SyntaxNode> = e.children().filter(|c| is_expr(c.kind())).collect();
+        let written = match (e.kind(), known, inner.as_slice()) {
+            (K::TUPLE_EXPR, Ty::Tuple(id), _) => {
+                let slots = self.composites.tuples[id].clone();
+                let slots = (inner.iter().zip(slots.iter()))
+                    .map(|(e, &slot)| self.with_lengths(e, slot))
+                    .collect();
+                return Ty::Tuple(self.tuple_type(slots));
+            }
+            (K::PREFIX_EXPR, Ty::Ref(r), [inner]) if ref_access(&e).is_some() => {
+                let (mutable, pointee) = self.composites.refs[r];
+                let pointee = self.with_lengths(inner, pointee);
+                return self.reference(mutable, pointee);
+            }
+            (K::CALL_EXPR, _, [callee, ..]) => {
+                let name = single_ident(callee).filter(|n| self.lookup(n.text()).is_none());
+                let function = name.and_then(|n| Some(self.fns.get(n.text())?.written_ret));
+                function.or_else(|| Some(self.declared_callee(callee)?.0.written_ret))
+            }
+            _ => Some(self.written_place(&e)),
+        };
+        self.arrays_of(known, written.map_or(Ty::Unknown, Whole::part))
+    }
+
+    /// `known` with an array for each list that `written` has as one.
+    pub(super) fn arrays_of(&mut self, known: Ty, written: Ty) -> Ty {
+        match (known, written) {
+            (Ty::Ref(r), _) => {
+                let (mutable, pointee) = self.composites.refs[r];
+                let pointee = self.arrays_of(pointee, self.deref_ty(written));
+                self.reference(mutable, pointee)
+            }
+            (_, Ty::Ref(r)) => self.arrays_of(known, self.composites.refs[r].1),
+            (Ty::List(list), Ty::Array(array)) => {
+                let (element, length) = self.composites.arrays[array];
+                let element = self.arrays_of(self.composites.elems[list], element);
+                Ty::Array(self.composites.arrays.id((element, length)))
+            }
+            (Ty::List(a), Ty::List(b) | Ty::Slice(b)) => {
+                let element = self.arrays_of(self.composites.elems[a], self.composites.elems[b]);
+                Ty::List(self.composites.elems.id(element))
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                let (slots, written) = (&self.composites.tuples[a], &self.composites.tuples[b]);
+                let both: Vec<_> = (slots.iter().copied().zip(written.iter().copied())).collect();
+                let slots = both
+                    .into_iter()
+                    .map(|(t, w)| self.arrays_of(t, w))
+                    .collect();
+                Ty::Tuple(self.tuple_type(slots))
+            }
+            _ => known,
+        }
     }
 }
