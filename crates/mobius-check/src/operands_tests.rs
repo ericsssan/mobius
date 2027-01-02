@@ -58,7 +58,7 @@ impl P {
     fn set(self: &mut Self, v: i64) { self.n = v }; fn bump(self: &mut Self) i64 = self.n
 }
 fn m(p: &mut P, v: i64) {}; fn im(v: i64, p: &mut P) {}; fn ms(p: &mut P, s: String) {}; fn sm(s: String, p: &mut P) {}
-fn bm(b: bool, p: &mut P) {}; fn lm(v: i64, p: &mut List<i64>) {}; fn lu(v: usize, p: &mut List<i64>) {}
+fn bm(b: bool, p: &mut P) {}; fn lm(v: i64, p: &mut List<i64>) {}; fn lu(v: i64, p: &mut List<i64>) {}
 fn lmo(v: Option<i64>, p: &mut List<i64>) {}; fn llm(v: List<i64>, p: &mut List<i64>) {}; fn two(a: &mut i64, b: i64) {}
 fn pickc(x: &List<i64>) &i64 = &x[0]; fn idg<T>(x: T) T = x; fn cnt<T>(x: &T) i64 = 1; fn nameOf(p: &P) String = p.name.clone()
 fn nm(p: &P) i64 = p.n
@@ -98,7 +98,7 @@ var p = mk(); var q = mk(); var v = [1, 2, 3]; var h = H { v: 1, t: 2 }; var i =
 const OWNED: &str = r#"impl P {
     fn title(self: &Self) String = self.name.clone()
     fn dup(self: &Self) P = P { n: self.n + 0, name: self.name.clone(), tags: self.tags.clone() }
-    fn set(self: &mut Self, v: usize) {}; fn copyOf(q: &P) P = q.dup()
+    fn set(self: &mut Self, v: i64) {}; fn copyOf(q: &P) P = q.dup()
 }
 struct B { inner: P }; fn dup(q: &P) P = q.dup(); fn idg<T>(x: T) T = x; fn sm(s: String, p: &mut List<P>) {}
 fn f(c: bool) {
@@ -203,7 +203,7 @@ lmd(v: &mut v) | ids.push(ids.get(0)!) | ids.push(ids.first()!) | lmid(ids.first
 lme(One(v.first()!), &mut v) | lme(E.One(v.first()!), &mut v) | v.push(if v.get(0) == Some(1) { 1 } else { 2 })
 lmo(v.get(0).filter(x => x > 0), &mut v) | lmo(v.iter().find(x => x > 0), &mut v) | let g = lm; g(v.first()!, &mut v)
 gen(idg(v.first()!), &mut v) | gen(v.first()!, &mut v) | lmg(G { v: v.first()! }, &mut v) | lmo(if v.len() > 0 { v.get(0) } else { None }, &mut v)
-lms("${names[0]}", &mut names) | let t = (v.get(0).isSome(), v.pop()) | for x in v.iter() { lmo(Some(x), &mut names.len()) }
+lms("${names[0]}", &mut names) | let t = (v.get(0).isSome(), v.pop()) | for x in v.iter() { lmo(Some(x), &mut v.clone()) }
 let t = (v.first()!, () => 1) | let g = (x: Option<i64>, l: &mut List<i64>) => {}; g(v.get(0), &mut v)
 let g = (x: i64, l: &mut List<i64>) => {}; g(v.first()!, &mut v) | v.push([...v].len() as i64) | lml([v.first()!], &mut v)
 let l = [v.get(0), v.pop()] | let l = [(v.first()!, 1), (v.pop()!, 1)] | let l = [v.first()!, v.pop()!] | let t = ((v.first()!, 1), v.pop())

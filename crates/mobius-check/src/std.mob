@@ -1,0 +1,258 @@
+// Every function and method of the standard library that the checker knows,
+// declared once (spec §18). A block lists what one kind of receiver has.
+// `T`, `K` and `V` stand for the parts of the receiver, `Self` for the
+// receiver itself, and `N` for a number type.
+
+// Lists, slices and arrays. A callback gets a borrow of each item, and a
+// number, `bool` or `char` as a copy.
+trait Seq<T> {
+    fn len(self: &Self) i64
+    fn isEmpty(self: &Self) bool
+    fn first(self: &Self) Option<&T>
+    fn last(self: &Self) Option<&T>
+    fn get(self: &Self, index: i64) Option<&T>
+    fn iter(self: &Self) Iter<&T>
+    fn contains(self: &Self, value: T) bool
+    fn indexOf(self: &Self, value: T) Option<i64>
+    fn windows(self: &Self, size: i64) Iter<[]T>
+    fn chunks(self: &Self, size: i64) Iter<[]T>
+    fn sum(self: &Self) T
+    fn min(self: &Self) Option<&T>
+    fn max(self: &Self) Option<&T>
+    fn count(self: &Self) i64
+    fn join(self: &Self, separator: &str) String
+    fn any(self: &Self, pred: fn(&T) bool) bool
+    fn all(self: &Self, pred: fn(&T) bool) bool
+    fn find(self: &Self, pred: fn(&T) bool) Option<&T>
+    fn position(self: &Self, pred: fn(&T) bool) Option<i64>
+    fn forEach(self: &Self, each: fn(&T))
+    fn inspect(self: &Self, each: fn(&T)) List<T>
+    fn fold<A>(self: &Self, init: A, callback: fn(A, &T) A) A
+    fn reduce(self: &Self, callback: fn(&T, &T) T) Option<T>
+    fn map<U>(self: &Self, f: fn(&T) U) List<U>
+    fn filter(self: &Self, pred: fn(&T) bool) List<T>
+    fn takeWhile(self: &Self, pred: fn(&T) bool) List<T>
+    fn skipWhile(self: &Self, pred: fn(&T) bool) List<T>
+    fn flatMap<U>(self: &Self, f: fn(&T) List<U>) List<U>
+    fn filterMap<U>(self: &Self, f: fn(&T) Option<U>) List<U>
+    fn sorted(self: &Self) List<T>
+    fn sortedBy<U>(self: &Self, key: fn(&T) U) List<T>
+    fn reversed(self: &Self) List<T>
+    fn rev(self: &Self) List<T>
+    fn dedup(self: &Self) List<T>
+    fn take(self: &Self, count: i64) List<T>
+    fn skip(self: &Self, count: i64) List<T>
+    fn stepBy(self: &Self, step: i64) List<T>
+    fn copied(self: &Self) List<T>
+    fn cloned(self: &Self) List<T>
+    fn enumerate(self: &Self) Iter<(i64, &T)>
+    fn chain(self: &Self, other: Iter<T>) List<T>
+    fn zip<U>(self: &Self, other: Iter<U>) Iter<(&T, U)>
+    fn concat(self: &Self, other: &List<T>) List<T>
+    fn toList(self: &Self) List<T>
+    fn collect(self: &Self) List<T>
+}
+
+// What only a list has.
+trait List<T> {
+    fn push(self: &mut Self, value: T)
+    fn insert(self: &mut Self, index: i64, value: T)
+    fn set(self: &mut Self, index: i64, value: T)
+    fn pop(self: &mut Self) Option<T>
+    fn remove(self: &mut Self, index: i64) T
+    fn getMut(self: &mut Self, index: i64) Option<&mut T>
+    fn firstMut(self: &mut Self) Option<&mut T>
+    fn lastMut(self: &mut Self) Option<&mut T>
+    fn iterMut(self: &mut Self) Iter<&mut T>
+    fn intoIter(self) Iter<T>
+    fn clear(self: &mut Self)
+    fn sort(self: &mut Self)
+    fn reverse(self: &mut Self)
+    fn truncate(self: &mut Self, length: i64)
+    fn swap(self: &mut Self, left: i64, right: i64)
+    fn retain(self: &mut Self, pred: fn(&T) bool)
+    fn append(self: &mut Self, other: List<T>)
+    fn extend(self: &mut Self, items: Iter<T>)
+    fn drain(self: &mut Self) Iter<T>
+}
+
+trait Iter<T> {
+    fn next(self: &mut Self) Option<T>
+    fn peek(self: &mut Self) Option<&T>
+    fn nth(self: &mut Self, index: i64) Option<T>
+    fn peekable(self) Iter<T>
+    fn rev(self) Iter<T>
+    fn skip(self, count: i64) Iter<T>
+    fn take(self, count: i64) Iter<T>
+    fn stepBy(self, step: i64) Iter<T>
+    fn enumerate(self) Iter<(i64, T)>
+    fn chain(self, other: Iter<T>) Iter<T>
+    fn zip<U>(self, other: Iter<U>) Iter<(T, U)>
+    fn copied(self) Iter<T>
+    fn cloned(self) Iter<T>
+    fn count(self) i64
+    fn sum(self) T
+    fn min(self) Option<T>
+    fn max(self) Option<T>
+    fn last(self) Option<T>
+    fn join(self, separator: &str) String
+    fn any(self, pred: fn(T) bool) bool
+    fn all(self, pred: fn(T) bool) bool
+    fn find(self, pred: fn(T) bool) Option<T>
+    fn position(self, pred: fn(T) bool) Option<i64>
+    fn forEach(self, each: fn(T))
+    fn fold<A>(self, init: A, callback: fn(A, T) A) A
+    fn reduce(self, callback: fn(T, T) T) Option<T>
+    fn map<U>(self, f: fn(T) U) Iter<U>
+    fn filter(self, pred: fn(T) bool) Iter<T>
+    fn takeWhile(self, pred: fn(T) bool) Iter<T>
+    fn skipWhile(self, pred: fn(T) bool) Iter<T>
+    fn inspect(self, each: fn(T)) Iter<T>
+    fn flatMap<U>(self, f: fn(T) Iter<U>) Iter<U>
+    fn filterMap<U>(self, f: fn(T) Option<U>) Iter<U>
+    fn toList(self) List<T>
+    fn collect(self) List<T>
+}
+
+trait Set<T> {
+    fn len(self: &Self) i64
+    fn isEmpty(self: &Self) bool
+    fn contains(self: &Self, value: T) bool
+    fn insert(self: &mut Self, value: T)
+    fn remove(self: &mut Self, value: T) bool
+    fn clear(self: &mut Self)
+    fn iter(self: &Self) Iter<&T>
+    fn first(self: &Self) Option<&T>
+    fn last(self: &Self) Option<&T>
+}
+
+// A lookup takes a key or a borrow of one, and `&str` for a `String` key.
+trait Map<K, V> {
+    fn len(self: &Self) i64
+    fn isEmpty(self: &Self) bool
+    fn insert(self: &mut Self, key: K, value: V)
+    fn get(self: &Self, key: &K) Option<&V>
+    fn getMut(self: &mut Self, key: &K) Option<&mut V>
+    fn containsKey(self: &Self, key: &K) bool
+    fn remove(self: &mut Self, key: &K) Option<V>
+    fn clear(self: &mut Self)
+    fn iter(self: &Self) Iter<(&K, &V)>
+    fn iterMut(self: &mut Self) Iter<(&K, &mut V)>
+    fn keys(self: &Self) List<K>
+    fn values(self: &Self) List<V>
+}
+
+trait Option<T> {
+    fn isSome(self: &Self) bool
+    fn isNone(self: &Self) bool
+    fn asRef(self: &Self) Option<&T>
+    fn unwrap(self) T
+    fn expect(self, message: &str) T
+    fn unwrapOr(self, fallback: T) T
+    fn unwrapOrElse(self, fallback: fn() T) T
+    fn map<U>(self, f: fn(T) U) Option<U>
+    fn filter(self, pred: fn(T) bool) Option<T>
+    fn andThen<U>(self, f: fn(T) Option<U>) Option<U>
+    fn or(self, other: Option<T>) Option<T>
+    fn orElse(self, other: fn() Option<T>) Option<T>
+    fn okOr<E>(self, failure: E) E!T
+}
+
+// Error unions `E!T`.
+trait Union<T> {
+    fn isOk(self: &Self) bool
+    fn isErr(self: &Self) bool
+}
+
+// `String` and `&str`.
+trait Str {
+    fn len(self: &str) i64
+    fn isEmpty(self: &str) bool
+    fn trim(self: &str) &str
+    fn toString(self: &str) String
+    fn toUpper(self: &str) String
+    fn toLower(self: &str) String
+    fn replace(self: &str, from: &str, to: &str) String
+    fn repeat(self: &str, count: i64) String
+    fn startsWith(self: &str, prefix: &str) bool
+    fn endsWith(self: &str, suffix: &str) bool
+    fn contains(self: &str, part: &str) bool
+    fn indexOf(self: &str, part: &str) Option<i64>
+    fn split(self: &str, separator: &str) Iter<&str>
+    fn lines(self: &str) Iter<&str>
+    fn splitWhitespace(self: &str) Iter<&str>
+    fn chars(self: &str) Iter<char>
+    fn bytes(self: &str) Iter<u8>
+    fn parse<N>(self: &str) Option<N>
+}
+
+// What only an owned `String` has.
+trait String {
+    fn asStr(self: &Self) &str
+    fn push(self: &mut Self, part: &str)
+    fn clear(self: &mut Self)
+}
+
+// Numbers, and `bool` for `toString`.
+trait Number<N> {
+    fn toString(self) String
+    fn abs(self) Self
+    fn sqrt(self) Self
+    fn saturatingAdd(self, other: Self) Self
+    fn checkedAdd(self, other: Self) Option<Self>
+    fn from<V>(value: V) Self
+    fn tryFrom<V>(value: V) Option<Self>
+}
+
+trait Clone {
+    fn clone(self: &Self) Self
+}
+
+// The capabilities and the handles they hand out (§10).
+trait Fs {
+    fn open(self: &Self, path: &str) FsError!File
+    fn create(self: &Self, path: &str) FsError!File
+    fn readToString(self: &Self, path: &str) FsError!String
+    fn writeString(self: &Self, path: &str, contents: &str) FsError!void
+    fn listDir(self: &Self, path: &str) FsError!List<String>
+    fn remove(self: &Self, path: &str) FsError!void
+    fn subdir(self: &Self, path: &str) Fs
+    fn readOnly(self: &Self) Fs
+}
+
+trait Env {
+    fn get(self: &Self, name: &str) Option<String>
+    fn args(self: &Self) List<String>
+}
+
+trait Clock {
+    fn now(self: &Self) Instant
+}
+
+trait Stdio {
+    fn stdout(self: &Self) Writer
+    fn stderr(self: &Self) Writer
+    fn stdin(self: &Self) Reader
+}
+
+trait File {
+    fn read(self: &Self) FsError!String
+    fn write(self: &Self, contents: &str) FsError!void
+    fn close(self: &Self) FsError!void
+}
+
+// Functions in scope everywhere: the panicking built-ins of §11 and §21.
+trait Builtin {
+    fn panic(message: &str) never
+    fn todo() never
+    fn unimplemented() never
+    fn assert(condition: bool)
+    fn assertEq<T>(left: T, right: T)
+    fn skip(reason: &str) never
+}
+
+// Output that needs no capability (§10).
+trait Ambient {
+    fn print<T>(value: T)
+    fn eprint<T>(value: T)
+}

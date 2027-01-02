@@ -696,7 +696,7 @@ fn list_position_preserves_loans_until_the_call() {
 fn collection_is_empty_keeps_the_receiver_loan_until_the_call() {
     for (ty, mutation) in [
         ("List<i64>", "xs.push(3)"),
-        ("Map<String, i64>", "xs.insert(\"k\", 3)"),
+        ("Map<String, i64>", "xs.insert(\"k\".toString(), 3)"),
     ] {
         let head =
             format!("fn f(input: {ty}) {{\n var xs: {ty} = input\n let r = &xs\n let alias = r\n");
@@ -9993,7 +9993,7 @@ fn checked_map_view_values_survive_callback_and_list_item_flows() {
         (
             "List<List<i64>>",
             "[m.values()].map(x => x)",
-            &["E0707"][..],
+            &["E0401", "E0707"][..],
         ),
         (
             "List<List<i64>>",

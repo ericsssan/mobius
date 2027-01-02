@@ -348,6 +348,8 @@ mod reject_set_tests;
 #[cfg(test)]
 mod spec_rule_tests;
 #[cfg(test)]
+mod std_tests;
+#[cfg(test)]
 mod typeck_tests;
 #[cfg(test)]
 mod types_tests;
