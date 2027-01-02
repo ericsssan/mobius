@@ -85,8 +85,20 @@ impl Checker<'_> {
             return Ty::Unknown;
         }
         let mut solved = HashMap::new();
-        for (field, found, _) in given {
+        for (i, (field, found, value)) in given.iter().enumerate() {
             self.solve(*field, *found, ids, &mut solved);
+            // The others may fit this one only as written, as `Some(1 as u8)`
+            // fits an `Option<E!u8>`.
+            let Ty::Param(p) = field else { continue };
+            let Some(known) = solved.get_mut(p).filter(|t| **t != *found) else {
+                continue;
+            };
+            let mut earlier = given[..i].iter().filter(|(f, ..)| f == field);
+            if !self.argument_fits(*known, *found, value)
+                && earlier.all(|(_, t, v)| self.argument_fits(*found, *t, v))
+            {
+                *known = *found;
+            }
         }
         let blank = ids
             .iter()

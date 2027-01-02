@@ -432,6 +432,43 @@ fn f(b: bool) { let e = A.C(b, Some(H<u8> { f: 1 } == H<u8> { f: 1 })) }"#;
     assert_eq!(check_source(&src).diagnostics[0].notes, [""; 0]);
 }
 
+/// The type of a literal is that of the value that all others fit.
+#[test]
+fn a_literal_has_the_widest_type_of_its_values() {
+    let items = "error A { X }\nerror B { Y }\nstruct P<T> { a: T, b: T, c: T }\n";
+    let params = "y: u8, a: A!u8, b: B!u8, ab: A | B!u8, o: Option<u8>, oa: Option<A!u8>";
+    for (values, right) in [
+        (["y", "a", "y"], true),
+        (["y", "a", "ab"], true),
+        (["a", "b", "ab"], true),
+        (["Some(y)", "Some(a)", "Some(y)"], true),
+        (["Some(y)", "oa", "Some(y)"], true),
+        (["[Some(y)]", "[Some(a)]", "[Some(y)]"], true),
+        (["Some(y)", "Some(a)", "Some(ab)"], true),
+        // None of these lists all the sets, and an `Option<u8>` is not an
+        // `Option<A!u8>`.
+        (["a", "b", "y"], false),
+        (["y", "A.X", "y"], false),
+        (["o", "oa", "Some(y)"], false),
+        (["o", "Some(a)", "o"], false),
+        (["Some(y)", "Some(a)", "Some(true)"], false),
+    ] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let given = [0, 1, 2].map(|i| format!("{}: {}", ["a", "b", "c"][i], values[order[i]]));
+            let body = format!("let p = P {{ {} }}", given.join(", "));
+            let found = codes(&format!("{items}fn f({params}) {{\n{body}\n}}\n"));
+            assert!(found.is_empty() == right, "{body}: {found:?}");
+        }
+    }
+}
+
 /// Two values for one type parameter, in fields of each form and in places
 /// with two sides, in both orders: a known type beside the same one, another
 /// one, a value without a type, one that never comes, and a number.
