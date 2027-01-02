@@ -1,4 +1,5 @@
-//! The types of values that declarations give: cases.
+//! The types of values that declarations give: cases and literals of
+//! generic structs.
 
 use super::*;
 
@@ -18,5 +19,129 @@ impl Checker<'_> {
             self.named_case(&recv, name.text())
         });
         case.map_or(Ty::Unknown, |(id, _)| Ty::Enum(id))
+    }
+
+    /// The instance of a generic struct that a literal headed by `path` makes:
+    /// with the arguments written there, else those of `want`, else open ones.
+    pub(super) fn generic_literal(&mut self, path: &SyntaxNode, want: Ty) -> Option<u32> {
+        let written = self.applied_name(path)?;
+        let root = written.split('.').next().unwrap_or(&written);
+        if self.lookup(root).is_some() {
+            return None;
+        }
+        let args = child(path, K::GENERIC_ARGS);
+        let named = self.canon(&written);
+        let name = match self.generic_structs.contains_key(&named) {
+            true => named,
+            // The arguments written for an alias need not be those of its target.
+            false if args.is_some() => return None,
+            false => self.alias_head(path, &written)?,
+        };
+        let count = self.generic_structs.get(&name)?.params.len();
+        let given = match (args, want) {
+            (Some(args), _) => {
+                let args: Vec<_> = args.children().filter(|c| c.kind().is_type()).collect();
+                let lower = |c: &mut Self| args.iter().map(|a| c.lower(a)).collect();
+                self.with_discarded_diagnostics(lower).0
+            }
+            (None, Ty::Struct(id)) if self.instance_of.get(&id) == Some(&name) => return Some(id),
+            _ => vec![Ty::Unknown; count],
+        };
+        self.struct_instance(&name, given)
+    }
+
+    /// The instance of the generic struct `id` with its own parameters as
+    /// arguments, and these.
+    pub(super) fn struct_template(&mut self, id: u32) -> Option<(u32, Vec<u32>)> {
+        let name = self.structs[id as usize].name.clone();
+        let GenericStruct { decl, params, .. } = &self.generic_structs[&name];
+        let (decl, params) = (decl.clone(), params.clone());
+        let param = |p: &String| self.param_id(decl.clone(), p);
+        let ids: Vec<u32> = params.iter().map(param).collect();
+        let args = ids.iter().map(|&p| Ty::Param(p)).collect();
+        Some((self.struct_instance(&name, args)?, ids))
+    }
+
+    /// The type of a literal of the generic struct `id`. The values of its
+    /// fields, `given` with the type of the field, say what the parameters
+    /// `ids` are. It has none when a number in them, or a function that never
+    /// returns, could still take another type from a value beside it.
+    pub(super) fn solve_literal(
+        &mut self,
+        id: u32,
+        ids: &[u32],
+        given: &[(Ty, Ty, SyntaxNode)],
+    ) -> Ty {
+        if given.iter().any(|(_, t, v)| self.may_change(*t, v)) {
+            return Ty::Unknown;
+        }
+        let mut solved = HashMap::new();
+        for (field, found, _) in given {
+            self.solve(*field, *found, ids, &mut solved);
+        }
+        let blank = ids
+            .iter()
+            .map(|&p| (p, solved.get(&p).copied().unwrap_or(Ty::Unknown)));
+        let types: HashMap<u32, Ty> = blank.collect();
+        for (field, found, value) in given {
+            let want = self.subst(*field, ids, &types);
+            self.expect_argument(&(want, None, false), *found, value);
+        }
+        let name = self.structs[id as usize].name.clone();
+        let args = ids.iter().map(|p| types[p]).collect();
+        match self.struct_instance(&name, args).map(Ty::Struct) {
+            Some(t) if self.is_known(t) => t,
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// Whether the type `t` of `value` is only the default of a number in it,
+    /// or that of a function that never returns.
+    pub(super) fn may_change(&self, t: Ty, value: &SyntaxNode) -> bool {
+        let number =
+            |t: NodeOrToken<_, mobius_syntax::SyntaxToken>| matches!(t.kind(), K::INT | K::FLOAT);
+        let (holds_number, never) = self.holds_default(t);
+        never || holds_number && value.descendants_with_tokens().any(number)
+    }
+
+    /// Whether a literal of a generic struct in `value` got its type.
+    pub(super) fn holds_typed_literal(&self, value: &SyntaxNode) -> bool {
+        let typed = |n: SyntaxNode| match self.value_type(&n) {
+            t @ Ty::Struct(s) => self.is_known(t) && !self.structs[s as usize].args.is_empty(),
+            _ => false,
+        };
+        (value.descendants().filter(|n| n.kind() == K::STRUCT_LIT)).any(typed)
+    }
+
+    /// Note what the parameters `ids` in `want` stand for where a value of
+    /// type `found` is. A value without a type says nothing.
+    fn solve(&self, want: Ty, found: Ty, ids: &[u32], solved: &mut HashMap<u32, Ty>) {
+        let parts = |t: Ty| -> Option<Vec<Ty>> {
+            Some(match t {
+                Ty::List(l) => vec![self.element(l)],
+                Ty::Map(m) => <[Ty; 2]>::from(self.entry(m)).to_vec(),
+                Ty::Struct(s) => self.structs[s as usize].args.clone(),
+                Ty::Enum(e) => self.enums[e as usize].generic.clone()?.1,
+                Ty::Func(f) => {
+                    let f = &self.fn_tys[f as usize];
+                    f.params.iter().copied().chain([f.ret]).collect()
+                }
+                _ => return None,
+            })
+        };
+        match want {
+            Ty::Param(p) if ids.contains(&p) => {
+                if self.fully_known(found) && !matches!(found, Ty::Ref(_) | Ty::Never) {
+                    solved.entry(p).or_insert(found);
+                }
+            }
+            _ if std::mem::discriminant(&want) == std::mem::discriminant(&found) => {
+                let both = parts(want).zip(parts(found)).into_iter();
+                for (want, found) in both.flat_map(|(a, b)| a.into_iter().zip(b)) {
+                    self.solve(want, found, ids, solved);
+                }
+            }
+            _ => {}
+        }
     }
 }

@@ -129,6 +129,11 @@ struct PartFacts {
     known: bool,
     /// Mentions a type parameter.
     params: bool,
+    /// As `known`, but for the error sets of unions.
+    typed: bool,
+    /// Holds a type that a number has when nothing else gives it one.
+    number: bool,
+    never: bool,
     /// A slice is inside another type, as in `Option<[]T>`.
     holds_slice: bool,
     /// The slots that the type takes in a tuple, see `Storage::slots`.
@@ -726,6 +731,9 @@ impl Checker<'_> {
                 _ => t != Ty::Unknown,
             },
             params: matches!(t, Ty::Param(_)),
+            typed: t != Ty::Unknown,
+            number: matches!(t, Ty::IntLit | Ty::Int(Int::I64) | Ty::F64),
+            never: t == Ty::Never,
             holds_slice: false,
             slots: 0,
             too_wide: false,
@@ -734,6 +742,9 @@ impl Checker<'_> {
             let inner = self.part_facts(part);
             facts.known &= inner.known;
             facts.params |= inner.params;
+            facts.typed &= inner.typed;
+            facts.number |= inner.number;
+            facts.never |= inner.never;
             facts.holds_slice |= matches!(part, Ty::Slice(_)) || inner.holds_slice;
             facts.slots = facts.slots.saturating_add(inner.slots);
             facts.too_wide |= inner.too_wide;
@@ -792,6 +803,17 @@ impl Checker<'_> {
     /// Whether every part of `t` is known.
     pub(super) fn is_known(&self, t: Ty) -> bool {
         self.part_facts(t).known
+    }
+
+    /// Whether no part of `t` is unknown.
+    pub(super) fn fully_known(&self, t: Ty) -> bool {
+        self.part_facts(t).typed
+    }
+
+    /// Whether `t` holds the type of a number by default, and whether `never`.
+    pub(super) fn holds_default(&self, t: Ty) -> (bool, bool) {
+        let facts = self.part_facts(t);
+        (facts.number, facts.never)
     }
 
     /// Whether `t` mentions a type parameter.

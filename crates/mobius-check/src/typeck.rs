@@ -2429,18 +2429,17 @@ impl Checker<'_> {
             | GenericDecl::Alias
             | GenericDecl::Distinct => return Some(Ty::Unknown),
         }
-        let i = match self
-            .tparams
-            .iter()
-            .position(|(o, name)| *o == owner && name == text)
-        {
-            Some(i) => i,
-            None => {
-                self.tparams.push((owner, text.to_string()));
-                self.tparams.len() - 1
-            }
-        };
-        Some(Ty::Param(i as u32))
+        Some(Ty::Param(self.param_id(owner, text)))
+    }
+
+    /// The id of the type parameter `name` that `owner` declares.
+    fn param_id(&mut self, owner: SyntaxNode, name: &str) -> u32 {
+        let param = (owner, name.to_string());
+        let known = self.tparams.iter().position(|p| *p == param);
+        known.unwrap_or_else(|| {
+            self.tparams.push(param);
+            self.tparams.len() - 1
+        }) as u32
     }
 
     /// The std `List<X>` (no package type named `List`): a list of `X`.
@@ -9362,34 +9361,6 @@ impl Checker<'_> {
         sources > 0
     }
 
-    /// Whether no part of `t` is unknown.
-    fn fully_known(&self, t: Ty) -> bool {
-        match t {
-            Ty::Unknown => false,
-            Ty::Ref(r) => self.fully_known(self.composites.refs[r].1),
-            Ty::List(l) => self.fully_known(self.element(l)),
-            Ty::Map(m) => {
-                let (k, v) = self.entry(m);
-                self.fully_known(k) && self.fully_known(v)
-            }
-            Ty::Union(u) => self.fully_known(self.unions[u as usize].ok),
-            Ty::Func(f) => {
-                let f = &self.fn_tys[f as usize];
-                self.fully_known(f.ret) && f.params.iter().all(|&t| self.fully_known(t))
-            }
-            Ty::Enum(id) => self.enums[id as usize]
-                .generic
-                .as_ref()
-                .is_none_or(|(_, args)| args.iter().all(|&t| self.fully_known(t))),
-            Ty::Struct(id) => self
-                .struct_instances
-                .iter()
-                .filter(|(_, known)| **known == id)
-                .all(|((_, args), _)| args.iter().all(|&t| self.fully_known(t))),
-            _ => true,
-        }
-    }
-
     /// Whether `expected` promises `never` where the type of `found` is not
     /// known, so that `fits` accepts it without proof.
     fn never_unproven(&self, expected: Ty, found: Ty) -> bool {
@@ -10862,6 +10833,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 };
                 self.alias_struct(p, &written, want)
             });
+        let generic = path.as_ref().filter(|_| id.is_none());
+        let generic = generic.and_then(|p| self.generic_literal(p, want));
+        let id = id.or(generic);
+        // Where nothing gives the type arguments, the values of the fields do.
+        let open = generic.filter(|&id| !self.is_known(Ty::Struct(id)));
+        let open = open.and_then(|id| self.struct_template(id));
+        let mut given = Vec::new();
         if let (Some(id), Some(p)) = (id, &path) {
             let def = &self.structs[id as usize];
             if let Some(f) = def
@@ -10895,15 +10873,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         continue;
                     };
                     let value = c.children().find(|x| is_expr(x.kind()));
-                    let field_ty = id
-                        .and_then(|i| {
-                            self.structs[i as usize]
-                                .fields
-                                .iter()
-                                .find(|f| f.name == tok.text())
-                                .map(|f| f.ty)
-                        })
-                        .unwrap_or(Ty::Unknown);
+                    let field = |c: &Self, id: u32| {
+                        let mut fields = c.structs[id as usize].fields.iter();
+                        fields.find(|f| f.name == tok.text()).map(|f| f.ty)
+                    };
+                    // What an open field says is compared when all are seen.
+                    let solves = open.as_ref().and_then(|(template, ids)| {
+                        field(self, *template).filter(|&t| self.mentions_params(t, ids))
+                    });
+                    let field_ty = match solves {
+                        Some(_) => Ty::Unknown,
+                        None => id.and_then(|id| field(self, id)).unwrap_or(Ty::Unknown),
+                    };
                     let found = match &value {
                         Some(v) => self.expr_as(v, field_ty),
                         None => {
@@ -10954,13 +10935,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             self.ownerships.insert(span(&c), ownership);
                         }
                     }
-                    self.expect_owned(want, found, value.as_ref().unwrap_or(&c));
+                    let value = value.unwrap_or(c);
+                    match solves {
+                        Some(field) => given.push((field, found, value)),
+                        None => self.expect_owned(want, found, &value),
+                    }
                 }
                 K::SPREAD => {
                     spread = true;
                     if let Some(v) = c.children().find(|x| is_expr(x.kind())) {
                         let t = self.expr(&v);
-                        if let Some(id) = id {
+                        if let Some(id) = id.filter(|_| open.is_none()) {
                             self.expect_owned(Ty::Struct(id), t, &v);
                         }
                     }
@@ -10996,7 +10981,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 self.diags.push(d);
             }
         }
-        Ty::Struct(id)
+        match open {
+            Some(_) if spread => Ty::Unknown,
+            Some((_, ids)) => self.solve_literal(id, &ids, &given),
+            None => Ty::Struct(id),
+        }
     }
 
     /// Resolve fields and supported method callees on a struct value.
@@ -16239,8 +16228,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(id) = self.instantiate(g, args) else {
             return Some(Ty::Unknown);
         };
+        let number = built
+            .iter()
+            .any(|(k, t, v)| fields[*k].1.is_some() && self.may_change(*t, v));
         for (k, t, v) in typed {
             let p = self.enums[id as usize].cases[c].payload[k];
+            // A literal of a generic struct may say what the number is.
+            if number && !self.fits(p, t) && self.holds_typed_literal(&v) {
+                continue;
+            }
             self.expect_owned(p, t, &v);
         }
         let case = InferredCase {
