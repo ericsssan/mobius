@@ -3677,7 +3677,7 @@ fn map_callback_with_a_written_reference_parameter_keeps_its_result_type() {
 fn eat(u: User) {{}}
 fn f() {{
     let xs = [(u: &User) => {{}}]
-    let r = xs.map((g: &fn(&User)) => mk())
+    let r = xs.map((g: fn(&User)) => mk())
     for u in &r {{ eat(u) }}
 }}
 "

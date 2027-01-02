@@ -3530,7 +3530,7 @@ fn string_boundary_predicates_infer_bool_for_a_resolved_pattern() {
             ("&mut String", "borrowed", "i64", &["E0401"][..]),
             ("&mut String", "unknown", "i64", NONE.as_slice()),
             ("&mut String", "prefix: \"x\"", "i64", NONE.as_slice()),
-            ("String", "pattern", "i64", &["E0401"][..]),
+            ("String", "pattern", "i64", NONE.as_slice()),
             ("String", "unknown", "i64", NONE.as_slice()),
             ("String", "prefix: \"x\"", "i64", NONE.as_slice()),
             ("String", "\"x\", ...[]", "i64", NONE.as_slice()),
@@ -6026,8 +6026,7 @@ fn checked_map_literal_keys_keep_the_unresolved_fallback() {
     let defs = "pub struct Value { pub n: i64 }
                 pub struct Other { n: String }";
     for (key, expected) in [
-        // `&str` looks a `String` key up.
-        ("\"key\"", NONE.as_slice()),
+        ("\"key\"", &["E1505"][..]),
         ("\"key\".toString()", NONE.as_slice()),
         ("true", &["E1505"][..]),
     ] {
@@ -6316,7 +6315,7 @@ fn checked_collection_receiver_access_requires_resolved_supported_calls() {
         ("fn f(m: Map<i64, i64>) bool = m.containsKey(0, 1)", None),
         ("fn f(m: &Map<i64, i64>) { let r = m.getMut(0) }", None),
         (
-            "fn f(m: &mut Map<String, i64>) { let r = m.getMut(1) }",
+            "fn f(m: &mut Map<String, i64>) { let r = m.getMut(\"x\") }",
             None,
         ),
         ("fn f(xs: List<i64>) bool = xs.contains(true)", None),

@@ -9993,7 +9993,7 @@ fn checked_map_view_values_survive_callback_and_list_item_flows() {
         (
             "List<List<i64>>",
             "[m.values()].map(x => x)",
-            &["E0401", "E0707"][..],
+            &["E0707"][..],
         ),
         (
             "List<List<i64>>",

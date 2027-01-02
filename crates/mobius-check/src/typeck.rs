@@ -3748,11 +3748,11 @@ impl Checker<'_> {
         // Two lists fit when their elements do, so a list of `Env` is not
         // a list of `Fs`.
         if let (Ty::List(a), Ty::List(b)) = (expected, found) {
-            let lent = matches!(self.composites.elems[b], Ty::Ref(_));
-            let (a, b) = (self.element(a), self.element(b));
+            let borrows = |list| matches!(self.composites.elems[list], Ty::Ref(_));
             // A list of borrows is not one of values.
-            let owned = lent && !matches!(a, Ty::Unknown);
-            return !owned && (a == b || self.fits(a, b));
+            let owned = borrows(b) && !borrows(a);
+            let (a, b) = (self.element(a), self.element(b));
+            return (!owned || a == Ty::Unknown) && (a == b || self.fits(a, b));
         }
         if let (Ty::Map(a), Ty::Map(b)) = (expected, found) {
             let ((ak, av), (bk, bv)) = (self.entry(a), self.entry(b));
@@ -11362,6 +11362,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             } else {
                 rt
             };
+            // A method the package declares for a std type is not the std one.
+            if callee && self.declares_method(rt, tok.text()) {
+                return Ty::Unknown;
+            }
             let (rt, through_shared) = if rt.is_opaque()
                 && matches!(tok.text(), "first" | "last" | "get" | "getMut")
             {
@@ -11545,7 +11549,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .iter()
                     .flat_map(|def| def.fields.iter())
                     .filter(|f| f.name == tok.text())
-                    .map(|f| self.copy_of(f.ty));
+                    .map(|f| self.field_copy(f.ty, f.tuple));
                 if let Some(Some(copy)) = copies.next() {
                     if copies.all(|c| c == Some(copy)) {
                         self.expr_copy.insert(span(e), Some(copy));
@@ -11624,10 +11628,14 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     .entry(span(e))
                     .or_insert(IteratorValue::Item(IteratorItem::Tuple(tuple, access)));
             }
-            if through_shared && self.copy_of(ty) != Some(true) {
+            let copy = self.field_copy(ty, f.tuple);
+            if through_shared && copy != Some(true) {
                 // Keep non-copy projections on the existing borrow path.
-                self.expr_copy.insert(span(e), self.copy_of(ty));
+                self.expr_copy.insert(span(e), copy);
                 return Ty::Unknown;
+            }
+            if ty == Ty::Unknown && copy == Some(true) {
+                self.expr_copy.insert(span(e), copy);
             }
             return ty;
         }
@@ -11882,6 +11890,30 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 .filter(|result| result.access == BorrowAccess::Shared)
                 .map_or(Ty::Unknown, |result| result.pointee),
             _ => Ty::Unknown,
+        }
+    }
+
+    /// Whether the package declares `method` for the std type of `receiver`.
+    /// A `String` also has the methods of `str`.
+    fn declares_method(&self, receiver: Ty, method: &str) -> bool {
+        let receiver = self.deref_ty(receiver);
+        if matches!(receiver, Ty::Struct(_) | Ty::Unknown) {
+            return false;
+        }
+        let name = self.tn(receiver);
+        let name = name.split('<').next().unwrap_or_default();
+        let declared = |ty: &str| {
+            let key = (ty.to_string(), method.to_string());
+            self.method_decls.contains_key(&key)
+        };
+        declared(name) || (receiver == Ty::String && declared("str"))
+    }
+
+    /// Whether a field copies. A tuple field has no compared type.
+    fn field_copy(&self, ty: Ty, tuple: Option<IteratorItem>) -> Option<bool> {
+        match tuple {
+            Some(IteratorItem::Tuple(id, None)) => self.copy_of(Ty::Tuple(id)),
+            _ => self.copy_of(ty),
         }
     }
 
@@ -13237,9 +13269,9 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                     }
                 } else {
                     let found = if arg.is_opaque() { pointee } else { *arg };
-                    // An owned `String` or a `char` is no `&str`.
-                    let wrong = matches!(found, Ty::String | Ty::Char) && !shared_string;
-                    if wrong {
+                    // A borrow of a `String` may be typed as a `String`, so
+                    // only a `char` is certainly no `&str`.
+                    if found == Ty::Char {
                         self.type_mismatch(Ty::Str, found, &argument);
                     }
                     (*arg == Ty::Str || shared_string).then_some(Ty::Bool)
@@ -13387,7 +13419,8 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
     /// item of type `item`: it is written `&T`, and no number, `bool` or
     /// `char`, which are passed as copies.
     fn lends_items(&mut self, method: &str, item: Ty) -> Option<usize> {
-        if item.is_opaque() || item == Ty::Str || Self::scalar_copies(item) {
+        // A fixed array is typed as a list here, and may copy.
+        if item.is_opaque() || self.copy_of(item) == Some(true) || matches!(item, Ty::List(_)) {
             return None;
         }
         let borrowed = self.reference(false, item);
@@ -13409,6 +13442,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
             return;
         }
         let item = self.element(list);
+        // A type parameter may stand for a type that copies.
+        if matches!(item, Ty::Param(_)) {
+            return;
+        }
         let Some(position) = self.lends_items(&method, item) else {
             return;
         };
@@ -13461,9 +13498,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 }
                 "get" | "getMut" if !key.is_opaque() && has_single_positional_arg(call) => {
                     let [arg] = args else { return None };
-                    if !self.borrows_key(key, *arg)
-                        && !self.result_operand_fits(key, *arg, first_call_argument(call))
-                    {
+                    if !self.result_operand_fits(key, *arg, first_call_argument(call)) {
                         return None;
                     }
                     let access = if method == "getMut" {
@@ -17244,8 +17279,11 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             if checked_args {
                 if let Some(ret) = self.std_index_result(e, rt, &method) {
-                    self.checked_collection_receiver_access
-                        .insert(span(e), BorrowAccess::Shared);
+                    // An optional position borrows nothing of the receiver.
+                    if ret == Ty::Int(Int::I64) {
+                        self.checked_collection_receiver_access
+                            .insert(span(e), BorrowAccess::Shared);
+                    }
                     self.checked_method_results.insert(span(e), ret);
                     return ret;
                 }
@@ -18289,7 +18327,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             let list = callee.children().find(|c| is_expr(c.kind()))?;
             let ty = self.pointee_of(&list)?;
             let method = first_token(callee, K::IDENT)?.text().to_string();
-            matches!(ty, Ty::List(_) | Ty::Map(_)).then_some((ty, method))
+            (matches!(ty, Ty::List(_) | Ty::Map(_)) && !self.declares_method(ty, &method))
+                .then_some((ty, method))
         };
         let Some((receiver, method)) = self.std_callee(Some(callee)).or_else(borrowed) else {
             return;

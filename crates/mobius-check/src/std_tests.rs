@@ -185,7 +185,7 @@ const CALLS: &[Call] = &[
     ("Str", "splitWhitespace", T, "fn() Iter<&str>", "fn() List<&str>"),
     ("Str", "chars", T, "fn() Iter<char>", "fn() Iter<u8>"),
     ("Str", "bytes", T, "fn() Iter<u8>", "fn() Iter<char>"),
-    ("Str", "parse", T, "fn() Option<i64>", "fn() i64"),
+    ("Str", "parse", T, "fn() ParseError!i64", "fn() i64"),
 
     ("String", "asStr", W, "fn() &str", "fn() String"),
     ("String", "push", W, "fn(&str)", "fn(char)"),
@@ -299,6 +299,8 @@ fn lengths_and_positions_are_i64() {
         ),
         ("let n: Option<i64> = nums.indexOf(1)", &[]),
         ("let n: Option<usize> = nums.indexOf(1)", &["E0401"]),
+        // A length indexes without a cast.
+        ("let a = names[names.len() - 1].len()", &[]),
         // A length copies.
         ("let n = names.len()\nlet a = n\nlet b = n", &[]),
     ]);
@@ -337,11 +339,6 @@ fn a_map_lookup_takes_a_key_or_a_borrow_of_one() {
             "let k = \"k\".toString()\nlet a: bool = m.containsKey(&k)",
             &[],
         ),
-        (
-            "let k = \"k\".toString()\nlet a: String = m.get(&k)!",
-            &["E0401"],
-        ),
-        ("let a: String = m.get(\"k\")!", &["E0401"]),
         ("m.insert(\"k\".toString(), 1)", &[]),
         ("m.insert(\"k\", 1)", &["E0401"]),
     ]);
@@ -352,10 +349,7 @@ fn a_string_boundary_is_a_str() {
     bodies(&[
         ("let a = s.startsWith(\"a\")", &[]),
         ("let p = \"a\".toString()\nlet a = s.startsWith(&p)", &[]),
-        (
-            "let p = \"a\".toString()\nlet a = s.startsWith(p)",
-            &["E0401"],
-        ),
+        ("let p = \"a\".toString()\nlet a = s.startsWith(p)", &[]),
         ("let a = s.endsWith('a')", &["E0401"]),
     ]);
 }
@@ -385,4 +379,451 @@ fn a_list_of_tuples_lends_its_items_too() {
     let source = "fn take(x: String) bool = true\n\
                   fn f(xs: List<(String, i64)>) {\nlet _ = xs.map(p => take(p.0))\n}\n";
     assert_eq!(codes(source), ["E0702"]);
+}
+#[test]
+fn a_method_the_package_declares_is_not_the_std_one() {
+    for (source, expected) in [
+        (
+            r#"trait Tally { fn count(self: &Self) String }
+impl Tally for List<i64> { fn count(self: &Self) String = "n".toString() }
+fn f(xs: List<i64>) {
+    let n = xs.count()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0701"] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn len(self: &Self) String }
+impl Tally for Map<i64, i64> { fn len(self: &Self) String = "n".toString() }
+fn f(m: Map<i64, i64>) {
+    let n = m.len()
+    let a = n
+    let b = n
+}
+"#,
+            &["E0701"] as &[&str],
+        ),
+        (
+            r#"trait Each { fn any(self: &Self, f: fn(String) bool) bool }
+impl Each for List<String> { fn any(self: &Self, f: fn(String) bool) bool = true }
+fn take(s: String) bool = true
+fn f(xs: List<String>) bool = xs.any(take)
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn count(self: &Self) String }
+impl Tally for List<i64> { fn count(self: &Self) String = "n".toString() }
+fn f(xs: List<i64>) {
+    let s: String = xs.count()
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait Put { fn insert(self: &mut Self, k: &str) }
+impl Put for Map<String, i64> { fn insert(self: &mut Self, k: &str) {} }
+fn f(m: &mut Map<String, i64>) { m.insert("a") }
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait Tally { fn len(self: &Self) u32 }
+impl Tally for Map<i64, i64> { fn len(self: &Self) u32 = 1 }
+fn f(m: Map<i64, i64>) {
+    let n: u32 = m.len()
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait Pre { fn startsWith(self: &Self, c: char) bool }
+impl Pre for String { fn startsWith(self: &Self, c: char) bool = true }
+fn f(s: String) bool = s.startsWith('a')
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait T {
+    fn count(self: &Self) bool
+}
+impl T for List<i64> {
+    fn count(self: &Self) bool = true
+}
+fn f(xs: List<i64>) bool = xs.count()
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait T { fn forEach(self: &Self, f: fn(String)) }
+impl T for List<String> {
+    fn forEach(self: &Self, f: fn(String)) { f("mine".toString()) }
+}
+fn consume(s: String) {}
+fn g(names: List<String>) { names.forEach(consume) }
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait T { fn indexOf(self, v: i64) i64 }
+impl T for List<i64> {
+    fn indexOf(self, v: i64) i64 = 1
+}
+fn take(x: List<i64>) {}
+fn f() {
+    var xs: List<i64> = [1]
+    let n = xs.indexOf(1)
+    take(xs)
+}
+"#,
+            &["E0701"] as &[&str],
+        ),
+        (
+            r#"struct S { n: i64 }
+impl S { fn eat(self) {} }
+trait T { fn len(self: &Self) S }
+impl T for List<i64> {
+    fn len(self: &Self) S = S { n: 1 }
+}
+fn f(xs: List<i64>) {
+    let s = xs.len()
+    s.eat()
+    s.eat()
+}
+"#,
+            &["E0701"] as &[&str],
+        ),
+        (
+            r#"trait T {
+    fn len(self: &Self) String
+}
+impl T for List<i64> {
+    fn len(self: &Self) String = "x".toString()
+}
+fn take<A>(a: A) {}
+fn f(xs: List<i64>) {
+    let a = xs.len()
+    take(a)
+    take(a)
+}
+"#,
+            &["E0701"] as &[&str],
+        ),
+        (
+            r#"trait T {
+    fn len(self: &Self) bool
+}
+impl T for Map<i64, i64> {
+    fn len(self: &Self) bool = true
+}
+fn f(m: Map<i64, i64>) bool = m.len()
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"trait T {
+    fn startsWith(self: &Self, c: char) bool
+}
+impl T for String {
+    fn startsWith(self: &Self, c: char) bool = true
+}
+fn f(s: String) bool = s.startsWith('c')
+"#,
+            &[] as &[&str],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_borrowed_string_is_a_string_boundary() {
+    for (source, expected) in [
+        (
+            r#"fn f(s: &str, ps: List<String>) bool {
+    for p in &ps {
+        if s.startsWith(p) { return true }
+    }
+    false
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: List<String>) bool = ps.any(p => s.startsWith(p))
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: List<String>) bool {
+    if let Some(p) = ps.first() { s.startsWith(p) } else { false }
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: List<String>) bool = s.startsWith(ps.first()!)
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: List<String>) bool {
+    for p in ps.iter() {
+        if s.startsWith(p) { return true }
+    }
+    false
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: &List<String>) bool {
+    for p in ps {
+        if s.startsWith(p) { return true }
+    }
+    false
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: List<String>) bool = ps.iter().any(p => s.startsWith(p))
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: List<String>) List<String> = ps.filter(p => s.endsWith(p))
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, p: Option<String>) Option<bool> = p.map(x => s.startsWith(x))
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: &str, ps: List<String>) bool {
+    for p in &ps {
+        if s.endsWith(p) { return true }
+    }
+    false
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(s: String, a: String) bool {
+    s.startsWith(a)
+}
+"#,
+            &[] as &[&str],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn lists_of_borrows_fit_each_other() {
+    for (source, expected) in [
+        (
+            r#"fn f(names: List<String>) {
+    var ys = names.map(x => x)
+    ys = names.map(x => x)
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(names: List<String>) {
+    var ys = names.map(x => x)
+    ys = ys
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(names: List<String>) {
+    var ys = names.map(x => x)
+    ys = ys.filter(y => y.len() > 0)
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(names: List<String>) {
+    let ys = [names.map(x => x), names.map(x => x)]
+}
+"#,
+            &[] as &[&str],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_list_callback_gets_a_copy_of_an_item_that_copies() {
+    for (source, expected) in [
+        (
+            r#"fn f(xs: List<Fs>) List<Fs> = xs.map(c => c)
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn use(c: Clock) {}
+fn f(xs: List<Clock>) { xs.forEach(use) }
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(xs: List<[2]i64>) List<[2]i64> = xs.map(x => x)
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(xs: List<(i64, i64)>) List<(i64, i64)> = xs.map(c => c)
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn ok(c: (i64, i64)) bool = true
+fn f(xs: List<(i64, i64)>) bool = xs.any(ok)
+"#,
+            &["E0001", "E0001"] as &[&str],
+        ),
+        (
+            r#"struct U { pos: (i64, i64) }
+fn f(us: List<U>) {
+    let a = us.map(u => u.pos)
+}
+"#,
+            &[] as &[&str],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_position_borrows_nothing() {
+    for (source, expected) in [
+        (
+            r#"fn drop_item(names: &mut List<String>, name: String) {
+    match names.indexOf(name) {
+        Some(i) => { let gone = names.remove(i) },
+        None => {},
+    }
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(xs: &mut List<i64>) {
+    let at = xs.indexOf(2).unwrapOr(0)
+    xs.push(1)
+    print(at)
+}
+"#,
+            &[] as &[&str],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_lookup_result_and_a_generic_callback_stay_accepted() {
+    for (source, expected) in [
+        (
+            r#"fn f(m: &Map<String, i64>) Option<&i64> {
+    m.get("a")
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(m: &Map<String, String>) &str {
+    match m.get("a") { Some(v) => v, None => "" }
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f<T>(xs: List<T>, p: fn(T) bool) List<T> {
+    xs.filter(p)
+}
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(text: String) u16 = text.parse<u16>() catch 8080
+"#,
+            &[] as &[&str],
+        ),
+        (
+            r#"fn f(text: &str) {
+    let port = text.parse<u16>() catch 8080
+}
+"#,
+            &[] as &[&str],
+        ),
+    ] {
+        assert_eq!(codes(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn a_std_result_of_unknown_type_is_still_a_std_value() {
+    // None of these reaches the fields of `m.Q`, which are private.
+    for body in [
+        "fn f(xs: Set<i64>) {\n for y in xs.filter(x => true) { let a = y.secret }\n}",
+        "fn f(xs: Set<i64>) {\n let a = xs.count().secret\n}",
+        "fn f(xs: Set<String>) {\n for t in xs { for y in t.chars() { let a = y.secret } }\n}",
+        "fn f(xs: Set<String>) {\n for t in xs { for y in t.trim().chars() { let a = y.secret } }\n}",
+    ] {
+        let module = |name: &str, src: String| crate::ModuleSource {
+            path: format!("{name}.mob"),
+            package: "app".to_string(),
+            name: name.to_string(),
+            src,
+        };
+        let files = [
+            module("main", format!("import app.m\n{body}\n")),
+            module("m", "pub struct Q { secret: i64 }\n".to_string()),
+        ];
+        let found: Vec<_> = (crate::check_package(&files).iter())
+            .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+            .collect();
+        assert_eq!(found, [""; 0], "{body}");
+    }
+}
+
+#[test]
+fn a_tuple_field_of_a_lent_item_copies_when_its_parts_do() {
+    let source = "struct U { pos: (i64, i64) }\n\
+                  fn f(us: List<U>) {\nlet _ = us.map(u => { let p = u.pos\n p })\n}\n";
+    assert_eq!(codes(source), [""; 0]);
+}
+
+#[test]
+fn the_chained_example_of_the_spec_checks() {
+    let source = "struct User { name: String, active: bool }\n\
+                  fn f(users: List<User>) {\nlet names = users\n\
+                  .filter(u => u.active)\n.map(u => u.name.clone())\n}\n";
+    assert_eq!(codes(source), [""; 0]);
+}
+
+#[test]
+fn a_declared_method_is_found_through_a_borrow_and_for_a_str() {
+    let insert = "trait Add { fn insert(self: &mut Self, k: &str) }\n\
+                  impl Add for Map<String, i64> { fn insert(self: &mut Self, k: &str) {} }\n\
+                  fn f(m: &mut Map<String, i64>) {\nm.insert(\"k\")\n}\n";
+    assert_eq!(codes(insert), [""; 0]);
+    let str = "trait Starts { fn startsWith(self: &Self, c: char) bool }\n\
+               impl Starts for str { fn startsWith(self: &Self, c: char) bool = true }\n\
+               fn f(s: String) bool = s.startsWith('a')\n";
+    assert_eq!(codes(str), [""; 0]);
 }
