@@ -701,3 +701,13 @@ fn f(r: &u8, t: &bool) { let p = P { a: r, b: t } }
 fn f(y: u8, e: A!u8) { let p = P { a: y, b: &e } }"#;
     check(items, right, wrong);
 }
+
+#[test]
+fn cases_of_two_error_sets_do_not_mix_in_the_breaks_of_a_loop() {
+    let src = "error E { B(n: i64) }
+error G { C }
+fn f(k: bool) { let x = loop { break { if k { break E.B(n: 3) }
+    G.C } } }
+";
+    assert_eq!(codes(src), ["E0401"]);
+}

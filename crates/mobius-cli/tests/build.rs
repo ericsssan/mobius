@@ -1267,7 +1267,7 @@ fn flat(b: bool) {
     show(x)
 }
 fn sets(k: i64) {
-    let x = loop { break { if k == 0 { break E.B(n: 3) }
+    let x = loop { break { if k == 0 { break error.B(n: 3) }
         if k == 1 { break G.C }
         if k == 2 { break oth() }
         num() } }
