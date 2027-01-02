@@ -122,6 +122,49 @@ impl Checker<'_> {
         (value.descendants().filter(|n| n.kind() == K::STRUCT_LIT)).any(typed)
     }
 
+    /// Compare the slots of the tuple `want` that hold a capability with those
+    /// of `value`, as far as it is known to be a tuple (§10).
+    pub(super) fn expect_capabilities(&mut self, want: IteratorItem, value: &SyntaxNode) {
+        let mut values = Vec::new();
+        tails(value, &mut values);
+        for value in values {
+            let value = Self::ungroup_expr(&value);
+            let found = self.value_type(&value);
+            match want {
+                IteratorItem::Value(ty, None) if self.holds_authority(ty) => {
+                    self.expect(ty, found, &value);
+                }
+                IteratorItem::Tuple(id, None) if value.kind() == K::TUPLE_EXPR => {
+                    let slots: Vec<_> = self.slots(id).collect();
+                    let items = value.children().filter(|c| is_expr(c.kind()));
+                    for (slot, item) in slots.into_iter().zip(items) {
+                        self.expect_capabilities(slot, &item);
+                    }
+                }
+                _ => {
+                    let found = self.expression_item(&value, found);
+                    if let Some(found) = found.filter(|&f| !self.gives_capabilities(want, f)) {
+                        let (want, found) = (self.item_type(want), self.item_type(found));
+                        self.type_mismatch(want, found, &value);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the slots of `want` that hold a capability fit those of `found`.
+    fn gives_capabilities(&self, want: IteratorItem, found: IteratorItem) -> bool {
+        match (want, found) {
+            (IteratorItem::Tuple(want, None), IteratorItem::Tuple(found, _)) => (self.slots(want))
+                .zip(self.slots(found))
+                .all(|(want, found)| self.gives_capabilities(want, found)),
+            (IteratorItem::Value(want, None), IteratorItem::Value(found, _)) => {
+                !self.holds_authority(want) || found != Ty::Unknown && self.fits(want, found)
+            }
+            _ => true,
+        }
+    }
+
     /// Note what the parameters `ids` in `want` stand for where a value of
     /// type `found` is. A value without a type says nothing.
     fn solve(&self, want: Ty, found: Ty, ids: &[u32], solved: &mut HashMap<u32, Ty>) {

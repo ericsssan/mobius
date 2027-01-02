@@ -331,3 +331,53 @@ fn pair<A, B>(a: A, b: B) P<A, B> = P { a: a, b: b }
         assert_eq!(codes(&src), [""; 0], "{make}");
     }
 }
+
+/// A slot of a tuple takes a capability from where a plain field does.
+#[test]
+fn a_capability_in_a_tuple_field_comes_from_one() {
+    let items = "error Bad { A }
+struct P { c: (Fs, i64) }
+struct N { c: (i64, (Fs, u8)) }
+struct G<T> { c: (Fs, T) }
+struct C { n: i64 }
+impl C { fn pair(self: &Self, fs: Fs) (Fs, i64) = (fs, 1) }
+fn pair(fs: Fs) (Fs, i64) = (fs, 1)
+fn tried(fs: Fs) Bad!(Fs, i64) = (fs, 1)
+fn maybe(fs: Fs) Option<(Fs, i64)> = Some((fs, 1))
+";
+    let codes = |body: &str| {
+        let params = "fs: Fs, xs: List<i64>, y: u8, b: bool, t: (Fs, i64), p: P, c: &C";
+        codes(&format!(
+            "{items}fn f({params}) {{\nlet w = xs.handle()\n{body}\n}}\n"
+        ))
+    };
+    for body in [
+        "P { c: (@, 1) }",
+        "P { c: if b { t } else { (@, 1) } }",
+        "P { c: { (@, 1) } }",
+        "N { c: (1, (@, y)) }",
+        "G { c: (@, y) }",
+        "G<u8> { c: (@, 1) }",
+        "{ let u = (@, 1)\nP { c: u } }",
+        "{ let c = (@, 1)\nP { c: c } }",
+    ] {
+        let value = |v: &str| codes(&format!("let q = {}", body.replace('@', v)));
+        assert_eq!(value("fs"), [""; 0], "{body}");
+        assert_eq!(value("w"), ["E0401"], "{body}");
+        assert_eq!(value("\"a\""), ["E0401"], "{body}");
+    }
+    for value in [
+        "t",
+        "p.c",
+        "pair(fs)",
+        "c.pair(fs)",
+        "maybe(fs)!",
+        "tried(fs) catch t",
+        "loop { break pair(fs) }",
+        "match b { true => t, false => pair(fs) }",
+        "panic(\"a\")",
+    ] {
+        let body = format!("let q = P {{ c: {value} }}");
+        assert_eq!(codes(&body), [""; 0], "{body}");
+    }
+}

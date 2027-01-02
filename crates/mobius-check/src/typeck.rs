@@ -10950,6 +10950,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(value) => {
                             if let Some(item) = tuple {
                                 self.record_tuple_use(item, value);
+                                self.expect_capabilities(item, value);
                             }
                         }
                         None => {
