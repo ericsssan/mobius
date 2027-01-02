@@ -848,7 +848,7 @@ fn every_match_covers_its_value() {
         ("&str", "\"a\" => 1", "_", "_ => 2"),
         ("String", "\"a\" => 1", "_", "_ => 2"),
         ("Id", "1 => 1", "_", "_ => 2"),
-        ("List<i64>", "[a] => 1", "_", "_ => 2"),
+        ("List<i64>", "", "_", "_ => 2"),
         ("&C", "A => 1", "B(..)", "B(_) => 2"),
         ("&mut C", "B(x) => 1", "A", "A => 2"),
         (
@@ -872,6 +872,29 @@ fn every_match_covers_its_value() {
             _ => format!("{arms}, {rest}"),
         };
         assert_eq!(codes(&src(&covered)), Vec::<&str>::new(), "{ty} {covered}");
+    }
+}
+
+#[test]
+fn a_slice_arm_may_cover_the_rest() {
+    let items = format!("{ITEMS}enum L {{ W(v: List<bool>, n: bool), Z }}\n");
+    for (ty, arms) in [
+        ("List<bool>", "[] => 1, [true, ..] => 2, [false, ..] => 3"),
+        ("[2]i64", "[a, b] => 1"),
+        ("&[]i64", "[..] => 1"),
+        ("&L", "W([..], true) => 1, W([..], false) => 2, Z => 3"),
+    ] {
+        let src = format!("{items}fn f(v: {ty}) i64 = match v {{ {arms} }}\n");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{ty} {arms}");
+    }
+    // What the slice patterns do not decide is still checked.
+    for (ty, arms) in [
+        ("&L", "W([a], true) => 1, Z => 3"),
+        ("&L", "W([..], _) => 1"),
+        ("P", "{ n: 1, .. } => 1"),
+    ] {
+        let src = format!("{items}fn f(v: {ty}) i64 = match v {{ {arms} }}\n");
+        assert_eq!(codes(&src), ["E0501"], "{ty} {arms}");
     }
 }
 

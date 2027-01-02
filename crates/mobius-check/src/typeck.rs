@@ -1728,6 +1728,8 @@ struct Checker<'a> {
     lambda_returns: Vec<(Option<Ty>, SyntaxNode)>,
     /// Non-enum matches with values that no arm covers.
     open_matches: HashSet<Span>,
+    /// Lower a slice pattern as one that matches every value.
+    open_slices: bool,
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     option_case_patterns: std::collections::HashSet<Span>,
@@ -2056,6 +2058,7 @@ fn declared<'a>(
         result_param_lambdas: HashSet::new(),
         lambda_returns: Vec::new(),
         open_matches: HashSet::new(),
+        open_slices: false,
         bind_copy: HashMap::new(),
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
@@ -14917,6 +14920,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             // pattern cannot match an integer.
             let mut patterns_valid = true;
             let mut rows = Vec::new();
+            // A list, a slice and an array have one type here, so what slice
+            // patterns leave out is not known. A struct or a tuple counts them.
+            let ty = self.deref_ty(scrut_known);
+            self.open_slices = !matches!(ty, Ty::Struct(_) | Ty::Tuple(_));
             for arm in &arms {
                 let Some(p) = arm_pattern(arm) else { continue };
                 let p = self.lower_pattern(&p, scrut_known);
@@ -14927,6 +14934,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         .map(|p| vec![p]),
                 );
             }
+            self.open_slices = false;
             if patterns_valid {
                 self.note_branches(e, &bodies);
                 if self.open_matches.contains(&span(e)) {
@@ -16575,6 +16583,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     }
                 }
                 Some(match pat.kind() {
+                    K::SLICE_PAT if self.open_slices => Pat::Wild,
                     K::SLICE_PAT if ty == Ty::Unknown => Pat::Unseen,
                     K::SLICE_PAT => Pat::Lit,
                     _ => Pat::whole(ty, slots),
