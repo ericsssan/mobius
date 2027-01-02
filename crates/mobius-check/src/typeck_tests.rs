@@ -4835,6 +4835,7 @@ fn never_refuses_functions_that_can_return() {
 #[test]
 fn never_refuses_matches_that_leave_values_out() {
     let enums = "enum Two { A, B }\nenum Three { A, B, C }\nstruct Row { e: Three }\n";
+    // A match that leaves a value out is reported as that.
     for items in [
         "fn f(n: i64) never { match n { 1 => stop(), 2 => stop() } }",
         "fn f(n: i64) never { match n { k if k > 3 => stop() } }",
@@ -4847,10 +4848,9 @@ fn never_refuses_matches_that_leave_values_out() {
         let (src, found) = never_diagnostics(&format!("{enums}{items}"));
         assert_eq!(
             found.iter().map(|d| d.code).collect::<Vec<_>>(),
-            ["E0401"],
+            ["E0501"],
             "{src}"
         );
-        assert!(found[0].notes[0].contains("`_ => panic(...)`"), "{found:?}");
     }
 }
 

@@ -419,11 +419,7 @@ fn a_match_covers_its_value_when_the_parts_do_together() {
                 assert_eq!(d.code, "E0501", "{}: {src}", d.message);
                 refused.push(src[..d.span.start].matches('\n').count() - first);
             }
-            // A borrowed enum is not checked for missing cases.
-            let whole = ty.starts_with('(') || items.contains(&format!("struct {ty} "));
-            let wanted: Vec<usize> = (2..2 + 2 * patterns.len())
-                .filter(|i| whole || ty.contains('!') || i % 2 == 0)
-                .collect();
+            let wanted: Vec<usize> = (2..2 + 2 * patterns.len()).collect();
             assert_eq!(refused, wanted, "{ty}: {src}");
         }
     }
@@ -895,5 +891,114 @@ fn a_cast_reads_an_integer_through_a_borrow() {
             );
             assert_eq!(codes(&src), vec!["E0401"; want], "{cast} on {ty}");
         }
+    }
+}
+
+#[test]
+fn every_match_covers_its_value() {
+    // A type, arms that leave a value out, what they leave out and the arms
+    // that cover the rest.
+    let cases = [
+        ("bool", "true => 1", "false", "false => 2"),
+        ("bool", "false => 1", "true", "true => 2"),
+        ("bool", "", "_", "_ => 2"),
+        ("bool", "true => 1, false if v => 2", "false", "false => 3"),
+        ("&bool", "true => 1", "false", "false => 2"),
+        ("i64", "1 => 1", "_", "_ => 2"),
+        ("&i64", "1 => 1", "_", "x => 2"),
+        ("u8", "0..=255 => 1", "_", "_ => 2"),
+        ("f64", "1.0 => 1", "_", "_ => 2"),
+        ("char", "'a' => 1", "_", "_ => 2"),
+        ("&str", "\"a\" => 1", "_", "_ => 2"),
+        ("String", "\"a\" => 1", "_", "_ => 2"),
+        ("Id", "1 => 1", "_", "_ => 2"),
+        ("List<i64>", "", "_", "_ => 2"),
+        ("&C", "A => 1", "B(..)", "B(_) => 2"),
+        ("&mut C", "B(x) => 1", "A", "A => 2"),
+        (
+            "&Option<bool>",
+            "Some(true) => 1, None => 2",
+            "Some(false)",
+            "Some(false) => 3",
+        ),
+        ("Bad!i64", "ok(x) => 1", "error.E1", "error e => 2"),
+    ];
+    for (ty, arms, missing, rest) in cases {
+        let src = |arms: &str| format!("{ITEMS}fn f(v: {ty}) i64 = match v {{ {arms} }}\n");
+        let found = check_source(&src(arms)).diagnostics;
+        let messages: Vec<_> = found.iter().map(|d| (d.code, &d.message)).collect();
+        assert!(
+            matches!(&messages[..], [("E0501", m)] if m.contains(&format!("missing `{missing}`"))),
+            "{ty} {arms}: {messages:?}"
+        );
+        let covered = match arms {
+            "" => rest.to_string(),
+            _ => format!("{arms}, {rest}"),
+        };
+        assert_eq!(codes(&src(&covered)), Vec::<&str>::new(), "{ty} {covered}");
+    }
+}
+
+#[test]
+fn a_slice_arm_may_cover_the_rest() {
+    let items = format!("{ITEMS}enum L {{ W(v: List<bool>, n: bool), Z }}\n");
+    for (ty, arms) in [
+        ("List<bool>", "[] => 1, [true, ..] => 2, [false, ..] => 3"),
+        ("[2]i64", "[a, b] => 1"),
+        ("&[]i64", "[..] => 1"),
+        ("&L", "W([..], true) => 1, W([..], false) => 2, Z => 3"),
+    ] {
+        let src = format!("{items}fn f(v: {ty}) i64 = match v {{ {arms} }}\n");
+        assert_eq!(codes(&src), Vec::<&str>::new(), "{ty} {arms}");
+    }
+    // What the slice patterns do not decide is still checked.
+    for (ty, arms) in [
+        ("&L", "W([a], true) => 1, Z => 3"),
+        ("&L", "W([..], _) => 1"),
+        ("P", "{ n: 1, .. } => 1"),
+    ] {
+        let src = format!("{items}fn f(v: {ty}) i64 = match v {{ {arms} }}\n");
+        assert_eq!(codes(&src), ["E0501"], "{ty} {arms}");
+    }
+}
+
+#[test]
+fn a_slice_arm_counts_in_a_borrowed_struct_and_after_another_match() {
+    for src in [
+        "struct S { a: [2]i64, b: bool }\n\
+         fn f(v: &S) i64 = match v { { a: [x, y], b: true } => 1, { a: [..], b: false } => 2 }\n",
+        "enum W { O(a: [2]i64), Z }\n\
+         fn g(n: i64) i64 = match n { _ => 1 }\n\
+         fn f(v: W) i64 = match v { O([x, y]) => 1, Z => 2 }\n",
+    ] {
+        assert_eq!(codes(src), ["E0501"], "{src}");
+    }
+}
+
+#[test]
+fn a_literal_arm_does_not_cover_a_value_of_unknown_type() {
+    // The values of a set in a case have no type in the arm that binds them.
+    for (arms, missing) in [
+        ("true => 1", Some("false")),
+        ("false => 1", Some("true")),
+        ("1 => 1", Some("_")),
+        ("\"a\" => 1", Some("_")),
+        ("1..=3 => 1", Some("_")),
+        ("x if false => 1", Some("_")),
+        ("true => 1, false => 2", None),
+        ("1 => 1, _ => 2", None),
+        ("A => 1", None),
+        ("{ n, .. } => 1", None),
+    ] {
+        let src = format!(
+            "{ITEMS}enum H {{ H(s: Set<C>) }}\nfn f(h: H) {{ match h {{ H(s) => for x in s {{ let y = match x {{ {arms} }} }} }} }}\n"
+        );
+        let found = check_source(&src).diagnostics;
+        let messages: Vec<_> = found.iter().map(|d| d.message.clone()).collect();
+        let wanted: Vec<_> = missing
+            .map(|m| format!("match is not exhaustive: missing `{m}`"))
+            .into_iter()
+            .collect();
+        assert_eq!(messages, wanted, "{arms}");
     }
 }

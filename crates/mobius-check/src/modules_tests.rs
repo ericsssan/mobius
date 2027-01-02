@@ -4478,7 +4478,7 @@ fn scalar_match_list_join_preserves_pattern_and_union_checks() {
     assert_eq!(all(&[("app", "main", invalid)]), ["E0501"]);
     let partial =
         "fn f(b: bool) {\n let items = match b { true => [1] }\n let n: i64 = items[0]\n}\n";
-    assert_eq!(all(&[("app", "main", partial)]), NONE);
+    assert_eq!(all(&[("app", "main", partial)]), ["E0501"]);
     let opaque =
         "fn f(s: Set<i64>) {\n let items = match s.value() { _ => [1] }\n let n: bool = items\n}\n";
     assert_eq!(all(&[("app", "main", opaque)]), ["E0401"]);

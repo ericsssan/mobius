@@ -1729,6 +1729,8 @@ struct Checker<'a> {
     lambda_returns: Vec<(Option<Ty>, SyntaxNode)>,
     /// Non-enum matches with values that no arm covers.
     open_matches: HashSet<Span>,
+    /// Lower a slice pattern as one that matches every value.
+    open_slices: bool,
     /// Per pattern binding (its name token): whether the bound type is copy.
     bind_copy: HashMap<Span, Option<bool>>,
     option_case_patterns: std::collections::HashSet<Span>,
@@ -2057,6 +2059,7 @@ fn declared<'a>(
         result_param_lambdas: HashSet::new(),
         lambda_returns: Vec::new(),
         open_matches: HashSet::new(),
+        open_slices: false,
         bind_copy: HashMap::new(),
         option_case_patterns: std::collections::HashSet::new(),
         expr_owner: HashMap::new(),
@@ -14930,6 +14933,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             // pattern cannot match an integer.
             let mut patterns_valid = true;
             let mut rows = Vec::new();
+            // A list, a slice and an array have one type here, so what slice
+            // patterns leave out is not known. A struct or a tuple counts them.
+            let ty = self.deref_ty(scrut_known);
+            self.open_slices = !matches!(ty, Ty::Struct(_) | Ty::Tuple(_));
             for arm in &arms {
                 let Some(p) = arm_pattern(arm) else { continue };
                 let p = self.lower_pattern(&p, scrut_known);
@@ -14940,9 +14947,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                         .map(|p| vec![p]),
                 );
             }
+            self.open_slices = false;
             if patterns_valid {
                 self.note_branches(e, &bodies);
-                self.whole_covered(e, &arms, &rows, scrut_known);
+                if self.open_matches.contains(&span(e)) {
+                    self.value_covered(e, &arms, &rows, scrut_known);
+                }
             }
             if matches!(want, Ty::Union(_)) {
                 let t = as_union(self, &bodies);
@@ -16554,11 +16564,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 if !self.literal_pattern_fits(pat, ty) {
                     return None;
                 }
+                // `true` and `false` say what an unknown value is. No other
+                // literal or range covers a type, known or not.
+                let truth = first_token(pat, K::TRUE_KW).is_some();
+                let boolean = truth || first_token(pat, K::FALSE_KW).is_some();
                 Some(match ty {
-                    Ty::Bool if !self.blunt_patterns => {
-                        Pat::Ctor(ty, first_token(pat, K::TRUE_KW).is_some().into(), vec![])
+                    Ty::Bool | Ty::Unknown if boolean && !self.blunt_patterns => {
+                        Pat::Ctor(Ty::Bool, truth.into(), vec![])
                     }
-                    Ty::Unknown => Pat::Unseen,
                     _ => Pat::Lit,
                 })
             }
@@ -16595,6 +16608,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     }
                 }
                 Some(match pat.kind() {
+                    K::SLICE_PAT if self.open_slices => Pat::Wild,
                     K::SLICE_PAT if slots.len() == 1 && child(pat, K::REST_PAT).is_some() => {
                         Pat::Wild
                     }
@@ -16760,15 +16774,10 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.diags.push(d);
     }
 
-    /// Exhaustiveness (E0501) of a match on a struct or a tuple of type `ty`,
-    /// whose arms without a guard have the patterns `rows`.
-    fn whole_covered(&mut self, e: &SyntaxNode, arms: &[SyntaxNode], rows: &[Vec<Pat>], ty: Ty) {
+    /// Exhaustiveness (E0501) of a match on a value of type `ty` that is not
+    /// an enum, whose arms without a guard have the patterns `rows`.
+    fn value_covered(&mut self, e: &SyntaxNode, arms: &[SyntaxNode], rows: &[Vec<Pat>], ty: Ty) {
         let ty = self.deref_ty(ty);
-        let what = match ty {
-            Ty::Struct(_) => "struct",
-            Ty::Tuple(_) => "tuple",
-            _ => return,
-        };
         // What is not known may match everything.
         let rows: Vec<_> = rows.iter().map(|r| vec![r[0].at_most()]).collect();
         let cover = Cover::new(self);
@@ -16787,8 +16796,15 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             self.match_too_large(at);
             return;
         }
-        let shown = self.tn(ty);
-        let message = format!("match on {what} `{shown}` is not exhaustive: missing `{missing}`");
+        let on = match ty {
+            Ty::Struct(_) => format!(" on struct `{}`", self.tn(ty)),
+            Ty::Tuple(_) => format!(" on tuple `{}`", self.tn(ty)),
+            Ty::Enum(_) => format!(" on enum `{}`", self.tn(ty)),
+            Ty::Union(_) => format!(" on error union `{}`", self.tn(ty)),
+            Ty::Unknown => String::new(),
+            _ => format!(" on `{}`", self.tn(ty)),
+        };
+        let message = format!("match{on} is not exhaustive: missing `{missing}`");
         let mut d = Diagnostic::error("E0501", message, at);
         if let Some(last) = arms.last() {
             let (at, text) = insert_arms(last, &[format!("{missing} => todo()")]);
