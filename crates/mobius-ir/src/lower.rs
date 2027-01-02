@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mobius_diagnostics::Diagnostic;
-use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, test_name, unescape};
+use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, jump_target, test_name, unescape};
 
 use crate::*;
 
@@ -216,10 +216,13 @@ struct Fx {
     scopes: Vec<Vec<(String, LocalId)>>,
     ret: Ty,
     loops: Vec<LoopResult>,
+    /// The number of loops so far.
+    loop_ids: LoopId,
 }
 
-#[derive(Default)]
 struct LoopResult {
+    id: LoopId,
+    node: SyntaxNode,
     context: Option<Ty>,
     sibling: bool,
     /// Joined type of reachable breaks. Earlier breaks share its layout.
@@ -235,6 +238,26 @@ impl Fx {
             .expect("scope")
             .push((name.to_string(), id));
         id
+    }
+
+    /// Open the loop `node`. `while` and `for` drop the value of a `break`.
+    fn open_loop(&mut self, node: &SyntaxNode, context: Option<&Ty>, sibling: bool) -> LoopId {
+        let id = self.loop_ids;
+        self.loop_ids += 1;
+        self.loops.push(LoopResult {
+            id,
+            node: node.clone(),
+            context: context.cloned(),
+            sibling,
+            result: None,
+        });
+        id
+    }
+
+    /// The open loop that `jump` acts on.
+    fn target(&self, jump: &SyntaxNode) -> Option<usize> {
+        let node = jump_target(jump)?;
+        self.loops.iter().rposition(|l| l.node == node)
     }
 
     fn temp(&mut self, ty: Ty) -> LocalId {

@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Severity, Span};
-use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
+use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, jump_target};
 use rowan::NodeOrToken;
 
 mod cover;
@@ -4239,6 +4239,7 @@ impl Checker<'_> {
             match n.kind() {
                 K::FIELD => self.check_stored_field(&n),
                 K::CONST_DECL => self.check_const(&n),
+                K::BREAK_EXPR | K::CONTINUE_EXPR => self.check_jump(&n),
                 K::PATH_TYPE => self.check_type_name(&n),
                 K::ERROR_UNION_TYPE => self.check_union_sets(&n),
                 _ => {}
@@ -6349,7 +6350,7 @@ impl Checker<'_> {
                 );
             }
         }
-        self.escapes(s, s, word);
+        self.escapes(s, word);
         // A `return` or `try` here is E0809; do not also check it against
         // the function's return type.
         let ret = std::mem::replace(&mut self.ret, Ty::Unknown);
@@ -6727,28 +6728,18 @@ impl Checker<'_> {
         })
     }
 
-    /// E0809 for control flow in `n` that leaves the defer body `d`:
+    /// E0809 for control flow in `n` that leaves the defer body it is in:
     /// `return`, `try`, and `break`/`continue` not inside a loop of the body.
     /// Lambdas are their own functions and are skipped.
-    fn escapes(&mut self, d: &SyntaxNode, n: &SyntaxNode, word: &str) {
+    fn escapes(&mut self, n: &SyntaxNode, word: &str) {
         for c in n.children() {
             let what = match c.kind() {
                 K::LAMBDA => continue,
                 K::RETURN_EXPR => Some("return"),
                 K::PREFIX_EXPR if first_token(&c, K::TRY_KW).is_some() => Some("try"),
-                K::BREAK_EXPR | K::CONTINUE_EXPR => {
-                    let in_loop =
-                        c.ancestors().skip(1).take_while(|a| a != d).any(|a| {
-                            matches!(a.kind(), K::FOR_EXPR | K::WHILE_EXPR | K::LOOP_EXPR)
-                        });
-                    if in_loop {
-                        None
-                    } else if c.kind() == K::BREAK_EXPR {
-                        Some("break")
-                    } else {
-                        Some("continue")
-                    }
-                }
+                K::BREAK_EXPR | K::CONTINUE_EXPR if jump_target(&c).is_some() => None,
+                K::BREAK_EXPR => Some("break"),
+                K::CONTINUE_EXPR => Some("continue"),
                 _ => None,
             };
             if let Some(what) = what {
@@ -6764,8 +6755,28 @@ impl Checker<'_> {
                     ),
                 );
             }
-            self.escapes(d, &c, word);
+            self.escapes(&c, word);
         }
+    }
+
+    /// E0809 for a `break` or `continue` with no loop to act on. In a defer
+    /// body, [`Self::escapes`] reports it.
+    fn check_jump(&mut self, jump: &SyntaxNode) {
+        let in_defer = jump
+            .ancestors()
+            .find(|a| matches!(a.kind(), K::DEFER_STMT | K::LAMBDA))
+            .is_some_and(|a| a.kind() == K::DEFER_STMT);
+        if in_defer || jump_target(jump).is_some() {
+            return;
+        }
+        let what = match jump.kind() {
+            K::BREAK_EXPR => "break",
+            _ => "continue",
+        };
+        self.diags.push(
+            Diagnostic::error("E0809", format!("`{what}` is not in a loop"), span(jump))
+                .with_note("a lambda, a default value and a constant are not part of a loop around them or around their use (spec §2.3)"),
+        );
     }
 
     /// E0807 when the value of statement-position expression `e` (or of a
@@ -8220,10 +8231,7 @@ impl Checker<'_> {
         // A loop's value is what its `break`s give.
         if value.kind() == K::LOOP_EXPR {
             for exit in value.descendants().filter(|d| d.kind() == K::BREAK_EXPR) {
-                let own = exit
-                    .ancestors()
-                    .find(|n| matches!(n.kind(), K::LOOP_EXPR | K::WHILE_EXPR | K::FOR_EXPR))
-                    .is_some_and(|n| n == value);
+                let own = jump_target(&exit).as_ref() == Some(&value);
                 if let Some(result) = exit.children().find(|c| is_expr(c.kind())) {
                     if own {
                         self.require_exclusive_value(&result);
@@ -9948,18 +9956,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::BREAK_EXPR | K::CONTINUE_EXPR => {
                 let v = e.children().find(|c| is_expr(c.kind()));
                 // Only breaks targeting this kind of loop contribute an exit.
-                let in_loop = e
-                    .ancestors()
-                    .skip(1)
-                    .find(|a| match a.kind() {
-                        K::LOOP_EXPR | K::LAMBDA => true,
-                        // The header runs in the loop around this one.
-                        K::FOR_EXPR | K::WHILE_EXPR => a
-                            .last_child()
-                            .is_some_and(|body| body.text_range().contains_range(e.text_range())),
-                        _ => false,
-                    })
-                    .is_some_and(|a| a.kind() == K::LOOP_EXPR);
+                let in_loop = jump_target(e).is_some_and(|a| a.kind() == K::LOOP_EXPR);
                 if e.kind() == K::BREAK_EXPR && in_loop && !self.breaks.is_empty() {
                     let (t, site) = match v {
                         Some(v) => (self.expr(&v), v),

@@ -291,6 +291,9 @@ const REJECTED: &[Case] = &[
     case("ref_associated_function_argument", 152, "E0401", REFS,
         "impl W { fn m(o: &Other) {} }\nfn f(u: &User) { W.m(u) }",
         "impl W { fn m(o: &User) {} }\nfn f(u: &User) { W.m(u) }"),
+    case("owned_catch_fallback", 153, "E0702", OWN,
+        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u }",
+        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u.clone() }"),
 ];
 
 #[rustfmt::skip]
@@ -392,9 +395,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("owned_named_pass_through_call", 153, "E0702", OWN,
         "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(x: u)) }",
         "fn same<T>(x: T) T = x\nfn f(u: &User) { own(same(x: u.clone())) }"),
-    case("owned_catch_fallback", 153, "E0702", OWN,
-        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u }",
-        "fn load() !User = mk()\nfn f(u: &User) { let z: User = load() catch u.clone() }"),
     case("owned_from_list_field", 153, "E0702", OWN,
         "struct P { items: List<User> }\nfn f(p: &P) { for u in p.items.iter() { own(u) } }",
         "struct P { items: List<User> }\nfn f(p: &P) { for u in p.items.iter() { show(u) } }"),

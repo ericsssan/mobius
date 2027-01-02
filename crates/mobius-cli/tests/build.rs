@@ -2,7 +2,8 @@
 //! executables and run, and their output and exit codes are checked.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Write a package named `name` with the given `src/` files.
 fn package(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -42,6 +43,33 @@ struct Run {
 /// `mobius run` a one-module package.
 fn run(name: &str, src: &str) -> Run {
     run_files(name, &[("main.mob", src)])
+}
+
+/// Like `run`, but a program that does not end fails the test.
+fn run_in_time(name: &str, src: &str) -> Run {
+    let dir = package(name, &[("main.mob", src)]);
+    let out = mobius(&dir, &["build"]);
+    assert!(out.status.success(), "{:?}", out);
+    let mut child = Command::new(dir.join("target").join(name))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the program");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("`{name}` does not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
 }
 
 fn run_files(name: &str, files: &[(&str, &str)]) -> Run {
@@ -1102,4 +1130,173 @@ impl S {
         assert_eq!(r.code, Some(1), "{body}: {}", r.stderr);
         assert!(r.stderr.contains("[E0309]"), "{body}: {}", r.stderr);
     }
+}
+
+/// Each row: the kind of the outer loop, a `break` or `continue` somewhere in
+/// it, and what the program prints. `m` counts the rounds of an inner loop.
+#[test]
+fn break_and_continue_act_on_the_loop_whose_body_they_are_in() {
+    let jump = |jump: &str| format!("if n == 2 {{ {jump} }} else {{ n }}");
+    let places = [
+        // In the value of an inner loop: the outer loop.
+        ("while let Some(x) = opt(@ - m) { m += 1 }", "outer"),
+        ("while (@) > m { m += 1 }", "outer"),
+        ("for i in 0..(@) { m += 1 }", "outer"),
+        ("while opt(@ - m) |> some() { m += 1 }", "outer"),
+        ("if let Some(x) = opt(@) { m += x }", "outer"),
+        ("match n { x if (@) > 0 => { m += x }, _ => { } }", "outer"),
+        ("m += match @ { 1 => 1, x => x }", "outer"),
+        ("m += @ |> add(0)", "outer"),
+        ("m += fail() catch @", "outer"),
+        // In the body of an inner loop: that loop.
+        ("while m < n { m += 1\n @ }", "inner"),
+        ("while let Some(x) = opt(n - m) { m += 1\n @ }", "inner"),
+        ("for i in 0..n { m += 1\n @ }", "inner"),
+        ("defer { while m < n { m += 1\n @ } }", "inner"),
+    ];
+    let mut src = String::from(
+        "error E { A }
+fn opt(n: i64) Option<i64> = if n > 0 { Some(n) } else { None }
+fn some(o: Option<i64>) bool = match o { Some(_) => true, None => false }
+fn add(a: i64, b: i64) i64 = a + b
+fn fail() E!i64 = error.A
+",
+    );
+    let (mut calls, mut want) = (String::new(), String::new());
+    for (i, (place, on)) in places.iter().enumerate() {
+        for (k, head) in [
+            "loop",
+            "while n < 9",
+            "while let Some(r) = opt(9 - n)",
+            "for r in 0..9",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for word in ["break", "continue"] {
+                let name = format!("f{i}_{k}_{word}");
+                let body = place.replace('@', &jump(word));
+                src += &format!(
+                    "fn {name}() {{\n    var n = 0\n    var ends = 0\n    {head} {{\n        n += 1\n        if n == 4 {{ break }}\n        var m = 0\n        {body}\n        ends += 1\n    }}\n    print(\"{name} ${{n}} ${{ends}}\")\n}}\n"
+                );
+                calls += &format!("    {name}()\n");
+                let (n, ends) = match (*on, word) {
+                    ("outer", "break") => (2, 1),
+                    ("outer", _) => (4, 2),
+                    _ => (4, 3),
+                };
+                want += &format!("{name} {n} {ends}\n");
+            }
+        }
+    }
+    let r = run_in_time(
+        "break-target",
+        &format!("{src}pub fn main() {{\n{calls}}}\n"),
+    );
+    assert_ok(&r, &want);
+}
+
+#[test]
+fn a_break_with_a_value_gives_it_to_its_own_loop() {
+    let r = run_in_time(
+        "break-value-target",
+        r#"
+fn opt(n: i64) Option<i64> = if n > 0 { Some(n) } else { None }
+fn whileLet(n: i64) i64 = loop {
+    while let Some(v) = (if n == 0 { break 7 } else { opt(0) }) { break }
+    break 8
+}
+fn whileValue(n: i64) i64 = loop {
+    while (if n == 0 { break 7 } else { false }) { }
+    break 8
+}
+fn forValue(n: i64) i64 = loop {
+    for i in 0..(if n == 0 { break 7 } else { 1 }) { break }
+    break 8
+}
+fn nested(n: i64) i64 = loop {
+    while let Some(v) = opt(loop { break { if n == 0 { break 0 }
+        1 } }) { break 9 }
+    break 8
+}
+fn inBreak(n: i64) i64 = loop {
+    break { while let Some(v) = opt(if n == 0 { break 7 } else { 0 }) { }
+        8 }
+}
+fn cleanups(n: i64) i64 = loop {
+    defer print("outer")
+    while let Some(v) = { defer print("value")
+        if n == 0 { break 7 }
+        opt(0) } { }
+    break 8
+}
+pub fn main() {
+    print("${whileLet(0)} ${whileLet(1)} ${whileValue(0)} ${whileValue(1)} ${forValue(0)} ${forValue(1)}")
+    print("${nested(0)} ${nested(1)} ${inBreak(0)} ${inBreak(1)}")
+    print("${cleanups(0)}")
+    print("${cleanups(1)}")
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "7 8 7 8 7 8\n8 8 7 8\nvalue\nouter\n7\nvalue\nouter\n8\n",
+    );
+}
+
+#[test]
+fn the_breaks_of_a_loop_agree_on_its_type_in_every_order() {
+    let r = run_in_time(
+        "break-order",
+        r#"
+pub error E { A, B(n: i64) }
+pub error G { C }
+fn num() E!i32 = 6
+fn oth() G!i32 = error.C
+fn show(v: E | G!i32) { match v { ok(n) => print("ok ${n}"), error e => print("${e:?}") } }
+fn nested(b: bool) {
+    let x = loop { break { if b { break error.B(n: 3) }
+        num() } }
+    show(x)
+}
+fn flat(b: bool) {
+    let x = loop {
+        if b { break error.B(n: 3) }
+        break num()
+    }
+    show(x)
+}
+fn sets(k: i64) {
+    let x = loop { break { if k == 0 { break E.B(n: 3) }
+        if k == 1 { break G.C }
+        if k == 2 { break oth() }
+        num() } }
+    show(x)
+}
+fn small(b: bool, v: i32) {
+    let x = loop { break { if b { break v }
+        1 } }
+    let y = loop { break { if b { break v }
+        if v > 9 { 1 } else { loop { break 2 } } } }
+    let again: i32 = x
+    print("${again} ${y}")
+}
+pub fn main() {
+    nested(true)
+    nested(false)
+    flat(true)
+    flat(false)
+    sets(0)
+    sets(1)
+    sets(2)
+    sets(3)
+    small(true, 5)
+    small(false, 5)
+}
+"#,
+    );
+    assert_ok(
+        &r,
+        "B(n: 3)\nok 6\nB(n: 3)\nok 6\nB(n: 3)\nC\nC\nok 6\n5 5\n1 2\n",
+    );
 }
