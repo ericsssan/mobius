@@ -6,7 +6,7 @@ use super::*;
 
 /// The patterns one check may read. Above it the match is refused: the time can
 /// double with each column.
-const LIMIT: usize = 10_000_000;
+const LIMIT: usize = 25_000_000;
 
 /// A match pattern lowered for the exhaustiveness check.
 #[derive(Clone)]
@@ -38,6 +38,15 @@ impl Pat {
             Self::Wild => true,
             Self::Or(alts) => alts.iter().any(Self::is_wild),
             _ => false,
+        }
+    }
+
+    /// Whether this may match a value of constructor `c`.
+    fn takes(&self, c: usize) -> bool {
+        match self {
+            Self::Ctor(_, own, _) => *own == c,
+            Self::Or(alts) => alts.iter().any(|a| a.takes(c)),
+            _ => true,
         }
     }
 
@@ -308,11 +317,13 @@ impl<'a, 'c> Cover<'a, 'c> {
         if !case.payload.iter().all(|&t| self.has_values(t)) {
             return None;
         }
-        if !self.go_on(rows) {
+        // The rows of the other cases are only passed over.
+        let rows: Vec<_> = (rows.iter().filter(|r| r[0].takes(c)).cloned()).collect();
+        if !self.go_on(&rows) {
             return Some(case.name.clone());
         }
         let mut flat = Vec::new();
-        for r in rows {
+        for r in &rows {
             expand_or(r, &mut flat);
         }
         let n = case.payload.len();
