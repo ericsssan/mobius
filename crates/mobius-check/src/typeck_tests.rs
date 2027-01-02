@@ -5297,10 +5297,10 @@ fn real(xs: &List<i64>) Option<fn() i64> = Some(one)
         "let o: W<List<u8>> = q.look() catch W.V([1])",
         "let o: Option<Option<List<u8>>> = q.look() catch Some(Some([1]))",
         "let o: LE!Option<List<Option<u8>>> = q.look() catch Some([Some(1), None])",
-        "let o: Option<u8> = q.look() catch q.make([1])",
+        "let o: Option<u8> = q.look() catch r.make([1])",
         "let g = () => { if c { return Some([u]) }\nSome([1]) }",
     ] {
-        let (found, src) = check(&format!("fn f<T>(c: bool, u: u8, q: T) {{ {body} }}"));
+        let (found, src) = check(&format!("fn f<T>(c: bool, u: u8, q: T, r: T) {{ {body} }}"));
         assert!(found.is_empty(), "{src}\n{found:?}");
     }
     // `h` may be `one`, and the type of `u.look()` is not known.

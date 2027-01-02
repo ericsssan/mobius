@@ -2,7 +2,8 @@
 //! executables and run, and their output and exit codes are checked.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Write a package named `name` with the given `src/` files.
 fn package(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -42,6 +43,33 @@ struct Run {
 /// `mobius run` a one-module package.
 fn run(name: &str, src: &str) -> Run {
     run_files(name, &[("main.mob", src)])
+}
+
+/// Like `run`, but a program that does not end fails the test.
+fn run_in_time(name: &str, src: &str) -> Run {
+    let dir = package(name, &[("main.mob", src)]);
+    let out = mobius(&dir, &["build"]);
+    assert!(out.status.success(), "{:?}", out);
+    let mut child = Command::new(dir.join("target").join(name))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the program");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("`{name}` does not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    Run {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
 }
 
 fn run_files(name: &str, files: &[(&str, &str)]) -> Run {
@@ -1162,7 +1190,7 @@ fn fail() E!i64 = error.A
             }
         }
     }
-    let r = run(
+    let r = run_in_time(
         "break-target",
         &format!("{src}pub fn main() {{\n{calls}}}\n"),
     );
@@ -1171,7 +1199,7 @@ fn fail() E!i64 = error.A
 
 #[test]
 fn a_break_with_a_value_gives_it_to_its_own_loop() {
-    let r = run(
+    let r = run_in_time(
         "break-value-target",
         r#"
 fn opt(n: i64) Option<i64> = if n > 0 { Some(n) } else { None }
@@ -1219,7 +1247,7 @@ pub fn main() {
 
 #[test]
 fn the_breaks_of_a_loop_agree_on_its_type_in_every_order() {
-    let r = run(
+    let r = run_in_time(
         "break-order",
         r#"
 pub error E { A, B(n: i64) }

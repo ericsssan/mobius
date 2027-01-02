@@ -994,3 +994,85 @@ fn a_break_in_a_loop_header_gives_a_mutable_reference() {
         assert_eq!(f("a"), NONE, "{header}");
     }
 }
+
+/// The text around a jump: a borrow of `t` is in `keep` when the jump leaves
+/// the scope of `t`.
+fn leaves(jump: &str, owner: &str, kept: &str, (before, top, after): (&str, &str, &str)) -> String {
+    let body = owner.replace('@', &format!("keep = {kept}\n{jump}\nkeep = &o"));
+    format!(
+        "error E {{ A }}\nfn some() Option<User> = Some(mk())\nfn fail() E!i64 = error.A\nfn c() bool = true\nfn f() E!i64 {{\n    let o = mk()\n    var keep = &o\n    {before}\n    while c() {{\n        {top}\n        {body}\n    }}\n    {after}\n    1\n}}\n"
+    )
+}
+
+#[test]
+fn a_borrow_does_not_outlive_its_scope_through_a_jump() {
+    let after = ("", "", "show(keep)");
+    let top = ("", "show(keep)", "");
+    let deferred = ("defer show(keep)", "", "");
+    for (jump, used) in [
+        ("if c() { break }", after),
+        ("if c() { continue }", after),
+        ("if c() { continue }", top),
+        ("match c() { true => { break }, false => { } }", after),
+        ("let q = fail() catch { break }", after),
+        ("let q = fail() catch e => break", after),
+        ("while (if c() { break } else { false }) { }", after),
+        ("for i in 0..2 { if c() { break } }\n{ { break } }", after),
+        ("if c() { break }", deferred),
+        ("if c() { return 2 }", deferred),
+        ("if c() { return error.A }", deferred),
+        ("let q = try fail()", deferred),
+    ] {
+        for owner in [
+            "let t = mk()\n@",
+            "if c() { let t = mk()\nif c() { @ } }",
+            "if let Some(t) = some() { @ }",
+            "match some() { Some(t) => { @ }, None => { } }",
+        ] {
+            let src = leaves(jump, owner, "&t", used);
+            assert_eq!(codes(&src), ["E0707"], "{src}");
+            for right in [
+                leaves(jump, owner, "&o", used),
+                leaves(jump, owner, "&t", ("", "", "show(&o)")),
+                leaves(jump, owner, "&t", ("", "", "keep = &o\nshow(keep)")),
+            ] {
+                assert_eq!(codes(&right), NONE, "{right}");
+            }
+        }
+    }
+    for jump in ["break", "continue"] {
+        let f = |kept: &str| {
+            codes(&format!(
+                "fn some() Option<User> = Some(mk())\nfn f(b: bool) {{\n    let o = mk()\n    var keep = &o\n    while let Some(t) = some() {{\n        keep = {kept}\n        if b {{ {jump} }}\n        keep = &o\n    }}\n    show(keep)\n}}\n"
+            ))
+        };
+        assert_eq!(f("&t"), ["E0707"], "{jump}");
+        assert_eq!(f("&o"), NONE, "{jump}");
+    }
+    let moved = "fn f() User = loop {\n    let t = mk()\n    break t\n}\n";
+    assert_eq!(codes(moved), NONE);
+}
+
+#[test]
+fn an_errdefer_runs_before_the_bindings_of_its_block_end() {
+    let f = |outer: &str, inner: &str| {
+        codes(&format!(
+            "error E {{ A }}\nfn f(b: bool) E!i64 {{\n    let o = mk()\n    var keep = &o\n    {outer}\n    {{\n        let t = mk()\n        keep = &t\n        {inner}\n        if b {{ return error.A }}\n        keep = &o\n    }}\n    1\n}}\n"
+        ))
+    };
+    assert_eq!(f("", "errdefer show(keep)"), NONE);
+    assert_eq!(f("errdefer show(keep)", ""), ["E0707"]);
+}
+
+#[test]
+fn the_fallback_of_a_catch_moves() {
+    for catch in ["catch { take(u)\n1 }", "catch e => { take(u)\n1 }"] {
+        let f = |after: &str| {
+            codes(&format!(
+                "error E {{ A }}\nfn fail() E!i64 = error.A\nfn f(u: User) {{\n    let n = fail() {catch}\n    {after}\n}}\n"
+            ))
+        };
+        assert_eq!(f("take(u)"), ["E0701"], "{catch}");
+        assert_eq!(f("print(\"${n}\")"), NONE, "{catch}");
+    }
+}
