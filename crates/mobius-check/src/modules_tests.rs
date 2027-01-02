@@ -1881,11 +1881,6 @@ fn option_pattern_keeps_strict_visibility_for_unresolved_some_payloads() {
             "xs.get(0)",
         ),
         (
-            "fn Some(x: bool) bool = x",
-            "xs: &mut List<om.O>",
-            "xs.get(0)",
-        ),
-        (
             "enum Option<T> { None, Some(value: bool) }",
             "xs: &mut List<om.O>",
             "xs.getMut(0)",
@@ -1923,6 +1918,13 @@ fn option_pattern_keeps_strict_visibility_for_unresolved_some_payloads() {
         ]),
         ["E1505"]
     );
+    // A function named `Some` is not what the pattern names.
+    let main = "import app.om
+fn Some(x: bool) bool = x
+fn f(xs: &mut List<om.O>) {
+ if let Some(x) = xs.get(0) { print(x.id) }
+}";
+    assert_eq!(all(&[("app", "main", main), ("app", "om", OM)]), NONE);
 }
 
 #[test]
@@ -3891,7 +3893,7 @@ fn enumerate_types_each_named_slot_without_shifting_wildcards() {
             "xs.enumerate()",
             "((i, j), item)",
             "let n: i64 = item",
-            NONE.as_slice(),
+            &["E0401", "E0401"][..],
         ),
     ] {
         let main =
@@ -6089,7 +6091,7 @@ fn checked_filter_map_option_join_uses_only_proven_payload_declarations() {
         (
             "Public",
             "x => { let None = Some(x)\n if true { Some(x) } else { None } }",
-            &["E1505"][..],
+            &["E0501", "E1505"][..],
         ),
         (
             "Public",

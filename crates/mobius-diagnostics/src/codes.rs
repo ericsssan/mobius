@@ -181,7 +181,7 @@ values: `Option<i64, bool>` (`Option` takes 1 type argument), `Some(1, 2)` (spec
         code: "E0310",
         title: "argument or field given more than once",
         explain: "A call passes the same parameter twice (positionally and by name, or by name twice), \
-or a struct literal names the same field twice (spec §3, §4.5). Remove one of them.",
+or a struct literal or a struct pattern names the same field twice (spec §3, §4.5, §5.3). Remove one of them.",
     },
     CodeInfo {
         code: "E0311",
@@ -257,10 +257,12 @@ the parser accepts field attributes.",
     CodeInfo {
         code: "E0501",
         title: "non-exhaustive match or invalid enum pattern",
-        explain: "A `match` on an enum must handle every case (spec §5.2). The message lists the \
-missing cases and the fix inserts an arm for each. The same code covers a pattern that cannot \
-match the enum: an unknown case name, a payload with the wrong number of fields, or a struct, \
-tuple or slice pattern.",
+        explain: "A `match` on an enum, a struct or a tuple must handle every value (spec §5.2). \
+The message names missing patterns and the fix inserts arms for them, for a struct or tuple one at \
+a time. A match that is too large to check needs a last arm `_`. The same code covers a pattern that \
+cannot match the enum: an unknown case name, a payload with the wrong number of fields, or a \
+struct, tuple or slice pattern. It is also reported for a case name where every value has to match, \
+as in `let A = t` (spec §5.3).",
     },
     CodeInfo {
         code: "E0503",

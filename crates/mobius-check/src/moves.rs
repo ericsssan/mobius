@@ -1168,6 +1168,7 @@ impl Mover<'_> {
                     K::PARAM => {
                         let t = self.expanded(param_type(&p));
                         self.declare_pattern_vars(&p, t.as_ref());
+                        self.check_parameter_pattern(&p, &Storage::Unknown);
                         let mutable = t
                             .as_ref()
                             .is_some_and(|t| first_token(t, K::AMP_MUT).is_some());
@@ -2243,6 +2244,19 @@ impl Mover<'_> {
                 }
             }
         }
+    }
+
+    /// The pattern of parameter `p`, which cannot move a part out of an
+    /// argument that is a borrow.
+    fn check_parameter_pattern(&mut self, p: &SyntaxNode, storage: &Storage) -> Option<SyntaxNode> {
+        let pat = p.children().find(|c| !c.kind().is_type())?;
+        if (self.facts.borrowed_pattern_slots).contains_key(&span(&pat)) {
+            self.check_borrowed_struct_patterns(&pat);
+        } else {
+            let borrowed = self.facts.borrowed_parameter_patterns.contains(&span(&pat));
+            self.check_reference_destructure(&pat, storage, borrowed);
+        }
+        Some(pat)
     }
 
     fn pattern_binding_visible(&self, tok: &SyntaxToken) -> bool {
@@ -4279,19 +4293,12 @@ impl Mover<'_> {
             let t = self.expanded(param_type(p));
             let first = self.vars.len();
             self.declare_pattern_vars(p, t.as_ref());
-            let Some(pat) = p.children().find(|c| !c.kind().is_type()) else {
+            let storage = map_input
+                .as_ref()
+                .map_or(&Storage::Unknown, |(storage, _, _)| storage);
+            let Some(pat) = self.check_parameter_pattern(p, storage) else {
                 continue;
             };
-            let borrowed = self.facts.borrowed_lambda_patterns.contains(&span(&pat));
-            let checked_tuple = self.facts.borrowed_pattern_slots.contains_key(&span(&pat));
-            if checked_tuple {
-                self.check_borrowed_struct_patterns(&pat);
-            } else {
-                let storage = map_input
-                    .as_ref()
-                    .map_or(&Storage::Unknown, |(storage, _, _)| storage);
-                self.check_reference_destructure(&pat, storage, borrowed);
-            }
             if let Some(sources) = view_items.filter(|sources| !sources.is_empty()) {
                 for id in first..self.vars.len() {
                     self.hold(id, sources, self.vars[id].decl.clone(), true);

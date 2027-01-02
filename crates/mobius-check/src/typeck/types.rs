@@ -26,6 +26,11 @@ impl Whole {
         c.result_access(self.0)
     }
 
+    /// For `matched`, which knows the parts that `compared` leaves out.
+    pub(super) fn part(self) -> Ty {
+        self.0
+    }
+
     /// For a message: `t` where no type is written.
     pub(super) fn or(self, t: Ty) -> Self {
         if self.named() { self } else { Whole(t) }
@@ -760,6 +765,16 @@ impl Checker<'_> {
         match fields.find(|f| f.name == name.text())?.written.0 {
             Ty::Set(item) => Some(self.compared(Whole(self.composites.elems[item])).0),
             _ => None,
+        }
+    }
+
+    /// The type of a value as patterns compare it. Unlike other places, they
+    /// look into tuples, sets and iterators. `never` can be any of them.
+    pub(super) fn matched(&mut self, whole: Whole) -> Ty {
+        match self.deref_ty(whole.0) {
+            t @ (Ty::Tuple(_) | Ty::Set(_) | Ty::Iter(_)) => t,
+            Ty::Never => Ty::Unknown,
+            t => self.compared(Whole(t)).0,
         }
     }
 

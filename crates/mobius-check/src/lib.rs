@@ -340,6 +340,8 @@ mod moves_tests;
 #[cfg(test)]
 mod operands_tests;
 #[cfg(test)]
+mod patterns_tests;
+#[cfg(test)]
 mod places_tests;
 #[cfg(test)]
 mod reject_set_tests;

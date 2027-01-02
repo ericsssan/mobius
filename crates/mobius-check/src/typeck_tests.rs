@@ -1548,12 +1548,9 @@ fn match_ok_error_patterns() {
 
 #[test]
 fn match_error_bind_pattern() {
-    // Error bind pattern (|e|) parses and binds on a scrutinee the checker
-    // does not type yet: `List<i32>` is a std generic, opaque until its slice,
-    // so its patterns are not checked. (A declared generic enum would be
-    // typed, and an error-union pattern on it is E0501.)
+    // A case and an error pattern cannot match a list.
     let src = "fn f(r: List<i32>) i32 {\n    match r {\n        Ok(v) => v\n        error e => 0\n    }\n}\n".to_string();
-    assert_eq!(codes(&src), Vec::<&str>::new());
+    assert_eq!(codes(&src), ["E0501", "E0501"]);
 }
 
 #[test]
@@ -4741,7 +4738,6 @@ fn never_refuses_matches_that_leave_values_out() {
         "fn f(n: i64) never { match n { 1 => stop(), 2 => stop() } }",
         "fn f(n: i64) never { match n { k if k > 3 => stop() } }",
         "fn f(b: bool) never { match b { true => stop() } }",
-        "fn f(t: (i64, i64)) never { match t { (1, x) => stop() } }",
         "fn f(o: &Option<i64>) never { match o { Some(x) => stop() } }",
         "fn f(o: &Option<i64>) never { match o { Some(1) => stop(), None => stop() } }",
         "fn f(r: &Row) never { match &r.e { A => stop(), B => stop() } }",

@@ -184,7 +184,7 @@ pattern     = "_" | literal | range_pat | [ "var" ] ident
             | "{" fpat { "," fpat } [ "," ".." ] "}"             // struct destructuring
             | "ok" "(" pattern ")" | "error" "." path [ "(" pattern { "," pattern } ")" ]
             | "error" ident                                      // error-union patterns (§8.4)
-            | "(" pattern { "," pattern } ")"                    // tuple
+            | "(" pattern { "," pattern } ")"                    // tuple; one pattern without a comma is that pattern
             | "[" [ pattern { "," pattern } ] [ "," "..." ident ] "]" // slice
             | pattern "|" pattern
 fpat        = ident [ ":" pattern ]
@@ -532,7 +532,7 @@ For the checked reference payloads described in §4.8, `while let Some(item) = e
 For other patterns and scrutinees, the checker evaluates the condition and carries its source loans into the pattern bindings as in `match`. This includes qualified, nested and field patterns, rebindable Option holders, and methods whose results may borrow their receiver, such as `reader.next()` above. A zero-argument `next()` on a resolved standard iterator advances the cursor without moving the iterator (§7.7). Unresolved payloads use the usual visibility fallback.
 
 ### 5.2 match
-- Exhaustive (E0501 lists missing patterns and offers a fix inserting arms). E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
+- Exhaustive: E0501 names missing patterns and offers a fix that inserts arms for them, for a struct or tuple one at a time. The parts of a struct or tuple count: arms for `{ t: A, .. }` and `{ t: B, .. }` cover a struct whose `t` has the cases `A` and `B`. A `bool` part is covered by `true` and `false`; a pattern with any other literal or a range does not count, even one that matches every value, so the rest needs `_` or a name. A tuple directly inside a case, as in `Some((true, _))`, is not looked into. A part of a type without values, such as `never`, needs no arm. A match that is too large to check is E0501 as well and needs a last arm `_`. E0501 also covers a pattern that cannot match the enum: an unknown case, the wrong payload arity, or a struct, tuple, slice or literal pattern.
 - Arms are tried top to bottom; guards `if cond`, where `cond` must be a `bool` (E0401). Unreachable arm is warning W0502.
 - The values of all arms must agree on one type (E0401), whatever the type of the matched value. Where an error union is expected, each arm is checked against it instead (§8.2). In a `match` on a value that is not an enum, arms that give values of different error sets are left to the place that takes them. When a `match` ends a function without a return type, that type is `void`.
 - Matching on a value moves out the bound parts unless matching a borrow (`match &x`, or a `&T` scrutinee), in which case bindings are borrows.
@@ -549,6 +549,15 @@ fn describe(s: &Shape) &str = match s {
 
 ### 5.3 Patterns in let, params, lambdas
 Irrefutable patterns are allowed in `let`, `var`, parameters, lambda params, and `for`. Refutable patterns need `if let`, `while let` or `match`.
+
+Every pattern is compared with the type of its value, which is read through a borrow:
+- A literal or range must have the type of the value (E0401) and be in the range of that type (E0101). In `lo..hi`, which does not include `hi`, `hi` may be one more than the largest value of the type: `0..256` matches every `u8`. A string literal also matches a `String`. An integer literal also matches a distinct type (§4.7) when it is in the range of the base type.
+- A struct pattern needs a struct, a tuple pattern a tuple with as many parts, and a slice pattern a list, slice or array (E0401). A struct pattern may name only fields that exist (E0308) and has to name all of them or end with `..` (§2, E0503), each at most once (E0310).
+- On a value of an enum each of these is E0501 (§5.2).
+- Parentheses around one pattern are that pattern: `Some((u))` is `Some(u)`.
+- A case pattern needs its enum, and `ok` and `error` patterns an error union (E0501).
+- In `match`, `if let` and `while let`, a name that is a case of an enum is that case: on a value of another type it is E0501, not a new name. A lowercase case of another module's enum is an exception. On a value of an enum that has no such case, a lowercase name is a new name.
+- In `let`, `var`, `for` and parameters a name is a new name, also when it is a case of an enum. Only when the value has that enum's type and the case has no payload is it E0501, except for a parameter that is a name alone.
 
 ---
 
@@ -1282,7 +1291,7 @@ Other codes with fix-its referenced above (not security-relevant; codes are defi
 | E0307 | effectful function or capturing lambda used as `pure fn(...)`, effectful impl of a `pure` trait method (§3.1), or a capability used in a default argument (§3) | remove the effect |
 | E0308 | unknown name or type name (§3), incl. another parameter in a default, or an unknown enum case in an expression | the closest name in scope |
 | E0309 | wrong number of arguments or type arguments (§3, §4.6) | |
-| E0310 | argument or struct field given more than once (§3, §4.5) | |
+| E0310 | argument or struct field given more than once (§3, §4.5, §5.3) | |
 | E0311 | generic type nests too deep, too many generic enum instances, or a tuple with more than 1,024 slots (§4.6) | |
 | E0312 | type alias expands to too large a type (§4.7) | name a struct instead |
 | E0313 | a struct, enum or error set contains itself by value (§4.5) | |

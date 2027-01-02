@@ -104,6 +104,26 @@ impl CompletedMarker {
         }
         m
     }
+
+    /// Take the node away right after it was completed: what it holds belongs
+    /// to the node around it. `first` is the event its first token starts at.
+    pub fn dissolve(self, p: &mut Parser, first: usize) {
+        p.events.pop();
+        let mut at = first;
+        while at != self.pos {
+            let Event::Start { forward_parent, .. } = &mut p.events[at] else {
+                unreachable!()
+            };
+            let Some(next) = *forward_parent else {
+                unreachable!()
+            };
+            if next == self.pos {
+                *forward_parent = None;
+            }
+            at = next;
+        }
+        p.events[self.pos] = Event::Tombstone;
+    }
 }
 
 impl<'s> Parser<'s> {
@@ -144,6 +164,11 @@ impl<'s> Parser<'s> {
             too_deep_reported: false,
             fuel: FUEL,
         }
+    }
+
+    /// The position of the next event.
+    pub fn event(&self) -> usize {
+        self.events.len()
     }
 
     fn tok(&self, n: usize) -> Tok {

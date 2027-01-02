@@ -170,6 +170,76 @@ pub fn main() {
     assert_ok(&r, "25 9 0 2\nPoint { x: 3, y: 4 }\nHello, Ada!\nHi, Bo?\n");
 }
 
+/// A name in `let`, `var`, `for` and a parameter is a new one, also when an
+/// enum has a case of that name.
+#[test]
+fn a_name_that_is_also_a_case_binds_the_value() {
+    let src = r#"
+enum T { A, B }
+struct Q { t: T, n: i64 }
+fn name(t: &T) i64 = match t { A => 1, B => 2 }
+fn sameEnum(A: T) i64 = name(&A)
+fn number(A: i64) i64 = A
+fn field(q: Q) i64 {
+    let { t, n: A } = q
+    name(&t) * 10 + A
+}
+pub fn main() {
+    let A = 7
+    var B = 8
+    B = B + 1
+    print("${A} ${B} ${number(5)} ${sameEnum(T.B)}")
+    print("${field(Q { t: T.B, n: 4 })}")
+    for A in 3..5 { print("${A}") }
+}
+"#;
+    assert_ok(&run("case_names", src), "7 9 5 2\n24\n3\n4\n");
+    // Where the value has the enum's type, the name is the case.
+    for body in ["let A = t", "var A = t", "let { t: A, .. } = Q { t, n: 1 }"] {
+        let src = format!(
+            "enum T {{ A, B }}\nstruct Q {{ t: T, n: i64 }}\npub fn main() {{\n    let t = T.B\n    {body}\n}}\n"
+        );
+        let r = run("case_of_value", &src);
+        assert!(r.stderr.contains("E0501"), "{body}: {}", r.stderr);
+    }
+}
+
+/// The arms cover each value only together, in a part of it.
+#[test]
+fn a_match_on_the_parts_of_a_value_runs() {
+    let src = r#"
+enum T { A, B }
+error E { Bad }
+struct P { t: T, b: bool }
+struct Q { p: P, n: i64 }
+enum W { One(q: Q), Two(a: i64, p: P) }
+fn part(p: &P) i64 = match p { { t: A, .. } => 1, { b: true, t: B } => 2, { t: B, b: false } => 3 }
+fn option(o: Option<P>) i64 = match o { Some({ t: A, .. }) => 1, Some({ t: B, .. }) => 2, None => 3 }
+fn get(fail: bool) E!P {
+    if fail { return error.Bad }
+    P { t: T.B, b: true }
+}
+fn case(w: W) i64 = match w {
+    One({ p: { t: A, b: _ }, .. }) => 1
+    One({ n: _, p: { t: B, .. } }) => 2
+    Two(_, ({ b: true, .. })) => 3
+    (Two(n, { b: (false), .. })) => n
+}
+fn small(n: u8) i64 = match n { 0..128 => 1, 128..256 => 2, _ => 3 }
+fn big(n: u64) i64 = match n { (1 | 2) => 1, 3..18446744073709551616 => 2, _ => 3 }
+pub fn main() {
+    print("${part(&P { t: T.A, b: true })}${part(&P { t: T.B, b: true })}${part(&P { t: T.B, b: false })}")
+    print("${option(Some(P { t: T.A, b: true }))}${option(Some(P { t: T.B, b: true }))}${option(None)}")
+    let (one) = match get(false) { ok({ t: A, .. }) => 1, ok({ t: B, .. }) => 2, error.Bad => 3 }
+    print("${one}")
+    print("${case(W.One(Q { p: P { t: T.A, b: true }, n: 0 }))}${case(W.One(Q { p: P { t: T.B, b: true }, n: 0 }))}")
+    print("${case(W.Two(7, P { t: T.A, b: true }))}${case(W.Two(7, P { t: T.A, b: false }))}")
+    print("${small(127)}${small(128)}${small(255)} ${big(2)}${big(18446744073709551615)}${big(0)}")
+}
+"#;
+    assert_ok(&run("match_parts", src), "123\n123\n2\n12\n37\n122 123\n");
+}
+
 #[test]
 fn enums_match_and_option() {
     let r = run(

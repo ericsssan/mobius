@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 65;
+const REJECTED_COUNT: usize = 66;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 49;
+const STILL_ACCEPTED_COUNT: usize = 48;
 
 struct Case {
     name: &'static str,
@@ -282,6 +282,9 @@ const REJECTED: &[Case] = &[
     case("ref_method_argument", 152, "E0401", REFS,
         "impl W { fn m(self: &W, o: &Other) {} }\nfn f(w: &W, u: &User) { w.m(u) }",
         "impl W { fn m(self: &W, o: &User) {} }\nfn f(w: &W, u: &User) { w.m(u) }"),
+    case("ref_enum_payload_on_reference", 152, "E0401", REFS,
+        "enum B { One(u: User) }\nfn f(b: &B) { match b { One(u) => h(u) } }",
+        "enum B { One(u: User) }\nfn f(b: &B) { match b { One(u) => g(u) } }"),
     case("ref_associated_function_argument", 152, "E0401", REFS,
         "impl W { fn m(o: &Other) {} }\nfn f(u: &User) { W.m(u) }",
         "impl W { fn m(o: &User) {} }\nfn f(u: &User) { W.m(u) }"),
@@ -342,9 +345,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("ref_generic_result", 152, "E0401", REFS,
         "fn at<T>(xs: &List<T>) &T = &xs[0]\nfn f(xs: &List<User>) { h(at(xs)) }",
         "fn at<T>(xs: &List<T>) &T = &xs[0]\nfn f(xs: &List<User>) { g(at(xs)) }"),
-    case("ref_enum_payload_on_reference", 152, "E0401", REFS,
-        "enum B { One(u: User) }\nfn f(b: &B) { match b { One(u) => h(u) } }",
-        "enum B { One(u: User) }\nfn f(b: &B) { match b { One(u) => g(u) } }"),
     case("ref_enum_case", 152, "E0401", REFS,
         "enum N { A, B }\nfn f() { h(&N.B) }\nfn k(n: &N) {}",
         "enum N { A, B }\nfn f() { k(&N.B) }\nfn k(n: &N) {}"),
