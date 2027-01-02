@@ -317,6 +317,13 @@ fn main() { let h = H<i64>{ f: \"s\" }
 fn types_that_share_parts_are_read_once() {
     let items = "struct P<A, B> { a: A, b: B }
 fn pair<A, B>(a: A, b: B) P<A, B> = P { a: a, b: b }
+fn same<T>(a: T, b: T) T = a
+struct Q { n: i64 }
+impl Q { fn id<U>(self: &Self, u: U) U = u }
+";
+    let uses = "let b = P { a: a29.clone(), b: a29.clone() }
+    var c = same(b.clone(), b.clone())
+    c = q.id(b)
 ";
     for (make, count) in [("P { a: @, b: @ }", 30), ("pair(@, @)", 30)] {
         let lines = (1..count).map(|i| {
@@ -325,7 +332,7 @@ fn pair<A, B>(a: A, b: B) P<A, B> = P { a: a, b: b }
         });
         let body: String = lines.collect();
         let src = format!(
-            "{items}fn f() {{\n    let a0 = {}\n{body}}}\n",
+            "{items}fn f(q: &Q) {{\n    let a0 = {}\n{body}    {uses}}}\n",
             make.replace('@', "1")
         );
         assert_eq!(codes(&src), [""; 0], "{make}");

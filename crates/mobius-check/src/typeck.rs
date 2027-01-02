@@ -9389,6 +9389,10 @@ impl Checker<'_> {
     /// Whether `expected` promises `never` where the type of `found` is not
     /// known, so that `fits` accepts it without proof.
     fn never_unproven(&self, expected: Ty, found: Ty) -> bool {
+        // Types share their parts, so a walk can take exponential time.
+        if !self.holds_default(expected).1 {
+            return false;
+        }
         let found = self.deref_ty(found);
         match (self.deref_ty(expected), found) {
             (Ty::Never, _) => found.is_opaque(),
