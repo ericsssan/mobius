@@ -963,6 +963,19 @@ fn a_slice_arm_may_cover_the_rest() {
 }
 
 #[test]
+fn a_slice_arm_counts_in_a_borrowed_struct_and_after_another_match() {
+    for src in [
+        "struct S { a: [2]i64, b: bool }\n\
+         fn f(v: &S) i64 = match v { { a: [x, y], b: true } => 1, { a: [..], b: false } => 2 }\n",
+        "enum W { O(a: [2]i64), Z }\n\
+         fn g(n: i64) i64 = match n { _ => 1 }\n\
+         fn f(v: W) i64 = match v { O([x, y]) => 1, Z => 2 }\n",
+    ] {
+        assert_eq!(codes(src), ["E0501"], "{src}");
+    }
+}
+
+#[test]
 fn a_literal_arm_does_not_cover_a_value_of_unknown_type() {
     // The values of a set in a case have no type in the arm that binds them.
     for (arms, missing) in [
