@@ -947,3 +947,50 @@ fn generic_clone_stays_strict_even_with_same_named_struct() {
         ["E0701"]
     );
 }
+
+#[test]
+fn a_break_in_a_loop_header_takes_its_moves_to_the_outer_loop() {
+    for header in [
+        "while (if b { take(u)\n break } else { false }) { }",
+        "while let Some(x) = (if b { take(u)\n break } else { Some(1) }) { break }",
+        "while (match b { true => { take(u)\n break }, false => false }) { }",
+        "for i in 0..(if b { take(u)\n break } else { 1 }) { }",
+    ] {
+        let f = |inner: &str, after: &str| {
+            codes(&format!(
+                "fn f(u: User, b: bool) {{\n    loop {{\n        {header}\n        {inner}\n        return\n    }}\n    {after}\n}}\n"
+            ))
+        };
+        assert_eq!(f("", "take(u)"), ["E0701"], "{header}");
+        assert_eq!(f("take(u)", ""), NONE, "{header}");
+    }
+}
+
+#[test]
+fn a_break_in_a_loop_header_ends_the_scope_of_a_pattern() {
+    let f = |used: &str| {
+        codes(&format!(
+            "fn some() Option<User> = Some(mk())\nfn f() {{\n    let u = mk()\n    var y = &u\n    loop {{\n        while (if let Some(x) = some() {{ y = &x\n            break }} else {{ false }}) {{ }}\n        return\n    }}\n    show({used})\n}}\n"
+        ))
+    };
+    assert_eq!(f("y"), ["E0707"]);
+    assert_eq!(f("&u"), NONE);
+}
+
+#[test]
+fn a_break_in_a_loop_header_gives_a_mutable_reference() {
+    for header in [
+        "while (if b { break @ } else { false }) { }",
+        "while let Some(x) = (if b { break @ } else { Some(1) }) { return }",
+        "for i in 0..(if b { break @ } else { 1 }) { }",
+    ] {
+        let f = |value: &str| {
+            let header = header.replace('@', value);
+            codes(&format!(
+                "fn f(a: &mut User, c: &User, b: bool) {{\n    let x: &mut User = loop {{\n        {header}\n        break a\n    }}\n}}\n"
+            ))
+        };
+        assert_eq!(f("c"), ["E0401"], "{header}");
+        assert_eq!(f("a"), NONE, "{header}");
+    }
+}

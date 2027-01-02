@@ -220,7 +220,7 @@ A struct destructuring pattern must name every field or end with `..` to ignore 
 There is no turbofish. On `ident <`, the parser speculatively parses `generic_args`; it commits if the closing `>` is followed by `(` with no space between, `.`, `{` (struct literal), `)`, `,`, `]`, `}`, `=`, or end of line; otherwise `<` is less-than. `f<T>(x)` is a generic call; `f<T> (x)` is not; a space before `<` does not matter (`f <T>(x)` is a generic call). So `(a < b, c > (d))` is two comparisons, while `(a < b, c>(d))` is a one-element tuple holding the generic call `a<b, c>(d)`. `a < b > (c)` alone is rejected as chained comparison (E0002).
 
 ### 2.3 Expression orientation
-Blocks, `if`, `match`, and `loop` (via `break value`) are expressions. `if` without `else` has type `void`. `fn f() T = expr` is shorthand for `fn f() T { expr }`. `return`, `break`, `continue`, and `panic(...)` have type `never`, which coerces to any type. Where `never` is expected, including inside a type such as `fn() never` or `E!never`, the expression must be shown to diverge on every path, and a `match` counts only if its arms also cover every value; otherwise it is E0401. Assignment is a statement, not an expression: `x = y` has no value and cannot appear where an expression is required (E0004); use a block, as in `=> { n += by }`.
+Blocks, `if`, `match`, and `loop` (via `break value`) are expressions. `if` without `else` has type `void`. `fn f() T = expr` is shorthand for `fn f() T { expr }`. `return`, `break`, `continue`, and `panic(...)` have type `never`, which coerces to any type. Where `never` is expected, including inside a type such as `fn() never` or `E!never`, the expression must be shown to diverge on every path, and a `match` counts only if its arms also cover every value; otherwise it is E0401. `break` and `continue` act on the innermost loop whose body they are in: the condition of `while` and the value of `while let` and `for` are part of the loop around that loop. A lambda, a default value, a constant and a `defer` body (§8.5) are not part of a loop around them. A `break` or `continue` without a loop is E0809. Assignment is a statement, not an expression: `x = y` has no value and cannot appear where an expression is required (E0004); use a block, as in `=> { n += by }`.
 
 ### 2.4 Evaluation order
 Left to right, always: the callee, then arguments in **source order** (named arguments included), then omitted defaults in parameter order; binary operands left then right (`&&`, `||`, `catch` short-circuit); struct literal fields in source order (the `...old` spread last); `list[i()] += f()` evaluates the place (`list`, `i()`) once, then `f()`. At scope exit, `defer`s and drops interleave in reverse order of registration/declaration (§7.5).
@@ -1253,7 +1253,7 @@ Security-relevant codes (this table lists security codes only):
 | E0806 | `catch` that swallows the error (§8.4) |
 | E0807 | error union discarded unhandled (§8.4) |
 | E0808 | `errdefer` in a function that does not return an error union (§8.5) |
-| E0809 | `return`, `try`, `break` or `continue` that leaves a `defer`/`errdefer` body (§8.5), or `return`/`try` in a default argument (§3) |
+| E0809 | `return`, `try`, `break` or `continue` that leaves a `defer`/`errdefer` body (§8.5), `break` or `continue` without a loop (§2.3), or `return`/`try` in a default argument (§3) |
 | E0810 | `defer` or `errdefer` inside a defer body (§8.5) |
 | E1001 | capability constructed by user code |
 | E1002 | `main` takes something other than nothing or one `Caps` (§10) |

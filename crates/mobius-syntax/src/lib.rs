@@ -49,6 +49,31 @@ pub fn integer_literal(node: &SyntaxNode) -> Option<(bool, SyntaxToken)> {
     (token.kind() == K::INT).then_some((negative, token))
 }
 
+/// The loop that a `break` or `continue` acts on. The value of `while`,
+/// `while let` and `for` is evaluated in the loop around them. A lambda, a
+/// `defer` body and an item have no loop around them.
+pub fn jump_target(jump: &SyntaxNode) -> Option<SyntaxNode> {
+    use SyntaxKind as K;
+
+    let mut inner = jump.clone();
+    loop {
+        let node = inner.parent()?;
+        match node.kind() {
+            K::LOOP_EXPR => return Some(node),
+            K::WHILE_EXPR | K::FOR_EXPR if node.last_child().as_ref() == Some(&inner) => {
+                return Some(node);
+            }
+            K::LAMBDA
+            | K::DEFER_STMT
+            | K::FN_DECL
+            | K::STRUCT_DECL
+            | K::CONST_DECL
+            | K::TEST_DECL => return None,
+            _ => inner = node,
+        }
+    }
+}
+
 /// The result of parsing one file.
 #[derive(Clone)]
 pub struct Parse {

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use mobius_diagnostics::{Applicability, Diagnostic, Edit, Span};
-use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken};
+use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, jump_target};
 
 use crate::modules::Pkg;
 use crate::typeck::{
@@ -738,6 +738,7 @@ enum Mode {
 }
 
 struct LoopCtx {
+    node: SyntaxNode,
     breaks: Vec<State>,
     conts: Vec<State>,
     /// Defer frames open outside the loop.
@@ -792,6 +793,22 @@ struct FnCtx {
     loops: Vec<LoopCtx>,
     frames: Vec<Vec<SyntaxNode>>,
     errdefers: Vec<SyntaxNode>,
+}
+
+impl FnCtx {
+    /// How many states each open loop has from `break` and `continue`.
+    fn exits(&self) -> Vec<(usize, usize)> {
+        let exits = |l: &LoopCtx| (l.breaks.len(), l.conts.len());
+        self.loops.iter().map(exits).collect()
+    }
+
+    /// The states that the open loops got after `exits`.
+    fn exits_since(&mut self, exits: &[(usize, usize)]) -> impl Iterator<Item = &mut State> {
+        self.loops
+            .iter_mut()
+            .zip(exits)
+            .flat_map(|(l, &(b, c))| l.breaks[b..].iter_mut().chain(&mut l.conts[c..]))
+    }
 }
 
 struct Mover<'a> {
@@ -3277,11 +3294,13 @@ impl Mover<'_> {
                 for x in exprs(e) {
                     self.expr(&x, Mode::Move);
                 }
-                let from = self.cx.loops.last().map_or(0, |l| l.frames);
+                let target = jump_target(e)
+                    .and_then(|node| self.cx.loops.iter().position(|l| l.node == node));
+                let from = target.map_or(0, |i| self.cx.loops[i].frames);
                 let saved = self.state.clone();
                 self.run_exits(from, false);
                 let exit = std::mem::replace(&mut self.state, saved);
-                if let Some(l) = self.cx.loops.last_mut() {
+                if let Some(l) = target.map(|i| &mut self.cx.loops[i]) {
                     if e.kind() == K::BREAK_EXPR {
                         l.breaks.push(exit);
                     } else {
@@ -4429,11 +4448,7 @@ impl Mover<'_> {
                     let before = self.state.clone();
                     if let Some((pat, scrutinee, srcs, live_holder)) = success_binding.take() {
                         let first_payload = self.vars.len();
-                        let (breaks, conts) = self
-                            .cx
-                            .loops
-                            .last()
-                            .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
+                        let exits = self.cx.exits();
                         self.scopes.push(Vec::new());
                         self.declare_option_binders(&pat, scrutinee.as_ref(), &srcs, live_holder);
                         let payloads = first_payload..self.vars.len();
@@ -4446,11 +4461,8 @@ impl Mover<'_> {
                         let is_payload = |id| payloads.contains(&id);
                         self.state.end_local_scope(is_payload, end, &self.bw.loans);
                         // Break and continue save their states before the scope closes.
-                        if let Some(l) = self.cx.loops.last_mut() {
-                            for state in l.breaks[breaks..].iter_mut().chain(&mut l.conts[conts..])
-                            {
-                                state.end_local_scope(is_payload, end, &self.bw.loans);
-                            }
+                        for state in self.cx.exits_since(&exits) {
+                            state.end_local_scope(is_payload, end, &self.bw.loans);
                         }
                     } else {
                         self.block_with_tail_mode(&c, mode);
@@ -4652,11 +4664,7 @@ impl Mover<'_> {
             self.state = start.clone();
             self.scopes.push(Vec::new());
             let first_binding = self.vars.len();
-            let (breaks, conts) = self
-                .cx
-                .loops
-                .last()
-                .map_or((0, 0), |l| (l.breaks.len(), l.conts.len()));
+            let exits = self.cx.exits();
             let mut checked_pattern = false;
             let mut tail = None;
             for c in arm.children() {
@@ -4690,10 +4698,8 @@ impl Mover<'_> {
                 let end = span(arm).end;
                 let is_local = |id| bindings.contains(&id);
                 self.state.end_local_scope(is_local, end, &self.bw.loans);
-                if let Some(l) = self.cx.loops.last_mut() {
-                    for state in l.breaks[breaks..].iter_mut().chain(&mut l.conts[conts..]) {
-                        state.end_local_scope(is_local, end, &self.bw.loans);
-                    }
+                for state in self.cx.exits_since(&exits) {
+                    state.end_local_scope(is_local, end, &self.bw.loans);
                 }
             }
             let after = std::mem::take(&mut self.state);
@@ -4918,6 +4924,7 @@ impl Mover<'_> {
         };
         let entry = self.state.clone();
         self.cx.loops.push(LoopCtx {
+            node: e.clone(),
             breaks: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),
@@ -5006,6 +5013,7 @@ impl Mover<'_> {
             ..State::default()
         };
         self.cx.loops.push(LoopCtx {
+            node: e.clone(),
             breaks: Vec::new(),
             conts: Vec::new(),
             frames: self.cx.frames.len(),

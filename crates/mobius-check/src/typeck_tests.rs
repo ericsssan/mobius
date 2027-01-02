@@ -2642,10 +2642,111 @@ fn e0809_control_flow_leaves_defer() {
         f("while true {\n        defer { continue }\n    }"),
         ["E0809"]
     );
-    // A loop inside the body may break out of itself.
+    // A loop inside the body may break out of itself, but not from its condition.
     assert!(f("defer while true { break }").is_empty());
+    for jump in ["break", "continue"] {
+        for body in [
+            format!("while true {{\n        defer while ({jump}) {{ }}\n    }}"),
+            format!(
+                "while true {{\n        defer {{ while let Some(x) = Some({jump}) {{ }} }}\n    }}"
+            ),
+            format!("defer for i in 0..({jump}) {{ }}"),
+            format!("errdefer {{ let x = if true {{ {jump} }} else {{ 1 }} }}"),
+        ] {
+            assert_eq!(f(&body), ["E0809"], "{body}");
+        }
+    }
     // `try` inside a defer of a function that does not return a union.
     assert_eq!(with_load("fn g() {\n    defer try bump()\n}\n"), ["E0809"]);
+}
+
+#[test]
+fn e0809_break_or_continue_without_a_loop() {
+    for jump in ["break", "continue"] {
+        let value = format!("if true {{ {jump} }} else {{ 1 }}");
+        for (src, looped) in [
+            ("fn f() { let v = @ }", "fn f() { loop { let v = @ } }"),
+            (
+                "fn f() { while (@) < 1 { } }",
+                "fn f() { while true { let v = @ } }",
+            ),
+            (
+                "fn f() { while let Some(x) = Some(@) { } }",
+                "fn f() { while let Some(x) = Some(1) { let v = @ } }",
+            ),
+            (
+                "fn f() { for i in 0..(@) { } }",
+                "fn f() { for i in 0..3 { let v = @ } }",
+            ),
+            (
+                "fn f(a: i64 = @) { }",
+                "fn f(a: i64 = loop { let v = @\n break 1 }) { }",
+            ),
+            (
+                "const C: i64 = @",
+                "const C: i64 = loop { let v = @\n break 1 }",
+            ),
+            (
+                "struct S { a: i64 = @ }",
+                "struct S { a: i64 = loop { let v = @\n break 1 } }",
+            ),
+            (
+                "fn f() { loop { let g = (x: i64) => { let v = @ } } }",
+                "fn f() { let g = (x: i64) => { loop { let v = @ } } }",
+            ),
+            (
+                "test \"t\" { let v = @ }",
+                "test \"t\" { loop { let v = @ } }",
+            ),
+            (
+                "fn f() { loop { const C: i64 = @ } }",
+                "fn f() { loop { let v = @ } }",
+            ),
+            (
+                "fn f() { loop { test \"t\" { let v = @ } } }",
+                "fn f() { loop { let v = @ } }",
+            ),
+            (
+                "fn f() { loop { fn g() { let v = @ } } }",
+                "fn f() { loop { let v = @ } }",
+            ),
+            (
+                "fn f() { loop { struct S { a: i64 = @ } } }",
+                "fn f() { loop { let v = @ } }",
+            ),
+        ] {
+            let with = |src: &str, value: &str| codes(&format!("{}\n", src.replace('@', value)));
+            assert_eq!(with(src, &value), ["E0809"], "{src}");
+            // `break` without a value does not fit a loop with one.
+            let value = match looped.contains("break 1") {
+                true => value.replace("break", "break 2"),
+                false => value.clone(),
+            };
+            assert!(with(looped, &value).is_empty(), "{looped}");
+        }
+    }
+}
+
+#[test]
+fn a_break_in_a_loop_header_gives_the_outer_loop_its_value() {
+    for header in [
+        "while let Some(x) = Some(@) { }",
+        "while (@) < 1 { }",
+        "for i in 0..(@) { }",
+    ] {
+        let f = |ty: &str| {
+            let header = header.replace('@', "if b { break 5 } else { 1 }");
+            codes(&format!(
+                "fn f(b: bool) {ty} {{\n    loop {{\n        {header}\n        break 1\n    }}\n}}\n"
+            ))
+        };
+        assert!(f("i64").is_empty(), "{header}");
+        let header = header.replace('@', "if b { break \"s\" } else { 1 }");
+        let src = format!(
+            "fn f(b: bool) {{\n    let x = loop {{\n        {header}\n        break 1\n    }}\n}}\n"
+        );
+        assert_eq!(codes(&src), ["E0401"], "{header}");
+    }
 }
 
 #[test]

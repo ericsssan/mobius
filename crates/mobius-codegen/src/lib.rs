@@ -366,10 +366,10 @@ pub fn main(caps: Caps) {
         }
         /// Changes the value of the `break` inside the value of another one.
         fn inner_break(e: &mut Expr, change: &mut dyn FnMut(&mut Expr)) {
-            let (ExprKind::Loop(body) | ExprKind::Block(_, Some(body))) = &mut e.kind else {
+            let (ExprKind::Loop(_, body) | ExprKind::Block(_, Some(body))) = &mut e.kind else {
                 panic!("a loop that ends with `break`: {e:?}");
             };
-            let ExprKind::Break(Some(outer)) = &mut body.kind else {
+            let ExprKind::Break(_, Some(outer)) = &mut body.kind else {
                 return inner_break(body, change);
             };
             let ExprKind::Block(stmts, _) = &mut outer.kind else {
@@ -384,7 +384,7 @@ pub fn main(caps: Caps) {
             let ExprKind::Block(_, Some(inner)) = &mut then.kind else {
                 panic!("`if` ends with `break`");
             };
-            let ExprKind::Break(Some(value)) = &mut inner.kind else {
+            let ExprKind::Break(_, Some(value)) = &mut inner.kind else {
                 panic!("`if` ends with `break`");
             };
             change(value);

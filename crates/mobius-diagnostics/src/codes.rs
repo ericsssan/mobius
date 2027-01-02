@@ -427,7 +427,8 @@ on every exit (spec §8.5).",
         title: "control flow cannot leave here",
         explain: "A `defer` or `errdefer` body runs while its block is already exiting, so it may \
 not `return`, propagate an error with `try`, or `break`/`continue` a loop outside the body. Handle \
-errors inside the body with `catch` (spec §8.5). A default argument is evaluated at the call site, \
+errors inside the body with `catch` (spec §8.5). `break` and `continue` need a loop around them in \
+the same function, lambda, default value or constant (spec §2.3). A default argument is evaluated at the call site, \
 so it may not `return` or `try` either; a lambda used as a default is its own function and may \
 (spec §3).",
     },
