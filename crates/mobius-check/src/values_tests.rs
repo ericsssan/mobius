@@ -1,4 +1,5 @@
-//! Values that take their type from a declaration: cases.
+//! Values that take their type from a declaration: cases and literals of
+//! generic structs.
 
 use crate::check_source;
 
@@ -88,7 +89,66 @@ fn f() { let o: Opt<u8> = Opt.Som(300) }"#;
 }
 
 #[test]
-fn a_program_that_ran_with_a_case_as_a_number() {
+fn a_literal_of_a_generic_struct_has_a_type() {
+    let items = r#"struct H<X> { f: X, n: i64 = 0 }
+struct P2<X> { a: X, b: X }
+struct L<X> { xs: List<X>, o: Option<X> }
+type A1 = H<i64>
+type A2<T> = H<T>
+fn take(h: H<u8>) {}
+"#;
+    let right = r#"
+fn f() { let h = H<i64>{ f: 1 }
+    let n: i64 = h.f }
+fn f() i64 { let h = H { f: 1 }
+    h.f }
+fn f() { take(H { f: 1 }) }
+fn f() H<u8> = H { f: 1 }
+fn f() { let xs: List<H<u8>> = [H { f: 1 }] }
+fn f(b: bool) H<u8> = if b { H { f: 1 } } else { H { f: 2 } }
+fn f(x: u8) { let p = P2 { a: 1, b: x }
+    let n: u8 = p.a }
+fn f() { let h = H { f: H { f: "s" } }
+    let s: &str = h.f.f }
+fn f<T>(t: T) H<T> = H { f: t }
+fn f<T>(t: T) { let h = H<T>{ f: t } }
+fn f(h: H<i64>) H<i64> = H { f: 2, ...h }
+fn f(h: H<i64>) { let k = H { f: 2, ...h } }
+fn f(s: String) { let h = H { f: &s } }
+fn f() { let h = A2 { f: 1 }
+    let n: i64 = h.f }
+fn f() { let x: Option<H<u8>> = Some(H { f: 1 }) }
+fn f(u: u8) { let l = L<u8>{ xs: [1, u], o: Some(2) } }
+fn f(f: u8) { let h = H { f }
+    let n: u8 = h.f }"#;
+    let wrong = r#"
+fn f() { let h = H<i64>{ f: "s" } }
+fn f() { let h = H { f: 1 }
+    let s: &str = h.f }
+fn f() { let p = P2 { a: 1, b: "s" } }
+fn f() { let h = H<i64, i64>{ f: 1 } }
+fn f() { let h = H { f: H { f: 1 } }
+    let s: &str = h.f.f }
+fn f() { let h = H { n: 1 } }
+fn f() { let h = H { f: 1, n: "s" } }
+fn f() { let l = L<u8>{ xs: ["s"], o: None } }
+fn f() { take(H { f: 300 }) }
+fn f() { let h: H<u8> = H<i64>{ f: 1 } }
+fn f() i64 = H { f: 1 }
+fn f(h: H<i64>) { let k: i64 = A1 { f: 1 } }
+fn f(f: u8) { let h = H { f }
+    let n: bool = h.f }"#;
+    check(items, right, wrong);
+}
+
+#[test]
+fn programs_that_ran_with_a_value_of_a_wrong_type() {
+    let literal = "struct H<X> { f: X }
+fn main() { let h = H<i64>{ f: \"s\" }
+    let n: i64 = h.f }
+";
     let case = "enum T { A }\nfn main() { let y: i64 = T.A }\n";
-    assert_eq!(codes(case), ["E0401"]);
+    for src in [literal, case] {
+        assert_eq!(codes(src), ["E0401"], "{src}");
+    }
 }

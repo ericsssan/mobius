@@ -34,6 +34,7 @@ fn maybe2() Option<P> = None
 fn fails() Bad!i64 = 1
 fn plain(x: char) {}
 fn case(x: E) {}
+fn boxed(x: Box<i64>) {}
 "#;
 
 /// A value of each kind, and its type.
@@ -66,6 +67,10 @@ const VALUES: &[(K, &str, &str)] = &[
     (K::CALL_EXPR, "maybe()", "Option"),
     (K::FIELD_EXPR, "E.A", "E"),
     (K::CALL_EXPR, "E.B(1)", "E"),
+    (K::STRUCT_LIT, "Box { v: 7 }", "Box"),
+    (K::STRUCT_LIT, "Box<i64> { v: 7 }", "Box"),
+    (K::FIELD_EXPR, "Box { v: 'c' }.v", "char"),
+    (K::FIELD_EXPR, "Box<i64> { v: 7 }.v", "int"),
     (K::INDEX_EXPR, "[7][0]", "int"),
     (K::UNWRAP_EXPR, "maybe()!", "int"),
     (K::CATCH_EXPR, "fails() catch 7", "int"),
@@ -115,6 +120,7 @@ fn programs(place: Place) -> &'static [(&'static str, &'static str)] {
             ("@ |> plain()", "char"),
             ("let g = plain\n    g(@)", "char"),
             ("case(@)", "E"),
+            ("boxed(@)", "Box"),
             ("mk().take(@)", "char"),
             ("mk().take(x: @)", "char"),
             ("(&mk()).take(@)", "char"),
@@ -156,6 +162,7 @@ fn programs(place: Place) -> &'static [(&'static str, &'static str)] {
             ("let w: char = @", "char"),
             ("var w: char = @", "char"),
             ("let w: E = @", "E"),
+            ("let w: Box<i64> = @", "Box"),
             ("let w = [E.A, @]", "E"),
             ("xs = [@]", "char"),
             ("var w = 'c'\n    w = @", "char"),

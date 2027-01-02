@@ -2431,18 +2431,17 @@ impl Checker<'_> {
             | GenericDecl::Alias
             | GenericDecl::Distinct => return Some(Ty::Unknown),
         }
-        let i = match self
-            .tparams
-            .iter()
-            .position(|(o, name)| *o == owner && name == text)
-        {
-            Some(i) => i,
-            None => {
-                self.tparams.push((owner, text.to_string()));
-                self.tparams.len() - 1
-            }
-        };
-        Some(Ty::Param(i as u32))
+        Some(Ty::Param(self.param_id(owner, text)))
+    }
+
+    /// The id of the type parameter `name` that `owner` declares.
+    fn param_id(&mut self, owner: SyntaxNode, name: &str) -> u32 {
+        let param = (owner, name.to_string());
+        let known = self.tparams.iter().position(|p| *p == param);
+        known.unwrap_or_else(|| {
+            self.tparams.push(param);
+            self.tparams.len() - 1
+        }) as u32
     }
 
     /// The std `List<X>` (no package type named `List`): a list of `X`.
@@ -7980,6 +7979,7 @@ impl Checker<'_> {
             (Ty::Int(int), _) if mobius_syntax::integer_literal(value).is_some() => {
                 literal_fits(int, Some(value.clone()))
             }
+            (Ty::Struct(id), K::STRUCT_LIT) if self.struct_literal_fits(id, value) => true,
             (Ty::Enum(id), _) if self.inferred_cases.contains_key(&span(value)) => {
                 self.case_literals_fit(id, &self.inferred_cases[&span(value)])
             }
@@ -10863,6 +10863,12 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 };
                 self.alias_struct(p, &written, want)
             });
+        let generic = path.as_ref().filter(|_| id.is_none());
+        let generic = generic.and_then(|p| self.generic_literal(p, want));
+        let id = id.or(generic);
+        // The instance with its type arguments left open, and its values.
+        let open = generic.filter(|&id| !self.is_known(Ty::Struct(id)));
+        let mut given = Vec::new();
         if let (Some(id), Some(p)) = (id, &path) {
             let def = &self.structs[id as usize];
             if let Some(f) = def
@@ -10955,13 +10961,15 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             self.ownerships.insert(span(&c), ownership);
                         }
                     }
-                    self.expect_owned(want, found, value.as_ref().unwrap_or(&c));
+                    let value = value.unwrap_or(c);
+                    self.expect_owned(want, found, &value);
+                    given.push((tok.text().to_string(), found, value));
                 }
                 K::SPREAD => {
                     spread = true;
                     if let Some(v) = c.children().find(|x| is_expr(x.kind())) {
                         let t = self.expr(&v);
-                        if let Some(id) = id {
+                        if let Some(id) = id.filter(|_| open.is_none()) {
                             self.expect_owned(Ty::Struct(id), t, &v);
                         }
                     }
@@ -10997,7 +11005,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 self.diags.push(d);
             }
         }
-        Ty::Struct(id)
+        match open {
+            Some(_) if spread => Ty::Unknown,
+            Some(open) => self.solve_literal(open, &given),
+            None => Ty::Struct(id),
+        }
     }
 
     /// Resolve fields and supported method callees on a struct value.
