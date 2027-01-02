@@ -176,9 +176,15 @@ impl Checker<'_> {
         }
         let wanted: Vec<_> = methods(&decl).collect();
         let given: Vec<_> = methods(item).collect();
+        let given_names: HashSet<&str> = given.iter().map(|(n, _)| n.text()).collect();
+        // The first of a name, as a trait declares each once.
+        let mut by_name = HashMap::new();
+        for (name, f) in &wanted {
+            by_name.entry(name.text()).or_insert(f);
+        }
         for (name, f) in &wanted {
             let has_body = child(f, K::BLOCK).is_some() || child(f, K::FN_BODY).is_some();
-            if !has_body && !given.iter().any(|(n, _)| n.text() == name.text()) {
+            if !has_body && !given_names.contains(name.text()) {
                 self.diags.push(
                     Diagnostic::error(
                         "E0603",
@@ -193,7 +199,7 @@ impl Checker<'_> {
             }
         }
         for (name, f) in &given {
-            let Some((_, want)) = wanted.iter().find(|(n, _)| n.text() == name.text()) else {
+            let Some(&want) = by_name.get(name.text()) else {
                 self.diags.push(
                     Diagnostic::error(
                         "E0604",
@@ -275,6 +281,19 @@ impl Checker<'_> {
             }
         }
         let (want_params, got_params) = (params(want), params(got));
+        // A length may name a `comptime` parameter, matched by position.
+        let values = |mut cx: Cx, list: &[SyntaxNode]| {
+            for (i, p) in list.iter().enumerate() {
+                if first_token(p, K::COMPTIME_KW).is_some() {
+                    let pattern = p.children().find(|c| c.kind() == K::IDENT_PAT);
+                    if let Some(t) = pattern.and_then(|n| name_of(&n)) {
+                        cx.names.insert(t.text().to_string(), Ok(format!("${i}")));
+                    }
+                }
+            }
+            cx
+        };
+        let (outer, inner) = (values(outer, &want_params), values(inner, &got_params));
         if want_params.len() != got_params.len() {
             let what = format!(
                 "it has {} parameters, the trait's has {}",
@@ -306,7 +325,11 @@ impl Checker<'_> {
                 Some(t) => (c.canon_type(&t, cx), Some(t)),
                 // The result of an `= expr` body is inferred.
                 None if child(f, K::FN_BODY).is_some() => {
-                    (Err("an inferred result, write its type".into()), None)
+                    let whose = match f == want {
+                        true => "the trait's method",
+                        false => "the method",
+                    };
+                    (Err(format!("{whose} has to write its result type")), None)
                 }
                 None => (Ok("void".into()), None),
             }
@@ -362,6 +385,7 @@ impl Checker<'_> {
             parts.push(self.canon_expanded(&c, at, cx)?);
         }
         let has = |kind| first_token(t, kind).is_some();
+        let of_self = types(t).any(|c| path_name(&c) == "Self");
         Ok(match t.kind() {
             K::PATH_TYPE => {
                 let path = path_name(t);
@@ -391,8 +415,9 @@ impl Checker<'_> {
                 }
             }
             K::REF_TYPE => match parts.as_slice() {
-                // `str` is another name for `&str`, so `&` adds nothing.
-                [p] if p == "&str" && !has(K::AMP_MUT) => p.clone(),
+                // `str` is another name for `&str`, so `&` adds nothing. The
+                // receiver `&Self` is still another mode than `Self`.
+                [p] if p == "&str" && !has(K::AMP_MUT) && !of_self => p.clone(),
                 [p] if has(K::AMP_MUT) => format!("&mut {p}"),
                 [p] => format!("&{p}"),
                 _ => return Err(unknown()),
@@ -404,6 +429,7 @@ impl Checker<'_> {
                 format!("[{}]{}", len.ok_or_else(unknown)?, parts.join(","))
             }
             K::TUPLE_TYPE => match parts.as_slice() {
+                [] => "void".into(),
                 [one] if !has(K::COMMA) => one.clone(),
                 _ => format!("({})", parts.join(",")),
             },
@@ -450,22 +476,28 @@ impl Checker<'_> {
             };
             return Some(u128::from_str_radix(digits, radix).ok()?.to_string());
         }
-        if e.kind() != K::PATH_EXPR {
-            return None;
-        }
         if let Some(bound) = cx.names.get(&text) {
             return bound.clone().ok();
         }
+        // A constant. One that an alias brings in may be written in another
+        // module, so then only one module may declare the name.
         let origin = self.pkg.origin(at);
-        let local = origin.ancestors().find_map(|a| {
-            a.children()
-                .find(|c| c.kind() == K::CONST_DECL && name_of(c).is_some_and(|n| n.text() == text))
-        });
-        let decl = local.or_else(|| self.pkg.item(cx.module, &text))?;
-        (decl.kind() == K::CONST_DECL).then(|| {
-            let at = decl.text_range().start();
-            format!("{}.{text}@{at:?}", self.pkg.mods[cx.module].id)
-        })
+        let detached = e.ancestors().last() != origin.ancestors().last();
+        let named = |c: &SyntaxNode| {
+            c.kind() == K::CONST_DECL && name_of(c).is_some_and(|n| n.text() == text)
+        };
+        let mut blocks = origin.ancestors().filter(|a| a.kind() == K::BLOCK);
+        if let Some(local) = blocks.find_map(|a| a.children().find(named)) {
+            let start = local.text_range().start();
+            return (!detached).then(|| format!("{text}@{start:?}"));
+        }
+        let mut found = (0..self.pkg.mods.len())
+            .filter(|&m| detached || m == cx.module)
+            .filter(|&m| self.pkg.item(m, &text).is_some_and(|d| named(&d)));
+        let (Some(m), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        Some(format!("{}.{text}", self.pkg.mods[m].id))
     }
 
     /// What the name of the path type `t` refers to, where `t` is a part of
@@ -476,7 +508,6 @@ impl Checker<'_> {
             let prelude_enum = (self.prelude_root.children())
                 .any(|c| c.kind() == K::ENUM_DECL && name_of(&c).is_some_and(|n| n.text() == name));
             let known = prim(name).is_some()
-                || name == "f32"
                 || name == "Sendable"
                 || STD_TYPES.contains(&name)
                 || AUTHORITY_TYPES.contains(&name)
@@ -503,7 +534,7 @@ impl Checker<'_> {
             let std = (self.pkg.mods[module].std_aliases.iter()).find(|(a, _)| a == head);
             return match std {
                 Some((_, m)) if std_io_members(m).is_none_or(|all| all.contains(&rest)) => {
-                    match AUTHORITY_TYPES.contains(&rest) {
+                    match AUTHORITY_TYPES.contains(&rest) || STD_TYPES.contains(&rest) {
                         true => Target::Builtin(rest.into()),
                         false => Target::Builtin(format!("std.{m}.{rest}")),
                     }

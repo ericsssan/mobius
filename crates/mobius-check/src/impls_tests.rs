@@ -77,6 +77,29 @@ fn signatures_match() {
 }
 
 #[test]
+fn a_length_may_be_a_comptime_value() {
+    let decl = "fn z(comptime n: i64) [n]f64";
+    assert_eq!(pair(decl, "fn z(comptime m: i64) [m]f64 { loop {} }"), NONE);
+    assert_eq!(
+        pair(decl, "fn z(comptime m: i64) [4]f64 { loop {} }"),
+        ["E0605"]
+    );
+    let decl = "fn z<comptime N: i64>(x: [N]u8)";
+    assert_eq!(pair(decl, "fn z<comptime M: i64>(x: [M]u8) {}"), NONE);
+}
+
+#[test]
+fn std_names_and_receivers() {
+    let src = "import std.time\nstruct A {}\ntrait T { fn f(d: time.Duration) }\n\
+        impl T for A { fn f(d: Duration) {} }\n";
+    assert_eq!(codes(src), NONE);
+    let src = "trait T { fn f(self: &Self) }\nimpl T for str { fn f(self) {} }\n";
+    assert_eq!(codes(src), ["E0605"]);
+    let src = "trait T { fn f(self: &Self) }\nimpl T for str { fn f(self: &Self) {} }\n";
+    assert_eq!(codes(src), NONE);
+}
+
+#[test]
 fn self_and_the_type_arguments_are_replaced() {
     let src = "struct A {}\nstruct B<U> { v: U }\n\
         trait T<X> { fn f(self: &Self, x: X) (X, Self) }\n\
@@ -195,7 +218,7 @@ fn the_comparison_agrees_with_the_lowering_of_types() {
         "Option<P>", "Option<&P>", "Option<&mut P>",
         "(i64, P)", "(P, i64)", "Two<N>", "(i64, i64)",
         "fn(i64)", "fn(N) void", "fn(u64)", "fn(i64) P", "escaping fn(i64)",
-        "X!i64", "Y!i64", "X | Y!i64", "Y | X!N",
+        "X!i64", "Y!i64", "X | Y!i64", "Y | X!N", "()", "void", "X!()", "X!void",
     ];
     let mut compared = 0;
     for a in forms {
@@ -213,4 +236,29 @@ fn the_comparison_agrees_with_the_lowering_of_types() {
         }
     }
     assert!(compared > 1000, "{compared}");
+}
+
+#[test]
+fn a_constant_length_behind_an_imported_alias() {
+    let sources = |other: &str| {
+        let b = "pub const N: usize = 4\npub type Row = [N]i64\n";
+        let a = "import app.b\npub trait T { fn f(x: b.Row) }\n";
+        let main = format!(
+            "import app.a\nimport app.b\n{other}struct S {{}}\nimpl a.T for S {{ fn f(x: b.Row) {{}} }}\n"
+        );
+        let sources = [("b", b.to_string()), ("a", a.to_string()), ("main", main)];
+        let sources = sources.map(|(name, src)| ModuleSource {
+            path: format!("{name}.mob"),
+            package: "app".into(),
+            name: name.into(),
+            src,
+        });
+        check_package(&sources)
+            .iter()
+            .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sources(""), NONE);
+    // Two constants of the name: which one is meant is not known here.
+    assert_eq!(sources("const N: usize = 5\n"), ["E0605"]);
 }
