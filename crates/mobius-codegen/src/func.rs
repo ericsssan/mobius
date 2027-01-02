@@ -20,9 +20,11 @@ enum Cleanup<'p> {
     Err(usize),
 }
 
-struct Loop {
+struct Loop<'p> {
     exit: Block,
     cont: Block,
+    /// The type of its value.
+    ty: &'p Ty,
     /// How many cleanup scopes were open outside the loop.
     depth: usize,
 }
@@ -33,11 +35,11 @@ struct Gen<'a, 'b, 'c, 'p> {
     vars: Vec<Vec<Variable>>,
     next_var: u32,
     scopes: Vec<Vec<(usize, Cleanup<'p>)>>,
-    loops: Vec<Loop>,
+    loops: Vec<Loop<'p>>,
     /// Every `errdefer` reached so far: its armed flag, binding, body and
     /// source position.
     errdefers: Vec<(Variable, Option<LocalId>, &'p Expr, usize)>,
-    /// A layout mismatch found while generating: an internal error.
+    /// A value of another type than its place has: an internal error.
     bad: Option<String>,
 }
 
@@ -106,13 +108,39 @@ impl<'p> Gen<'_, '_, '_, 'p> {
         if from.is_never() {
             return self.c.zeros(&lay);
         }
-        let distinct_mismatch =
-            from != to && (matches!(from, Ty::Distinct(..)) || matches!(to, Ty::Distinct(..)));
-        if distinct_mismatch || v.len() != lay.len() {
-            self.bad = Some(format!("a {from:?} value used as {to:?}"));
+        self.same(from, to);
+        if v.len() != lay.len() {
             return self.c.zeros(&lay);
         }
         v
+    }
+
+    /// A value of type `from` goes to a place of type `to`, or the build ends.
+    fn same(&mut self, from: &Ty, to: &Ty) {
+        if !from.fits(to) {
+            self.bad = Some(format!("a {from:?} value used as {to:?}"));
+        }
+    }
+
+    /// The value of `x` in a place of type `to`.
+    fn value(&mut self, x: &'p Expr, to: &Ty) -> R<Vec<Value>> {
+        let v = self.expr(x)?;
+        Ok(self.fit(v, &x.ty, to))
+    }
+
+    /// The values of `xs`, each in its place.
+    fn values<'t>(
+        &mut self,
+        xs: &'p [Expr],
+        places: impl ExactSizeIterator<Item = &'t Ty>,
+    ) -> R<Vec<Vec<Value>>> {
+        if xs.len() != places.len() {
+            return Err("number of values".into());
+        }
+        xs.iter()
+            .zip(places)
+            .map(|(x, ty)| self.value(x, ty))
+            .collect()
     }
 
     fn i64c(&mut self, v: i64) -> Value {
@@ -172,7 +200,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                     let Some(is_err) = is_err else { continue };
                     let armed = self.c.b.use_var(flag);
                     let run = self.c.b.ins().band(armed, is_err);
-                    let Ty::Union(ok, _) = &self.f.ret else {
+                    let Ty::Union(ok, sets) = &self.f.ret else {
                         continue;
                     };
                     let n = self.layout(ok).len();
@@ -183,7 +211,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                     self.c.b.ins().brif(run, then, &[], cont, &[]);
                     self.c.b.switch_to_block(then);
                     if let Some(b) = bind {
-                        self.def_local(b, &err);
+                        self.def_local(b, &Ty::Err(sets.clone()), &err);
                     }
                     self.expr(body)?;
                     self.c.b.ins().jump(cont, &[]);
@@ -196,7 +224,8 @@ impl<'p> Gen<'_, '_, '_, 'p> {
         Ok(())
     }
 
-    fn def_local(&mut self, id: LocalId, vals: &[Value]) {
+    fn def_local(&mut self, id: LocalId, ty: &Ty, vals: &[Value]) {
+        self.same(ty, &self.f.locals[id as usize]);
         let vs = self.vars[id as usize].clone();
         for (v, x) in vs.iter().zip(vals) {
             self.c.b.def_var(*v, *x);
@@ -239,6 +268,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                     }
                     ty = fields[i].1.clone();
                 }
+                self.same(&e.ty, &ty);
                 let vs = self.vars[*id as usize][off..off + v.len()].to_vec();
                 for (var, x) in vs.iter().zip(&v) {
                     self.c.b.def_var(*var, *x);
@@ -274,15 +304,15 @@ impl<'p> Gen<'_, '_, '_, 'p> {
             ExprKind::Str(s) => self.c.str_const(s)?.to_vec(),
             ExprKind::Unit => Vec::new(),
             ExprKind::Local(id) => {
+                self.same(&self.f.locals[*id as usize], &e.ty);
                 let vs = self.vars[*id as usize].clone();
                 vs.iter().map(|v| self.c.b.use_var(*v)).collect()
             }
             ExprKind::Call(f, a) => {
-                let mut vals = Vec::new();
-                for x in a {
-                    let v = self.expr(x)?;
-                    vals.extend(self.fit(v, &x.ty, &x.ty.clone()));
-                }
+                let callee = &self.c.cg.prog.funcs[*f as usize];
+                self.same(&callee.ret, &e.ty);
+                let params = callee.params.iter().map(|&p| &callee.locals[p as usize]);
+                let vals = self.values(a, params)?.concat();
                 let id = self.c.cg.fns[*f as usize];
                 let r = self.c.call_id(id, &vals);
                 if e.ty.is_never() {
@@ -352,22 +382,25 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 }
             }
             ExprKind::StructLit(fs) => {
-                let mut out = Vec::new();
-                for x in fs {
-                    let v = self.expr(x)?;
-                    out.extend(self.fit(v, &x.ty, &x.ty.clone()));
-                }
-                out
+                let Ty::Struct(s) = &e.ty else {
+                    return Err("struct literal".into());
+                };
+                let decl = &self.c.cg.prog.structs[*s as usize].fields;
+                self.values(fs, decl.iter().map(|f| &f.1))?.concat()
             }
             ExprKind::Field(x, i) => {
                 let v = self.expr(x)?;
                 let v = self.fit(v, &x.ty, &x.ty.clone());
+                if matches!(x.ty, Ty::Cap(_)) {
+                    return Ok(self.fit(v, &x.ty, &Ty::Cap("Caps")));
+                }
                 let Ty::Struct(s) = &x.ty else {
                     return Err("field of a non-struct".into());
                 };
                 let fields = self.c.cg.prog.structs[*s as usize].fields.clone();
                 let off: usize = fields[..*i].iter().map(|f| self.layout(&f.1).len()).sum();
                 let n = self.layout(&fields[*i].1).len();
+                self.same(&fields[*i].1, &e.ty);
                 v[off..off + n].to_vec()
             }
             ExprKind::EnumLit(case, a) => {
@@ -377,9 +410,8 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 let slots = self.c.cg.enum_slots(*en);
                 let mut out = vec![self.i64c(i64::from(*case))];
                 let mut payload = Vec::new();
-                for x in a {
-                    let v = self.expr(x)?;
-                    let v = self.fit(v, &x.ty, &x.ty.clone());
+                let decl = &self.c.cg.prog.enums[*en as usize].cases[*case as usize].fields;
+                for v in self.values(a, decl.iter().map(|f| &f.1))? {
                     payload.extend(self.c.pack(&v));
                 }
                 while payload.len() < slots {
@@ -391,9 +423,8 @@ impl<'p> Gen<'_, '_, '_, 'p> {
             ExprKind::ErrLit(g, a) => {
                 let mut out = vec![self.i64c(i64::from(*g))];
                 let mut payload = Vec::new();
-                for x in a {
-                    let v = self.expr(x)?;
-                    let v = self.fit(v, &x.ty, &x.ty.clone());
+                let decl = &self.c.cg.prog.error_cases[*g as usize - 1].fields;
+                for v in self.values(a, decl.iter().map(|f| &f.1))? {
                     payload.extend(self.c.pack(&v));
                 }
                 while payload.len() < self.c.cg.err_slots {
@@ -403,8 +434,10 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 out
             }
             ExprKind::WrapOk(x) => {
-                let v = self.expr(x)?;
-                let v = self.fit(v, &x.ty, &x.ty.clone());
+                let Ty::Union(ok, _) = &e.ty else {
+                    return Err("success wrap".into());
+                };
+                let v = self.value(x, ok)?;
                 let mut out = vec![self.i64c(0)];
                 out.extend(v);
                 let n = self.c.cg.err_slots;
@@ -412,11 +445,10 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 out
             }
             ExprKind::WrapErr(x) => {
-                let v = self.expr(x)?;
-                let v = self.fit(v, &x.ty, &x.ty.clone());
-                let Ty::Union(ok, _) = &e.ty else {
+                let Ty::Union(ok, sets) = &e.ty else {
                     return Err("error wrap".into());
                 };
+                let v = self.value(x, &Ty::Err(sets.clone()))?;
                 let lay = self.layout(ok);
                 let mut out = vec![v[0]];
                 out.extend(self.c.zeros(&lay));
@@ -454,23 +486,11 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 }
                 self.c.b.ins().brif(c[0], then_b, &[], else_b, &[]);
                 self.c.b.switch_to_block(then_b);
-                let tv = self.expr(t)?;
-                let tv = if lay.is_empty() {
-                    Vec::new()
-                } else {
-                    self.fit(tv, &t.ty, &e.ty)
-                };
+                let tv = self.value(t, &e.ty)?;
                 self.c.b.ins().jump(join, &args(&tv));
                 self.c.b.switch_to_block(else_b);
                 let ev = match els {
-                    Some(x) => {
-                        let v = self.expr(x)?;
-                        if lay.is_empty() {
-                            Vec::new()
-                        } else {
-                            self.fit(v, &x.ty, &e.ty)
-                        }
-                    }
+                    Some(x) => self.value(x, &e.ty)?,
                     None => Vec::new(),
                 };
                 self.c.b.ins().jump(join, &args(&ev));
@@ -488,6 +508,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.b.switch_to_block(head);
                 self.loops.push(Loop {
                     exit,
+                    ty: &e.ty,
                     cont: head,
                     depth: self.scopes.len(),
                 });
@@ -509,6 +530,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.b.switch_to_block(body_b);
                 self.loops.push(Loop {
                     exit,
+                    ty: &Ty::Void,
                     cont: head,
                     depth: self.scopes.len(),
                 });
@@ -519,11 +541,9 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 Vec::new()
             }
             ExprKind::Break(v) => {
+                let ty = self.loops.last().ok_or("break outside a loop")?.ty;
                 let vals = match v {
-                    Some(x) => {
-                        let v = self.expr(x)?;
-                        self.fit(v, &x.ty, &x.ty.clone())
-                    }
+                    Some(x) => self.value(x, ty)?,
                     None => Vec::new(),
                 };
                 let l = self.loops.last().ok_or("break outside a loop")?;
@@ -594,7 +614,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
             ExprKind::Catch(x, bind, h) => {
                 let v = self.expr(x)?;
                 let v = self.fit(v, &x.ty, &x.ty.clone());
-                let Ty::Union(ok, _) = &x.ty else {
+                let Ty::Union(ok, sets) = &x.ty else {
                     return Err("catch".into());
                 };
                 let n = self.layout(ok).len();
@@ -611,7 +631,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 if let Some(b) = bind {
                     let mut err = vec![v[0]];
                     err.extend_from_slice(&v[1 + n..]);
-                    self.def_local(*b, &err);
+                    self.def_local(*b, &Ty::Err(sets.clone()), &err);
                 }
                 let hv = self.expr(h)?;
                 let hv = self.fit(hv, &h.ty, &e.ty);
@@ -666,11 +686,13 @@ impl<'p> Gen<'_, '_, '_, 'p> {
     }
 
     fn intrinsic(&mut self, i: Intrinsic, a: &'p [Expr], ty: &Ty) -> R<Vec<Value>> {
-        let mut vals = Vec::new();
-        for x in a {
-            let v = self.expr(x)?;
-            vals.extend(self.fit(v, &x.ty, &x.ty.clone()));
-        }
+        let want: &[Ty] = match i {
+            Intrinsic::Print | Intrinsic::Eprint | Intrinsic::StrLen => &[Ty::Str],
+            Intrinsic::Stdout | Intrinsic::Stderr => &[Ty::Cap("Stdio")],
+            Intrinsic::WriterWrite | Intrinsic::WriterPrint => &[Ty::Writer, Ty::Str],
+            Intrinsic::EnvGet => &[Ty::Cap("Env"), Ty::Str],
+        };
+        let vals = self.values(a, want.iter())?.concat();
         let fd = |g: &mut Self, n: i64| g.c.iconst(types::I32, n);
         Ok(match i {
             Intrinsic::Print | Intrinsic::Eprint => {
@@ -907,7 +929,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
         };
         match p {
             Pat::Wild => {}
-            Pat::Bind(id) => self.def_local(*id, vals),
+            Pat::Bind(id) => self.def_local(*id, ty, vals),
             Pat::Int(v) => {
                 let c = self.c.b.ins().icmp_imm(IntCC::Equal, vals[0], *v as i64);
                 check(self, c);

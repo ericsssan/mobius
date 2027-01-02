@@ -196,7 +196,7 @@ impl<'p> Codegen<'p> {
             }),
             Ty::Bool => out.push(types::I8),
             Ty::Str => out.extend([PTR, types::I64]),
-            Ty::Void | Ty::Never | Ty::Cap => {}
+            Ty::Void | Ty::Never | Ty::Cap(_) => {}
             Ty::Writer => out.push(types::I32),
             Ty::Struct(s) => {
                 for f in &self.prog.structs[*s as usize].fields {
@@ -287,5 +287,203 @@ mod tests {
     #[test]
     fn component_name() {
         assert_eq!(super::COMPONENT, "codegen");
+    }
+
+    /// A lowered program in which one value has another type than its place.
+    #[test]
+    fn a_value_of_another_type_than_its_place_ends_the_build() {
+        use mobius_ir::{BuildOptions, Expr, ExprKind, Program, Stmt, Ty, lower_package};
+        type Change<'a> = &'a dyn Fn(&mut Program);
+        let src = "struct Held { e: Env }
+struct Pair { a: i64, b: i64 }
+enum Maybe { Has(e: Env), Not }
+error Bad { With(n: i64) }
+fn give(e: Env) Env = e
+fn hold(e: Env) Held = Held { e }
+fn wrap(e: Env) Maybe = Maybe.Has(e)
+fn fail() Bad!Env = error.With(n: 1)
+fn turn(e: Env) Env = loop {
+    break {
+        if true { break e }
+        e
+    }
+}
+fn text(p: Pair) String = loop {
+    break {
+        if true { break \"x\" }
+        \"y\"
+    }
+}
+fn slot(e: Env) { let x = e }
+fn part(h: Held) { let x = h.e }
+fn called(e: Env) { let x = give(e) }
+fn put(e: Env) {
+    var x = e
+    x = e
+}
+fn pick(e: Env, b: bool) Env = if b { e } else { e }
+fn good(e: Env) Bad!Env = ok(e)
+pub fn main(caps: Caps) {
+    let e = give(caps.env)
+    let s = e.get(\"X\")
+    let h = hold(caps.env)
+    let m = wrap(caps.env)
+    let f = fail() catch caps.env
+    let t = turn(caps.env)
+    let u = text(Pair { a: 1, b: 2 })
+    slot(caps.env)
+    part(h)
+    called(caps.env)
+    put(caps.env)
+    let v = pick(caps.env, true)
+    let w = good(caps.env) catch caps.env
+}
+";
+        let out = std::env::temp_dir().join(format!("mobius-places-{}.o", std::process::id()));
+        let build = |release: bool, change: Change| {
+            let modules = [("main.mob".into(), "test".into(), "main".into(), src.into())];
+            let mut prog = lower_package(&modules, BuildOptions::default()).expect("lowers");
+            prog.release = release;
+            change(&mut prog);
+            let result = super::compile(&prog, &out);
+            (result, std::fs::remove_file(&out).is_ok())
+        };
+        fn func<'p>(p: &'p mut Program, name: &str) -> &'p mut mobius_ir::Func {
+            let named = |f: &&mut mobius_ir::Func| f.name.ends_with(name);
+            p.funcs.iter_mut().find(named).expect(name)
+        }
+        /// Gives `let x = ..` at the end of `name` another type, with its local.
+        fn retype(p: &mut Program, name: &str) {
+            let f = func(p, name);
+            *f.locals.last_mut().unwrap() = Ty::Cap("Clock");
+            let ExprKind::Block(stmts, _) = &mut f.body.kind else {
+                panic!("`{name}` is a block");
+            };
+            let Some(Stmt::Let(_, x)) = stmts.last_mut() else {
+                panic!("`{name}` ends with `let`");
+            };
+            x.ty = Ty::Cap("Clock");
+        }
+        /// Changes the value of the `break` inside the value of another one.
+        fn inner_break(e: &mut Expr, change: &mut dyn FnMut(&mut Expr)) {
+            let (ExprKind::Loop(body) | ExprKind::Block(_, Some(body))) = &mut e.kind else {
+                panic!("a loop that ends with `break`: {e:?}");
+            };
+            let ExprKind::Break(Some(outer)) = &mut body.kind else {
+                return inner_break(body, change);
+            };
+            let ExprKind::Block(stmts, _) = &mut outer.kind else {
+                panic!("the value is a block");
+            };
+            let Stmt::Expr(branch) = &mut stmts[0] else {
+                panic!("the block starts with `if`");
+            };
+            let ExprKind::If(_, then, _) = &mut branch.kind else {
+                panic!("the block starts with `if`");
+            };
+            let ExprKind::Block(_, Some(inner)) = &mut then.kind else {
+                panic!("`if` ends with `break`");
+            };
+            let ExprKind::Break(Some(value)) = &mut inner.kind else {
+                panic!("`if` ends with `break`");
+            };
+            change(value);
+        }
+        let clock = || Ty::Cap("Clock");
+        let changes: [(&str, Change); 18] = [
+            ("argument", &|p| func(p, "give").locals[0] = clock()),
+            ("result", &|p| func(p, "give").ret = clock()),
+            ("struct field", &|p| p.structs[0].fields[0].1 = clock()),
+            ("enum field", &|p| {
+                let maybe = p.enums.iter_mut().find(|e| e.name.ends_with("Maybe"));
+                maybe.expect("Maybe").cases[0].fields[0].1 = clock();
+            }),
+            ("error field", &|p| {
+                let with = p.error_cases.iter_mut().find(|c| c.name.ends_with("With"));
+                with.expect("With").fields[0].1 = Ty::Str;
+            }),
+            ("local", &|p| {
+                *func(p, "slot").locals.last_mut().unwrap() = clock()
+            }),
+            ("local that is read", &|p| retype(p, "slot")),
+            ("field that is read", &|p| retype(p, "part")),
+            ("call", &|p| retype(p, "called")),
+            ("assignment", &|p| {
+                let ExprKind::Block(stmts, _) = &mut func(p, "put").body.kind else {
+                    panic!("`put` is a block");
+                };
+                let Some(Stmt::Assign(.., x)) = stmts.last_mut() else {
+                    panic!("`put` ends with an assignment");
+                };
+                x.kind = ExprKind::Unit;
+                x.ty = clock();
+            }),
+            ("first branch", &|p| {
+                let ExprKind::If(_, x, _) = &mut func(p, "pick").body.kind else {
+                    panic!("`pick` is an `if`");
+                };
+                x.kind = ExprKind::Unit;
+                x.ty = clock();
+            }),
+            ("second branch", &|p| {
+                let ExprKind::If(.., Some(x)) = &mut func(p, "pick").body.kind else {
+                    panic!("`pick` is an `if`");
+                };
+                x.kind = ExprKind::Unit;
+                x.ty = clock();
+            }),
+            ("error value", &|p| {
+                let ExprKind::WrapErr(x) = &mut func(p, "fail").body.kind else {
+                    panic!("`fail` is an error");
+                };
+                x.ty = Ty::Err(None);
+            }),
+            ("success value", &|p| {
+                let ExprKind::WrapOk(x) = &mut func(p, "good").body.kind else {
+                    panic!("`good` is `ok(..)`");
+                };
+                x.kind = ExprKind::Unit;
+                x.ty = clock();
+            }),
+            ("nested break", &|p| {
+                inner_break(&mut func(p, "turn").body, &mut |x| {
+                    x.kind = ExprKind::Unit;
+                    x.ty = clock();
+                });
+            }),
+            ("nested break of a struct", &|p| {
+                let text = func(p, "text");
+                let pair = text.locals[0].clone();
+                inner_break(&mut text.body, &mut |x| {
+                    x.kind = ExprKind::Local(0);
+                    x.ty = pair.clone();
+                });
+            }),
+            ("error union", &|p| {
+                func(p, "fail").ret = Ty::Union(Box::new(clock()), None)
+            }),
+            ("receiver", &|p| {
+                let ExprKind::Block(stmts, _) = &mut func(p, "main").body.kind else {
+                    panic!("main is a block");
+                };
+                let Stmt::Let(_, get) = &mut stmts[1] else {
+                    panic!("`s` is a `let`");
+                };
+                let ExprKind::Intrinsic(_, args) = &mut get.kind else {
+                    panic!("`e.get` is a built-in");
+                };
+                args[0].kind = ExprKind::Unit;
+                args[0].ty = clock();
+            }),
+        ];
+        for release in [false, true] {
+            assert_eq!(build(release, &|_| {}), (Ok(()), true));
+            for (place, change) in &changes {
+                let (result, written) = build(release, change);
+                let error = result.expect_err(place);
+                assert!(error.starts_with("internal error in"), "{place}: {error}");
+                assert!(!written, "{place}");
+            }
+        }
     }
 }
