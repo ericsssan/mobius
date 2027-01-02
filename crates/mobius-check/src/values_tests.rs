@@ -347,6 +347,87 @@ fn in_places(body: &str) -> Vec<&'static str> {
     codes(&format!("{PLACES}fn f(c: bool, y: u8) {{\n{body}\n}}\n"))
 }
 
+/// Two values beside each other, in both orders.
+#[test]
+fn a_number_takes_the_type_of_the_value_beside_it() {
+    let places = [
+        "two(@, #)",
+        "let q = @ == #",
+        "let q = [@, #]",
+        "let q = [@, #, @]",
+        "let q = if c { @ } else { # }",
+        "let q = match y { 0 => @, 1 => #, _ => @ }",
+        "let q = loop { if c { break @ }\n break # }",
+        "let q = W { a: @, b: # }",
+        "let q = [W { a: @, b: @ }, W { a: #, b: @ }]",
+        "let q = [() => @, () => #]",
+    ];
+    for (known, right, wrong) in [
+        ("h8()", "H { f: 1 }", "H { f: 300 }"),
+        ("h8()", "H { f: 1 }", "H { f: -1 }"),
+        ("h8()", "H { f: 1 }", "H { f: 1.5 }"),
+        ("h8()", "H { f: 1 }", "H { f: true }"),
+        ("Some(y)", "Some(1)", "Some(300)"),
+        ("[y]", "[1]", "[300]"),
+        ("[[y]]", "[[1]]", "[[\"a\"]]"),
+        ("Some(h8())", "Some(H { f: 1 })", "Some(H { f: -(300) })"),
+        ("H { f: [y] }", "H { f: [1] }", "H { f: [y, 300] }"),
+        ("H { f: 1 }", "H { f: 2 }", "H { f: \"a\" }"),
+    ] {
+        for place in places {
+            for (a, b) in [(known, right), (right, known)] {
+                let body = place.replace('@', a).replace('#', b);
+                assert_eq!(in_places(&body), [""; 0], "{body}");
+            }
+            for (a, b) in [(known, wrong), (wrong, known)] {
+                let body = place.replace('@', a).replace('#', b);
+                let found = in_places(&body);
+                let known = |c: &&str| ["E0101", "E0401"].contains(c);
+                assert!(!found.is_empty() && found.iter().all(known), "{body}");
+            }
+        }
+    }
+}
+
+/// What a function that never returns gives can be any type.
+#[test]
+fn a_function_that_never_returns_takes_the_type_beside_it() {
+    for place in [
+        "two(@, #)",
+        "let q = @ == #",
+        "let q = [@, #]",
+        "let q = if c { @ } else { # }",
+        "let q = () => { if c { return @ }\n # }",
+    ] {
+        for value in ["Some(?)", "H { f: ? }", "[?]"] {
+            let fill = |a: &str, b: &str| {
+                let body = place.replace('@', &value.replace('?', a));
+                let body = body.replace('#', &value.replace('?', b));
+                (in_places(&body), body)
+            };
+            for (a, b) in [("b8", "stop8"), ("stop8", "b8"), ("stop8", "stop8")] {
+                let (found, body) = fill(a, b);
+                assert_eq!(found, [""; 0], "{body}");
+            }
+            for (a, b) in [("b8", "no"), ("no", "b8")] {
+                let (found, body) = fill(a, b);
+                assert!(!found.is_empty(), "{body}");
+            }
+        }
+    }
+    // In a type that is not built again, it still is the type it was.
+    for value in ["v", "[v]", "Some(v)", "H { f: v }"] {
+        let want = value.replace('v', "Fs").replace("[Fs]", "List<Fs>");
+        let want = want
+            .replace("Some(Fs)", "Option<Fs>")
+            .replace("H { f: Fs }", "H<Fs>");
+        let src = format!(
+            "{PLACES}error E {{ Bad }}\nfn g(x: {want}) {{}}\nfn f(v: E!fn() never) {{ g({value}) }}\n"
+        );
+        assert_eq!(codes(&src), ["E0401"], "{src}");
+    }
+}
+
 /// Every field in turn is the one that says the type, before or after the
 /// others.
 #[test]
@@ -425,7 +506,7 @@ fn a_literal_in_a_literal_is_checked_once() {
 /// Each table of types, and a value that is in it when its number is settled.
 const TABLES: [(&str, &str); 10] = [
     ("value_types", "let q = [H { f: 1 }, h8()]"),
-    ("call_args", "read(&H { f: 1 })"),
+    ("call_args", "two(H { f: 1 }, h8())"),
     ("shared_pointees", "read(&H { f: 1 })"),
     ("exclusive_pointees", "write(&mut H { f: 1 })"),
     ("noncopy_reference_pointees", "read(&H { f: 1 })"),

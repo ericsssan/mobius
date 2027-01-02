@@ -14614,10 +14614,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         // `o == None`: a bare generic case takes the other operand's type.
         let (lt, rt) = if self.defers(l) && !self.defers(r) {
             let rt = self.expr(r);
-            (self.deferred(l, rt), rt)
+            let open = self.open_type(r, rt);
+            (self.deferred(l, open), rt)
         } else if self.defers(r) {
             let lt = self.expr(l);
-            let w = if self.defers(l) { Ty::Unknown } else { lt };
+            let w = match self.defers(l) {
+                true => Ty::Unknown,
+                false => self.open_type(l, lt),
+            };
             (lt, self.deferred(r, w))
         } else if matches!(op.text(), "==" | "!=") && self.calls_case_name(l) {
             let rt = self.expr(r);
@@ -14647,7 +14651,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 Ty::Bool
             }
             "==" | "!=" | "<" | "<=" | ">" | ">=" => {
-                if join(lt, rt).is_none() {
+                let common = self.common_type(&[(lt, l.clone()), (rt, r.clone())]);
+                let lists = matches!((lt, rt), (Ty::List(_), Ty::List(_)));
+                if common.is_none() && (join(lt, rt).is_none() || lists && !self.fits(lt, rt)) {
                     self.mismatch_operands(lt, rt, r);
                 }
                 Ty::Bool
@@ -18575,8 +18581,8 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     self.expect(callback, *found, at);
                 }
             }
-            if let (Some((ty, _)), Ty::Param(p)) = (&t, raw) {
-                slots.push((p, *ty));
+            if let (Some((ty, v)), Ty::Param(p)) = (&t, raw) {
+                slots.push((p, *ty, v.clone()));
             }
             if let (Some(slot), Some((ty, _))) = (slot, &t) {
                 filled.push((slot, *ty));
@@ -18610,7 +18616,14 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             let mut map: HashMap<u32, Ty> = HashMap::new();
             let mut poisoned = Vec::new();
-            for &(p, t) in &slots {
+            for &p in &foreign {
+                let given = slots.iter().filter(|s| s.0 == p);
+                let given: Vec<_> = given.map(|(_, t, v)| (*t, v.clone())).collect();
+                if let Some(t) = self.common_type(&given) {
+                    map.insert(p, self.settled(t));
+                }
+            }
+            for &(p, t, _) in &slots {
                 if !foreign.contains(&p) {
                     continue;
                 }

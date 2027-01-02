@@ -3806,6 +3806,7 @@ fn a_negative_number_in_brackets_is_in_the_range_of_its_type() {
         "let x: List<TYPE> = [1 + 2, @]",
         "take(@)",
         "let q = [y, @]",
+        "let q = y == @",
     ] {
         for (ty, value, expected) in [
             ("i8", "-128", &[][..]),
