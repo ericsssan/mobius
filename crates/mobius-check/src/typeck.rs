@@ -11170,8 +11170,16 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 return Ty::Unknown;
             }
         }
-        if matches!(rt, Ty::Cap(_) | Ty::Caps) {
-            return self.cap_member(rt, &tok, e, callee);
+        // Also behind a reference, which has no type as a receiver.
+        let capability = match (rt, &recv) {
+            (Ty::Unknown | Ty::Ref(_), Some(recv)) => {
+                let known = self.receiver_type(recv);
+                self.deref_ty(known)
+            }
+            _ => rt,
+        };
+        if matches!(capability, Ty::Cap(_) | Ty::Caps) {
+            return self.cap_member(capability, &tok, e, callee);
         }
         let zero_args = call
             .as_ref()

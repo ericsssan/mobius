@@ -567,6 +567,23 @@ fn unknown_method_result_is_not_a_capability() {
 }
 
 #[test]
+fn a_borrowed_capability_has_only_its_own_methods() {
+    for receiver in ["(&clock)", "r"] {
+        let f = |call: &str| {
+            codes(&format!(
+                "fn f(clock: Clock) {{\n    let r = &clock\n    let x = {receiver}.{call}\n}}\n"
+            ))
+        };
+        assert_eq!(f("get(\"HOME\")"), ["E0308"]);
+        assert_eq!(f("now()"), NONE);
+    }
+    assert_eq!(
+        codes("fn f(caps: Caps) {\n    let r = &caps\n    let e: Env = r.env\n}\n"),
+        NONE
+    );
+}
+
+#[test]
 fn handles_are_typed() {
     assert_eq!(
         codes(
