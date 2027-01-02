@@ -216,7 +216,11 @@ impl Checker<'_> {
         match want {
             Ty::Param(p) if ids.contains(&p) => {
                 if self.fully_known(found) && !matches!(found, Ty::Ref(_) | Ty::Never) {
-                    solved.entry(p).or_insert(found);
+                    let known = solved.entry(p).or_insert(found);
+                    // The others fit the widest, as `u8` fits `E!u8`.
+                    if !self.fits(*known, found) && self.fits(found, *known) {
+                        *known = found;
+                    }
                 }
             }
             _ if std::mem::discriminant(&want) == std::mem::discriminant(&found) => {

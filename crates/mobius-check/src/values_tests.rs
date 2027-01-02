@@ -483,6 +483,28 @@ fn two<A>(a: A, b: A) {}
             }
         }
     }
+    // `u8` fits `Bad!u8`, and not the other way round.
+    let union = "error Bad { X }\nfn r() Bad!u8 = 1\n";
+    for (a, known) in [fields[0], fields[1], fields[4]] {
+        for (b, other) in [fields[0], fields[1], fields[4]] {
+            let decl = format!("{union}struct S<T> {{ a: {a}, b: {b}, c: T }}\n");
+            for (c, right) in [("y", true), ("t", false)] {
+                let (one, two) = (known.replace('@', "y"), other.replace('@', "r()"));
+                let given = [format!("a: {one}"), format!("b: {two}"), format!("c: {c}")];
+                for order in [
+                    [0, 1, 2],
+                    [0, 2, 1],
+                    [1, 0, 2],
+                    [1, 2, 0],
+                    [2, 0, 1],
+                    [2, 1, 0],
+                ] {
+                    let body = format!("let s = S {{ {} }}", order.map(|i| &*given[i]).join(", "));
+                    expect(codes(&decl, &body), right, &format!("{decl}{body}"));
+                }
+            }
+        }
+    }
     for place in [
         "two(@, #)",
         "let s = @ == #",
