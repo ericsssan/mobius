@@ -127,6 +127,8 @@ struct PartFacts {
     /// No part is unknown, nor the length of an array or the error set of a
     /// union.
     known: bool,
+    /// Mentions a type parameter.
+    params: bool,
     /// A slice is inside another type, as in `Option<[]T>`.
     holds_slice: bool,
     /// The slots that the type takes in a tuple, see `Storage::slots`.
@@ -723,6 +725,7 @@ impl Checker<'_> {
                 Ty::Generic(i) => self.composites.generics[i].0 != Generic::Sequence,
                 _ => t != Ty::Unknown,
             },
+            params: matches!(t, Ty::Param(_)),
             holds_slice: false,
             slots: 0,
             too_wide: false,
@@ -730,11 +733,19 @@ impl Checker<'_> {
         self.any_part(t, |part| {
             let inner = self.part_facts(part);
             facts.known &= inner.known;
+            facts.params |= inner.params;
             facts.holds_slice |= matches!(part, Ty::Slice(_)) || inner.holds_slice;
             facts.slots = facts.slots.saturating_add(inner.slots);
             facts.too_wide |= inner.too_wide;
             false
         });
+        if let Ty::Func(f) = t {
+            let items = self.fn_tys[f as usize].items.iter().flatten();
+            facts.params |= items.copied().any(|item| match item {
+                IteratorItem::Value(ty, _) => self.has_params(ty),
+                IteratorItem::Tuple(id, _) => self.has_params(Ty::Tuple(id)),
+            });
+        }
         let option = self.prelude_option_id();
         match t {
             Ty::Tuple(_) => {
@@ -781,6 +792,11 @@ impl Checker<'_> {
     /// Whether every part of `t` is known.
     pub(super) fn is_known(&self, t: Ty) -> bool {
         self.part_facts(t).known
+    }
+
+    /// Whether `t` mentions a type parameter.
+    pub(super) fn has_params(&self, t: Ty) -> bool {
+        self.part_facts(t).params
     }
 
     /// Whether `t` holds a slice inside another type, as `Option<[]T>` does.

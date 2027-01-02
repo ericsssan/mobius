@@ -2462,6 +2462,8 @@ impl Checker<'_> {
     /// Whether `t` mentions a type parameter in `ps`.
     fn mentions_params(&self, t: Ty, ps: &[u32]) -> bool {
         match t {
+            // Types share their parts, so a walk can take exponential time.
+            _ if !self.has_params(t) => false,
             Ty::Param(p) => ps.contains(&p),
             Ty::Tuple(id) => self.tuple_params(id).iter().any(|p| ps.contains(p)),
             Ty::Func(f) => {
