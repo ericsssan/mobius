@@ -6533,17 +6533,16 @@ fn recursive_generic_type_in_imported_module() {
         all(&[("app", "lib", library), ("app", "main", unused)]),
         NONE
     );
-    // Where it is written, and in the library, whose check builds that too.
     let used = "import app.lib\nfn f(a: lib.A<i64>) {}";
     assert_eq!(
         all(&[("app", "lib", library), ("app", "main", used)]),
-        ["E0311", "E0311"]
+        ["E0311"]
     );
     let library = "pub enum E<T> { A(n: List<E<Option<T>>>), B }";
     let used = "import app.lib\nfn f(a: lib.E<i64>) {}";
     assert_eq!(
         all(&[("app", "lib", library), ("app", "main", used)]),
-        ["E0311", "E0311"]
+        ["E0311"]
     );
 }
 
@@ -6562,7 +6561,55 @@ fn a_limit_passed_where_diagnostics_are_dropped_is_reported_across_modules() {
         ("app", "main", main),
         ("app", "b", b),
     ];
-    assert!(all(&files).contains(&"E0311"));
+    // `main` does not import `b`, whose declarations build the type first
+    // when `main` is checked.
+    let found = all(&files);
+    assert!(found.contains(&"E0311"), "{found:?}");
+}
+
+#[test]
+fn an_imported_type_over_a_limit_is_not_placed_by_its_offset_there() {
+    let library = "pub struct S<T> { next: List<S<List<T>>> }\npub struct W<T> { pub v: T, pub g: List<S<T>> }";
+    // No type is written here, and the declaration is in another file.
+    let main = "import app.lib\nfn main() { let x = lib.W { v: 1, g: [] } }";
+    let sources = pkg(&[("app", "lib", library), ("app", "main", main)]);
+    let results = crate::check_package(&sources);
+    assert_eq!(results[1].diagnostics[0].span, 0..0);
+}
+
+#[test]
+fn each_module_counts_only_the_instances_it_needs() {
+    let names: String = (0..101)
+        .map(|i| format!("pub struct S{i} {{}}\n"))
+        .collect();
+    let library = format!("pub struct P<A, B> {{ a: List<A>, b: List<B> }}\n{names}");
+    // Functions whose parameters write the instances in `range`.
+    let writes = |range: std::ops::Range<usize>| {
+        let mut src = "import app.lib\n".to_string();
+        for (f, chunk) in range.collect::<Vec<_>>().chunks(100).enumerate() {
+            let params: String = (chunk.iter())
+                .map(|i| format!("a{i}: lib.P<lib.S{}, lib.S{}>, ", i / 101, i % 101))
+                .collect();
+            src.push_str(&format!("fn f{f}({params}) {{}}\n"));
+        }
+        src
+    };
+    let (a, b) = (writes(0..5_001), writes(5_001..10_002));
+    let files = [
+        ("app", "lib", &*library),
+        ("app", "a", &a),
+        ("app", "b", &b),
+    ];
+    assert_eq!(all(&files), NONE);
+    // Only the module that writes too many is told.
+    let big = writes(0..10_001);
+    let other = "pub fn one() i64 = 1";
+    let files = [
+        ("app", "lib", &*library),
+        ("app", "big", &big),
+        ("app", "main", other),
+    ];
+    assert_eq!(all(&files), ["E0311"]);
 }
 
 #[test]

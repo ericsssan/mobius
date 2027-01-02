@@ -19,6 +19,7 @@ use mobius_syntax::{SyntaxKind as K, SyntaxNode, SyntaxToken, jump_target};
 use rowan::NodeOrToken;
 
 mod cover;
+mod limits;
 mod patterns;
 pub(crate) mod places;
 mod stdlib;
@@ -29,6 +30,7 @@ mod values;
 pub(crate) use stdlib::{declared_functions, matches_call, payload_is_whole, substitutes};
 
 use cover::{Cover, Pat};
+use limits::{Kind, Limits, Refused};
 use types::{Generic, Over, Types, Whole};
 #[cfg(test)]
 pub(crate) use types::{STEPS, same_parameters};
@@ -857,8 +859,8 @@ const PRELUDE: &str = "pub enum Option<T> { Some(value: T), None }\n";
 /// and are E0311.
 const MAX_INSTANCE_DEPTH: usize = 32;
 
-/// How many instances of generic enums, and of generic structs, one file may
-/// create in all; past it a file is E0311 instead of partly unchecked.
+/// How many instances of generic enums, and of generic structs, the check of
+/// one file may need; past it a file is E0311 instead of partly unchecked.
 const MAX_INSTANCES: usize = 10_000;
 
 /// A longer type name is cut and ends in `...`. A generic type that repeats
@@ -1532,11 +1534,7 @@ struct Checker<'a> {
     /// Set while a generic struct's declaration is checked: its field types
     /// report on their arguments but create no struct or enum instances.
     declaring: bool,
-    /// Instances created so far, against `MAX_INSTANCES`.
-    instance_count: usize,
-    /// E0311 for the first instance that went over a limit, kept apart from
-    /// `diags`: it may be needed where diagnostics are dropped.
-    over_limit: Option<Diagnostic>,
+    limits: Limits,
     /// Inside a construct the checker does not type (`for`,
     /// `if let`): an uninferred generic case there is not reported.
     loose: usize,
@@ -1923,8 +1921,7 @@ fn declared<'a>(
         depth: 0,
         struct_depth: 0,
         declaring: false,
-        instance_count: 0,
-        over_limit: None,
+        limits: Limits::default(),
         loose: 0,
         reported: std::collections::HashSet::new(),
         new_names: false,
@@ -2037,11 +2034,23 @@ fn declared<'a>(
         }
     }
     c.prelude();
+    let mut imported = vec![me];
+    let mut next = 0;
+    while let Some(&m) = imported.get(next) {
+        for &dependency in pkg.mods[m].aliases.values() {
+            if !imported.contains(&dependency) {
+                imported.push(dependency);
+            }
+        }
+        next += 1;
+    }
     for m in 0..pkg.mods.len() {
         if m != me {
+            c.read_module(Some(imported.contains(&m)));
             c.foreign(m, |c, r| c.collect_types(r));
         }
     }
+    c.read_module(None);
     c.reported.clear();
     c.collect_types(root);
     c
@@ -2069,7 +2078,7 @@ pub(crate) fn check_module(
     c.check_types(root);
     // Said here unless the limit is already reported where it is written.
     if !c.diags.iter().any(|d| d.code == "E0311") {
-        c.diags.extend(c.over_limit.take());
+        c.diags.extend(c.limits.over.take());
     }
     // A mismatched type is already reported where the value is used.
     let diags = &c.diags;
@@ -2271,6 +2280,7 @@ impl Checker<'_> {
         let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
         let key = (name.to_string(), args.clone());
         if let Some(&id) = self.struct_instances.get(&key) {
+            self.ask_for(Ty::Struct(id));
             return Some(id);
         }
         let GenericStruct {
@@ -2281,13 +2291,18 @@ impl Checker<'_> {
         if params.len() != args.len() {
             return None;
         }
-        let many = self.struct_instances.len() >= MAX_INSTANCES;
+        let many = self.too_many(Kind::Struct, &args);
         if many || self.struct_depth >= MAX_INSTANCE_DEPTH {
             let at = first_token(decl, K::IDENT).filter(|_| *module == self.me);
             if !many {
                 over.structs_nest();
             }
-            self.went_over("struct", name, at.map(|t| tspan(&t)), many);
+            self.refuse(Refused {
+                kind: Kind::Struct,
+                name: name.to_string(),
+                at: at.map(|t| tspan(&t)),
+                many,
+            });
             return None;
         }
         let (decl, params, module) = (decl.clone(), params.clone(), *module);
@@ -2302,14 +2317,16 @@ impl Checker<'_> {
         let display = self.instance_name(name, &args);
         self.struct_display.insert(id, display);
         self.instance_of.insert(id, name.to_string());
-        let env = params.into_iter().zip(args).collect();
+        let env = params.into_iter().zip(args.clone()).collect();
         let saved = std::mem::replace(&mut self.env, env);
         // The arguments were lowered in the use site's scope. The field
         // types belong to the declaration, just like those of a plain struct.
         let saved_cur = std::mem::replace(&mut self.cur, (module != self.me).then_some(module));
         // Declaration errors are reported once, not per instance.
         self.struct_depth += 1;
-        let (fields, _) = self.with_discarded_diagnostics(|c| c.struct_fields(&decl, Some(over)));
+        let (fields, _) = self.build(Kind::Struct, Ty::Struct(id), &args, |c| {
+            c.with_discarded_diagnostics(|c| c.struct_fields(&decl, Some(over)))
+        });
         self.struct_depth -= 1;
         self.structs[id as usize].fields = fields;
         self.cur = saved_cur;
@@ -3073,19 +3090,24 @@ impl Checker<'_> {
     fn build_enum(&mut self, g: u32, args: Vec<Ty>, over: &mut Over) -> Option<u32> {
         let args: Vec<Ty> = args.into_iter().map(Ty::erased).collect();
         if let Some(&id) = self.instances.get(&(g, args.clone())) {
+            self.ask_for(Ty::Enum(id));
             return Some(id);
         }
-        if self.depth >= MAX_INSTANCE_DEPTH || self.instance_count >= MAX_INSTANCES {
-            let many = self.instance_count >= MAX_INSTANCES;
+        let many = self.too_many(Kind::Enum, &args);
+        if many || self.depth >= MAX_INSTANCE_DEPTH {
             if !many {
                 over.enums_nest();
             }
             let def = &self.generics[g as usize];
             let (name, at) = (def.name.clone(), def.name_span.clone());
-            self.went_over("enum", &name, at, many);
+            self.refuse(Refused {
+                kind: Kind::Enum,
+                name,
+                at,
+                many,
+            });
             return None;
         }
-        self.instance_count += 1;
         let def = &self.generics[g as usize];
         let (name, name_span, decl) = (def.name.clone(), def.name_span.clone(), def.decl.clone());
         let module = def.module;
@@ -3100,21 +3122,21 @@ impl Checker<'_> {
             error_set: false,
             foreign: module.is_some(),
         });
-        self.instances.insert((g, args), id);
+        self.instances.insert((g, args.clone()), id);
         let saved = std::mem::replace(&mut self.env, env);
         self.depth += 1;
         // What is reported while a generic struct is built is discarded.
         let inside = self.struct_depth > 0;
-        let cases = match module {
+        let cases = self.build(Kind::Enum, Ty::Enum(id), &args, |c| match module {
             Some(m) => {
-                let saved_cur = self.cur.replace(m);
+                let saved_cur = c.cur.replace(m);
                 let (cases, _) =
-                    self.with_discarded_diagnostics(|c| c.enum_cases(&decl, false, Some(over)));
-                self.cur = saved_cur;
+                    c.with_discarded_diagnostics(|c| c.enum_cases(&decl, false, Some(over)));
+                c.cur = saved_cur;
                 cases
             }
-            None => self.enum_cases(&decl, false, inside.then_some(over)),
-        };
+            None => c.enum_cases(&decl, false, inside.then_some(over)),
+        });
         self.depth -= 1;
         self.env = saved;
         self.enums[id as usize].cases = cases;
@@ -3192,7 +3214,7 @@ impl Checker<'_> {
             }
         }
         let whole = self.whole(n);
-        let (ty, found) = self.compared(whole);
+        let (ty, found) = self.reading(span(n), |c| c.compared(whole));
         self.pass_over(n, found, over);
         ty
     }

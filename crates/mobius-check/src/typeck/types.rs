@@ -119,14 +119,14 @@ struct TupleFacts {
 
 /// What is asked about every part of a whole type, kept for the same reason.
 #[derive(Clone, Copy)]
-struct PartFacts {
+pub(super) struct PartFacts {
     /// No part is unknown, nor the length of an array or the error set of a
     /// union.
     known: bool,
     /// Mentions a type parameter.
-    params: bool,
+    pub(super) params: bool,
     /// As `known`, but for the error sets of unions.
-    typed: bool,
+    pub(super) typed: bool,
     /// Holds a type that a number has when nothing else gives it one.
     number: bool,
     never: bool,
@@ -159,7 +159,7 @@ pub(super) struct Types {
     tuple_facts: Vec<TupleFacts>,
     part_facts: RefCell<HashMap<Ty, PartFacts>>,
     /// What `compared` gives for a type, and for a tuple its slots compared.
-    compared: HashMap<Ty, Ty>,
+    pub(super) compared: HashMap<Ty, Ty>,
     /// What `whole_of` gives for a type.
     whole_of: HashMap<Ty, Whole>,
     /// The whole type of each alias target. It depends on the type arguments
@@ -299,7 +299,7 @@ impl Checker<'_> {
     pub(super) fn item_to(&mut self, n: &SyntaxNode, over: Option<&mut Over>) -> IteratorItem {
         let whole = self.whole(n);
         let mut found = Over::default();
-        let slot = self.compared_slot(whole.0, &mut found);
+        let slot = self.reading(span(n), |c| c.compared_slot(whole.0, &mut found));
         self.pass_over(n, found, over);
         self.type_item(slot)
     }
@@ -318,10 +318,11 @@ impl Checker<'_> {
             return Ty::Unknown;
         }
         if let Some(&done) = self.composites.compared.get(&t) {
+            self.ask_for(t);
             return done;
         }
         let before = over.0.len();
-        let compared = self.compared_new(t, over);
+        let compared = self.part(t, |c| c.compared_new(t, over));
         // Over a limit it depends on how deep the instances nest here.
         if over.0.len() == before {
             self.composites.compared.insert(t, compared);
@@ -431,16 +432,18 @@ impl Checker<'_> {
         match t {
             Ty::Tuple(id) => {
                 if let Some(&done) = self.composites.compared.get(&t) {
+                    self.ask_for(t);
                     return done;
                 }
                 #[cfg(test)]
                 STEPS.set(STEPS.get() + 1);
                 let before = over.0.len();
                 let slots = self.composites.tuples[id].clone();
-                let slots = slots
-                    .iter()
-                    .map(|&slot| self.compared_slot(slot, over))
-                    .collect();
+                let slots = self.part(t, |c| {
+                    (slots.iter())
+                        .map(|&slot| c.compared_slot(slot, over))
+                        .collect()
+                });
                 let tuple = Ty::Tuple(self.tuple_type(slots));
                 if over.0.len() == before {
                     self.composites.compared.insert(t, tuple);
@@ -458,21 +461,6 @@ impl Checker<'_> {
             }
             _ => self.compared_part(t, over),
         }
-    }
-
-    /// Keeps the E0311 for the generic `kind` type `name`, declared at `at`
-    /// when that is in this file. `many`: by the number of instances, not
-    /// their depth.
-    pub(super) fn went_over(&mut self, kind: &str, name: &str, at: Option<Span>, many: bool) {
-        self.over_limit.get_or_insert_with(|| {
-            let limit = if many {
-                format!("checking the file needs more than {MAX_INSTANCES} generic {kind} types")
-            } else {
-                format!("generic {kind} types nest more than {MAX_INSTANCE_DEPTH} deep")
-            };
-            let message = format!("type `{name}` is too large: {limit}");
-            Diagnostic::error("E0311", message, at.unwrap_or(0..0))
-        });
     }
 
     /// Give `over` what `compared` found too large in `n`, or without it
@@ -730,7 +718,7 @@ impl Checker<'_> {
         }
     }
 
-    fn part_facts(&self, t: Ty) -> PartFacts {
+    pub(super) fn part_facts(&self, t: Ty) -> PartFacts {
         if let Some(&facts) = self.composites.part_facts.borrow().get(&t) {
             return facts;
         }

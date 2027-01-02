@@ -791,8 +791,11 @@ fn assert_written_instances_are_capped(decl: &str) {
     let part = |i, a: &str, b: &str| format!("a{i}: P<{a}, {b}>, ");
     let src = instances(decl, 10_000, part, "fn NAME(PARTS) {}\n");
     assert!(codes(&src).is_empty(), "{decl}");
-    let src = instances(decl, 10_001, part, "fn NAME(PARTS) {}\n");
+    // Two types too many: said once, where the first of them is written.
+    let src = instances(decl, 10_002, part, "fn NAME(PARTS) {}\n");
     assert_eq!(codes(&src), ["E0311"], "{decl}");
+    let span = check_source(&src).diagnostics[0].span.clone();
+    assert!(src[..span.start].ends_with("a10000: "), "{decl}");
 }
 
 fn assert_inferred_instances_are_capped(decl: &str, part: fn(usize, &str, &str) -> String) {
@@ -808,6 +811,29 @@ fn written_generic_enum_instances_are_capped_once() {
 #[test]
 fn written_generic_struct_instances_are_capped_once() {
     assert_written_instances_are_capped("struct P<A, B> { a: List<A>, b: List<B> }");
+}
+
+#[test]
+fn instances_that_are_not_types_of_values_do_not_count() {
+    // The literal and the call need only types that are there already.
+    let part = |i, a: &str, b: &str| format!("a{i}: P<{a}, {b}>, ");
+    let decl =
+        "struct P<A, B> { a: List<A>, b: List<B> }\nimpl<A, B> P<A, B> { fn make() i64 { 1 } }";
+    let mut src = instances(decl, 10_000, part, "fn NAME(PARTS) {}\n");
+    src.push_str(
+        "fn main() {\n    let n = P { a: [S0 {}], b: [S1 {}] }\n    let k = P.make()\n}\n",
+    );
+    assert!(codes(&src).is_empty());
+}
+
+#[test]
+fn the_first_limit_that_a_file_goes_over_is_reported() {
+    let src = "struct A<T> { n: List<A<List<T>>> }\nstruct B<T> { n: List<B<List<T>>> }
+type E = Option<A<i64>>\ntype F = Option<B<i64>>
+fn main() {\n    let x = E.None\n    let y = F.None\n}";
+    let found = check_source(src).diagnostics;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].message.starts_with("type `A` "), "{found:?}");
 }
 
 #[test]
