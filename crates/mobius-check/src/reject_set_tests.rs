@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 67;
+const REJECTED_COUNT: usize = 68;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 47;
+const STILL_ACCEPTED_COUNT: usize = 46;
 
 struct Case {
     name: &'static str,
@@ -138,6 +138,9 @@ const REJECTED: &[Case] = &[
     case("ref_shared_scalar", 152, "E0401", NONE,
         "fn k(a: &i64) {}\nfn f(b: &bool) { k(b) }",
         "fn k(a: &bool) {}\nfn f(b: &bool) { k(b) }"),
+    case("ref_enum_case", 152, "E0401", REFS,
+        "enum N { A, B }\nfn f() { h(&N.B) }\nfn k(n: &N) {}",
+        "enum N { A, B }\nfn f() { k(&N.B) }\nfn k(n: &N) {}"),
 
     // #153
     case("owned_argument", 153, "E0702", OWN,
@@ -348,9 +351,6 @@ const STILL_ACCEPTED: &[Case] = &[
     case("ref_generic_result", 152, "E0401", REFS,
         "fn at<T>(xs: &List<T>) &T = &xs[0]\nfn f(xs: &List<User>) { h(at(xs)) }",
         "fn at<T>(xs: &List<T>) &T = &xs[0]\nfn f(xs: &List<User>) { g(at(xs)) }"),
-    case("ref_enum_case", 152, "E0401", REFS,
-        "enum N { A, B }\nfn f() { h(&N.B) }\nfn k(n: &N) {}",
-        "enum N { A, B }\nfn f() { k(&N.B) }\nfn k(n: &N) {}"),
 
     // #153
     case("owned_pipe_argument", 153, "E0702", OWN,

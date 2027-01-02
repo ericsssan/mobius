@@ -22,6 +22,7 @@ mod cover;
 mod patterns;
 pub(crate) mod places;
 mod types;
+mod values;
 
 use cover::{Cover, Pat};
 use types::{Generic, Over, Types, Whole};
@@ -1719,7 +1720,7 @@ struct Checker<'a> {
     /// The functions declared under each type name and method name, with
     /// their modules, and the signatures read from them so far.
     method_decls: HashMap<(String, String), Vec<(usize, SyntaxNode)>>,
-    method_sigs: HashMap<(String, String), Option<Rc<FnSig>>>,
+    method_sigs: HashMap<(Ty, String, String), Option<Rc<FnSig>>>,
     /// The lambda arguments whose expected result is a type parameter that the
     /// call has to solve.
     result_param_lambdas: HashSet<Span>,
@@ -2431,18 +2432,17 @@ impl Checker<'_> {
             | GenericDecl::Alias
             | GenericDecl::Distinct => return Some(Ty::Unknown),
         }
-        let i = match self
-            .tparams
-            .iter()
-            .position(|(o, name)| *o == owner && name == text)
-        {
-            Some(i) => i,
-            None => {
-                self.tparams.push((owner, text.to_string()));
-                self.tparams.len() - 1
-            }
-        };
-        Some(Ty::Param(i as u32))
+        Some(Ty::Param(self.param_id(owner, text)))
+    }
+
+    /// The id of the type parameter `name` that `owner` declares.
+    fn param_id(&mut self, owner: SyntaxNode, name: &str) -> u32 {
+        let param = (owner, name.to_string());
+        let known = self.tparams.iter().position(|p| *p == param);
+        known.unwrap_or_else(|| {
+            self.tparams.push(param);
+            self.tparams.len() - 1
+        }) as u32
     }
 
     /// The std `List<X>` (no package type named `List`): a list of `X`.
@@ -2464,6 +2464,8 @@ impl Checker<'_> {
     /// Whether `t` mentions a type parameter in `ps`.
     fn mentions_params(&self, t: Ty, ps: &[u32]) -> bool {
         match t {
+            // Types share their parts, so a walk can take exponential time.
+            _ if !self.has_params(t) => false,
             Ty::Param(p) => ps.contains(&p),
             Ty::Tuple(id) => self.tuple_params(id).iter().any(|p| ps.contains(p)),
             Ty::Func(f) => {
@@ -8880,9 +8882,6 @@ impl Checker<'_> {
                 let Some(name) = first_token(e, K::IDENT) else {
                     return Ty::Unknown;
                 };
-                if let Some((id, payload)) = self.named_case(&recv, name.text()) {
-                    return if payload { Ty::Unknown } else { Ty::Enum(id) };
-                }
                 match self.receiver_type(&recv) {
                     Ty::Struct(id) => self.structs[id as usize]
                         .fields
@@ -8896,17 +8895,7 @@ impl Checker<'_> {
                 if let Some(&t) = self.declared_results.get(&span(e)) {
                     return t;
                 }
-                let callee = Self::ungroup_expr(&callee);
-                let case = callee
-                    .children()
-                    .find(|c| is_expr(c.kind()))
-                    .zip(first_token(&callee, K::IDENT))
-                    .filter(|_| callee.kind() == K::FIELD_EXPR)
-                    .and_then(|(recv, name)| self.named_case(&recv, name.text()));
-                if let Some((id, _)) = case {
-                    return Ty::Enum(id);
-                }
-                self.cloned_type(e, &callee)
+                self.cloned_type(e, &Self::ungroup_expr(&callee))
             }
             (K::BIN_EXPR | K::LOOP_EXPR, _) => self
                 .declared_results
@@ -9160,7 +9149,7 @@ impl Checker<'_> {
         let method = first_token(callee, K::IDENT)?.text().to_string();
         let receiver = self.receiver_type(&recv);
         if let Some(owner) = self.owner_name(receiver) {
-            return Some((self.declared_signature(owner, method)?, 1));
+            return Some((self.declared_signature(owner, method, receiver)?, 1));
         }
         // `Type.method(...)`
         if !matches!(recv.kind(), K::PATH_EXPR | K::FIELD_EXPR) {
@@ -9174,7 +9163,7 @@ impl Checker<'_> {
         let owner = self
             .alias_head(&recv, &path)
             .unwrap_or_else(|| self.canon(&path));
-        Some((self.declared_signature(owner, method)?, 0))
+        Some((self.declared_signature(owner, method, Ty::Unknown)?, 0))
     }
 
     /// The name that the methods of `t`, a declared type, are declared under.
@@ -9209,12 +9198,25 @@ impl Checker<'_> {
             .map_or(Ty::Unknown, Ty::Enum)
     }
 
-    /// The signature of `owner`'s function `name`, if it is declared once.
-    fn declared_signature(&mut self, owner: String, name: String) -> Option<Rc<FnSig>> {
-        let key = (owner, name);
-        if let Some(known) = self.method_sigs.get(&key) {
+    /// The signature of `owner`'s function `name`, if it is declared once, with
+    /// the type arguments of `receiver` where that is an instance of `owner`.
+    fn declared_signature(
+        &mut self,
+        owner: String,
+        name: String,
+        receiver: Ty,
+    ) -> Option<Rc<FnSig>> {
+        let args = match receiver {
+            Ty::Struct(id) => self.structs[id as usize].args.clone(),
+            Ty::Enum(id) => (self.enums[id as usize].generic.clone()).map_or(Vec::new(), |g| g.1),
+            _ => Vec::new(),
+        };
+        let receiver = (!args.is_empty()).then_some(receiver);
+        let cached = (receiver.unwrap_or(Ty::Unknown), owner.clone(), name.clone());
+        if let Some(known) = self.method_sigs.get(&cached) {
             return known.clone();
         }
+        let key = (owner, name);
         let sig = match self.method_decls.get(&key).map(Vec::as_slice) {
             Some([(module, f)]) => {
                 let (module, f) = (*module, f.clone());
@@ -9224,18 +9226,30 @@ impl Checker<'_> {
                     .map(|&id| Ty::Struct(id))
                     .or_else(|| self.enum_ids.get(&key.0).map(|&id| Ty::Enum(id)))
                     .or_else(|| self.distinct_types.get(&key.0).copied())
+                    .or(receiver)
                     .unwrap_or_else(|| self.open_instance(&key.0));
-                // The parameters of the impl or trait are not filled in here.
+                // A parameter of the impl or trait is the argument where the
+                // impl names it, and not filled in elsewhere.
                 let own = own_generics(&f);
-                let params = f
-                    .ancestors()
-                    .find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL))
+                let holder =
+                    (f.ancestors()).find(|n| matches!(n.kind(), K::IMPL_DECL | K::TRAIT_DECL));
+                let target = holder.as_ref().and_then(implementing_type);
+                let target = target.and_then(|t| child(&t, K::GENERIC_ARGS));
+                let named: Vec<String> = (target.iter().flat_map(|args| args.children()))
+                    .filter(|a| a.kind().is_type())
+                    .map(|a| a.text().to_string().trim().to_string())
+                    .collect();
+                let params = holder
                     .and_then(|n| child(&n, K::GENERIC_PARAMS))
                     .into_iter()
                     .flat_map(|params| params.children().collect::<Vec<_>>())
                     .filter_map(|p| Some(first_token(&p, K::IDENT)?.text().to_string()))
                     .filter(|name| !own.contains(name))
-                    .map(|name| (name, Ty::Unknown));
+                    .map(|name| {
+                        let at = named.iter().position(|n| *n == name);
+                        let arg = at.and_then(|i| args.get(i).copied());
+                        (name, arg.unwrap_or(Ty::Unknown))
+                    });
                 let env = std::iter::once(("Self".to_string(), owner))
                     .chain(params)
                     .collect();
@@ -9248,7 +9262,7 @@ impl Checker<'_> {
             }
             _ => None,
         };
-        self.method_sigs.insert(key, sig.clone());
+        self.method_sigs.insert(cached, sig.clone());
         sig
     }
 
@@ -9383,37 +9397,13 @@ impl Checker<'_> {
         sources > 0
     }
 
-    /// Whether no part of `t` is unknown.
-    fn fully_known(&self, t: Ty) -> bool {
-        match t {
-            Ty::Unknown => false,
-            Ty::Ref(r) => self.fully_known(self.composites.refs[r].1),
-            Ty::List(l) => self.fully_known(self.element(l)),
-            Ty::Map(m) => {
-                let (k, v) = self.entry(m);
-                self.fully_known(k) && self.fully_known(v)
-            }
-            Ty::Union(u) => self.fully_known(self.unions[u as usize].ok),
-            Ty::Func(f) => {
-                let f = &self.fn_tys[f as usize];
-                self.fully_known(f.ret) && f.params.iter().all(|&t| self.fully_known(t))
-            }
-            Ty::Enum(id) => self.enums[id as usize]
-                .generic
-                .as_ref()
-                .is_none_or(|(_, args)| args.iter().all(|&t| self.fully_known(t))),
-            Ty::Struct(id) => self
-                .struct_instances
-                .iter()
-                .filter(|(_, known)| **known == id)
-                .all(|((_, args), _)| args.iter().all(|&t| self.fully_known(t))),
-            _ => true,
-        }
-    }
-
     /// Whether `expected` promises `never` where the type of `found` is not
     /// known, so that `fits` accepts it without proof.
     fn never_unproven(&self, expected: Ty, found: Ty) -> bool {
+        // Types share their parts, so a walk can take exponential time.
+        if !self.holds_default(expected).1 {
+            return false;
+        }
         let found = self.deref_ty(found);
         match (self.deref_ty(expected), found) {
             (Ty::Never, _) => found.is_opaque(),
@@ -9864,7 +9854,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     && (self.prelude_option_payload(want).is_some()
                         || self.bare_case(e, want).is_some()) =>
                 {
-                    self.call(e, want)
+                    self.typed_call(e, want)
                 }
                 None => self.expr(e),
             },
@@ -9917,7 +9907,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::PREFIX_EXPR => self.prefix(e),
             K::BIN_EXPR => self.binary(e),
             K::CAST_EXPR => self.cast(e),
-            K::CALL_EXPR => self.call(e, Ty::Unknown),
+            K::CALL_EXPR => self.typed_call(e, Ty::Unknown),
             K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
@@ -10872,6 +10862,13 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 };
                 self.alias_struct(p, &written, want)
             });
+        let generic = path.as_ref().filter(|_| id.is_none());
+        let generic = generic.and_then(|p| self.generic_literal(p, want));
+        let id = id.or(generic);
+        // Where nothing gives the type arguments, the values of the fields do.
+        let open = generic.filter(|&id| !self.is_known(Ty::Struct(id)));
+        let open = open.and_then(|id| self.struct_template(id));
+        let mut given = Vec::new();
         if let (Some(id), Some(p)) = (id, &path) {
             let def = &self.structs[id as usize];
             if let Some(f) = def
@@ -10905,15 +10902,18 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         continue;
                     };
                     let value = c.children().find(|x| is_expr(x.kind()));
-                    let field_ty = id
-                        .and_then(|i| {
-                            self.structs[i as usize]
-                                .fields
-                                .iter()
-                                .find(|f| f.name == tok.text())
-                                .map(|f| f.ty)
-                        })
-                        .unwrap_or(Ty::Unknown);
+                    let field = |c: &Self, id: u32| {
+                        let mut fields = c.structs[id as usize].fields.iter();
+                        fields.find(|f| f.name == tok.text()).map(|f| f.ty)
+                    };
+                    // What an open field says is compared when all are seen.
+                    let solves = open.as_ref().and_then(|(template, ids)| {
+                        field(self, *template).filter(|&t| self.mentions_params(t, ids))
+                    });
+                    let field_ty = match solves {
+                        Some(_) => Ty::Unknown,
+                        None => id.and_then(|id| field(self, id)).unwrap_or(Ty::Unknown),
+                    };
                     let found = match &value {
                         Some(v) => self.expr_as(v, field_ty),
                         None => {
@@ -10954,6 +10954,7 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                         Some(value) => {
                             if let Some(item) = tuple {
                                 self.record_tuple_use(item, value);
+                                self.expect_capabilities(item, value);
                             }
                         }
                         None => {
@@ -10964,13 +10965,17 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                             self.ownerships.insert(span(&c), ownership);
                         }
                     }
-                    self.expect_owned(want, found, value.as_ref().unwrap_or(&c));
+                    let value = value.unwrap_or(c);
+                    match solves {
+                        Some(field) => given.push((field, found, value)),
+                        None => self.expect_owned(want, found, &value),
+                    }
                 }
                 K::SPREAD => {
                     spread = true;
                     if let Some(v) = c.children().find(|x| is_expr(x.kind())) {
                         let t = self.expr(&v);
-                        if let Some(id) = id {
+                        if let Some(id) = id.filter(|_| open.is_none()) {
                             self.expect_owned(Ty::Struct(id), t, &v);
                         }
                     }
@@ -11006,7 +11011,11 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
                 self.diags.push(d);
             }
         }
-        Ty::Struct(id)
+        match open {
+            Some(_) if spread => Ty::Unknown,
+            Some((_, ids)) => self.solve_literal(id, &ids, &given),
+            None => Ty::Struct(id),
+        }
     }
 
     /// Resolve fields and supported method callees on a struct value.
@@ -11052,6 +11061,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        let case = (recv.as_ref()).and_then(|r| self.named_case(r, tok.text()));
+        if let Some((id, false)) = case {
+            return Ty::Enum(id);
+        }
         if recv.as_ref().is_some_and(|r| self.missing_case(r, &tok)) {
             return Ty::Unknown;
         }
@@ -16252,9 +16265,21 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         let Some(id) = self.instantiate(g, args) else {
             return Some(Ty::Unknown);
         };
+        let number = built.iter().find(|(k, _, v)| {
+            fields[*k].1.is_some() && mobius_syntax::integer_literal(v).is_some()
+        });
         for (k, t, v) in typed {
             let p = self.enums[id as usize].cases[c].payload[k];
+            let before = self.diags.len();
             self.expect_owned(p, t, &v);
+            if let Some((_, _, n)) = number.filter(|_| self.holds_default(p).0) {
+                for d in &mut self.diags[before..] {
+                    d.notes.push(format!(
+                        "`{}` is an `i64` here; write another number type, as in `1 as u8`",
+                        n.text()
+                    ));
+                }
+            }
         }
         let case = InferredCase {
             generic: g,
@@ -16584,6 +16609,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                 }
                 Some(match pat.kind() {
                     K::SLICE_PAT if self.open_slices => Pat::Wild,
+                    K::SLICE_PAT if slots.len() == 1 && child(pat, K::REST_PAT).is_some() => {
+                        Pat::Wild
+                    }
                     K::SLICE_PAT if ty == Ty::Unknown => Pat::Unseen,
                     K::SLICE_PAT => Pat::Lit,
                     _ => Pat::whole(ty, slots),

@@ -2538,7 +2538,7 @@ alias = fixed.me().me()",
         (
             "item",
             "var view = ViewUser { age: 0 }\nalias = view.me()",
-            &["E0301"][..],
+            &["E0401", "E0301"][..],
         ),
         ("item", "alias = other.me(1)", &NONE[..]),
         ("item", "alias = inspect(&mut other)", &["E0301"][..]),
@@ -5997,7 +5997,7 @@ fn borrowed_option_payload_resolves_projected_enum_methods() {
     for (action, expected) in [
         (
             "let present: bool = item.o.isSome()
-item.c.isRed()",
+let red: bool = item.c.isRed()",
             &NONE[..],
         ),
         ("let copy: Option<String> = item.o.clone()", &NONE[..]),
