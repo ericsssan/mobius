@@ -856,8 +856,8 @@ const PRELUDE: &str = "pub enum Option<T> { Some(value: T), None }\n";
 /// such as a recursive enum or struct that grows its argument, stay unknown.
 const MAX_INSTANCE_DEPTH: usize = 32;
 
-/// How many generic enum instances one file may create in all; past it a
-/// type is E0311 instead of growing without bound.
+/// How many instances of generic enums, and of generic structs, one file may
+/// create in all; past it a file is E0311 instead of partly unchecked.
 const MAX_INSTANCES: usize = 10_000;
 
 /// A longer type name is cut and ends in `...`. A generic type that repeats
@@ -1533,6 +1533,9 @@ struct Checker<'a> {
     declaring: bool,
     /// Instances created so far, against `MAX_INSTANCES`.
     instance_count: usize,
+    /// E0311 for the first instance that went over a limit, kept apart from
+    /// `diags`: it may be needed where diagnostics are dropped.
+    over_limit: Option<Diagnostic>,
     /// Inside a construct the checker does not type (`for`,
     /// `if let`): an uninferred generic case there is not reported.
     loose: usize,
@@ -1920,6 +1923,7 @@ fn declared<'a>(
         struct_depth: 0,
         declaring: false,
         instance_count: 0,
+        over_limit: None,
         loose: 0,
         reported: std::collections::HashSet::new(),
         new_names: false,
@@ -2062,6 +2066,10 @@ pub(crate) fn check_module(
     }
     // After the items: a lowered union words its sets from the resolved type.
     c.check_types(root);
+    // Said here unless the limit is already reported where it is written.
+    if !c.diags.iter().any(|d| d.code == "E0311") {
+        c.diags.extend(c.over_limit.take());
+    }
     // A mismatched type is already reported where the value is used.
     let diags = &c.diags;
     c.borrowed_owned_uses.retain(|at, _| {
@@ -2163,7 +2171,10 @@ impl Checker<'_> {
     fn foreign(&mut self, m: usize, f: impl FnOnce(&mut Self, &SyntaxNode)) {
         let saved = self.cur.replace(m);
         let root = self.pkg.mods[m].root.clone();
+        // A limit that `m`'s declarations go over is reported when `m` is checked.
+        let over_limit = self.over_limit.take();
         self.with_discarded_diagnostics(|c| f(c, &root));
+        self.over_limit = over_limit;
         self.cur = saved;
     }
 
@@ -2269,11 +2280,16 @@ impl Checker<'_> {
             params,
             module,
         } = self.generic_structs.get(name)?;
-        if params.len() != args.len() || self.structs.len() > MAX_INSTANCES {
+        if params.len() != args.len() {
             return None;
         }
-        if self.struct_depth >= MAX_INSTANCE_DEPTH {
-            over.structs_nest();
+        let many = self.struct_instances.len() >= MAX_INSTANCES;
+        if many || self.struct_depth >= MAX_INSTANCE_DEPTH {
+            let at = first_token(decl, K::IDENT).filter(|_| *module == self.me);
+            if !many {
+                over.structs_nest();
+            }
+            self.went_over("struct", name, at.map(|t| tspan(&t)), many);
             return None;
         }
         let (decl, params, module) = (decl.clone(), params.clone(), *module);
@@ -3062,7 +3078,13 @@ impl Checker<'_> {
             return Some(id);
         }
         if self.depth >= MAX_INSTANCE_DEPTH || self.instance_count >= MAX_INSTANCES {
-            over.enums(self.instance_count >= MAX_INSTANCES);
+            let many = self.instance_count >= MAX_INSTANCES;
+            if !many {
+                over.enums_nest();
+            }
+            let def = &self.generics[g as usize];
+            let (name, at) = (def.name.clone(), def.name_span.clone());
+            self.went_over("enum", &name, at, many);
             return None;
         }
         self.instance_count += 1;

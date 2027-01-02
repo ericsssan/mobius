@@ -6547,6 +6547,16 @@ fn recursive_generic_type_in_imported_module() {
 }
 
 #[test]
+fn a_limit_passed_where_diagnostics_are_dropped_is_reported_across_modules() {
+    let library = "pub struct S<T> { next: List<S<List<T>>> }\npub type E = Option<S<i64>>";
+    let used = "import app.lib\nfn main() { let x = lib.E.None }";
+    assert_eq!(
+        all(&[("app", "lib", library), ("app", "main", used)]),
+        ["E0311"]
+    );
+}
+
+#[test]
 fn foreign_type_argument_counts() {
     let m = "pub struct B<T> { pub v: T }\npub struct P { pub n: i64 }\n";
     for main in [

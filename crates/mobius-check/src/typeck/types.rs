@@ -66,12 +66,8 @@ impl Over {
         self.0.push((Ty::Unknown, limit, "a generic struct whose fields grow its own type arguments, such as `struct S<T> { next: List<S<List<T>>> }`, has no finite set of types"));
     }
 
-    pub(super) fn enums(&mut self, many: bool) {
-        let limit = if many {
-            format!("the file needs more than {MAX_INSTANCES} generic enum types")
-        } else {
-            format!("generic enum types nest more than {MAX_INSTANCE_DEPTH} deep")
-        };
+    pub(super) fn enums_nest(&mut self) {
+        let limit = format!("generic enum types nest more than {MAX_INSTANCE_DEPTH} deep");
         self.0.push((Ty::Unknown, limit, "a generic enum whose cases grow its own type arguments, such as `enum E<T> { A(E<Option<T>>) }`, has no finite set of types"));
     }
 }
@@ -462,6 +458,21 @@ impl Checker<'_> {
             }
             _ => self.compared_part(t, over),
         }
+    }
+
+    /// Keeps the E0311 for the generic `kind` type `name`, declared at `at`
+    /// when that is in this file. `many`: by the number of instances, not
+    /// their depth.
+    pub(super) fn went_over(&mut self, kind: &str, name: &str, at: Option<Span>, many: bool) {
+        self.over_limit.get_or_insert_with(|| {
+            let limit = if many {
+                format!("the file needs more than {MAX_INSTANCES} generic {kind} types")
+            } else {
+                format!("generic {kind} types nest more than {MAX_INSTANCE_DEPTH} deep")
+            };
+            let message = format!("type `{name}` is too large: {limit}");
+            Diagnostic::error("E0311", message, at.unwrap_or(0..0))
+        });
     }
 
     /// Give `over` what `compared` found too large in `n`, or without it
