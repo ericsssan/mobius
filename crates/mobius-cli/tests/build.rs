@@ -1300,3 +1300,56 @@ pub fn main() {
         "B(n: 3)\nok 6\nB(n: 3)\nok 6\nB(n: 3)\nC\nC\nok 6\n5 5\n1 2\n",
     );
 }
+
+#[test]
+fn a_block_or_if_as_a_head_is_evaluated_as_the_head() {
+    let r = run_in_time(
+        "block-heads",
+        r#"
+fn yes(b: bool) bool = b
+pub fn main() {
+    var c = 0
+    while { c < 2 } { c += 1 }
+    while {
+        let z = 4
+        c < z
+    } { c += 1 }
+    while if c < 6 { true } else { false } { c += 1 }
+    print("${c}")
+    if {
+        let z = 7
+        c < z
+    } { c += 10 }
+    if { c < 0 } { c += 100 } else { c += 20 }
+    print("${c}")
+    let a = if { c > 0 } { 1 } else { 2 }
+    let b = if c < 0 { 3 } else if { c > 0 } { 4 } else { 5 }
+    print("${a} ${b}")
+    if if c < 0 { true } else { false } { c = 0 }
+    if if yes(true) { false } else { true } { c = 0 } else { c += 1 }
+    {
+        defer if { c > 0 } { print("deferred") }
+        print("${c}")
+    }
+}
+"#,
+    );
+    assert_ok(&r, "6\n36\n1 4\n37\ndeferred\n");
+}
+
+#[test]
+fn a_for_over_a_block_is_refused_like_one_in_brackets() {
+    for (name, head) in [("for-block", "{ 0..4 }"), ("for-brackets", "(0..4)")] {
+        let dir = package(
+            name,
+            &[(
+                "main.mob",
+                &format!("pub fn main() {{\n    for i in {head} {{ }}\n}}\n"),
+            )],
+        );
+        let out = mobius(&dir, &["build"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("E1805"), "{err}");
+    }
+}
