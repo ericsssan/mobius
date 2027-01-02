@@ -6883,7 +6883,7 @@ impl Checker<'_> {
                 if !self.union_exprs.contains(&span(e)) {
                     return false;
                 }
-                self.diags.push(
+                self.say(
                     Diagnostic::error(
                         "E0807",
                         format!(
@@ -6904,6 +6904,49 @@ impl Checker<'_> {
             any |= self.discarded(&i);
         }
         any
+    }
+
+    /// E0807 when `body`, whose value is thrown away, ends in an error: the
+    /// branch of an `if` without `else` and a loop body (§8.4).
+    fn check_dropped(&mut self, body: &SyntaxNode) {
+        let mut values = Vec::new();
+        tails(body, &mut values);
+        for v in values {
+            let text = v.text().to_string();
+            let text = text.trim();
+            let (message, fix) = if v.kind() == K::ERROR_EXPR || self.is_error(self.value_type(&v))
+            {
+                (
+                    format!("error value discarded: `{text}` is not returned"),
+                    format!("`return {text}`"),
+                )
+            } else if v.kind() != K::OK_EXPR && self.union_exprs.contains(&span(&v)) {
+                (
+                    format!(
+                        "error union discarded: `{text}` may fail, and its error is not handled"
+                    ),
+                    format!("`try {text}`"),
+                )
+            } else {
+                continue;
+            };
+            // `return` and `try` need an error-union result.
+            let note = if matches!(self.ret, Ty::Union(_)) {
+                format!("write {fix}, or give an `if` an `else` that keeps it")
+            } else {
+                "handle it here with `match`".to_string()
+            };
+            self.say(
+                Diagnostic::error("E0807", message, span(&v))
+                    .with_note(format!("this value is thrown away: {note} (spec §8.4)")),
+            );
+        }
+    }
+
+    fn check_loop_body(&mut self, e: &SyntaxNode) {
+        if let Some(body) = child(e, K::BLOCK) {
+            self.check_dropped(&body);
+        }
     }
 
     fn binding(&mut self, s: &SyntaxNode) {
@@ -10053,6 +10096,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                 } else {
                     self.scoped_with_patterns(e);
                 }
+                self.check_loop_body(e);
                 Ty::Void
             }
             K::CATCH_EXPR => self.catch_expr(e, Ty::Unknown),
@@ -10061,6 +10105,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::LAMBDA => self.lambda(e, Ty::Unknown),
             K::FOR_EXPR => {
                 self.scoped_with_patterns(e);
+                self.check_loop_body(e);
                 Ty::Unknown
             }
             K::MATCH_EXPR => self.match_expr(e, Ty::Unknown),
@@ -14968,6 +15013,7 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
         self.breaks.push(Vec::new());
         self.walk(e);
         let vals = self.breaks.pop().unwrap_or_default();
+        self.check_loop_body(e);
         if matches!(want, Ty::Union(_)) {
             let mut result = Ty::Never;
             for (exit, site) in &vals {
@@ -15046,7 +15092,12 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     Ty::Unknown
                 }
             },
-            _ => Ty::Void,
+            _ => {
+                if let Some(t) = parts.get(1) {
+                    self.check_dropped(t);
+                }
+                Ty::Void
+            }
         }
     }
 
@@ -15071,9 +15122,13 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
             }
             self.expr(&success);
             self.scopes.pop();
-        }
-        if let Some(failure) = branches.next() {
-            self.expr(&failure);
+            let failure = branches.next();
+            match &failure {
+                Some(failure) => {
+                    self.expr(failure);
+                }
+                None => self.check_dropped(&success),
+            }
         }
         self.loose -= 1;
     }

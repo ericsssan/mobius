@@ -5455,3 +5455,45 @@ fn f<T, B: Src>(c: bool, p: Option<T>, q: T, b: B) {{ {body} }}\n"
         assert!(found.is_empty(), "{src}\n{found:?}");
     }
 }
+
+#[test]
+fn an_error_in_a_block_with_no_value_is_e0807() {
+    let f = |body: &str| {
+        codes(&format!(
+            "error E {{ A }}\nfn fail() E!void {{ return error.A }}\nfn g() {{}}\n\
+             fn f(b: bool, o: Option<i64>) E!void {{\n{body}\n}}\n"
+        ))
+    };
+    for body in [
+        "return if b { error.A }",
+        "if b { error.A }",
+        "if b { error.A }\ng()",
+        "if b { fail() }",
+        "let x = if b { fail() }",
+        "if let Some(x) = o { fail() }",
+        "if b { g() } else if b { fail() }",
+        "if b { g() } else if let Some(x) = o { fail() }",
+        "if b { { error.A } }",
+        "match b {\n true => if b { error.A },\n false => g(),\n }",
+        "let h: fn() E!void = () => if b { error.A }",
+        "fail() catch e => {\n if b { e }\n return ok(())\n }",
+        "for i in 0..2 { fail() }",
+        "for i in 0..2 { error.A }",
+        "while b { fail() }",
+        "loop {\n fail()\n }",
+    ] {
+        assert_eq!(f(body), ["E0807"], "{body}");
+    }
+    for body in [
+        "if b { return error.A }",
+        "if b { try fail() }",
+        "if b { error.A } else {}",
+        "if b { fail() } else { g() }",
+        "return if let Some(x) = o { fail() } else { g() }",
+        "if b { 1 }",
+        "if b { ok(()) }",
+        "for i in 0..2 { try fail() }",
+    ] {
+        assert!(f(body).is_empty(), "{body}: {:?}", f(body));
+    }
+}

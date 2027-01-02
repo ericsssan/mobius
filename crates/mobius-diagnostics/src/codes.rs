@@ -421,7 +421,8 @@ diverges nor uses the bound error; `let _ = e` or a bare `e` statement does not 
         title: "error union discarded unhandled",
         explain: "A call that returns an error union may fail, and its error cannot be dropped: \
 `f()` as a statement and `let _ = f()` are rejected (spec §8.4). Use `try f()`, `f() catch ...`, \
-`match f() { ... }`, or `f()!` to panic on error.",
+`match f() { ... }`, or `f()!` to panic on error. A bare error value such as `error.A` that ends the \
+branch of an `if` without `else`, or a loop body, is lost too: write `return error.A`.",
     },
     CodeInfo {
         code: "E0808",

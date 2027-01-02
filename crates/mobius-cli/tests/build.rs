@@ -1353,3 +1353,22 @@ fn a_for_over_a_block_is_refused_like_one_in_brackets() {
         assert!(err.contains("E1805"), "{err}");
     }
 }
+
+#[test]
+fn an_error_returned_from_an_if_reaches_the_caller() {
+    let r = run(
+        "if_return_error",
+        r#"error E { A }
+fn f(b: bool) E!void {
+    if b { return error.A }
+}
+fn main() {
+    match f(true) {
+        ok(_) => print("ok"),
+        error.A => print("A"),
+    }
+}
+"#,
+    );
+    assert_ok(&r, "A\n");
+}
