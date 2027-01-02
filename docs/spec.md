@@ -851,7 +851,7 @@ One union converts to another only when the success types match and every set of
 `catch` handles an error inline, Zig-style:
 - `e catch fallback`: if `e: E!T`, evaluates to the success value, or to `fallback` (evaluated lazily, only on error) for any error. `fallback` must have type `T` or diverge (`never`): `let n = parse(s) catch 0`, `let f = fs.open(p) catch return error.Missing`.
 - `e catch err => body`: binds the error (`err: E`) in `body`, an expression or block that must produce a `T` or diverge (`return`, `panic`, `break`, `continue`).
-- A catch must handle the error: produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error meaningfully (log, wrap or rethrow it); `let _ = e` or a bare `e` statement does not count. A handler that discards it is E0806: `catch _ => {}`, `catch {}`, `catch ()`, and any handler on an `E!void` operand that neither diverges nor uses the bound error. Discarding an error union unhandled (`f()` as a statement, `let _ = f()`) is E0807.
+- A catch must handle the error: produce a fallback value, diverge (`return`, `panic`, ...), or use the bound error meaningfully (log, wrap or rethrow it); `let _ = e` or a bare `e` statement does not count. A handler that discards it is E0806: `catch _ => {}`, `catch {}`, `catch ()`, and any handler on an `E!void` operand that neither diverges nor uses the bound error. Discarding an error union unhandled (`f()` as a statement, `let _ = f()`) is E0807. The branch of an `if` without `else` and a loop body (`for`, `while`, `loop`) have no value, so neither may end in an error union (`ok(..)` aside) or a value of an error-set type (E0807).
 - Result type `T`. The left operand must be an error union (E0805 otherwise). Like `try`, `catch` covers every error-union call in its left operand's postfix chain; the first error short-circuits to the handler, and temporaries created by the skipped part of the chain are dropped before the handler runs.
 - Precedence: looser than every binary operator, tighter than `=>`, left-associative: `a || b catch c` is `(a || b) catch c`; `parse(s) catch 0 + 1` is `parse(s) catch (0 + 1)`. `x catch y catch z` is `(x catch y) catch z` and requires the result type `T` of `x catch y` to be an error union (E0805 otherwise).
 - The handler form wins: `e catch x => body` always binds the error `x`; a fallback that is a lambda is parenthesized (`e catch (x => x + 1)`). `catch` cannot appear unparenthesized in a `match`/`if`/`for`/`while` head: write `match (x catch 0) { ... }`.
@@ -1259,7 +1259,7 @@ Security-relevant codes (this table lists security codes only):
 | E0705 | escaping capture of a borrow or non-escaping closure |
 | E0711 | manual `impl Sendable` |
 | E0806 | `catch` that swallows the error (§8.4) |
-| E0807 | error union discarded unhandled (§8.4) |
+| E0807 | error discarded unhandled: an error union, or an error union or error-set value ending an `if` branch without `else` or a loop body (§8.4) |
 | E0808 | `errdefer` in a function that does not return an error union (§8.5) |
 | E0809 | `return`, `try`, `break` or `continue` that leaves a `defer`/`errdefer` body (§8.5), `break` or `continue` without a loop (§2.3), or `return`/`try` in a default argument (§3) |
 | E0810 | `defer` or `errdefer` inside a defer body (§8.5) |

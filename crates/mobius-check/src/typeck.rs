@@ -6912,33 +6912,58 @@ impl Checker<'_> {
         let mut values = Vec::new();
         tails(body, &mut values);
         for v in values {
+            let ty = self.value_type(&v);
+            let union = v.kind() != K::OK_EXPR && self.union_exprs.contains(&span(&v));
+            let bare = v.kind() == K::ERROR_EXPR || self.is_error(ty);
+            let union = union && (v.kind() == K::CALL_EXPR || !bare);
+            if !union && !bare {
+                continue;
+            }
             let text = v.text().to_string();
             let text = text.trim();
-            let (message, fix) = if v.kind() == K::ERROR_EXPR || self.is_error(self.value_type(&v))
-            {
-                (
-                    format!("error value discarded: `{text}` is not returned"),
-                    format!("`return {text}`"),
-                )
-            } else if v.kind() != K::OK_EXPR && self.union_exprs.contains(&span(&v)) {
-                (
-                    format!(
-                        "error union discarded: `{text}` may fail, and its error is not handled"
-                    ),
-                    format!("`try {text}`"),
-                )
+            let message = if union {
+                format!("error union discarded: `{text}` may fail, and its error is not handled")
             } else {
-                continue;
+                format!("error value discarded: `{text}` is not returned")
             };
-            // `return` and `try` need an error-union result.
-            let note = if matches!(self.ret, Ty::Union(_)) {
-                format!("write {fix}, or give an `if` an `else` that keeps it")
-            } else {
-                "handle it here with `match`".to_string()
+            // The error sets the function returns: `Some(None)` for any set.
+            let sets = match self.ret {
+                Ty::Union(u) => Some(self.unions[u as usize].set.clone()),
+                Ty::Enum(id) if self.enums[id as usize].error_set => Some(Some(vec![id])),
+                _ => None,
+            };
+            let holds =
+                |id: &u32| matches!(&sets, Some(s) if s.as_ref().is_none_or(|s| s.contains(id)));
+            let returnable = match ty {
+                Ty::Enum(id) => holds(&id),
+                Ty::Union(u) => {
+                    matches!(self.ret, Ty::Union(_))
+                        && match &self.unions[u as usize].set {
+                            Some(have) => have.iter().all(holds),
+                            None => matches!(sets, Some(None)),
+                        }
+                }
+                _ => first_token(&v, K::IDENT).is_some_and(|case| {
+                    matches!(&sets, Some(s) if s.as_ref().is_none_or(|s| s.iter().any(|&id| {
+                        self.enums[id as usize].cases.iter().any(|c| c.name == case.text())
+                    })))
+                }),
+            };
+            // A call's plain error value may be its ordinary result.
+            let named = matches!(
+                v.kind(),
+                K::ERROR_EXPR | K::PATH_EXPR | K::FIELD_EXPR | K::INDEX_EXPR | K::UNWRAP_EXPR
+            );
+            let fix = match (union, returnable) {
+                (true, true) => format!("write `try {text}`"),
+                (true, false) => "handle it here with `match`".to_string(),
+                (false, true) if named => format!("write `return {text}`"),
+                (false, _) if v.kind() == K::ERROR_EXPR => "remove it".to_string(),
+                (false, _) => "bind it with `let` and use it".to_string(),
             };
             self.say(
                 Diagnostic::error("E0807", message, span(&v))
-                    .with_note(format!("this value is thrown away: {note} (spec §8.4)")),
+                    .with_note(format!("this value is thrown away: {fix} (spec §8.4)")),
             );
         }
     }
