@@ -9,10 +9,10 @@ use std::collections::HashSet;
 use crate::check_source;
 
 /// Length of `REJECTED`. Change it only together with that list.
-const REJECTED_COUNT: usize = 67;
+const REJECTED_COUNT: usize = 68;
 
 /// Length of `STILL_ACCEPTED`. Change it only together with that list.
-const STILL_ACCEPTED_COUNT: usize = 47;
+const STILL_ACCEPTED_COUNT: usize = 46;
 
 struct Case {
     name: &'static str,
