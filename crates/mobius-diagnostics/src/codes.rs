@@ -231,7 +231,8 @@ other declaration, or move the `let` into the block (spec §14).",
         title: "standard method name declared on a standard type",
         explain: "A program may not declare a method on a standard type under a name that the \
 standard library has on that type (spec §6.1). Use another name, or declare the method on a type of \
-your own, such as a struct or a distinct type.",
+your own, such as a struct. A distinct type works too, except for `clone`: the built-in one comes \
+before a declared one.",
     },
     CodeInfo {
         code: "E0401",

@@ -1127,10 +1127,41 @@ fn every_way_of_naming_a_std_type_is_covered() {
         ("impl T for (i64, i64)", "clone"),
         ("impl<X> T for X", "len"),
         ("impl<X: Clone> T for &X", "push"),
+        ("impl T for &List", "count"),
+        ("impl T for &mut List", "count"),
+        ("impl T for & &List<i64>", "count"),
+        ("impl T for (List)", "count"),
+        ("type L = List\nimpl T for L", "count"),
+        ("type Same<X> = X\nimpl T for Same<List>", "count"),
+        ("type R = &List\nimpl T for R", "count"),
+        ("type R<X> = &X\nimpl<X> T for R<X>", "count"),
+        ("impl T for &Map", "len"),
+        ("impl T for &Set", "insert"),
+        ("impl T for &Option", "isSome"),
+        ("impl T for &Iter", "count"),
+        ("impl T for Iter<i64>", "len"),
+        ("impl T for Iter<i64>", "indexOf"),
+        ("impl T for f32", "abs"),
+        ("impl T for f32", "toString"),
+        ("impl T for Instant", "clone"),
+        ("impl T for Duration", "clone"),
+        ("impl T for Id<i64>", "clone"),
+        ("impl T for Pid", "clone"),
+        ("impl T for Arena", "clone"),
+        ("impl T for Secret", "clone"),
+        ("impl T for Inbox", "clone"),
+        ("impl T for Caps", "clone"),
+        ("impl T for never", "clone"),
+        ("import std.time\nimpl T for &time.Instant", "clone"),
+        ("import std.fs\nimpl T for fs.Fs", "open"),
     ] {
         let source = |name: &str| {
             let method = format!("fn {name}(self: &Self) bool");
-            format!("trait T {{ {method} }}\n{head} {{ {method} = true }}\n")
+            let (imports, head) = match head.split_once('\n') {
+                Some((first, rest)) if first.starts_with("import") => (first, rest),
+                _ => ("", head),
+            };
+            format!("{imports}\ntrait T {{ {method} }}\n{head} {{ {method} = true }}\n")
         };
         assert_eq!(codes(&source(name)), ["E0316"], "{head} {name}");
         assert_eq!(codes(&source("own")), [""; 0], "{head}");
@@ -1173,4 +1204,54 @@ fn a_type_of_another_module_is_followed() {
         .flat_map(|r| r.diagnostics.iter().map(|d| d.code))
         .collect();
     assert_eq!(found, ["E0316"]);
+}
+
+#[test]
+fn a_name_the_checker_types_on_an_iterator_is_not_declared_on_one() {
+    for call in [
+        "len()",
+        "isEmpty()",
+        "first()",
+        "get(0)",
+        "getMut(0)",
+        "indexOf(1)",
+        "contains(1)",
+        "iter()",
+        "iterMut()",
+        "intoIter()",
+        "dedup()",
+        "reversed()",
+        "sorted()",
+        "sortedBy(x => 1)",
+        "push(\"q\")",
+        "insert(0, \"q\")",
+    ] {
+        let name = call.split('(').next().unwrap();
+        let typed =
+            format!("struct B {{}}\nfn f(xs: List<i64>) {{\n    let b: B = xs.iter().{call}\n}}\n");
+        assert_eq!(codes(&typed), ["E0401"], "{call}");
+        let declared = format!(
+            "trait T {{ fn {name}(self: &Self) String }}\n\
+             impl T for Iter<i64> {{ fn {name}(self: &Self) String = \"n\".toString() }}\n"
+        );
+        assert_eq!(codes(&declared), ["E0316"], "{call}");
+    }
+}
+
+#[test]
+fn a_call_does_not_silently_get_the_std_method_instead_of_a_declared_one() {
+    for (target, receiver, name, call) in [
+        ("&List", "List<i64>", "count", "xs.count()"),
+        ("&mut Map", "Map<i64, i64>", "len", "xs.len()"),
+        ("& &List<i64>", "List<i64>", "count", "xs.count()"),
+        ("Iter<i64>", "List<i64>", "len", "xs.iter().len()"),
+        ("Iter<i64>", "List<i64>", "indexOf", "xs.iter().indexOf()"),
+    ] {
+        let source = format!(
+            "trait T {{ fn {name}(self: &Self) String }}\n\
+             impl T for {target} {{ fn {name}(self: &Self) String = \"n\".toString() }}\n\
+             fn f(xs: {receiver}) {{\n    let n = {call}\n    let a = n\n    let b = n\n}}\n"
+        );
+        assert!(codes(&source).contains(&"E0316"), "{target} {call}");
+    }
 }

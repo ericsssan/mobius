@@ -404,6 +404,13 @@ const STD_TYPES: &[&str] = &[
     "Duration", "Instant", "Pid", "Inbox", "Id", "Arena", "Secret", "List", "Map", "Set", "Iter",
 ];
 
+/// The methods that std does not declare for an iterator and that the
+/// checker types on one it takes for a list, such as `xs.iter()`.
+const LIST_METHODS_ON_ITERATORS: &[&str] = &[
+    "len", "isEmpty", "first", "get", "getMut", "indexOf", "contains", "iter", "iterMut",
+    "intoIter", "dedup", "reversed", "sorted", "sortedBy", "push", "insert",
+];
+
 /// The built-in traits (spec §6.3 to §6.5): known where a trait is named.
 const BUILTIN_TRAITS: &[&str] = &[
     "Clone", "Eq", "Ord", "Hash", "Debug", "Display", "Drop", "Iterator", "Add", "Sub", "Mul",
@@ -5717,7 +5724,32 @@ impl Checker<'_> {
             Ty::Cap(Cap::Clock) => &["Clock", "Clone"],
             Ty::Cap(Cap::Stdio) => &["Stdio", "Clone"],
             Ty::Cap(Cap::File) => &["File", "Clone"],
-            Ty::Cap(_) | Ty::Tuple(_) | Ty::Func(_) | Ty::Void => &["Clone"],
+            Ty::Cap(_) | Ty::Caps | Ty::Tuple(_) | Ty::Func(_) | Ty::Void | Ty::Never => &["Clone"],
+            _ => &[],
+        }
+    }
+
+    /// [`Self::std_blocks`] for a built-in type that `n` names and the
+    /// checker does not type: a generic one without its arguments, or one
+    /// of the opaque std types.
+    fn opaque_std_blocks(&self, n: &SyntaxNode) -> &'static [&'static str] {
+        let Some(path) = child(n, K::PATH).filter(|_| n.kind() == K::PATH_TYPE) else {
+            return &[];
+        };
+        let written: String = path.text().to_string().split_whitespace().collect();
+        let name = match written.split_once('.') {
+            Some((module, name)) if self.std_alias(module).is_some() => name,
+            _ if builtin_from_alias(n) || self.prelude_name_unshadowed(&written) => &written,
+            _ => return &[],
+        };
+        match name {
+            "List" => &["Seq", "List", "Clone"],
+            "Set" => &["Set", "Clone"],
+            "Map" => &["Map", "Clone"],
+            "Iter" => &["Iter", "Clone"],
+            "Option" => &["Option", "Clone"],
+            "f32" => &["Number", "Clone"],
+            _ if STD_TYPES.contains(&name) => &["Clone"],
             _ => &[],
         }
     }
@@ -5733,17 +5765,20 @@ impl Checker<'_> {
         else {
             return;
         };
-        let (ty, _) = self.with_discarded_diagnostics(|c| c.whole(&target));
-        // A generic std type may be named without its arguments.
-        let bare = (child(&target, K::PATH).map(|p| p.text().to_string()))
-            .filter(|name| ty.part() == Ty::Unknown && self.prelude_name_unshadowed(name));
-        let blocks: &[&str] = match bare.as_deref() {
-            Some("List") => &["Seq", "List", "Clone"],
-            Some("Set") => &["Set", "Clone"],
-            Some("Map") => &["Map", "Clone"],
-            Some("Iter") => &["Iter", "Clone"],
-            Some("Option") => &["Option", "Clone"],
-            _ => self.std_blocks(ty.part()),
+        // Decide on what the checker takes the target to be: aliases
+        // expanded, and what references and parentheses are around.
+        let mut named = self.pkg.expand(&target);
+        while matches!(named.kind(), K::REF_TYPE | K::TUPLE_TYPE) {
+            let mut inner = named.children().filter(|c| c.kind().is_type());
+            match (inner.next(), first_token(&named, K::COMMA)) {
+                (Some(only), None) if inner.next().is_none() => named = only,
+                _ => break,
+            }
+        }
+        let (ty, _) = self.with_discarded_diagnostics(|c| c.whole(&named));
+        let blocks = match ty.part() {
+            Ty::Unknown => self.opaque_std_blocks(&named),
+            part => self.std_blocks(part),
         };
         let written = (item.children().filter(|c| c.kind() == K::ITEM_LIST))
             .flat_map(|l| l.children())
@@ -5753,7 +5788,9 @@ impl Checker<'_> {
             (self.trait_defaults(item).into_iter()).map(|(name, ..)| (name, span(&target)));
         let declared: Vec<(String, Span)> = written.chain(inherited).collect();
         for (name, at) in declared {
-            if blocks.iter().any(|block| stdlib::declares(block, &name)) {
+            let on_iterator =
+                blocks.contains(&"Iter") && LIST_METHODS_ON_ITERATORS.contains(&name.as_str());
+            if on_iterator || blocks.iter().any(|block| stdlib::declares(block, &name)) {
                 let ty = target.text().to_string();
                 self.diags.push(Diagnostic::error(
                     "E0316",
