@@ -16573,6 +16573,9 @@ such as a parameter `{0}: {1}` called as `{0}.{name}(...)` (spec §10, §18)",
                     }
                 }
                 Some(match pat.kind() {
+                    K::SLICE_PAT if slots.len() == 1 && child(pat, K::REST_PAT).is_some() => {
+                        Pat::Wild
+                    }
                     K::SLICE_PAT if ty == Ty::Unknown => Pat::Unseen,
                     K::SLICE_PAT => Pat::Lit,
                     _ => Pat::whole(ty, slots),
