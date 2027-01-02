@@ -160,17 +160,24 @@ impl Checker<'_> {
             Ty::Unknown => self.value_type(at),
             _ => found,
         };
-        // Not compared: a `&str` for a `String` key, an open type argument
-        // (`Box<_>`), and literals that can still take the wanted type.
-        let open = match (ty, found) {
-            (Ty::String, Ty::Str) if key => true,
-            (Ty::Struct(_), Ty::Struct(_)) if !self.is_known(found) => true,
-            (Ty::Enum(_), Ty::Enum(_)) if !self.is_known(found) => true,
-            (_, Ty::Func(_) | Ty::Ref(_)) => false,
-            _ => self.literal_branch_fits(ty, at),
-        };
-        if self.fits(ty, found) || !open {
+        let open = key && matches!((ty, found), (Ty::String, Ty::Str));
+        if self.fits(ty, found) || !open && !self.argument_fits(ty, found, at) {
             self.expect_reference(ty, reference.as_ref(), found, at, true);
         }
+    }
+
+    /// Whether `value` of type `found` fits `want`, as written: an open type
+    /// argument (`Box<_>`) and a literal can still take the wanted type.
+    pub(super) fn argument_fits(&self, want: Ty, found: Ty, value: &SyntaxNode) -> bool {
+        let as_written = || match (want, found) {
+            (Ty::Struct(_), Ty::Struct(_)) | (Ty::Enum(_), Ty::Enum(_))
+                if !self.is_known(found) =>
+            {
+                true
+            }
+            (_, Ty::Func(_) | Ty::Ref(_)) => false,
+            _ => self.literal_branch_fits(want, &Self::ungroup_expr(value)),
+        };
+        self.fits(want, found) || as_written()
     }
 }

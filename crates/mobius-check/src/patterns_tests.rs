@@ -345,6 +345,10 @@ impl Covered {
                 all.extend(each(&|p| format!("({p}, false)")));
                 (format!("({ty}, bool)"), String::new(), all)
             }
+            "slices" => {
+                let all = each(&|p| format!("([..], {p}, [..])"));
+                (format!("(List<i64>, {ty}, [2]i64)"), String::new(), all)
+            }
             _ if ty.starts_with('(') => return None,
             "Option" => {
                 let mut all = each(&|p| format!("Some({p})"));
@@ -381,7 +385,7 @@ fn a_match_covers_its_value_when_the_parts_do_together() {
     let mut level = bases.to_vec();
     let mut checked = 0;
     for _ in 0..3 {
-        let kinds = ["struct", "tuple", "Option", "union", "case"];
+        let kinds = ["struct", "tuple", "slices", "Option", "union", "case"];
         level = level
             .iter()
             .flat_map(|t| kinds.iter().filter_map(|k| t.inside(k)))
@@ -424,6 +428,39 @@ fn a_match_covers_its_value_when_the_parts_do_together() {
         }
     }
     assert!(checked > 3_000, "{checked}");
+}
+
+/// A slice pattern covers its value only when it takes every length. The length
+/// of an array is not checked where a value is given, so it does not count.
+#[test]
+fn a_slice_pattern_covers_what_has_any_length() {
+    for (ty, pattern, covers) in [
+        ("List<i64>", "[..]", true),
+        ("List<i64>", "[...rest]", true),
+        ("List<i64>", "[x, ..]", false),
+        ("List<i64>", "[x, y]", false),
+        ("List<i64>", "[]", false),
+        ("[]i64", "[..]", true),
+        ("[]i64", "[_, _]", false),
+        ("[2]i64", "[..]", true),
+        ("&[2]i64", "[..]", true),
+        ("[2]i64", "[p, q]", false),
+        ("[2]i64", "[p, ..]", false),
+    ] {
+        let arms = format!("({pattern}, true) => 1, ({pattern}, false) => 2");
+        let src = format!("fn f(v: {ty}, b: bool) i64 = match (v, b) {{ {arms} }}\n");
+        let expected: &[&str] = if covers { &[] } else { &["E0501"] };
+        assert_eq!(codes(&src), expected, "{ty}: {pattern}");
+    }
+    let field = |arms: &str| match_codes("struct L { l: List<i64>, b: bool }", "L", arms);
+    let one = "{ l: [..], b: true } => 1";
+    assert_eq!(field(&format!("{one}, {{ l: [..], .. }} => 2")), [""; 0]);
+    assert_eq!(field(one), ["E0501"]);
+    let case = |arms: &str| match_codes("enum E { X(l: List<i64>, b: bool) }", "E", arms);
+    let all = "X([..], true) => 1, X([..], false) => 2";
+    assert_eq!(case(all), [""; 0]);
+    assert_eq!(case(&format!("{all}, X([], _) => 3")), ["W0502"]);
+    assert_eq!(case("X([..], true) => 1, X([_, ..], _) => 2"), ["E0501"]);
 }
 
 #[test]
@@ -643,6 +680,33 @@ fn a_match_too_large_to_check_needs_an_arm_for_the_rest() {
             }
         }
     }
+}
+
+/// Each case is checked against its own rows, so the work does not grow with
+/// the square of the cases.
+#[test]
+fn the_rows_of_the_other_cases_do_not_count() {
+    let names = |of: &dyn Fn(usize) -> String| (0..900).map(of).collect::<Vec<_>>();
+    let fields = (0..15).map(|i| format!("f{i}: bool")).collect::<Vec<_>>();
+    let cases = names(&|i| format!("C{i}({})", fields.join(", ")));
+    let rest = ", _".repeat(14);
+    let arms = [true, false].map(|b| {
+        let each = names(&|i| format!("C{}({b}{rest}) | C{}({b}{rest}) => 1", 2 * i, 2 * i + 1));
+        each[..450].join(", ")
+    });
+    let items = format!("enum E {{ {} }}\n", cases.join(", "));
+    assert_eq!(match_codes(&items, "E", &arms.join(", ")), [""; 0]);
+}
+
+/// The rows that alternatives make are counted before they are built, and what
+/// was found before the limit is still said.
+#[test]
+fn alternatives_count_as_the_rows_they_make() {
+    let many = vec!["One"; 120].join(" | ");
+    let columns = vec![format!("({many})"); 4].join(", ");
+    let arms = format!("Y => 1, Y => 2, X({columns}, true) => 3, X({columns}, false) => 4");
+    let items = "enum K { One }\nenum E { X(a: K, b: K, c: K, d: K, e: bool), Y }\n";
+    assert_eq!(match_codes(items, "E", &arms), ["E0501", "W0502"]);
 }
 
 #[test]

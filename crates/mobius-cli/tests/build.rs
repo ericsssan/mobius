@@ -756,14 +756,14 @@ pub fn main(caps: Caps) {
     assert_eq!(stderr, "to stderr\n");
 }
 
-/// The checker gives `Hold.pass(clock)` and the `match` no type. The code
+/// The checker gives a name bound through a reference no type. The code
 /// generator still tells the capabilities apart.
 #[test]
 fn one_capability_never_stands_in_for_another() {
     for (i, (body, error)) in [
         ("(&clock).get(\"HOME\")", "no method `get` on type `Clock`"),
         (
-            "read(Hold.pass(clock))",
+            "let o = Some(clock)\n    let e = match &o { Some(x) => x, None => &clock }\n    read(e)",
             "wrong capability: expected Env, found Clock",
         ),
         (
@@ -775,11 +775,11 @@ fn one_capability_never_stands_in_for_another() {
             "wrong capability: expected Caps, found Clock",
         ),
         (
-            "let e = loop {\n        break {\n            if true { break Hold.pass(clock) }\n            env()\n        }\n    }\n    e.get(\"HOME\")",
+            "let o = Some(clock)\n    let e = loop {\n        break {\n            if let Some(x) = &o { break x }\n            env()\n        }\n    }\n    e.get(\"HOME\")",
             "wrong capability: expected Clock, found Env",
         ),
         (
-            "let s = loop {\n        break {\n            if true { break Hold.new(4096) }\n            text()\n        }\n    }\n    print(s)\n    None",
+            "let o = Some(Hold.new(4096))\n    let s = loop {\n        break {\n            if let Some(x) = &o { break x }\n            text()\n        }\n    }\n    print(s)\n    None",
             "implicit conversion from string to Hold",
         ),
     ]
@@ -789,7 +789,6 @@ fn one_capability_never_stands_in_for_another() {
         let src = format!(
             "struct Hold {{ n: i64 }}
 impl Hold {{
-    fn pass(c: Clock) Clock = c
     fn new(n: i64) Hold = Hold {{ n }}
 }}
 fn env() Env = todo()
@@ -816,7 +815,7 @@ pub fn main(caps: Caps) {{
     }
 }
 
-/// The checker gives `Hold.pass(5)` no type, so it does not refuse the `break`.
+/// The value of such a `break` is evaluated, then dropped.
 #[test]
 fn a_break_value_in_a_while_or_for_is_dropped() {
     let src = "struct Hold { n: i64 }
@@ -1268,7 +1267,7 @@ fn flat(b: bool) {
     show(x)
 }
 fn sets(k: i64) {
-    let x = loop { break { if k == 0 { break E.B(n: 3) }
+    let x = loop { break { if k == 0 { break error.B(n: 3) }
         if k == 1 { break G.C }
         if k == 2 { break oth() }
         num() } }

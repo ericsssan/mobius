@@ -11,14 +11,22 @@ const ITEMS: &str = r#"error Bad { A }
 struct P { n: i64 }
 struct Box<T> { v: T }
 struct W { p: P, xs: List<char>, map: Map<char, char>, set: Set<char>, t: (List<char>, P) }
-enum E { A }
+enum E { A, B(n: i64) }
+trait Area { fn area(self: &Self, k: i64) i64 }
+impl Area for P { fn area(self: &Self, k: i64) i64 = k }
 distinct Id = u8
 impl P {
     fn take(self: &Self, x: char) {}
     fn give(x: char, n: i64 = 1) {}
+    fn letter(self: &Self, k: i64) char = 'c'
+    fn text(self: &Self, k: i64) &str = "s"
+    fn even(self: &Self, k: i64) bool = true
+    fn option(self: &Self, k: i64) Option<i64> = Some(k)
+    fn own(self: &Self, k: i64) P = P { n: k }
 }
 impl<T> Box<T> {
     fn take(self: &Self, x: char) {}
+    fn get(self: &Self, k: i64) &T = &self.v
 }
 impl E {
     fn take(self: &Self, x: char) {}
@@ -33,6 +41,8 @@ fn maybe() Option<i64> = Some(1)
 fn maybe2() Option<P> = None
 fn fails() Bad!i64 = 1
 fn plain(x: char) {}
+fn case(x: E) {}
+fn boxed(x: Box<i64>) {}
 "#;
 
 /// A value of each kind, and its type.
@@ -63,6 +73,18 @@ const VALUES: &[(K, &str, &str)] = &[
     (K::FIELD_EXPR, "mk().n", "int"),
     (K::CALL_EXPR, "mk()", "P"),
     (K::CALL_EXPR, "maybe()", "Option"),
+    (K::FIELD_EXPR, "E.A", "E"),
+    (K::CALL_EXPR, "E.B(1)", "E"),
+    (K::STRUCT_LIT, "Box { v: int() }", "Box"),
+    (K::STRUCT_LIT, "Box<i64> { v: 7 }", "Box"),
+    (K::FIELD_EXPR, "Box { v: 'c' }.v", "char"),
+    (K::FIELD_EXPR, "Box<i64> { v: 7 }.v", "int"),
+    (K::CALL_EXPR, "mk().letter(1)", "char"),
+    (K::CALL_EXPR, "mk().text(1)", "str"),
+    (K::CALL_EXPR, "mk().even(1)", "bool"),
+    (K::CALL_EXPR, "mk().option(1)", "Option"),
+    (K::CALL_EXPR, "mk().own(1)", "P"),
+    (K::CALL_EXPR, "mk().area(1)", "int"),
     (K::INDEX_EXPR, "[7][0]", "int"),
     (K::UNWRAP_EXPR, "maybe()!", "int"),
     (K::CATCH_EXPR, "fails() catch 7", "int"),
@@ -111,6 +133,8 @@ fn programs(place: Place) -> &'static [(&'static str, &'static str)] {
             ("plain(@)", "char"),
             ("@ |> plain()", "char"),
             ("let g = plain\n    g(@)", "char"),
+            ("case(@)", "E"),
+            ("boxed(@)", "Box"),
             ("mk().take(@)", "char"),
             ("mk().take(x: @)", "char"),
             ("(&mk()).take(@)", "char"),
@@ -151,6 +175,9 @@ fn programs(place: Place) -> &'static [(&'static str, &'static str)] {
         Place::Typed => &[
             ("let w: char = @", "char"),
             ("var w: char = @", "char"),
+            ("let w: E = @", "E"),
+            ("let w: Box<i64> = @", "Box"),
+            ("let w = [E.A, @]", "E"),
             ("xs = [@]", "char"),
             ("var w = 'c'\n    w = @", "char"),
             ("xs[0] = @", "char"),
@@ -238,8 +265,20 @@ fn every_value_is_compared_in_every_place() {
             places.push(place);
         }
     }
+    let programs: Vec<_> = places.into_iter().flat_map(programs).collect();
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let parts: Vec<_> = (programs.chunks(programs.len().div_ceil(4)))
+            .map(|part| scope.spawn(|| wrongly_compared(part)))
+            .collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The values that are compared wrongly in `programs`, with their codes.
+fn wrongly_compared(programs: &[&(&str, &str)]) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (program, want) in places.into_iter().flat_map(programs) {
+    for (program, want) in programs {
         // A parameter is not in scope in an item.
         let in_scope = |kind| !program.contains('#') || kind != K::PATH_EXPR;
         let values: Vec<_> = VALUES.iter().filter(|v| in_scope(v.0)).collect();
@@ -253,7 +292,7 @@ fn every_value_is_compared_in_every_place() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    wrong
 }
 
 /// Each kind of node whose place compares has a program above.

@@ -1402,10 +1402,13 @@ fn inherent_method_result_uses_declaring_scope_and_visibility() {
 }
 
 #[test]
-fn inherent_method_result_keeps_shadowed_list_on_fallback() {
+fn inherent_method_result_uses_a_shadowing_list() {
     let model = "pub struct P { n: i64 }\npub enum List<T> { Item(value: T) }\nimpl P { pub fn items(self: &Self) List<i64> = Item(1) }\n";
     let main = "import app.model\nfn f(p: model.P) bool = p.items()\n";
-    assert_eq!(all(&[("app", "main", main), ("app", "model", model)]), NONE);
+    assert_eq!(
+        all(&[("app", "main", main), ("app", "model", model)]),
+        ["E0401"]
+    );
 }
 
 #[test]
@@ -1421,25 +1424,57 @@ fn inherent_method_result_preserves_receiver_ownership() {
 }
 
 #[test]
-fn inherent_method_result_keeps_unsupported_signatures_unknown() {
-    for (method, receiver, call) in [
-        ("fn read<T>(self: &Self) bool = true", "P", "p.read()"),
+fn inherent_method_result_is_the_written_one() {
+    for (method, receiver, call, expected) in [
+        (
+            "fn read<T>(self: &Self) bool = true",
+            "P",
+            "p.read()",
+            &["E0401"][..],
+        ),
         (
             "fn read(self: &Self, flag: bool) bool = flag",
             "P",
             "p.read(true)",
+            &["E0401"][..],
         ),
-        ("fn read(self: &Self) = true", "P", "p.read()"),
-        ("fn read() bool = true", "P", "p.read()"),
-        ("fn read(self: i64) bool = true", "P", "p.read()"),
-        ("fn read(self: &Self) []i64 = [1]", "P", "p.read()"),
+        (
+            "fn read(self: &Self) = true",
+            "P",
+            "p.read()",
+            NONE.as_slice(),
+        ),
+        ("fn read() bool = true", "P", "p.read()", &["E0401"][..]),
+        (
+            "fn read(self: i64) bool = true",
+            "P",
+            "p.read()",
+            &["E0401"][..],
+        ),
+        (
+            "fn read(self: &Self) []i64 = [1]",
+            "P",
+            "p.read()",
+            &["E0401"][..],
+        ),
         (
             "fn read(self: &Self) bool = true",
             "P",
             "p.read(flag: true)",
+            &["E0401"][..],
         ),
-        ("fn read(self: &Self) bool = true", "P", "p.read(...[])"),
-        ("fn read(self: &mut Self) bool = true", "&mut P", "p.read()"),
+        (
+            "fn read(self: &Self) bool = true",
+            "P",
+            "p.read(...[])",
+            NONE.as_slice(),
+        ),
+        (
+            "fn read(self: &mut Self) bool = true",
+            "&mut P",
+            "p.read()",
+            &["E0401"][..],
+        ),
     ] {
         let param = if receiver == "var" {
             "var p: P".into()
@@ -1448,12 +1483,12 @@ fn inherent_method_result_keeps_unsupported_signatures_unknown() {
         };
         let main =
             format!("struct P {{ n: i64 }}\nimpl P {{ {method} }}\nfn f({param}) i64 = {call}\n");
-        assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+        assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
     }
     // The receiver is borrowed, so only the ownership error is reported.
     let main = "struct P { n: i64 }
         impl P { fn read(self: Self) bool = true }
-        fn f(p: &P) i64 = (p).read()";
+        fn f(p: &P) bool = (p).read()";
     assert_eq!(all(&[("app", "main", main)]), ["E0702"]);
 }
 
@@ -1554,17 +1589,21 @@ fn explicit_user_clone_resolves_grouped_inline_shared_receiver() {
 }
 
 #[test]
-fn explicit_user_clone_unsupported_signatures_keep_unknown_result() {
-    for (method, args) in [
-        ("fn clone(self: &P, flag: bool) bool = flag", "true"),
-        ("fn clone(self: &P) = true", ""),
-        ("fn clone(self: &P) bool = true", "true"),
+fn explicit_user_clone_result_needs_no_checked_arguments() {
+    for (method, args, expected) in [
+        (
+            "fn clone(self: &P, flag: bool) bool = flag",
+            "true",
+            &["E0401"][..],
+        ),
+        ("fn clone(self: &P) = true", "", NONE.as_slice()),
+        ("fn clone(self: &P) bool = true", "true", &["E0401"][..]),
     ] {
         for (param, receiver) in [("P", "p"), ("&P", "(p)"), ("P", "(&p)")] {
             let main = format!(
                 "struct P {{ n: i64 }}\nimpl P {{ {method} }}\nfn f(p: {param}) i64 = {receiver}.clone({args})\n"
             );
-            assert_eq!(all(&[("app", "main", &main)]), NONE, "{main}");
+            assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
         }
     }
 }
@@ -2071,7 +2110,7 @@ fn flat_map_result_requires_a_resolved_std_receiver_and_callback() {
     let main = format!(
         "{prefix}struct S {{ n: i64 }}\nimpl S {{\n fn flatMap(self: &S, f: fn(i64) List<i64>) i64 = self.n\n}}\nfn f(s: &S) bool = s.flatMap(expand)\n"
     );
-    assert_eq!(all(&[("app", "main", &main)]), NONE);
+    assert_eq!(all(&[("app", "main", &main)]), ["E0401"]);
 }
 
 #[test]
@@ -2113,7 +2152,7 @@ fn filter_map_result_requires_a_resolved_std_option_callback() {
     let main = format!(
         "{prefix}struct S {{ n: i64 }}\nimpl S {{\n fn filterMap(self: &S, f: fn(i64) Option<i64>) i64 = self.n\n}}\nfn f(s: &S) bool = s.filterMap(pick)\n"
     );
-    assert_eq!(all(&[("app", "main", &main)]), NONE);
+    assert_eq!(all(&[("app", "main", &main)]), ["E0401"]);
 }
 
 #[test]
@@ -2454,7 +2493,7 @@ fn reduce_result_requires_a_resolved_std_call() {
     let custom = format!(
         "{defs}struct Bag {{ n: i64 }}\nimpl Bag {{ fn reduce(self: &Bag, f: fn(i64, i64) i64) i64 = f(self.n, self.n) }}\nfn f(xs: Bag) bool = xs.reduce(add)\n"
     );
-    assert_eq!(all(&[("app", "main", &custom)]), NONE);
+    assert_eq!(all(&[("app", "main", &custom)]), ["E0401"]);
 }
 
 #[test]
@@ -5060,7 +5099,7 @@ fn written_shared_list_parameter_receiver_requires_a_body_wide_proof() {
         assert_eq!(all(&[("app", "main", &main)]), expected, "{main}");
     }
     let shadow = "struct List<T> { value: T }\nimpl<T> List<T> { fn filter(self: &List<T>) bool = true }\nfn f(var xs: &List<i64>) i64 = xs.filter()\n";
-    assert_eq!(all(&[("app", "main", shadow)]), NONE);
+    assert_eq!(all(&[("app", "main", shadow)]), ["E0401"]);
 }
 
 #[test]
@@ -6649,5 +6688,20 @@ fn arguments_of_imported_methods_take_the_type_of_the_parameter() {
         );
         let found = all(&[("app", "m", library), ("app", "main", &user)]);
         assert_eq!(found, expected);
+    }
+}
+
+#[test]
+fn a_literal_of_an_imported_generic_struct_takes_the_expected_type() {
+    let model = "pub struct H<T> { pub f: T }\npub struct P<T> { pub a: T }\n";
+    for (body, expected) in [
+        ("let h: m.H<u8> = m.H { f: 3 }", &[][..]),
+        ("let h: m.H<u8> = m.H { f: 300 }", &["E0101"]),
+        ("let h: m.H<u8> = m.H { f: \"s\" }", &["E0401"]),
+        ("let p: m.P<u8> = m.H { f: y }", &["E0401"]),
+    ] {
+        let main = format!("import app.model as m\nfn f(y: u8) {{ {body} }}\n");
+        let found = all(&[("app", "main", &main), ("app", "model", model)]);
+        assert_eq!(found, expected, "{body}");
     }
 }
