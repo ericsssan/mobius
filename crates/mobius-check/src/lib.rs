@@ -351,6 +351,8 @@ mod spec_rule_tests;
 mod typeck_tests;
 #[cfg(test)]
 mod types_tests;
+#[cfg(test)]
+mod values_tests;
 
 #[cfg(test)]
 mod tests {

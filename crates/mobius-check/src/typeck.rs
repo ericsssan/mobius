@@ -22,6 +22,7 @@ mod cover;
 mod patterns;
 pub(crate) mod places;
 mod types;
+mod values;
 
 use cover::{Cover, Pat};
 use types::{Generic, Over, Types, Whole};
@@ -8869,9 +8870,6 @@ impl Checker<'_> {
                 let Some(name) = first_token(e, K::IDENT) else {
                     return Ty::Unknown;
                 };
-                if let Some((id, payload)) = self.named_case(&recv, name.text()) {
-                    return if payload { Ty::Unknown } else { Ty::Enum(id) };
-                }
                 match self.receiver_type(&recv) {
                     Ty::Struct(id) => self.structs[id as usize]
                         .fields
@@ -8885,17 +8883,7 @@ impl Checker<'_> {
                 if let Some(&t) = self.declared_results.get(&span(e)) {
                     return t;
                 }
-                let callee = Self::ungroup_expr(&callee);
-                let case = callee
-                    .children()
-                    .find(|c| is_expr(c.kind()))
-                    .zip(first_token(&callee, K::IDENT))
-                    .filter(|_| callee.kind() == K::FIELD_EXPR)
-                    .and_then(|(recv, name)| self.named_case(&recv, name.text()));
-                if let Some((id, _)) = case {
-                    return Ty::Enum(id);
-                }
-                self.cloned_type(e, &callee)
+                self.cloned_type(e, &Self::ungroup_expr(&callee))
             }
             (K::BIN_EXPR | K::LOOP_EXPR, _) => self
                 .declared_results
@@ -9853,7 +9841,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
                     && (self.prelude_option_payload(want).is_some()
                         || self.bare_case(e, want).is_some()) =>
                 {
-                    self.call(e, want)
+                    self.typed_call(e, want)
                 }
                 None => self.expr(e),
             },
@@ -9906,7 +9894,7 @@ parameter without a default and let the caller pass it (spec §3, §10)",
             K::PREFIX_EXPR => self.prefix(e),
             K::BIN_EXPR => self.binary(e),
             K::CAST_EXPR => self.cast(e),
-            K::CALL_EXPR => self.call(e, Ty::Unknown),
+            K::CALL_EXPR => self.typed_call(e, Ty::Unknown),
             K::STRUCT_LIT => self.struct_lit(e, Ty::Unknown),
             K::FIELD_EXPR => self.field(e),
             K::UNWRAP_EXPR => {
@@ -11052,6 +11040,10 @@ pass one on as a parameter (`fn load(fs: Fs)`) and call its methods (`fs.readToS
         let Some(tok) = first_token(e, K::IDENT) else {
             return Ty::Unknown;
         };
+        let case = (recv.as_ref()).and_then(|r| self.named_case(r, tok.text()));
+        if let Some((id, false)) = case.filter(|_| !callee) {
+            return Ty::Enum(id);
+        }
         if recv.as_ref().is_some_and(|r| self.missing_case(r, &tok)) {
             return Ty::Unknown;
         }
