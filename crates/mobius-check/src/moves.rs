@@ -812,6 +812,8 @@ struct Mover<'a> {
     /// While collecting another module: its resolved-name prefix.
     prefix: Option<String>,
     facts: &'a Facts,
+    /// In a `catch` fallback without a binding.
+    plain_fallback: bool,
     checked_option_bindings: HashMap<Span, bool>,
     src: String,
     diags: Vec<Diagnostic>,
@@ -868,6 +870,7 @@ pub(crate) fn check(pkg: &Pkg, me: usize, facts: &Facts) -> (Vec<Diagnostic>, Ha
         me,
         prefix: None,
         facts,
+        plain_fallback: false,
         checked_option_bindings: HashMap::new(),
         src: root.text().to_string(),
         diags: Vec::new(),
@@ -3322,6 +3325,8 @@ impl Mover<'_> {
                     let before = self.state.clone();
                     self.scopes.push(Vec::new());
                     let bound = h.kind() == K::CATCH_HANDLER;
+                    let outer = self.plain_fallback;
+                    self.plain_fallback |= !bound;
                     if let Some(b) = first_token(&h, K::IDENT).filter(|_| bound) {
                         self.declare(b.text(), false, None, None);
                     }
@@ -3339,6 +3344,7 @@ impl Mover<'_> {
                             }
                         }
                     }
+                    self.plain_fallback = outer;
                     self.scopes.pop();
                     let after = std::mem::take(&mut self.state);
                     self.state = join(before, after);
@@ -3396,8 +3402,12 @@ impl Mover<'_> {
                     .get(&span(e))
                     .copied()
                     .flatten()
-                    .or_else(|| self.index_elem(e).and_then(|x| x.0));
-                if mode != Mode::Read && copy != Some(true) {
+                    .or_else(|| self.index_elem(e).and_then(|x| x.0))
+                    .filter(|_| {
+                        !self.plain_fallback || !e.children().any(|c| c.kind() == K::RANGE_EXPR)
+                    });
+                // Accepted in a plain fallback until every index has its own type.
+                if mode != Mode::Read && !copy.unwrap_or(self.plain_fallback) {
                     let mut d = Diagnostic::error(
                         "E0702",
                         format!(

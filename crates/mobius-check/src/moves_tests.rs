@@ -1076,3 +1076,32 @@ fn the_fallback_of_a_catch_moves() {
         assert_eq!(f("print(\"${n}\")"), NONE, "{catch}");
     }
 }
+
+#[test]
+fn an_index_of_unknown_type_is_accepted_in_a_plain_catch_fallback() {
+    let f = |fallback: &str| {
+        codes(&format!(
+            "error E {{ A }}\nstruct P {{ n: i64 }}\n\
+             impl Index for P {{ fn index(self: &P, i: i64) i64 = 1 }}\n\
+             fn num() E!i64 = error.A\nfn text(a: &str) E!&str = a\n\
+             fn pair() (i64, bool) = (1, true)\nfn two() E!(i64, bool) = pair()\n\
+             fn eat(s: String) i64 = 1\n\
+             fn f(a: &str, p: P, names: List<String>) {{\n    let x = {fallback}\n}}\n"
+        ))
+    };
+    for right in [
+        "text(a) catch a[0..1]",
+        "text(a) catch { a[0..1] }",
+        "text(a) catch (text(a) catch e => a[0..1])",
+        "num() catch a[0..1].len()",
+        "num() catch { let s = names[0..1]\n1 }",
+        "num() catch p[0]",
+        "two() catch [pair()][0]",
+    ] {
+        assert_eq!(f(right), NONE, "{right}");
+    }
+    assert_eq!(f("num() catch eat(names[0])"), ["E0702"]);
+    // The exception ends with the fallback.
+    assert_eq!(f("(num() catch 1, eat(names[0]))"), ["E0702"]);
+    assert_eq!(f("(num() catch 1, a[0..1])"), ["E0702"]);
+}
