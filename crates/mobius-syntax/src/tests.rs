@@ -383,3 +383,26 @@ fn lambda_forms() {
     assert!(p.diagnostics[0].notes[0].contains("x => body"));
     assert_eq!(body_codes("let f = || 1")[0], "E0001");
 }
+
+/// A block or `if` before the block of `if`, `while` or `for` is the head,
+/// never one of the construct's own blocks.
+#[test]
+fn a_block_or_if_as_a_head_is_not_a_body() {
+    let block = "(PAREN_EXPR (BLOCK { (EXPR_STMT (PATH_EXPR a)) }))";
+    for (src, head) in [
+        ("if { a } { }", "(IF_EXPR if "),
+        ("while { a } { }", "(WHILE_EXPR while "),
+        ("for x in { a } { }", "(FOR_EXPR for (IDENT_PAT x) in "),
+    ] {
+        let s = stmt(src);
+        assert!(s.contains(&format!("{head}{block} (BLOCK {{ }}))")), "{s}");
+    }
+    let s = stmt("if if a { b } { }");
+    assert!(
+        s.starts_with("(EXPR_STMT (IF_EXPR if (PAREN_EXPR (IF_EXPR if "),
+        "{s}"
+    );
+    // Only a head that is itself a block or `if` is wrapped.
+    let s = stmt("if { a } == b { }");
+    assert!(s.contains("(IF_EXPR if (BIN_EXPR (BLOCK "), "{s}");
+}
