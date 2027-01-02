@@ -57,11 +57,18 @@ fn join_error_sets(a: &Sets, b: &Sets) -> Sets {
 struct ValueContext<'a> {
     ty: Option<&'a Ty>,
     sibling: bool,
+    /// The open loop that the value leaves: a `break` inside the value may give
+    /// it a type.
+    exit: Option<usize>,
 }
 
 impl<'a> ValueContext<'a> {
     fn required(ty: Option<&'a Ty>) -> Self {
-        Self { ty, sibling: false }
+        Self {
+            ty,
+            sibling: false,
+            exit: None,
+        }
     }
 
     fn or_sibling(self, ty: Option<&'a Ty>) -> Self {
@@ -71,20 +78,13 @@ impl<'a> ValueContext<'a> {
             Self {
                 ty: ty.filter(|ty| !ty.is_never()),
                 sibling: true,
+                ..self
             }
         }
     }
 }
 
 impl LoopResult {
-    /// For `while` and `for`, which drop the value of a `break`.
-    fn void() -> Self {
-        LoopResult {
-            context: Some(Ty::Void),
-            ..LoopResult::default()
-        }
-    }
-
     /// The type of the loop after a `break` with a `value`. It is read and set in
     /// one step, once the value is lowered.
     fn join(&mut self, value: &Ty) -> Ty {
@@ -95,6 +95,8 @@ impl LoopResult {
             }
             (_, Some(Ty::Err(a))) => match value {
                 Ty::Err(b) => Ty::Err(join_error_sets(a, b)),
+                // `Break` wraps the errors before it.
+                Ty::Union(ok, b) => Ty::Union(ok.clone(), join_error_sets(a, b)),
                 _ => Ty::Err(a.clone()),
             },
             (_, Some(previous)) => previous.clone(),
@@ -146,6 +148,7 @@ impl Lower {
             scopes: vec![Vec::new()],
             ret: sig.ret.clone().unwrap_or(Ty::Void),
             loops: Vec::new(),
+            loop_ids: 0,
         };
         let params: Vec<LocalId> = sig
             .params
@@ -432,6 +435,11 @@ impl Lower {
 
     fn expr_context(&mut self, fx: &mut Fx, n: &SyntaxNode, context: ValueContext<'_>) -> R<Expr> {
         let sp = span(n);
+        let exit = context.exit.and_then(|i| fx.loops[i].result.clone());
+        let context = match &exit {
+            Some(ty) => context.or_sibling(Some(ty)),
+            None => context,
+        };
         let want = context.ty;
         match n.kind() {
             K::LITERAL => self.literal(n, success_hint(want)),
@@ -447,16 +455,12 @@ impl Lower {
             K::WHILE_EXPR => self.while_expr(fx, n),
             K::LOOP_EXPR => {
                 let b = child(n, K::BLOCK).ok_or(())?;
-                fx.loops.push(LoopResult {
-                    context: want.cloned(),
-                    sibling: context.sibling,
-                    result: None,
-                });
+                let id = fx.open_loop(n, want, context.sibling);
                 let body = self.block(fx, &b, Some(&Ty::Void));
                 let result = fx.loops.pop().expect("loop").result;
                 let body = self.coerce(body?, &Ty::Void)?;
                 let ty = result.unwrap_or(Ty::Never);
-                Ok(mk(ExprKind::Loop(Box::new(body)), ty, sp))
+                Ok(mk(ExprKind::Loop(id, Box::new(body)), ty, sp))
             }
             K::FOR_EXPR => self.for_expr(fx, n),
             K::RETURN_EXPR => {
@@ -471,8 +475,17 @@ impl Lower {
                 };
                 Ok(mk(ExprKind::Return(v), Ty::Never, sp))
             }
-            K::BREAK_EXPR => self.break_expr(fx, n),
-            K::CONTINUE_EXPR => Ok(mk(ExprKind::Continue, Ty::Never, sp)),
+            K::BREAK_EXPR | K::CONTINUE_EXPR => {
+                let Some(target) = fx.target(n) else {
+                    self.unsupported(n, "a `break` or `continue` outside a loop");
+                    return Err(());
+                };
+                if n.kind() == K::BREAK_EXPR {
+                    return self.break_expr(fx, n, target);
+                }
+                let id = fx.loops[target].id;
+                Ok(mk(ExprKind::Continue(id), Ty::Never, sp))
+            }
             K::BIN_EXPR => self.binary(fx, n, want),
             K::PREFIX_EXPR => self.prefix(fx, n, context),
             K::CAST_EXPR => {
@@ -569,18 +582,19 @@ impl Lower {
         }
     }
 
-    fn break_expr(&mut self, fx: &mut Fx, n: &SyntaxNode) -> R<Expr> {
+    /// A `break` of the open loop `target`.
+    fn break_expr(&mut self, fx: &mut Fx, n: &SyntaxNode, target: usize) -> R<Expr> {
         let sp = span(n);
-        let Some(active) = fx.loops.last() else {
-            self.unsupported(n, "a break outside a loop");
-            return Err(());
-        };
+        let active = &fx.loops[target];
         let supplied = active.context.clone();
         let previous = active.result.clone();
         let expected = supplied.as_ref().filter(|_| !active.sibling);
         // Only a hint: a `break` inside the value may change the result.
-        let context =
-            ValueContext::required(expected).or_sibling(previous.as_ref().or(supplied.as_ref()));
+        let hint = previous.as_ref().or(supplied.as_ref());
+        let context = ValueContext {
+            exit: Some(target),
+            ..ValueContext::required(expected).or_sibling(hint)
+        };
         let value = match exprs(n).into_iter().next() {
             Some(e) => self.expr_context(fx, &e, context)?,
             None => unit(sp.clone()),
@@ -588,9 +602,14 @@ impl Lower {
         if value.ty.is_never() {
             return Ok(value);
         }
-        let ty = fx.loops.last_mut().expect("loop").join(&value.ty);
+        let active = &mut fx.loops[target];
+        let (id, ty) = (active.id, active.join(&value.ty));
         let value = self.coerce(value, &ty)?;
-        Ok(mk(ExprKind::Break(Some(Box::new(value))), Ty::Never, sp))
+        Ok(mk(
+            ExprKind::Break(id, Some(Box::new(value))),
+            Ty::Never,
+            sp,
+        ))
     }
 
     fn literal(&mut self, n: &SyntaxNode, want: Option<&Ty>) -> R<Expr> {
@@ -1879,7 +1898,7 @@ impl Lower {
         let body_b = child(n, K::BLOCK).ok_or(())?;
         if let Some(lc) = child(n, K::LET_COND) {
             let scrut_n = exprs(&lc).into_iter().last().ok_or(())?;
-            fx.loops.push(LoopResult::void());
+            let id = fx.open_loop(n, Some(&Ty::Void), false);
             fx.scopes.push(Vec::new());
             let r = (|| {
                 let scrut = self.expr(fx, &scrut_n, None)?;
@@ -1892,7 +1911,7 @@ impl Lower {
             fx.loops.pop();
             let (scrut, pat, body) = r?;
             let body = self.coerce(body, &Ty::Void)?;
-            let brk = mk(ExprKind::Break(None), Ty::Never, sp.clone());
+            let brk = mk(ExprKind::Break(id, None), Ty::Never, sp.clone());
             let arms = vec![
                 Arm {
                     pat,
@@ -1906,16 +1925,16 @@ impl Lower {
                 },
             ];
             let m = mk(ExprKind::Match(Box::new(scrut), arms), Ty::Void, sp.clone());
-            return Ok(mk(ExprKind::Loop(Box::new(m)), Ty::Void, sp));
+            return Ok(mk(ExprKind::Loop(id, Box::new(m)), Ty::Void, sp));
         }
         let cond_n = exprs(n).into_iter().next().ok_or(())?;
         let cond = self.typed_expr(fx, &cond_n, &Ty::Bool)?;
-        fx.loops.push(LoopResult::void());
+        let id = fx.open_loop(n, Some(&Ty::Void), false);
         let body = self.block(fx, &body_b, Some(&Ty::Void));
         fx.loops.pop();
         let body = self.coerce(body?, &Ty::Void)?;
         Ok(mk(
-            ExprKind::While(Box::new(cond), Box::new(body)),
+            ExprKind::While(id, Box::new(cond), Box::new(body)),
             Ty::Void,
             sp,
         ))
@@ -1947,7 +1966,7 @@ impl Lower {
         let body_b = child(n, K::BLOCK).ok_or(())?;
         let pn = n.children().find(|c| is_pat(c.kind())).ok_or(())?;
         fx.scopes.push(Vec::new());
-        fx.loops.push(LoopResult::void());
+        let id = fx.open_loop(n, Some(&Ty::Void), false);
         let r = (|| {
             let pat = self.pattern(fx, &pn, &t, &mut HashMap::new())?;
             let body = self.block(fx, &body_b, Some(&Ty::Void))?;
@@ -2006,7 +2025,7 @@ impl Lower {
                 Stmt::Expr(body),
             ]);
             stmts.push(Stmt::Expr(mk(
-                ExprKind::While(Box::new(golocal), Box::new(inner)),
+                ExprKind::While(id, Box::new(golocal), Box::new(inner)),
                 Ty::Void,
                 sp.clone(),
             )));
@@ -2014,7 +2033,7 @@ impl Lower {
             let inner = block(vec![Stmt::Let(pat, local(i)), inc, Stmt::Expr(body)]);
             let c = cmp(BinOp::Lt, local(i), local(end));
             stmts.push(Stmt::Expr(mk(
-                ExprKind::While(Box::new(c), Box::new(inner)),
+                ExprKind::While(id, Box::new(c), Box::new(inner)),
                 Ty::Void,
                 sp.clone(),
             )));
@@ -2374,6 +2393,7 @@ mod tests {
                 scopes: vec![vec![]],
                 ret,
                 loops: vec![],
+                loop_ids: 0,
             };
             fx.local("value", fact);
             assert!(lower.expr(&mut fx, &node, None).is_err(), "{expression}");
@@ -2406,6 +2426,7 @@ mod tests {
             scopes: vec![vec![]],
             ret: Ty::Void,
             loops: vec![],
+            loop_ids: 0,
         };
         assert!(
             lower

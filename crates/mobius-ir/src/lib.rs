@@ -25,6 +25,8 @@ pub const COMPONENT: &str = "ir";
 pub type Span = std::ops::Range<usize>;
 pub type LocalId = u32;
 pub type FnId = u32;
+/// Names a loop inside its function.
+pub type LoopId = u32;
 
 /// A fixed-width integer type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -246,10 +248,10 @@ pub enum ExprKind {
     Block(Vec<Stmt>, Option<Box<Expr>>),
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     Match(Box<Expr>, Vec<Arm>),
-    Loop(Box<Expr>),
-    While(Box<Expr>, Box<Expr>),
-    Break(Option<Box<Expr>>),
-    Continue,
+    Loop(LoopId, Box<Expr>),
+    While(LoopId, Box<Expr>, Box<Expr>),
+    Break(LoopId, Option<Box<Expr>>),
+    Continue(LoopId),
     Return(Option<Box<Expr>>),
     /// Unwrap an error union or return its error from the function.
     Try(Box<Expr>),

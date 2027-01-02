@@ -4,7 +4,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, Type, Value, types};
 use cranelift_frontend::Variable;
 use mobius_ir::{
-    Arm, BinOp, Expr, ExprKind, Func, IntTy, Intrinsic, LocalId, Pat, Piece, Stmt, Ty, UnOp,
+    Arm, BinOp, Expr, ExprKind, Func, IntTy, Intrinsic, LocalId, LoopId, Pat, Piece, Stmt, Ty, UnOp,
 };
 
 use crate::helpers::{Ctx, args};
@@ -22,6 +22,7 @@ enum Cleanup<'p> {
 
 struct Loop<'p> {
     exit: Block,
+    id: LoopId,
     cont: Block,
     /// The type of its value.
     ty: &'p Ty,
@@ -147,7 +148,26 @@ impl<'p> Gen<'_, '_, '_, 'p> {
         self.c.iconst(types::I64, v)
     }
 
+    /// The error `x` as a value of the error union `to`.
+    fn wrap_err(&mut self, x: &'p Expr, to: &Ty) -> R<Vec<Value>> {
+        let Ty::Union(ok, sets) = to else {
+            return Err("error wrap".into());
+        };
+        let v = self.value(x, &Ty::Err(sets.clone()))?;
+        let lay = self.layout(ok);
+        let mut out = vec![v[0]];
+        out.extend(self.c.zeros(&lay));
+        out.extend_from_slice(&v[1..]);
+        Ok(out)
+    }
+
     // ---- exits ------------------------------------------------------------
+
+    /// The open loop `id`.
+    fn target(&self, id: LoopId) -> R<&Loop<'p>> {
+        let open = self.loops.iter().rev().find(|l| l.id == id);
+        open.ok_or_else(|| "a jump outside its loop".into())
+    }
 
     /// Run the cleanups of scopes deeper than `depth`, innermost first.
     fn cleanups(&mut self, depth: usize) -> R<()> {
@@ -444,17 +464,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 out.extend(self.c.zeros(&vec![types::I64; n]));
                 out
             }
-            ExprKind::WrapErr(x) => {
-                let Ty::Union(ok, sets) = &e.ty else {
-                    return Err("error wrap".into());
-                };
-                let v = self.value(x, &Ty::Err(sets.clone()))?;
-                let lay = self.layout(ok);
-                let mut out = vec![v[0]];
-                out.extend(self.c.zeros(&lay));
-                out.extend_from_slice(&v[1..]);
-                out
-            }
+            ExprKind::WrapErr(x) => self.wrap_err(x, &e.ty)?,
             ExprKind::Block(stmts, value) => {
                 self.scopes.push(Vec::new());
                 for s in stmts {
@@ -498,7 +508,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.b.block_params(join).to_vec()
             }
             ExprKind::Match(s, arms) => self.match_expr(s, arms, &e.ty, loc())?,
-            ExprKind::Loop(body) => {
+            ExprKind::Loop(id, body) => {
                 let head = self.c.b.create_block();
                 let exit = self.c.b.create_block();
                 for t in self.layout(&e.ty) {
@@ -507,6 +517,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.b.ins().jump(head, &[]);
                 self.c.b.switch_to_block(head);
                 self.loops.push(Loop {
+                    id: *id,
                     exit,
                     ty: &e.ty,
                     cont: head,
@@ -518,7 +529,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.b.switch_to_block(exit);
                 self.c.b.block_params(exit).to_vec()
             }
-            ExprKind::While(cnd, body) => {
+            ExprKind::While(id, cnd, body) => {
                 let head = self.c.b.create_block();
                 let body_b = self.c.b.create_block();
                 let exit = self.c.b.create_block();
@@ -529,6 +540,7 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.b.ins().brif(c[0], body_b, &[], exit, &[]);
                 self.c.b.switch_to_block(body_b);
                 self.loops.push(Loop {
+                    id: *id,
                     exit,
                     ty: &Ty::Void,
                     cont: head,
@@ -540,14 +552,17 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.b.switch_to_block(exit);
                 Vec::new()
             }
-            ExprKind::Break(v) => {
-                let ty = self.loops.last().ok_or("break outside a loop")?.ty;
+            ExprKind::Break(id, v) => {
+                let l = self.target(*id)?;
+                let (exit, depth, ty) = (l.exit, l.depth, l.ty);
                 let vals = match v {
+                    // A later `break` made the type of the loop an error union.
+                    Some(x) if matches!((&x.ty, ty), (Ty::Err(_), Ty::Union(..))) => {
+                        self.wrap_err(x, ty)?
+                    }
                     Some(x) => self.value(x, ty)?,
                     None => Vec::new(),
                 };
-                let l = self.loops.last().ok_or("break outside a loop")?;
-                let (exit, depth) = (l.exit, l.depth);
                 self.cleanups(depth)?;
                 let n = self.c.b.func.dfg.num_block_params(exit);
                 let vals = if vals.len() == n {
@@ -568,8 +583,8 @@ impl<'p> Gen<'_, '_, '_, 'p> {
                 self.c.dead();
                 Vec::new()
             }
-            ExprKind::Continue => {
-                let l = self.loops.last().ok_or("continue outside a loop")?;
+            ExprKind::Continue(id) => {
+                let l = self.target(*id)?;
                 let (cont, depth) = (l.cont, l.depth);
                 self.cleanups(depth)?;
                 self.c.b.ins().jump(cont, &[]);
