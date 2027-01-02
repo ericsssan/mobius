@@ -635,12 +635,13 @@ pub fn render_human(
                     .with_index_type(IndexType::Byte),
             )
             .with_code(d.code)
-            .with_message(clean(&d.message))
-            .with_label(
-                ALabel::new((id.clone(), local))
-                    .with_message(lookup(d.code).map_or("here", |c| c.title))
-                    .with_order(-1),
-            );
+            .with_message(clean(&d.message));
+        // The title of the code, where the diagnostic has no label of its own.
+        if d.labels.iter().all(|l| l.span != d.span) {
+            let title = lookup(d.code).map_or("here", |c| c.title);
+            let label = ALabel::new((id.clone(), local)).with_message(title);
+            b = b.with_label(label.with_order(-1));
+        }
         for l in &d.labels {
             if l.span.start >= window.start && l.span.end <= window.end {
                 b = b.with_label(

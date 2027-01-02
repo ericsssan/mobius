@@ -431,7 +431,8 @@ impl Lower {
     /// checker gave the value no type, or it would have reported it.
     fn wrong_capability(&mut self, at: Span, want: &str, found: &str) {
         let msg = format!("wrong capability: expected {want}, found {found}");
-        let d = Diagnostic::error("E1805", msg, at)
+        let d = Diagnostic::error("E1805", msg, at.clone())
+            .with_label(at, format!("this is {found}"))
             .with_note("a capability fits only where the same capability is wanted (spec §10)");
         self.diags.push((self.module, d));
     }

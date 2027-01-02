@@ -23,6 +23,18 @@ fn error_sets_fit(from: &Sets, to: &Sets) -> bool {
     }
 }
 
+impl Ty {
+    /// Whether a value of this type is a `want` as it is: `never` is every type.
+    pub fn fits(&self, want: &Ty) -> bool {
+        match (self, want) {
+            (Ty::Never, _) => true,
+            (Ty::Err(from), Ty::Err(to)) => error_sets_fit(from, to),
+            (Ty::Union(a, from), Ty::Union(b, to)) => a == b && error_sets_fit(from, to),
+            (from, to) => from == to,
+        }
+    }
+}
+
 /// A success expression gets its payload context while error expressions
 /// retain the surrounding union context for resolving their error set.
 fn success_hint(want: Option<&Ty>) -> Option<&Ty> {
@@ -61,6 +73,35 @@ impl<'a> ValueContext<'a> {
                 sibling: true,
             }
         }
+    }
+}
+
+impl LoopResult {
+    /// For `while` and `for`, which drop the value of a `break`.
+    fn void() -> Self {
+        LoopResult {
+            context: Some(Ty::Void),
+            ..LoopResult::default()
+        }
+    }
+
+    /// The type of the loop after a `break` with a `value`. It is read and set in
+    /// one step, once the value is lowered.
+    fn join(&mut self, value: &Ty) -> Ty {
+        let ty = match (&self.context, &self.result) {
+            (Some(wanted), _) if !self.sibling => wanted.clone(),
+            (_, Some(Ty::Union(ok, _))) | (Some(Ty::Union(ok, _)), None) => {
+                Lower::union_result(ok, self.result.iter().chain([value]))
+            }
+            (_, Some(Ty::Err(a))) => match value {
+                Ty::Err(b) => Ty::Err(join_error_sets(a, b)),
+                _ => Ty::Err(a.clone()),
+            },
+            (_, Some(previous)) => previous.clone(),
+            (_, None) => value.clone(),
+        };
+        self.result = Some(ty.clone());
+        ty
     }
 }
 
@@ -139,23 +180,15 @@ impl Lower {
 
     /// Make `e` a value of type `want` where Mobius converts implicitly.
     fn coerce(&mut self, mut e: Expr, want: &Ty) -> R<Expr> {
-        if e.ty == *want || e.ty.is_never() {
+        if e.ty.fits(want) {
+            if !e.ty.is_never() {
+                e.ty = want.clone();
+            }
             return Ok(e);
         }
         let sp = e.span.clone();
         match (want, &e.ty) {
-            (Ty::Err(to), Ty::Err(from)) if error_sets_fit(from, to) => {
-                e.ty = want.clone();
-                Ok(e)
-            }
             (Ty::Void, _) => Ok(mk(ExprKind::Block(vec![Stmt::Expr(e)], None), Ty::Void, sp)),
-            (Ty::Union(ok, to), Ty::Union(from_ok, from))
-                if from_ok == ok && error_sets_fit(from, to) =>
-            {
-                // The success layout and global error case encoding are unchanged.
-                e.ty = want.clone();
-                Ok(e)
-            }
             (Ty::Union(_, to), Ty::Err(from)) if error_sets_fit(from, to) => {
                 Ok(mk(ExprKind::WrapErr(Box::new(e)), want.clone(), sp))
             }
@@ -545,6 +578,7 @@ impl Lower {
         let supplied = active.context.clone();
         let previous = active.result.clone();
         let expected = supplied.as_ref().filter(|_| !active.sibling);
+        // Only a hint: a `break` inside the value may change the result.
         let context =
             ValueContext::required(expected).or_sibling(previous.as_ref().or(supplied.as_ref()));
         let value = match exprs(n).into_iter().next() {
@@ -554,20 +588,8 @@ impl Lower {
         if value.ty.is_never() {
             return Ok(value);
         }
-        let ty = if let Some(expected) = expected {
-            expected.clone()
-        } else if let Some(Ty::Union(ok, _)) = context.ty {
-            Self::union_result(ok, previous.iter().chain([&value.ty]))
-        } else if let Some(previous) = &previous {
-            match (previous, &value.ty) {
-                (Ty::Err(a), Ty::Err(b)) => Ty::Err(join_error_sets(a, b)),
-                _ => previous.clone(),
-            }
-        } else {
-            value.ty.clone()
-        };
+        let ty = fx.loops.last_mut().expect("loop").join(&value.ty);
         let value = self.coerce(value, &ty)?;
-        fx.loops.last_mut().expect("loop").result = Some(ty);
         Ok(mk(ExprKind::Break(Some(Box::new(value))), Ty::Never, sp))
     }
 
@@ -1437,37 +1459,31 @@ impl Lower {
                 ));
             }
             Ty::Cap(c) => {
-                let wanted = match m {
-                    "readToString" | "writeString" | "remove" => "Fs",
-                    "get" => "Env",
-                    "stdout" | "stderr" => "Stdio",
-                    _ => c,
+                // Each built-in, with the capability that has it.
+                let (owner, op) = match m {
+                    "stdout" => ("Stdio", Ok(Intrinsic::Stdout)),
+                    "stderr" => ("Stdio", Ok(Intrinsic::Stderr)),
+                    "get" => ("Env", Ok(Intrinsic::EnvGet)),
+                    "readToString" | "writeString" | "remove" => (
+                        "Fs",
+                        Err(format!(
+                            "`fs.{m}` (until the Fs root is enforced in M2, spec §19)"
+                        )),
+                    ),
+                    _ => (c, Err(format!("the capability method `{m}`"))),
                 };
-                if c != wanted {
-                    self.wrong_capability(recv.span, wanted, c);
+                if c != owner {
+                    self.wrong_capability(recv.span, owner, c);
                     return Err(());
                 }
-                let (i, tys, ret): (Intrinsic, Vec<Option<&Ty>>, Ty) = match m {
-                    "stdout" => (Intrinsic::Stdout, vec![], Ty::Writer),
-                    "stderr" => (Intrinsic::Stderr, vec![], Ty::Writer),
-                    "readToString" | "writeString" | "remove" => {
-                        self.unsupported(
-                            n,
-                            &format!("`fs.{m}` (until the Fs root is enforced in M2, spec §19)"),
-                        );
-                        return Err(());
-                    }
-                    "get" => {
-                        let o = self.option(Ty::Str);
-                        (Intrinsic::EnvGet, vec![Some(&Ty::Str)], Ty::Enum(o))
-                    }
-                    _ => {
-                        self.unsupported(n, &format!("the capability method `{m}`"));
-                        return Err(());
-                    }
+                let op = op.map_err(|what| self.unsupported(n, &what))?;
+                let (tys, ret) = match op {
+                    Intrinsic::EnvGet => (vec![Some(&Ty::Str)], Ty::Enum(self.option(Ty::Str))),
+                    _ => (vec![], Ty::Writer),
                 };
-                let vals = self.plain_args(fx, args, piped, &tys, n)?;
-                return Ok(intrinsic(i, vals, ret, sp));
+                let mut vals = vec![recv];
+                vals.extend(self.plain_args(fx, args, piped, &tys, n)?);
+                return Ok(intrinsic(op, vals, ret, sp));
             }
             Ty::Writer if m == "write" || m == "print" => {
                 let mut vals = vec![recv];
@@ -1594,13 +1610,13 @@ impl Lower {
                     self.wrong_capability(b.span, "Caps", c);
                     return Err(());
                 }
-                let kind = match name.as_str() {
+                let cap = match name.as_str() {
                     "fs" => "Fs",
                     "env" => "Env",
                     "clock" => "Clock",
                     _ => "Stdio",
                 };
-                Ok(mk(ExprKind::Unit, Ty::Cap(kind), sp))
+                Ok(mk(ExprKind::Field(Box::new(b), 0), Ty::Cap(cap), sp))
             }
             _ => {
                 self.unsupported(n, "this field access");
@@ -1863,7 +1879,7 @@ impl Lower {
         let body_b = child(n, K::BLOCK).ok_or(())?;
         if let Some(lc) = child(n, K::LET_COND) {
             let scrut_n = exprs(&lc).into_iter().last().ok_or(())?;
-            fx.loops.push(LoopResult::default());
+            fx.loops.push(LoopResult::void());
             fx.scopes.push(Vec::new());
             let r = (|| {
                 let scrut = self.expr(fx, &scrut_n, None)?;
@@ -1894,7 +1910,7 @@ impl Lower {
         }
         let cond_n = exprs(n).into_iter().next().ok_or(())?;
         let cond = self.typed_expr(fx, &cond_n, &Ty::Bool)?;
-        fx.loops.push(LoopResult::default());
+        fx.loops.push(LoopResult::void());
         let body = self.block(fx, &body_b, Some(&Ty::Void));
         fx.loops.pop();
         let body = self.coerce(body?, &Ty::Void)?;
@@ -1931,7 +1947,7 @@ impl Lower {
         let body_b = child(n, K::BLOCK).ok_or(())?;
         let pn = n.children().find(|c| is_pat(c.kind())).ok_or(())?;
         fx.scopes.push(Vec::new());
-        fx.loops.push(LoopResult::default());
+        fx.loops.push(LoopResult::void());
         let r = (|| {
             let pat = self.pattern(fx, &pn, &t, &mut HashMap::new())?;
             let body = self.block(fx, &body_b, Some(&Ty::Void))?;
@@ -2513,6 +2529,11 @@ impl F {
             ("let e = match b { true => env, false => @ }", "void"),
             ("let e = loop { if b { break env }\n break @ }", "void"),
             ("loop { break @ }", "Env"),
+            ("let e = loop { break { if b { break env }\n @ } }", "void"),
+            (
+                "let e = loop { break match b { true => { break env }, false => @ } }",
+                "void",
+            ),
         ] {
             let with = |value: &str| lower(&body.replace('@', value), ret);
             assert_eq!(with("env"), Ok(()), "{body}");
@@ -2540,6 +2561,18 @@ impl F {
             ),
             ("take(\"x\")", "void", "Env", "string"),
             ("let s = clock.get(\"X\")", "void", "Env", "Clock"),
+            (
+                "let e = loop { break { if b { break clock }\n env } }",
+                "void",
+                "Clock",
+                "Env",
+            ),
+            (
+                "take(loop { break { if b { break }\n env } })",
+                "void",
+                "Env",
+                "void",
+            ),
             ("let w = env.stdout()", "void", "Stdio", "Env"),
             ("let w = env.stderr()", "void", "Stdio", "Env"),
             ("let s = env.readToString(\"x\")", "void", "Fs", "Env"),

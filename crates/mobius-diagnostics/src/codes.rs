@@ -536,7 +536,8 @@ so in M1 every skipped test fails the run. Make the test pass, or remove it.",
         explain: "The package passes `mobius check`, but it uses something the M1 code generator \
 cannot compile yet (the message names it; spec §19 lists the known gaps). `mobius build` stops \
 rather than compile it wrongly. Rewrite that part with supported constructs, or keep using \
-`mobius check` until the code generator covers it.",
+`mobius check` until the code generator covers it. It is also reported when a capability is used \
+where another one is wanted and the checker did not catch it. Pass the capability that is asked for.",
     },
     CodeInfo {
         code: "E1806",

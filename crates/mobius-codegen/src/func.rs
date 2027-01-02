@@ -362,6 +362,9 @@ impl<'p> Gen<'_, '_, '_, 'p> {
             ExprKind::Field(x, i) => {
                 let v = self.expr(x)?;
                 let v = self.fit(v, &x.ty, &x.ty.clone());
+                if matches!(x.ty, Ty::Cap(_)) {
+                    return Ok(v);
+                }
                 let Ty::Struct(s) = &x.ty else {
                     return Err("field of a non-struct".into());
                 };

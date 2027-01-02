@@ -746,6 +746,14 @@ fn one_capability_never_stands_in_for_another() {
             "let o = Some(clock)\n    let e = match &o { Some(x) => x, None => &clock }\n    e.env.get(\"HOME\")",
             "wrong capability: expected Caps, found Clock",
         ),
+        (
+            "let e = loop {\n        break {\n            if true { break Hold.pass(clock) }\n            env()\n        }\n    }\n    e.get(\"HOME\")",
+            "wrong capability: expected Clock, found Env",
+        ),
+        (
+            "let s = loop {\n        break {\n            if true { break Hold.new(4096) }\n            text()\n        }\n    }\n    print(s)\n    None",
+            "implicit conversion from string to Hold",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -754,7 +762,10 @@ fn one_capability_never_stands_in_for_another() {
             "struct Hold {{ n: i64 }}
 impl Hold {{
     fn pass(c: Clock) Clock = c
+    fn new(n: i64) Hold = Hold {{ n }}
 }}
+fn env() Env = todo()
+fn text() String = todo()
 fn read(e: &Env) Option<String> = e.get(\"HOME\")
 fn home(clock: Clock) Option<String> {{
     {body}
@@ -768,7 +779,52 @@ pub fn main(caps: Caps) {{
         assert_eq!(r.code, Some(1), "{body}: {}", r.stdout);
         assert!(r.stdout.is_empty(), "{body}: {}", r.stdout);
         assert!(r.stderr.contains(error), "{body}: {}", r.stderr);
+        if error.starts_with("wrong") {
+            let found = error.rsplit(' ').next().unwrap();
+            let label = format!("this is {found}");
+            assert!(r.stderr.contains(&label), "{body}: {}", r.stderr);
+            assert!(!r.stderr.contains("not supported"), "{}", r.stderr);
+        }
     }
+}
+
+/// The checker gives `Hold.pass(5)` no type, so it does not refuse the `break`.
+#[test]
+fn a_break_value_in_a_while_or_for_is_dropped() {
+    let src = "struct Hold { n: i64 }
+impl Hold {
+    fn pass(n: i64) i64 = n
+}
+pub fn main() {
+    while true { break Hold.pass(5) }
+    for i in 0..3 { break Hold.pass(i) }
+    while let Some(x) = Some(1) { break Hold.pass(x) }
+    print(\"end\")
+}
+";
+    let r = run("break_value_dropped", src);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(r.stdout, "end\n");
+}
+
+/// An expression that gives a capability runs, also where only its kind counts.
+#[test]
+fn a_capability_receiver_is_evaluated() {
+    let src = "fn all(caps: Caps) Caps {
+    print(\"all\")
+    caps
+}
+fn env(e: Env) Env {
+    print(\"env\")
+    e
+}
+pub fn main(caps: Caps) {
+    let s = env(all(caps).env).get(\"MOBIUS_E2E_UNSET\")
+}
+";
+    let r = run("capability_receiver", src);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(r.stdout, "all\nenv\n");
 }
 
 /// The root of `caps.fs` is not enforced by M1 builds, so its path methods
