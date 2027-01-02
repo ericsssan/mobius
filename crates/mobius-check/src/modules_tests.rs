@@ -6561,10 +6561,30 @@ fn a_limit_passed_where_diagnostics_are_dropped_is_reported_across_modules() {
         ("app", "main", main),
         ("app", "b", b),
     ];
-    // `main` does not import `b`, whose declarations build the type first
-    // when `main` is checked.
-    let found = all(&files);
-    assert!(found.contains(&"E0311"), "{found:?}");
+    // Neither of `main` and `b` imports the other, whose declarations build
+    // the type first when it is checked.
+    assert_eq!(codes(&files), [vec![], vec!["E0311"], vec!["E0311"]]);
+    // `b` builds the type, a list of it, and then `H`, which only holds that
+    // list, before `main` asks for `H`.
+    let library = "pub struct S<T> { next: List<S<List<T>>> }\npub struct H<T> { f: List<S<T>> }";
+    let main = "import app.lib\nfn f(h: lib.H<i64>) {}";
+    let b = "import app.lib\nfn g(s: lib.S<i64>, x: List<lib.S<i64>>, y: lib.H<i64>) {}";
+    let files = [
+        ("app", "lib", library),
+        ("app", "main", main),
+        ("app", "b", b),
+    ];
+    assert_eq!(codes(&files)[1], ["E0311"]);
+    // `main` only infers the type that `b` has built.
+    let library = "pub struct S<T> { next: List<S<List<T>>> }\npub struct W<T> { pub v: T, pub g: List<S<T>> }";
+    let main = "import app.lib\nfn main() { let x = lib.W { v: 1, g: [] } }";
+    let b = "import app.lib\nfn g(w: lib.W<i64>) {}";
+    let files = [
+        ("app", "lib", library),
+        ("app", "main", main),
+        ("app", "b", b),
+    ];
+    assert_eq!(codes(&files)[1], ["E0311"]);
 }
 
 #[test]
@@ -6577,39 +6597,52 @@ fn an_imported_type_over_a_limit_is_not_placed_by_its_offset_there() {
     assert_eq!(results[1].diagnostics[0].span, 0..0);
 }
 
-#[test]
-fn each_module_counts_only_the_instances_it_needs() {
+/// A library with a generic struct, and 101 types for each of its arguments.
+fn pairs_library() -> String {
     let names: String = (0..101)
         .map(|i| format!("pub struct S{i} {{}}\n"))
         .collect();
-    let library = format!("pub struct P<A, B> {{ a: List<A>, b: List<B> }}\n{names}");
-    // Functions whose parameters write the instances in `range`.
-    let writes = |range: std::ops::Range<usize>| {
-        let mut src = "import app.lib\n".to_string();
-        for (f, chunk) in range.collect::<Vec<_>>().chunks(100).enumerate() {
-            let params: String = (chunk.iter())
-                .map(|i| format!("a{i}: lib.P<lib.S{}, lib.S{}>, ", i / 101, i % 101))
-                .collect();
-            src.push_str(&format!("fn f{f}({params}) {{}}\n"));
-        }
-        src
-    };
-    let (a, b) = (writes(0..5_001), writes(5_001..10_002));
+    format!("pub struct P<A, B> {{ pub a: List<A>, pub b: List<B> }}\n{names}")
+}
+
+/// Functions whose parameters write the instances of `P` in `range`.
+fn writes_pairs(range: std::ops::Range<usize>) -> String {
+    let mut src = "import app.lib\n".to_string();
+    for (f, chunk) in range.collect::<Vec<_>>().chunks(100).enumerate() {
+        let params: String = (chunk.iter())
+            .map(|i| format!("a{i}: lib.P<lib.S{}, lib.S{}>, ", i / 101, i % 101))
+            .collect();
+        src.push_str(&format!("fn f{f}({params}) {{}}\n"));
+    }
+    src
+}
+
+#[test]
+fn each_module_counts_only_the_instances_it_needs() {
+    // Neither do those of a module that it imports.
+    let library = pairs_library();
+    let a = writes_pairs(0..5_001);
+    let b = format!("import app.a\n{}", writes_pairs(5_001..10_002));
     let files = [
         ("app", "lib", &*library),
         ("app", "a", &a),
         ("app", "b", &b),
     ];
     assert_eq!(all(&files), NONE);
-    // Only the module that writes too many is told.
-    let big = writes(0..10_001);
-    let other = "pub fn one() i64 = 1";
+}
+
+#[test]
+fn a_type_that_another_module_built_counts_where_it_is_inferred() {
+    let library = pairs_library();
+    let last = "fn main() { let x = lib.P { a: [lib.S99 {}], b: [lib.S1 {}] } }";
+    let main = format!("{}{last}", writes_pairs(0..10_000));
+    let b = writes_pairs(10_000..10_001);
     let files = [
         ("app", "lib", &*library),
-        ("app", "big", &big),
-        ("app", "main", other),
+        ("app", "main", &main),
+        ("app", "b", &b),
     ];
-    assert_eq!(all(&files), ["E0311"]);
+    assert_eq!(codes(&files), [vec![], vec!["E0311"], vec![]]);
 }
 
 #[test]
