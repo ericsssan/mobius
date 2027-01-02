@@ -1115,7 +1115,7 @@ impl Lower {
         let fields = self.error_cases[g as usize - 1].fields.clone();
         let args = self.args_of(n);
         let slots: Vec<Slot> = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
-        let (pre, vals) = self.match_args(fx, &slots, &args, None, n)?;
+        let (pre, vals) = self.match_args(fx, &slots, &args, None, None, n)?;
         let e = mk(ExprKind::ErrLit(g, vals), Ty::Err(Some(vec![set])), sp);
         Ok(wrap_pre(pre, e))
     }
@@ -1137,14 +1137,14 @@ impl Lower {
     }
 
     /// Match arguments to slots: positional ones first, then by name, then
-    /// defaults. Arguments are evaluated in source order (§2.4): when that
-    /// differs from slot order they are bound to temporaries first.
+    /// defaults. Returns what [`in_order`] needs run before the call.
     fn match_args(
         &mut self,
         fx: &mut Fx,
         slots: &[Slot],
         args: &[ArgSrc],
         piped: Option<&SyntaxNode>,
+        recv: Option<&mut Expr>,
         at: &SyntaxNode,
     ) -> R<(Vec<Stmt>, Vec<Expr>)> {
         let mut all: Vec<ArgSrc> = Vec::new();
@@ -1182,37 +1182,32 @@ impl Lower {
             filled[i] = Some(v);
             order.push(i);
         }
-        let in_order = order.windows(2).all(|w| w[0] < w[1]);
-        let mut pre = Vec::new();
-        if !in_order {
-            for &i in &order {
-                let v = filled[i].take().expect("filled");
-                let sp = v.span.clone();
-                let ty = v.ty.clone();
-                let t = fx.temp(ty.clone());
-                pre.push(Stmt::Let(Pat::Bind(t), v));
-                filled[i] = Some(mk(ExprKind::Local(t), ty, sp));
+        let mut defaulted = vec![false; slots.len()];
+        for (i, (_, ty, def)) in slots.iter().enumerate() {
+            if filled[i].is_some() {
+                continue;
             }
+            let Some((m, d)) = def.clone() else {
+                self.bad_arguments(at);
+                return Err(());
+            };
+            let saved_mod = std::mem::replace(&mut self.module, m);
+            let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
+            let v = self.typed_expr(fx, &d, ty);
+            fx.scopes = saved;
+            self.module = saved_mod;
+            filled[i] = Some(v?);
+            defaulted[i] = true;
         }
-        let mut out = Vec::new();
-        for (i, f) in filled.into_iter().enumerate() {
-            match f {
-                Some(v) => out.push(v),
-                None => {
-                    let (_, ty, def) = &slots[i];
-                    let Some((m, d)) = def.clone() else {
-                        self.bad_arguments(at);
-                        return Err(());
-                    };
-                    let saved_mod = std::mem::replace(&mut self.module, m);
-                    let saved = std::mem::replace(&mut fx.scopes, vec![Vec::new()]);
-                    let v = self.typed_expr(fx, &d, ty);
-                    fx.scopes = saved;
-                    self.module = saved_mod;
-                    out.push(v?);
-                }
-            }
-        }
+        let mut out: Vec<Expr> = filled.into_iter().map(|v| v.expect("filled")).collect();
+        // A default left in the call would run before a later argument.
+        let effect = |i: usize, default: bool| defaulted[i] == default && !inert(&out[i]);
+        let early = (0..out.len()).find(|&i| effect(i, true));
+        let reorder = !order.is_sorted()
+            || early.is_some_and(|d| (d + 1..out.len()).any(|i| effect(i, false)));
+        let mut slot_refs: Vec<Option<&mut Expr>> = out.iter_mut().map(Some).collect();
+        let given = order.iter().filter_map(|&i| slot_refs[i].take()).collect();
+        let pre = in_order(fx, piped.is_some(), recv, given, reorder);
         Ok((pre, out))
     }
 
@@ -1362,7 +1357,8 @@ impl Lower {
                                 let fields = self.error_cases[g as usize - 1].fields.clone();
                                 let slots: Vec<Slot> =
                                     fields.into_iter().map(|(n, t)| (n, t, None)).collect();
-                                let (pre, vals) = self.match_args(fx, &slots, &args, piped, n)?;
+                                let (pre, vals) =
+                                    self.match_args(fx, &slots, &args, piped, None, n)?;
                                 return Ok(wrap_pre(
                                     pre,
                                     mk(ExprKind::ErrLit(g, vals), Ty::Err(Some(vec![s])), sp),
@@ -1500,19 +1496,17 @@ impl Lower {
                     Intrinsic::EnvGet => (vec![Some(&Ty::Str)], Ty::Enum(self.option(Ty::Str))),
                     _ => (vec![], Ty::Writer),
                 };
-                let mut vals = vec![recv];
-                vals.extend(self.plain_args(fx, args, piped, &tys, n)?);
-                return Ok(intrinsic(op, vals, ret, sp));
+                let vals = self.plain_args(fx, args, piped, &tys, n)?;
+                return Ok(builtin_method(fx, op, recv, vals, piped, ret, sp));
             }
             Ty::Writer if m == "write" || m == "print" => {
-                let mut vals = vec![recv];
-                vals.extend(self.plain_args(fx, args, piped, &[Some(&Ty::Str)], n)?);
+                let vals = self.plain_args(fx, args, piped, &[Some(&Ty::Str)], n)?;
                 let i = if m == "write" {
                     Intrinsic::WriterWrite
                 } else {
                     Intrinsic::WriterPrint
                 };
-                return Ok(intrinsic(i, vals, Ty::Void, sp));
+                return Ok(builtin_method(fx, i, recv, vals, piped, Ty::Void, sp));
             }
             _ => {}
         }
@@ -1526,7 +1520,7 @@ impl Lower {
         f: FnId,
         args: &[ArgSrc],
         piped: Option<&SyntaxNode>,
-        recv: Option<Expr>,
+        mut recv: Option<Expr>,
         n: &SyntaxNode,
     ) -> R<Expr> {
         let sig = self.sigs[f as usize].clone();
@@ -1547,7 +1541,7 @@ impl Lower {
             })
             .collect();
         let saved = self.self_ty_hint.clone();
-        let (pre, vals) = self.match_args(fx, &slots, args, piped, n)?;
+        let (pre, vals) = self.match_args(fx, &slots, args, piped, recv.as_mut(), n)?;
         self.self_ty_hint = saved;
         let mut all: Vec<Expr> = recv.into_iter().collect();
         all.extend(vals);
@@ -1565,7 +1559,7 @@ impl Lower {
     ) -> R<Expr> {
         let fields = self.enums[e as usize].cases[i as usize].fields.clone();
         let slots: Vec<Slot> = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
-        let (pre, vals) = self.match_args(fx, &slots, args, piped, n)?;
+        let (pre, vals) = self.match_args(fx, &slots, args, piped, None, n)?;
         Ok(wrap_pre(
             pre,
             mk(ExprKind::EnumLit(i, vals), Ty::Enum(e), span(n)),
@@ -2307,6 +2301,74 @@ fn intrinsic(op: Intrinsic, mut args: Vec<Expr>, ty: Ty, sp: Span) -> Expr {
         return wrap_pre(args.into_iter().map(Stmt::Expr).collect(), never);
     }
     mk(ExprKind::Intrinsic(op, args), ty, sp)
+}
+
+/// A call to a built-in method, which takes the receiver as its first operand.
+fn builtin_method(
+    fx: &mut Fx,
+    op: Intrinsic,
+    mut recv: Expr,
+    mut vals: Vec<Expr>,
+    piped: Option<&SyntaxNode>,
+    ty: Ty,
+    sp: Span,
+) -> Expr {
+    let given = vals.iter_mut().collect();
+    let pre = in_order(fx, piped.is_some(), Some(&mut recv), given, false);
+    vals.insert(0, recv);
+    wrap_pre(pre, intrinsic(op, vals, ty, sp))
+}
+
+/// The order of evaluation of a call (spec §2.1, §2.4): the piped value, the
+/// receiver, the arguments as written (`given`, which begins with the piped
+/// value), then the omitted defaults. A call runs its receiver and then its
+/// parameters in order. Where that differs, this binds the receiver and the
+/// given arguments to temporaries, returned as the statements to run first.
+fn in_order<'a>(
+    fx: &mut Fx,
+    piped: bool,
+    recv: Option<&'a mut Expr>,
+    mut given: Vec<&'a mut Expr>,
+    reorder: bool,
+) -> Vec<Stmt> {
+    // A literal reads nothing, so it may run after the receiver.
+    let late_pipe = piped
+        && recv.as_deref().is_some_and(|r| {
+            let v = &given[0];
+            let literal = matches!(
+                v.kind,
+                ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_)
+            );
+            !(literal || inert(r) && inert(v))
+        });
+    if !(reorder || late_pipe) {
+        return Vec::new();
+    }
+    if let Some(r) = recv {
+        given.insert(usize::from(piped), r);
+    }
+    given
+        .into_iter()
+        .map(|e| {
+            let t = fx.temp(e.ty.clone());
+            let local = mk(ExprKind::Local(t), e.ty.clone(), e.span.clone());
+            Stmt::Let(Pat::Bind(t), std::mem::replace(e, local))
+        })
+        .collect()
+}
+
+/// Whether evaluating `e` changes nothing and cannot stop the program.
+fn inert(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Local(_) => true,
+        ExprKind::Field(base, _) => inert(base),
+        ExprKind::StructLit(xs) | ExprKind::EnumLit(_, xs) => xs.iter().all(inert),
+        _ => false,
+    }
 }
 
 /// Evaluate `pre` (argument temporaries) before `e`.
