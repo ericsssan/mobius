@@ -682,6 +682,17 @@ fn a_match_too_large_to_check_needs_an_arm_for_the_rest() {
     }
 }
 
+/// The rows that alternatives make are counted before they are built, and what
+/// was found before the limit is still said.
+#[test]
+fn alternatives_count_as_the_rows_they_make() {
+    let many = vec!["One"; 120].join(" | ");
+    let columns = vec![format!("({many})"); 4].join(", ");
+    let arms = format!("Y => 1, Y => 2, X({columns}, true) => 3, X({columns}, false) => 4");
+    let items = "enum K { One }\nenum E { X(a: K, b: K, c: K, d: K, e: bool), Y }\n";
+    assert_eq!(match_codes(items, "E", &arms), ["E0501", "W0502"]);
+}
+
 #[test]
 fn a_missing_part_is_named_and_the_fix_adds_it() {
     let src = format!(

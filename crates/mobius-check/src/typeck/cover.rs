@@ -4,9 +4,9 @@ use std::cell::{Cell, RefCell};
 
 use super::*;
 
-/// The patterns (or patterns times columns) one check may read. Above it the
-/// match is refused: the time can double with each column.
-const LIMIT: usize = 10_000_000;
+/// The patterns one check may read. Above it the match is refused: the time can
+/// double with each column.
+const LIMIT: usize = 25_000_000;
 
 /// A match pattern lowered for the exhaustiveness check.
 #[derive(Clone)]
@@ -41,6 +41,15 @@ impl Pat {
         }
     }
 
+    /// Whether this may match a value of constructor `c`.
+    fn takes(&self, c: usize) -> bool {
+        match self {
+            Self::Ctor(_, own, _) => *own == c,
+            Self::Or(alts) => alts.iter().any(|a| a.takes(c)),
+            _ => true,
+        }
+    }
+
     pub(super) fn has_unseen(&self) -> bool {
         match self {
             Self::Unseen => true,
@@ -62,6 +71,23 @@ impl Pat {
             Self::Or(alts) => Self::Or(each(alts)),
         }
     }
+}
+
+/// How many rows `expand_or` makes of one with this pattern first.
+fn alternatives(p: &Pat) -> usize {
+    match p {
+        Pat::Or(alts) => alts.iter().map(alternatives).sum(),
+        _ => 1,
+    }
+}
+
+/// How many patterns `row` has, with those inside them.
+fn size(row: &[Pat]) -> usize {
+    let each = row.iter().map(|p| match p {
+        Pat::Ctor(_, _, parts) | Pat::Or(parts) => 1 + size(parts),
+        _ => 1,
+    });
+    each.sum()
 }
 
 /// Rows with or-patterns in the first column split into one row per
@@ -133,11 +159,19 @@ impl<'a, 'c> Cover<'a, 'c> {
         self.left.get() == 0
     }
 
-    /// Count the work on `rows`. False at the limit.
+    /// Count the work on `rows` with one alternative in the first column each,
+    /// before it is done. False at the limit.
     fn go_on(&self, rows: &[Vec<Pat>]) -> bool {
-        let work = 1 + rows.len() * rows.first().map_or(0, Vec::len);
-        self.left.set(self.left.get().saturating_sub(work));
-        !self.too_large()
+        let mut left = self.left.get().saturating_sub(1);
+        for r in rows {
+            let made = r.first().map_or(1, alternatives);
+            left = left.saturating_sub(made.saturating_mul(size(r)));
+            if left == 0 {
+                break;
+            }
+        }
+        self.left.set(left);
+        left > 0
     }
 
     /// Whether `ty` has a value: not `never`, nor what always holds one.
@@ -283,8 +317,13 @@ impl<'a, 'c> Cover<'a, 'c> {
         if !case.payload.iter().all(|&t| self.has_values(t)) {
             return None;
         }
+        // The rows of the other cases are only passed over.
+        let rows: Vec<_> = (rows.iter().filter(|r| r[0].takes(c)).cloned()).collect();
+        if !self.go_on(&rows) {
+            return Some(case.name.clone());
+        }
         let mut flat = Vec::new();
-        for r in rows {
+        for r in &rows {
             expand_or(r, &mut flat);
         }
         let n = case.payload.len();
